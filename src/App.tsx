@@ -59,7 +59,9 @@ import { imageBlobToVisionFrame } from './utils/imageFrame';
 import {
   composeSystemInstructionWithMemory,
   createDefaultPersonaMemory,
+  formatMemoryInjectionLog,
   MAX_CONSOLIDATION_TRANSCRIPT_LINES,
+  rewritePersonaNameInMemoryText,
 } from './utils/memoryHelpers';
 import type { MemoryTranscriptLine } from './utils/memoryHelpers';
 import {
@@ -192,6 +194,7 @@ export default function App() {
     startedAtMs: number;
     existingIds: Set<string>;
     hadConnected: boolean;
+    lastCheckpointTurnCount: number;
   } | null>(null);
   const [hasUnreadAlert, setHasUnreadAlert] = useState(false);
   const [mobilePersonasOpen, setMobilePersonasOpen] = useState(false);
@@ -570,7 +573,23 @@ export default function App() {
   const goAwaySecondsLeft = isDuplexMode ? null : liveCall.goAwaySecondsLeft;
   const watchNextFrameSeconds = isDuplexMode ? null : liveCall.watchNextFrameSeconds;
   const activityEvents = isDuplexMode ? duplexCall.activityEvents : liveCall.activityEvents;
-  const startCall = isDuplexMode ? duplexCall.startCall : liveCall.startCall;
+  const logActiveActivityEvent = isDuplexMode
+    ? duplexCall.logActivityEvent
+    : liveCall.logActivityEvent;
+  const rawStartCall = isDuplexMode ? duplexCall.startCall : liveCall.startCall;
+  const startCall = useCallback(async () => {
+    const bundle = getPersonaMemoryBundle(memoryStoreRef.current, activePersona.id);
+    const injectionMessage = formatMemoryInjectionLog({
+      personaMemory: bundle.memory.content,
+      globalMemory: memoryStoreRef.current.global.content,
+      useGlobalMemory: bundle.memory.useGlobalMemory,
+      recapCount: bundle.summaries.length,
+    });
+    if (injectionMessage) {
+      logActiveActivityEvent('info', injectionMessage);
+    }
+    return rawStartCall();
+  }, [activePersona.id, logActiveActivityEvent, rawStartCall]);
   const endCall = isDuplexMode ? duplexCall.endCall : liveCall.endCall;
   const reconnectCall = isDuplexMode ? duplexCall.reconnectCall : liveCall.reconnectCall;
   const toggleMute = isDuplexMode ? duplexCall.toggleMute : liveCall.toggleMute;
@@ -606,7 +625,7 @@ export default function App() {
     async (
       personaId: string,
       options: {
-        trigger: 'auto' | 'manual';
+        trigger: 'auto' | 'checkpoint' | 'manual';
         transcriptOverride?: MemoryTranscriptLine[];
         durationSeconds?: number;
         mode?: PersonaMode;
@@ -625,7 +644,8 @@ export default function App() {
 
       const currentMemState = memoryStoreRef.current;
       const currentBundle = getPersonaMemoryBundle(currentMemState, personaId);
-      if (options.trigger === 'auto' && !currentBundle.memory.autoUpdate) {
+      const isBackground = options.trigger === 'auto' || options.trigger === 'checkpoint';
+      if (isBackground && !currentBundle.memory.autoUpdate) {
         return;
       }
 
@@ -652,6 +672,7 @@ export default function App() {
           transcript,
           mode: options.mode ?? persona.mode,
           durationSeconds: options.durationSeconds ?? 0,
+          skipCallSummary: options.trigger === 'checkpoint',
           customApiKey: customApiKey.trim() || undefined,
           ...(!isDbMode
             ? {
@@ -692,7 +713,13 @@ export default function App() {
           };
         });
 
-        if (options.trigger === 'manual') {
+        if (options.trigger === 'checkpoint') {
+          logActiveActivityEvent(
+            'memory',
+            'Living Memory checkpoint saved',
+            `${transcript.length} finalized turns distilled`
+          );
+        } else if (options.trigger === 'manual') {
           showToast(
             result.globalMemoryUpdated
               ? `Updated ${persona.name}'s memory, global memory, and call recap.`
@@ -700,7 +727,7 @@ export default function App() {
           );
         }
       } catch (err) {
-        if (options.trigger === 'auto') {
+        if (isBackground) {
           const msg = err instanceof Error ? err.message : String(err);
           console.warn(`[Vesper Memory] Background consolidation skipped for ${persona.name}:`, msg);
           return;
@@ -711,11 +738,13 @@ export default function App() {
         setConsolidatingPersonaIds(Array.from(consolidatingIdsRef.current));
       }
     },
-    [authEnabled, authUser, customApiKey, dbHydrated, showToast]
+    [authEnabled, authUser, customApiKey, dbHydrated, logActiveActivityEvent, showToast]
   );
 
-  // Track call start/end lifecycle and automatically trigger non-blocking post-call memory consolidation
+  // Track call start/end lifecycle: mid-call checkpoints (~every 20 finalized turns) + post-call recap
   useEffect(() => {
+    const MID_CALL_CHECKPOINT_TURNS = 20;
+
     if (isCallActive) {
       if (!callStartSnapshotRef.current) {
         callStartSnapshotRef.current = {
@@ -724,9 +753,46 @@ export default function App() {
           startedAtMs: Date.now(),
           existingIds: new Set(activePersona.captions.map((c) => c.id)),
           hadConnected: status === 'connected',
+          lastCheckpointTurnCount: 0,
         };
-      } else if (status === 'connected') {
-        callStartSnapshotRef.current.hadConnected = true;
+      } else {
+        if (status === 'connected') {
+          callStartSnapshotRef.current.hadConnected = true;
+        }
+        const snapshot = callStartSnapshotRef.current;
+        if (
+          status === 'connected' &&
+          snapshot.personaId === activePersona.id &&
+          !consolidatingIdsRef.current.has(snapshot.personaId)
+        ) {
+          const finalizedNewTurns: MemoryTranscriptLine[] = activePersona.captions
+            .filter(
+              (entry): entry is CaptionEntry & { speaker: 'user' | 'model' } =>
+                !snapshot.existingIds.has(entry.id) &&
+                entry.isFinal &&
+                !isDividerEntry(entry) &&
+                (entry.speaker === 'user' || entry.speaker === 'model') &&
+                entry.text.trim().length > 0
+            )
+            .map((entry) => ({
+              speaker: entry.speaker,
+              text: entry.text.trim(),
+            }));
+
+          if (
+            finalizedNewTurns.length - snapshot.lastCheckpointTurnCount >=
+            MID_CALL_CHECKPOINT_TURNS
+          ) {
+            snapshot.lastCheckpointTurnCount = finalizedNewTurns.length;
+            const elapsedSec = Math.max(1, Math.round((Date.now() - snapshot.startedAtMs) / 1000));
+            void runMemoryConsolidation(snapshot.personaId, {
+              trigger: 'checkpoint',
+              transcriptOverride: finalizedNewTurns.slice(-MAX_CONSOLIDATION_TRANSCRIPT_LINES),
+              durationSeconds: elapsedSec,
+              mode: snapshot.mode,
+            });
+          }
+        }
       }
       return;
     }
@@ -1065,6 +1131,12 @@ export default function App() {
   const handleSavePersonaModal = useCallback(
     (draft: PersonaDraftInput, editingId: string | null) => {
       if (editingId) {
+        const prevPersona = personaStoreRef.current.personas.find((p) => p.id === editingId) ?? null;
+        const trimmedNextName = draft.name.trim();
+        const renamedFrom =
+          prevPersona && trimmedNextName && prevPersona.name !== trimmedNextName
+            ? prevPersona.name
+            : null;
         const isEditingActive = editingId === activePersona.id;
         const modeChanged =
           isEditingActive && draft.mode !== undefined && draft.mode !== activePersona.mode;
@@ -1074,8 +1146,62 @@ export default function App() {
           endCall();
         }
         setPersonaStore((prev) => updatePersonaInStore(prev, editingId, draft));
+
+        // Optimistically rewrite standalone references to the old name in local memory/recaps
+        if (renamedFrom) {
+          setMemoryStore((prev) => {
+            const prevBundle = getPersonaMemoryBundle(prev, editingId);
+            const nextMemContent = rewritePersonaNameInMemoryText(
+              prevBundle.memory.content,
+              renamedFrom,
+              trimmedNextName
+            );
+            const nextSummaries = prevBundle.summaries.map((s) => ({
+              ...s,
+              summary: rewritePersonaNameInMemoryText(s.summary, renamedFrom, trimmedNextName),
+            }));
+            const changed =
+              nextMemContent !== prevBundle.memory.content ||
+              nextSummaries.some((s, idx) => s.summary !== prevBundle.summaries[idx]?.summary);
+            if (!changed) return prev;
+            return {
+              ...prev,
+              byPersona: {
+                ...prev.byPersona,
+                [editingId]: {
+                  memory: { ...prevBundle.memory, content: nextMemContent },
+                  summaries: nextSummaries,
+                },
+              },
+            };
+          });
+        }
+
         if (authEnabled && authUser && dbHydrated) {
-          void updateDbPersona(editingId, draft).catch(() => {});
+          void updateDbPersona(editingId, draft)
+            .then((res) => {
+              if (res?.createdAt && prevPersona && !prevPersona.createdAt) {
+                setPersonaStore((prev) =>
+                  updatePersonaInStore(prev, editingId, { createdAt: res.createdAt })
+                );
+              }
+              if (res?.memoryUpdated && (res.memory || res.summaries)) {
+                setMemoryStore((prev) => {
+                  const prevBundle = getPersonaMemoryBundle(prev, editingId);
+                  return {
+                    ...prev,
+                    byPersona: {
+                      ...prev.byPersona,
+                      [editingId]: {
+                        memory: res.memory ? { ...prevBundle.memory, ...res.memory } : prevBundle.memory,
+                        summaries: res.summaries ?? prevBundle.summaries,
+                      },
+                    },
+                  };
+                });
+              }
+            })
+            .catch(() => {});
         }
         if (isCallActive && !modeChanged && instructionChanged) {
           const latestBundle = getPersonaMemoryBundle(memoryStoreRef.current, editingId);
@@ -1813,7 +1939,7 @@ export default function App() {
         </header>
 
         {/* Main Content Workspace */}
-        <main className="relative z-10 mx-auto flex min-h-0 w-full max-w-4xl flex-1 flex-col gap-3 px-3 pt-3 pb-3 sm:gap-3.5 sm:px-6 sm:pt-4 sm:pb-4">
+        <main className="relative z-10 mx-auto flex min-h-0 min-w-0 w-full max-w-4xl flex-1 flex-col gap-3 px-3 pt-3 pb-3 sm:gap-3.5 sm:px-6 sm:pt-4 sm:pb-4">
           {/* 1-Click Legacy LocalStorage Migration Banner */}
           {legacyImportBanner && (
             <div

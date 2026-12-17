@@ -16,6 +16,13 @@ export const LEGACY_ESTIMATE_MAX_SECONDS = 21_600;
 export const USAGE_ELAPSED_SQL = `LEAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - started_at))))::int, ${MAX_USAGE_SESSION_SECONDS})`;
 
 /**
+ * Effective duration in seconds for reporting queries (`/api/stats`, `/api/admin/overview`):
+ * for closed sessions uses stored `duration_seconds`; for an active (unended) session uses
+ * the greater of stored heartbeat seconds and live server elapsed time.
+ */
+export const USAGE_EFFECTIVE_SECONDS_SQL = `(CASE WHEN ended_at IS NULL THEN GREATEST(duration_seconds, ${USAGE_ELAPSED_SQL}) ELSE GREATEST(duration_seconds, 0) END)`;
+
+/**
  * Reconciles abandoned usage sessions so Talk Time / Longest Call stay accurate even when a
  * call never sent a clean `/end` (refresh, closed tab, killed PWA, crash, network loss).
  *

@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { buildMemoryConsolidationSystemInstruction } from '../server/memoryEngine.ts';
+import {
+  formatMemoryInjectionLog,
+  rewritePersonaNameInMemoryText,
+} from './memoryHelpers.ts';
 import {
   resolvePersonaCreatedAtMs,
   resolvePersonaRecencyMs,
@@ -256,3 +261,82 @@ test('computeElapsedSeconds clamps negative, sub-second, normal, and huge durati
   );
   assert.equal(computeElapsedSeconds(Number.NaN, base), 0);
 });
+
+test('rewritePersonaNameInMemoryText safely updates word-boundary references without mangling partial words', () => {
+  // Exact word boundary + possessive, while sparing N2O / BN2
+  assert.equal(
+    rewritePersonaNameInMemoryText(
+      "User spiraled over code, leading N2 to suggest sleep. N2's advice helped, unlike N2O or BN2.",
+      'N2',
+      'Nova'
+    ),
+    "User spiraled over code, leading Nova to suggest sleep. Nova's advice helped, unlike N2O or BN2."
+  );
+
+  // Does not touch superstrings like Samuel or sample
+  assert.equal(
+    rewritePersonaNameInMemoryText(
+      'Sam gave Samuel a sample project.',
+      'Sam',
+      'Alex'
+    ),
+    'Alex gave Samuel a sample project.'
+  );
+
+  // Handles regex metacharacters safely
+  assert.equal(
+    rewritePersonaNameInMemoryText('Talked with C++ about pointers.', 'C++', 'Rust'),
+    'Talked with Rust about pointers.'
+  );
+
+  // Skips 1-character names to avoid corrupting prose ("a", "I")
+  assert.equal(
+    rewritePersonaNameInMemoryText('User built a voice app with a friend.', 'a', 'Kai'),
+    'User built a voice app with a friend.'
+  );
+
+  // Lowercase name also catches sentence-start capitalized form
+  assert.equal(
+    rewritePersonaNameInMemoryText('Tester suggested breaks; user trusts tester.', 'tester', 'Vesper'),
+    'Vesper suggested breaks; user trusts Vesper.'
+  );
+
+  // Identical names are a no-op
+  assert.equal(
+    rewritePersonaNameInMemoryText('Maya likes coffee.', 'Maya', 'Maya'),
+    'Maya likes coffee.'
+  );
+});
+
+test('memory distiller prompt emphasizes concrete durable facts and forbids hardcoding persona name', () => {
+  const prompt = buildMemoryConsolidationSystemInstruction('N2');
+  assert.match(prompt, /SPECIFIC, DURABLE facts/i);
+  assert.match(prompt, /NEVER hardcode the persona's own name \("N2"\)/);
+  assert.match(prompt, /NEVER hardcode "N2" in "callSummary"/);
+});
+
+test('formatMemoryInjectionLog formats word and recap counts cleanly and returns null when empty', () => {
+  assert.equal(
+    formatMemoryInjectionLog({ personaMemory: '', globalMemory: '', recapCount: 0 }),
+    null
+  );
+  assert.equal(
+    formatMemoryInjectionLog({
+      personaMemory: 'Builds Vesper Voice in TypeScript',
+      globalMemory: 'Lives in EST',
+      useGlobalMemory: true,
+      recapCount: 1,
+    }),
+    'Living Memory injected (Persona: 5w · Global: 3w · 1 recap)'
+  );
+  assert.equal(
+    formatMemoryInjectionLog({
+      personaMemory: 'Prefers concise answers',
+      globalMemory: 'Should be excluded when toggled off',
+      useGlobalMemory: false,
+      recapCount: 3,
+    }),
+    'Living Memory injected (Persona: 3w · Global: 0w · 3 recaps)'
+  );
+});
+

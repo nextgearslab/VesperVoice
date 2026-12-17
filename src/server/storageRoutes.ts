@@ -28,7 +28,11 @@ import {
   sanitizeTranscriptForConsolidation,
 } from './memoryEngine.ts';
 import type { CallSummaryEntry } from '../utils/memoryHelpers.ts';
-import { MAX_GLOBAL_MEMORY_CHARS, MAX_PERSONA_MEMORY_CHARS } from '../utils/memoryHelpers.ts';
+import {
+  MAX_GLOBAL_MEMORY_CHARS,
+  MAX_PERSONA_MEMORY_CHARS,
+  rewritePersonaNameInMemoryText,
+} from '../utils/memoryHelpers.ts';
 import { sanitizeAvatarIcon, sanitizeAvatarImageUrl } from '../utils/personaAvatar.ts';
 import {
   build14DayActivitySeries,
@@ -36,7 +40,11 @@ import {
   sortPersonaBreakdown,
 } from '../utils/statsHelpers.ts';
 import type { DailyActivityInput, PersonaStatBreakdown } from '../utils/statsHelpers.ts';
-import { reconcileStaleUsageSessions, USAGE_ELAPSED_SQL } from './usageSessions.ts';
+import {
+  reconcileStaleUsageSessions,
+  USAGE_EFFECTIVE_SECONDS_SQL,
+  USAGE_ELAPSED_SQL,
+} from './usageSessions.ts';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -552,11 +560,109 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           : [auth.userId, personaId, nextPinned]
       );
 
+      let memoryUpdated = false;
+      let updatedMemoryPayload:
+        | {
+            personaId: string;
+            content: string;
+            autoUpdate: boolean;
+            useGlobalMemory: boolean;
+            updatedAt: string | null;
+          }
+        | undefined;
+      let updatedSummariesPayload: CallSummaryEntry[] | undefined;
+
+      // When a persona is renamed, safely rewrite standalone references to the old name
+      // inside that persona's living memory and call recaps so history stays consistent.
+      if (nextName !== existing.name) {
+        const [memRes, sumRes] = await Promise.all([
+          pool.query<{
+            content: string;
+            auto_update: boolean;
+            use_global_memory: boolean;
+            updated_at: Date | string;
+          }>(
+            `SELECT content, auto_update, use_global_memory, updated_at
+             FROM persona_memory
+             WHERE user_id = $1 AND persona_id = $2
+             LIMIT 1`,
+            [auth.userId, personaId]
+          ),
+          pool.query<CallSummaryRow>(
+            `SELECT id, persona_id, mode, summary, duration_seconds, message_count, created_at
+             FROM call_summaries
+             WHERE user_id = $1 AND persona_id = $2
+             ORDER BY created_at DESC
+             LIMIT 50`,
+            [auth.userId, personaId]
+          ),
+        ]);
+
+        const memRow = memRes.rows[0];
+        if (memRow && memRow.content) {
+          const rewrittenMem = rewritePersonaNameInMemoryText(
+            memRow.content,
+            existing.name,
+            nextName
+          );
+          if (rewrittenMem !== memRow.content) {
+            const savedMemRes = await pool.query<{ updated_at: Date | string }>(
+              `UPDATE persona_memory
+               SET content = $3, updated_at = NOW()
+               WHERE user_id = $1 AND persona_id = $2
+               RETURNING updated_at`,
+              [auth.userId, personaId, rewrittenMem]
+            );
+            memoryUpdated = true;
+            updatedMemoryPayload = {
+              personaId,
+              content: rewrittenMem,
+              autoUpdate: Boolean(memRow.auto_update),
+              useGlobalMemory: Boolean(memRow.use_global_memory),
+              updatedAt:
+                toIsoOrNull(savedMemRes.rows[0]?.updated_at) ??
+                toIsoOrNull(memRow.updated_at),
+            };
+          }
+        }
+
+        if (sumRes.rows.length > 0) {
+          let anySummaryChanged = false;
+          const mappedSummaries: CallSummaryEntry[] = [];
+          for (const row of sumRes.rows) {
+            const rewrittenSum = rewritePersonaNameInMemoryText(
+              row.summary,
+              existing.name,
+              nextName
+            );
+            if (rewrittenSum !== row.summary) {
+              await pool.query(
+                `UPDATE call_summaries
+                 SET summary = $3
+                 WHERE id = $1 AND user_id = $2 AND persona_id = $4`,
+                [row.id, auth.userId, rewrittenSum, personaId]
+              );
+              anySummaryChanged = true;
+              mappedSummaries.push(mapCallSummaryRow({ ...row, summary: rewrittenSum }));
+            } else {
+              mappedSummaries.push(mapCallSummaryRow(row));
+            }
+          }
+          if (anySummaryChanged) {
+            memoryUpdated = true;
+            updatedSummariesPayload = mappedSummaries;
+          }
+        }
+      }
+
       res.json({
         ok: true,
         id: personaId,
         pinned: nextPinned,
         createdAt: toIsoOrNull(existing.created_at),
+        ...(memoryUpdated ? { memoryUpdated: true } : {}),
+        ...(updatedMemoryPayload ? { memory: updatedMemoryPayload } : {}),
+        ...(updatedSummariesPayload ? { summaries: updatedSummariesPayload } : {}),
       });
     } catch {
       res.status(500).json({ error: 'Failed to update persona.' });
@@ -1391,18 +1497,20 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           existingGlobalMemory
         );
 
+        const skipCallSummary = body.skipCallSummary === true;
         const nowIso = new Date().toISOString();
-        let savedSummary: CallSummaryEntry | null = parsed.callSummary
-          ? {
-              id: crypto.randomUUID(),
-              personaId,
-              mode,
-              summary: parsed.callSummary,
-              durationSeconds,
-              messageCount: transcript.length,
-              createdAt: nowIso,
-            }
-          : null;
+        let savedSummary: CallSummaryEntry | null =
+          !skipCallSummary && parsed.callSummary
+            ? {
+                id: crypto.randomUUID(),
+                personaId,
+                mode,
+                summary: parsed.callSummary,
+                durationSeconds,
+                messageCount: transcript.length,
+                createdAt: nowIso,
+              }
+            : null;
 
         let savedPersonaUpdatedAt = nowIso;
         let savedGlobalUpdatedAt: string | null = parsed.globalMemoryUpdated ? nowIso : null;
@@ -1652,13 +1760,13 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           duplex_duration: string | number;
         }>(
           `SELECT
-             COALESCE(SUM(GREATEST(duration_seconds, 0)), 0)::int AS total_duration,
+             COALESCE(SUM(${USAGE_EFFECTIVE_SECONDS_SQL}), 0)::int AS total_duration,
              COUNT(*)::int AS total_calls,
-             COALESCE(MAX(GREATEST(duration_seconds, 0)), 0)::int AS longest_call,
+             COALESCE(MAX(${USAGE_EFFECTIVE_SECONDS_SQL}), 0)::int AS longest_call,
              COUNT(*) FILTER (WHERE mode = 'live')::int AS live_calls,
              COUNT(*) FILTER (WHERE mode = 'duplex')::int AS duplex_calls,
-             COALESCE(SUM(CASE WHEN mode = 'live' THEN GREATEST(duration_seconds, 0) ELSE 0 END), 0)::int AS live_duration,
-             COALESCE(SUM(CASE WHEN mode = 'duplex' THEN GREATEST(duration_seconds, 0) ELSE 0 END), 0)::int AS duplex_duration
+             COALESCE(SUM(CASE WHEN mode = 'live' THEN ${USAGE_EFFECTIVE_SECONDS_SQL} ELSE 0 END), 0)::int AS live_duration,
+             COALESCE(SUM(CASE WHEN mode = 'duplex' THEN ${USAGE_EFFECTIVE_SECONDS_SQL} ELSE 0 END), 0)::int AS duplex_duration
            FROM usage_sessions
            WHERE user_id = $1`,
           [auth.userId]
@@ -1676,7 +1784,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         }>(
           `SELECT
              TO_CHAR(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date_key,
-             COALESCE(SUM(GREATEST(duration_seconds, 0)), 0)::int AS duration_seconds,
+             COALESCE(SUM(${USAGE_EFFECTIVE_SECONDS_SQL}), 0)::int AS duration_seconds,
              COUNT(*)::int AS calls
            FROM usage_sessions
            WHERE user_id = $1 AND started_at >= (NOW() - INTERVAL '15 days')
@@ -1731,7 +1839,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         }>(
           `SELECT
              persona_id,
-             COALESCE(SUM(GREATEST(duration_seconds, 0)), 0)::int AS total_duration,
+             COALESCE(SUM(${USAGE_EFFECTIVE_SECONDS_SQL}), 0)::int AS total_duration,
              COUNT(*)::int AS call_count
            FROM usage_sessions
            WHERE user_id = $1

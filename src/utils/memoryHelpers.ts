@@ -289,3 +289,73 @@ export function parseMemoryConsolidationPayload(
     callSummary,
   };
 }
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Safely rewrites standalone word-boundary references to a persona's old name inside
+ * `personaMemory` or `callSummary` when the persona is renamed.
+ *
+ * - Skips 1-character names (e.g. "a", "I") so ordinary prose is never mangled.
+ * - Uses Unicode letter/number boundary lookarounds so "N2" matches "N2" and "N2's"
+ *   without touching "N2O" or "BN2", and "Sam" never touches "Samuel" or "sample".
+ * - Preserves case sensitivity when the old name contains uppercase letters or digits
+ *   (so "Test" won't overwrite lowercase "test"), and also catches capitalized sentence-starts
+ *   when the old name is all-lowercase.
+ */
+export function rewritePersonaNameInMemoryText(
+  text: string,
+  oldName: string,
+  newName: string
+): string {
+  const source = typeof text === 'string' ? text : '';
+  const prev = (oldName ?? '').trim();
+  const next = (newName ?? '').trim();
+  if (!source || prev.length < 2 || !next || prev === next) {
+    return source;
+  }
+
+  const variants = new Set<string>([prev]);
+  if (prev === prev.toLowerCase()) {
+    const capitalized = prev.charAt(0).toUpperCase() + prev.slice(1);
+    if (capitalized !== prev) {
+      variants.add(capitalized);
+    }
+  }
+
+  const patternBody = Array.from(variants)
+    .sort((a, b) => b.length - a.length)
+    .map(escapeRegExp)
+    .join('|');
+  const pattern = new RegExp(`(?<![\\p{L}\\p{N}_])(?:${patternBody})(?![\\p{L}\\p{N}_])`, 'gu');
+  return source.replace(pattern, next);
+}
+
+/**
+ * Formats a concise Activity Log INFO message describing the Living Memory layers
+ * injected at Start Call, or returns null when no memory layers are present.
+ */
+export function formatMemoryInjectionLog(input: {
+  personaMemory?: string | null;
+  globalMemory?: string | null;
+  useGlobalMemory?: boolean;
+  recapCount?: number;
+}): string | null {
+  const personaWords = countWords(input.personaMemory ?? '');
+  const globalWords =
+    input.useGlobalMemory === false ? 0 : countWords(input.globalMemory ?? '');
+  const recaps = Math.min(
+    DEFAULT_MAX_INJECTED_SUMMARIES,
+    Math.max(0, Math.floor(input.recapCount ?? 0))
+  );
+
+  if (personaWords === 0 && globalWords === 0 && recaps === 0) {
+    return null;
+  }
+
+  const recapLabel = recaps === 1 ? '1 recap' : `${recaps} recaps`;
+  return `Living Memory injected (Persona: ${personaWords}w · Global: ${globalWords}w · ${recapLabel})`;
+}
+

@@ -188,8 +188,24 @@ export async function updateDbPersona(
     sortOrder: number;
     pinned: boolean;
   }>
-): Promise<{ ok: boolean; id: string; pinned: boolean; createdAt?: string | null }> {
-  return apiJson<{ ok: boolean; id: string; pinned: boolean; createdAt?: string | null }>(
+): Promise<{
+  ok: boolean;
+  id: string;
+  pinned: boolean;
+  createdAt?: string | null;
+  memoryUpdated?: boolean;
+  memory?: PersonaMemoryState;
+  summaries?: CallSummaryEntry[];
+}> {
+  return apiJson<{
+    ok: boolean;
+    id: string;
+    pinned: boolean;
+    createdAt?: string | null;
+    memoryUpdated?: boolean;
+    memory?: PersonaMemoryState;
+    summaries?: CallSummaryEntry[];
+  }>(
     `/api/personas/${encodeURIComponent(id)}`,
     {
       method: 'PUT',
@@ -403,6 +419,8 @@ export interface ConsolidateMemoryRequest {
   existingPersonaMemory?: string;
   autoUpdate?: boolean;
   useGlobalMemory?: boolean;
+  /** When true (mid-call checkpoint), updates persona/global memory without adding a duplicate call recap. */
+  skipCallSummary?: boolean;
 }
 
 export interface ConsolidateMemoryResponse {
@@ -446,6 +464,7 @@ export async function consolidatePersonaMemory(
         ...(payload.useGlobalMemory !== undefined
           ? { useGlobalMemory: payload.useGlobalMemory }
           : {}),
+        ...(payload.skipCallSummary === true ? { skipCallSummary: true } : {}),
       }),
     }
   );

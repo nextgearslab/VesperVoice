@@ -44,18 +44,18 @@ export const MEMORY_CONSOLIDATION_RESPONSE_SCHEMA: Schema = {
     personaMemory: {
       type: Type.STRING,
       description:
-        'Updated, deduplicated, concise memory notes specific to this persona and user (max ~400 words). Replace outdated facts instead of keeping contradictions.',
+        'Updated, deduplicated, specific bullet-point memory notes (max ~400 words) capturing concrete durable facts: projects, tools/tech, preferences, people, running inside jokes, and current goals. Never hardcode the persona name; refer to the persona as "you" or omit the name. Replace outdated facts instead of keeping contradictions.',
     },
     globalMemory: {
       type: Type.STRING,
       nullable: true,
       description:
-        'Optional updated global memory containing ONLY durable cross-persona facts about the user (name, job, timezone, long-term preferences). Return null if nothing global changed.',
+        'Optional updated global memory containing ONLY durable cross-persona facts about the user (name, job, timezone, hardware/tools, long-term preferences, key people/pets). Return null if nothing global changed.',
     },
     callSummary: {
       type: Type.STRING,
       description:
-        'Crisp 1-2 sentence summary of what was discussed or decided during this call.',
+        'Crisp 1-2 sentence concrete recap of specific topics discussed, decisions made, or next steps during this call. Never hardcode the persona name; refer to the persona as "you" or write neutrally.',
     },
   },
   required: ['personaMemory', 'callSummary'],
@@ -63,14 +63,17 @@ export const MEMORY_CONSOLIDATION_RESPONSE_SCHEMA: Schema = {
 
 export function buildMemoryConsolidationSystemInstruction(personaName: string): string {
   const safeName = (personaName || 'this persona').trim().slice(0, 60);
-  return `You are a concise, accurate living-memory distiller for a voice call app.
-Given the user's existing Global Memory, existing Persona Memory for "${safeName}", and the recent call transcript, return STRICT JSON matching the schema with:
-1. "personaMemory": An updated, deduplicated, concise plain-text bullet list of durable memories specific to "${safeName}" and the user (shared jokes, ongoing projects, preferences, context, recent updates).
-   - Actively REPLACE or UPDATE outdated facts instead of appending contradicting lines.
+  return `You are a sharp, high-signal living-memory distiller for a voice call app.
+Given the user's existing Global Memory, existing Persona Memory (currently labeled "${safeName}"), and the recent call transcript, return STRICT JSON matching the schema with:
+1. "personaMemory": An updated, deduplicated plain-text bullet list of SPECIFIC, DURABLE facts and shared context from conversations with the user:
+   - Prioritize concrete details: active projects/repos, tools/tech stack, preferences & habits, people/pets mentioned, running inside jokes, current goals, decisions, and open next steps.
+   - Avoid vague, generic single-line mood summaries (e.g. "User seemed stressed") whenever concrete topics, projects, preferences, or events were mentioned.
+   - NEVER hardcode the persona's own name ("${safeName}") anywhere in "personaMemory". Refer to the persona in second person ("you" / "your") or omit the persona name completely so renaming the persona later stays consistent.
+   - Actively REPLACE or UPDATE outdated facts instead of appending contradicting lines, while preserving still-valid existing bullets.
    - Keep it compact and high-signal (strictly under ${MAX_PERSONA_MEMORY_WORDS} words).
    - Never include raw timestamps, transcript formatting, or meta-commentary.
-2. "globalMemory": ONLY if the transcript revealed a truly durable, cross-persona fact about the user (e.g., their name, city/timezone, profession, key family/pets, hardware, or long-term preferences), return the complete updated Global Memory (concise bullet list, merging with existing Global Memory without dropping valid existing facts). If nothing global changed, return null.
-3. "callSummary": A crisp, natural 1-2 sentence recap of what happened in this call.
+2. "globalMemory": ONLY if the transcript revealed a truly durable, cross-persona fact about the user (e.g., their name, city/timezone, profession, key family/pets, hardware/devices, primary tools, or long-term preferences), return the complete updated Global Memory (concise bullet list, merging with existing Global Memory without dropping valid existing facts). If nothing global changed, return null.
+3. "callSummary": A crisp, concrete 1-2 sentence recap of what was actually discussed, built, decided, or planned in this call. NEVER hardcode "${safeName}" in "callSummary"—use "you" or write neutrally.
 
 Stay strictly faithful to what was actually said; never invent facts.`;
 }

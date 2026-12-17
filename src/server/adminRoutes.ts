@@ -7,7 +7,7 @@ import {
 import type { RequestWithAuth } from './auth.ts';
 import { generateReadableInviteCode, normalizeInviteCode } from './cryptoUtils.ts';
 import { getPool } from './db.ts';
-import { reconcileStaleUsageSessions } from './usageSessions.ts';
+import { reconcileStaleUsageSessions, USAGE_EFFECTIVE_SECONDS_SQL } from './usageSessions.ts';
 
 interface InviteRow {
   code: string;
@@ -96,8 +96,8 @@ export function createAdminRouter(): express.Router {
              SELECT
                user_id,
                COUNT(*)::int AS total_calls,
-               COALESCE(SUM(CASE WHEN mode = 'live' THEN GREATEST(duration_seconds, 0) ELSE 0 END), 0)::int AS live_seconds,
-               COALESCE(SUM(CASE WHEN mode = 'duplex' THEN GREATEST(duration_seconds, 0) ELSE 0 END), 0)::int AS duplex_seconds
+               COALESCE(SUM(CASE WHEN mode = 'live' THEN ${USAGE_EFFECTIVE_SECONDS_SQL} ELSE 0 END), 0)::int AS live_seconds,
+               COALESCE(SUM(CASE WHEN mode = 'duplex' THEN ${USAGE_EFFECTIVE_SECONDS_SQL} ELSE 0 END), 0)::int AS duplex_seconds
              FROM usage_sessions
              GROUP BY user_id
            ) us ON us.user_id = u.id

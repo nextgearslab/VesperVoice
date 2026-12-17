@@ -194,7 +194,7 @@ export function LiveCaptions({
   return (
     <section
       aria-label="Live captions"
-      className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
+      className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
     >
       {captions.length > 0 && (
         <div className="flex min-h-[40px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-hairline px-1 pb-2 sm:px-2">
@@ -307,7 +307,7 @@ export function LiveCaptions({
         role="log"
         aria-live="polite"
         aria-relevant="additions text"
-        className="relative min-h-0 flex-1 overflow-y-auto px-1 py-4 sm:px-2"
+        className="relative min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-1 py-4 sm:px-2"
       >
         {captions.length === 0 ? (
           <div className="flex min-h-full items-center justify-center py-4">
@@ -465,7 +465,7 @@ export function LiveCaptions({
                 <article
                   key={entry.id}
                   data-testid={`caption-entry-${entry.id}`}
-                  className="group relative rounded-xl px-2.5 py-1.5 -mx-2.5 transition-colors hover:bg-white/[0.03]"
+                  className="group relative min-w-0 rounded-xl px-2.5 py-1.5 transition-colors hover:bg-white/[0.03]"
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
@@ -507,7 +507,7 @@ export function LiveCaptions({
                           <span className="text-xs text-[#6D717A]">— cut off</span>
                         )}
                       </div>
-                      <p className="mt-1 break-words text-[15px] leading-relaxed text-[#DBDEE1]">
+                      <p className="mt-1 break-words [overflow-wrap:anywhere] text-[15px] leading-relaxed text-[#DBDEE1]">
                         {isFiltering
                           ? splitTextByHighlightQuery(entry.text, trimmedSearch).map((seg, segIdx) =>
                               seg.matched ? (
