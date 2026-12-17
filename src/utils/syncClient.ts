@@ -5,6 +5,7 @@ import type {
   AboutYouProfile,
   CallSummaryEntry,
   GlobalMemoryState,
+  MemoryItem,
   MemoryTranscriptLine,
   PersonaMemoryBundle,
   PersonaMemoryState,
@@ -513,6 +514,7 @@ export async function saveDbPersonaMemory(
   personaId: string,
   patch: Partial<{
     content: string;
+    items: MemoryItem[];
     memoryEnabled: boolean;
     autoUpdate: boolean;
     useGlobalMemory: boolean;
@@ -543,6 +545,7 @@ export interface ConsolidateMemoryRequest {
   customApiKey?: string;
   existingGlobalMemory?: string;
   existingPersonaMemory?: string;
+  existingPersonaItems?: MemoryItem[];
   memoryEnabled?: boolean;
   autoUpdate?: boolean;
   useGlobalMemory?: boolean;
@@ -587,6 +590,9 @@ export async function consolidatePersonaMemory(
           : {}),
         ...(payload.existingPersonaMemory !== undefined
           ? { existingPersonaMemory: payload.existingPersonaMemory }
+          : {}),
+        ...(payload.existingPersonaItems !== undefined
+          ? { existingPersonaItems: payload.existingPersonaItems }
           : {}),
         ...(payload.memoryEnabled !== undefined ? { memoryEnabled: payload.memoryEnabled } : {}),
         ...(payload.autoUpdate !== undefined ? { autoUpdate: payload.autoUpdate } : {}),

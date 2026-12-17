@@ -27,12 +27,17 @@ import {
   sanitizeMemoryText,
   sanitizeTranscriptForConsolidation,
 } from './memoryEngine.ts';
-import type { CallSummaryEntry } from '../utils/memoryHelpers.ts';
+import type { CallSummaryEntry, MemoryItem } from '../utils/memoryHelpers.ts';
 import {
   MAX_GLOBAL_MEMORY_CHARS,
   MAX_PERSONA_MEMORY_CHARS,
+  reconcileMemoryItemsWithRawText,
+  resolveMemoryItems,
+  rewritePersonaNameInMemoryItems,
   rewritePersonaNameInMemoryText,
   sanitizeAboutYouProfile,
+  sanitizeMemoryItems,
+  serializeMemoryItemsToContent,
 } from '../utils/memoryHelpers.ts';
 import { sanitizeAvatarIcon, sanitizeAvatarImageUrl } from '../utils/personaAvatar.ts';
 import {
@@ -655,6 +660,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         | {
             personaId: string;
             content: string;
+            items: MemoryItem[];
             memoryEnabled: boolean;
             autoUpdate: boolean;
             useGlobalMemory: boolean;
@@ -670,13 +676,14 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         const [memRes, sumRes] = await Promise.all([
           pool.query<{
             content: string;
+            items_json: unknown;
             memory_enabled: boolean;
             auto_update: boolean;
             use_global_memory: boolean;
             inject_recaps: boolean;
             updated_at: Date | string;
           }>(
-            `SELECT content, memory_enabled, auto_update, use_global_memory, inject_recaps, updated_at
+            `SELECT content, items_json, memory_enabled, auto_update, use_global_memory, inject_recaps, updated_at
              FROM persona_memory
              WHERE user_id = $1 AND persona_id = $2
              LIMIT 1`,
@@ -693,24 +700,34 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         ]);
 
         const memRow = memRes.rows[0];
-        if (memRow && memRow.content) {
-          const rewrittenMem = rewritePersonaNameInMemoryText(
+        if (memRow && (memRow.content || Array.isArray(memRow.items_json))) {
+          const resolvedItems = resolveMemoryItems(
+            memRow.items_json,
             memRow.content,
+            toIsoOrNull(memRow.updated_at)
+          );
+          const rewrittenItemsRes = rewritePersonaNameInMemoryItems(
+            resolvedItems,
             existing.name,
             nextName
           );
-          if (rewrittenMem !== memRow.content) {
+          const rewrittenMem =
+            resolvedItems.length > 0
+              ? rewrittenItemsRes.content
+              : rewritePersonaNameInMemoryText(memRow.content, existing.name, nextName);
+          if (rewrittenItemsRes.changed || rewrittenMem !== memRow.content) {
             const savedMemRes = await pool.query<{ updated_at: Date | string }>(
               `UPDATE persona_memory
-               SET content = $3, updated_at = NOW()
+               SET content = $3, items_json = $4::jsonb, updated_at = NOW()
                WHERE user_id = $1 AND persona_id = $2
                RETURNING updated_at`,
-              [auth.userId, personaId, rewrittenMem]
+              [auth.userId, personaId, rewrittenMem, JSON.stringify(rewrittenItemsRes.items)]
             );
             memoryUpdated = true;
             updatedMemoryPayload = {
               personaId,
               content: rewrittenMem,
+              items: rewrittenItemsRes.items,
               memoryEnabled: memRow.memory_enabled !== false,
               autoUpdate: Boolean(memRow.auto_update),
               useGlobalMemory: Boolean(memRow.use_global_memory),
@@ -1193,7 +1210,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           inject_recaps: boolean;
         }>(
           `UPDATE persona_memory
-           SET content = '', updated_at = NOW()
+           SET content = '', items_json = '[]'::jsonb, updated_at = NOW()
            WHERE user_id = $1 AND persona_id = $2
            RETURNING memory_enabled, auto_update, use_global_memory, inject_recaps`,
           [auth.userId, personaId]
@@ -1211,6 +1228,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           memory: {
             personaId,
             content: '',
+            items: [],
             memoryEnabled: existingPrefs ? existingPrefs.memory_enabled !== false : true,
             autoUpdate: existingPrefs ? Boolean(existingPrefs.auto_update) : true,
             useGlobalMemory: existingPrefs ? Boolean(existingPrefs.use_global_memory) : true,
@@ -1592,13 +1610,14 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const [memRes, sumRes] = await Promise.all([
         pool.query<{
           content: string;
+          items_json: unknown;
           memory_enabled: boolean;
           auto_update: boolean;
           use_global_memory: boolean;
           inject_recaps: boolean;
           updated_at: Date | string;
         }>(
-          `SELECT content, memory_enabled, auto_update, use_global_memory, inject_recaps, updated_at
+          `SELECT content, items_json, memory_enabled, auto_update, use_global_memory, inject_recaps, updated_at
            FROM persona_memory
            WHERE user_id = $1 AND persona_id = $2
            LIMIT 1`,
@@ -1615,15 +1634,26 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       ]);
 
       const memRow = memRes.rows[0];
+      const updatedAtIso = memRow?.updated_at ? new Date(memRow.updated_at).toISOString() : null;
+      const resolvedItems = resolveMemoryItems(
+        memRow?.items_json,
+        memRow?.content,
+        updatedAtIso
+      );
+      const syncedContent =
+        resolvedItems.length > 0
+          ? serializeMemoryItemsToContent(resolvedItems, MAX_PERSONA_MEMORY_CHARS)
+          : memRow?.content ?? '';
       res.json({
         memory: {
           personaId,
-          content: memRow?.content ?? '',
+          content: syncedContent,
+          items: resolvedItems,
           memoryEnabled: memRow ? memRow.memory_enabled !== false : true,
           autoUpdate: memRow ? Boolean(memRow.auto_update) : true,
           useGlobalMemory: memRow ? Boolean(memRow.use_global_memory) : true,
           injectRecaps: memRow ? Boolean(memRow.inject_recaps) : false,
-          updatedAt: memRow?.updated_at ? new Date(memRow.updated_at).toISOString() : null,
+          updatedAt: updatedAtIso,
         },
         summaries: sumRes.rows.map(mapCallSummaryRow),
       });
@@ -1657,23 +1687,43 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
       const existingRes = await pool.query<{
         content: string;
+        items_json: unknown;
         memory_enabled: boolean;
         auto_update: boolean;
         use_global_memory: boolean;
         inject_recaps: boolean;
+        updated_at: Date | string;
       }>(
-        `SELECT content, memory_enabled, auto_update, use_global_memory, inject_recaps
+        `SELECT content, items_json, memory_enabled, auto_update, use_global_memory, inject_recaps, updated_at
          FROM persona_memory
          WHERE user_id = $1 AND persona_id = $2
          LIMIT 1`,
         [auth.userId, personaId]
       );
       const existing = existingRes.rows[0];
+      const nowIso = new Date().toISOString();
+      const existingUpdatedIso = toIsoOrNull(existing?.updated_at);
+      const existingItems = resolveMemoryItems(
+        existing?.items_json,
+        existing?.content,
+        existingUpdatedIso
+      );
 
-      const nextContent =
-        typeof body.content === 'string'
-          ? sanitizeMemoryText(body.content, MAX_PERSONA_MEMORY_CHARS)
-          : existing?.content ?? '';
+      let nextItems: MemoryItem[];
+      let nextContent: string;
+      if (Array.isArray(body.items)) {
+        nextItems = sanitizeMemoryItems(body.items, nowIso);
+        nextContent = serializeMemoryItemsToContent(nextItems, MAX_PERSONA_MEMORY_CHARS);
+      } else if (typeof body.content === 'string') {
+        nextItems = reconcileMemoryItemsWithRawText(existingItems, body.content, nowIso);
+        nextContent = serializeMemoryItemsToContent(nextItems, MAX_PERSONA_MEMORY_CHARS);
+      } else {
+        nextItems = existingItems;
+        nextContent =
+          existingItems.length > 0
+            ? serializeMemoryItemsToContent(existingItems, MAX_PERSONA_MEMORY_CHARS)
+            : existing?.content ?? '';
+      }
       const nextMemoryEnabled =
         typeof body.memoryEnabled === 'boolean'
           ? body.memoryEnabled
@@ -1701,26 +1751,29 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
       const savedRes = await pool.query<{
         content: string;
+        items_json: unknown;
         memory_enabled: boolean;
         auto_update: boolean;
         use_global_memory: boolean;
         inject_recaps: boolean;
         updated_at: Date | string;
       }>(
-        `INSERT INTO persona_memory (user_id, persona_id, content, memory_enabled, auto_update, use_global_memory, inject_recaps, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+        `INSERT INTO persona_memory (user_id, persona_id, content, items_json, memory_enabled, auto_update, use_global_memory, inject_recaps, updated_at)
+         VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, NOW())
          ON CONFLICT (user_id, persona_id) DO UPDATE SET
            content = EXCLUDED.content,
+           items_json = EXCLUDED.items_json,
            memory_enabled = EXCLUDED.memory_enabled,
            auto_update = EXCLUDED.auto_update,
            use_global_memory = EXCLUDED.use_global_memory,
            inject_recaps = EXCLUDED.inject_recaps,
            updated_at = NOW()
-         RETURNING content, memory_enabled, auto_update, use_global_memory, inject_recaps, updated_at`,
+         RETURNING content, items_json, memory_enabled, auto_update, use_global_memory, inject_recaps, updated_at`,
         [
           auth.userId,
           personaId,
           nextContent,
+          JSON.stringify(nextItems),
           nextMemoryEnabled,
           nextAutoUpdate,
           nextUseGlobal,
@@ -1729,17 +1782,24 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       );
 
       const saved = savedRes.rows[0];
+      const savedUpdatedAt = saved?.updated_at
+        ? new Date(saved.updated_at).toISOString()
+        : nowIso;
+      const savedItems = resolveMemoryItems(
+        saved?.items_json ?? nextItems,
+        saved?.content ?? nextContent,
+        savedUpdatedAt
+      );
       res.json({
         memory: {
           personaId,
           content: saved?.content ?? nextContent,
+          items: savedItems,
           memoryEnabled: saved ? saved.memory_enabled !== false : nextMemoryEnabled,
           autoUpdate: saved ? Boolean(saved.auto_update) : nextAutoUpdate,
           useGlobalMemory: saved ? Boolean(saved.use_global_memory) : nextUseGlobal,
           injectRecaps: saved ? Boolean(saved.inject_recaps) : nextInjectRecaps,
-          updatedAt: saved?.updated_at
-            ? new Date(saved.updated_at).toISOString()
-            : new Date().toISOString(),
+          updatedAt: savedUpdatedAt,
         },
       });
     } catch {
@@ -1827,6 +1887,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           typeof body.existingPersonaMemory === 'string'
             ? sanitizeMemoryText(body.existingPersonaMemory, MAX_PERSONA_MEMORY_CHARS)
             : '';
+        let existingPersonaItems: MemoryItem[] = resolveMemoryItems(
+          body.existingPersonaItems,
+          existingPersonaMemory
+        );
         let memoryEnabled =
           typeof body.memoryEnabled === 'boolean' ? body.memoryEnabled : true;
         let autoUpdate = typeof body.autoUpdate === 'boolean' ? body.autoUpdate : true;
@@ -1863,12 +1927,14 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             ),
             pool.query<{
               content: string;
+              items_json: unknown;
               memory_enabled: boolean;
               auto_update: boolean;
               use_global_memory: boolean;
               inject_recaps: boolean;
+              updated_at: Date | string;
             }>(
-              `SELECT content, memory_enabled, auto_update, use_global_memory, inject_recaps
+              `SELECT content, items_json, memory_enabled, auto_update, use_global_memory, inject_recaps, updated_at
                FROM persona_memory
                WHERE user_id = $1 AND persona_id = $2
                LIMIT 1`,
@@ -1880,10 +1946,17 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           existingGlobalProfile = sanitizeAboutYouProfile(globalRes.rows[0]?.profile_json);
           if (memRes.rows[0]) {
             existingPersonaMemory = memRes.rows[0].content ?? '';
+            existingPersonaItems = resolveMemoryItems(
+              memRes.rows[0].items_json,
+              existingPersonaMemory,
+              toIsoOrNull(memRes.rows[0].updated_at)
+            );
             memoryEnabled = memRes.rows[0].memory_enabled !== false;
             autoUpdate = Boolean(memRes.rows[0].auto_update);
             useGlobalMemory = Boolean(memRes.rows[0].use_global_memory);
             injectRecaps = Boolean(memRes.rows[0].inject_recaps);
+          } else {
+            existingPersonaItems = [];
           }
 
           // Fallback to latest ~60 text-only DB messages if caller didn't pass transcript lines
@@ -1937,12 +2010,15 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           return;
         }
 
+        const consolidationNow = new Date();
         const response = await client.models.generateContent({
           model: MEMORY_CONSOLIDATION_MODEL,
           contents: buildMemoryConsolidationUserPrompt({
             personaName,
             existingGlobalMemory,
             existingPersonaMemory,
+            existingPersonaItems,
+            now: consolidationNow,
             transcript,
           }),
           config: {
@@ -1954,7 +2030,11 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
         const parsed = parseMemoryConsolidationPayload(
           response.text ?? '',
-          existingGlobalMemory
+          existingGlobalMemory,
+          {
+            existingPersonaItems,
+            now: consolidationNow,
+          }
         );
 
         if ((resetEpochByKey.get(lockKey) ?? 0) !== startResetEpoch) {
@@ -1966,7 +2046,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         }
 
         const skipCallSummary = body.skipCallSummary === true;
-        const nowIso = new Date().toISOString();
+        const nowIso = consolidationNow.toISOString();
         let savedSummary: CallSummaryEntry | null =
           !skipCallSummary && parsed.callSummary
             ? {
@@ -1986,13 +2066,23 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         if (dbEnabled && userId) {
           const pool = getPool();
           const memSaveRes = await pool.query<{ updated_at: Date | string }>(
-            `INSERT INTO persona_memory (user_id, persona_id, content, memory_enabled, auto_update, use_global_memory, inject_recaps, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+            `INSERT INTO persona_memory (user_id, persona_id, content, items_json, memory_enabled, auto_update, use_global_memory, inject_recaps, updated_at)
+             VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, NOW())
              ON CONFLICT (user_id, persona_id) DO UPDATE SET
                content = EXCLUDED.content,
+               items_json = EXCLUDED.items_json,
                updated_at = NOW()
              RETURNING updated_at`,
-            [userId, personaId, parsed.personaMemory, memoryEnabled, autoUpdate, useGlobalMemory, injectRecaps]
+            [
+              userId,
+              personaId,
+              parsed.personaMemory,
+              JSON.stringify(parsed.personaItems),
+              memoryEnabled,
+              autoUpdate,
+              useGlobalMemory,
+              injectRecaps,
+            ]
           );
           if (memSaveRes.rows[0]?.updated_at) {
             savedPersonaUpdatedAt = new Date(memSaveRes.rows[0].updated_at).toISOString();
@@ -2038,6 +2128,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           memory: {
             personaId,
             content: parsed.personaMemory,
+            items: parsed.personaItems,
             memoryEnabled,
             autoUpdate,
             useGlobalMemory,

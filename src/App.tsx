@@ -64,11 +64,16 @@ import {
   formatMemoryInjectionLog,
   hasAboutYouProfileContent,
   MAX_CONSOLIDATION_TRANSCRIPT_LINES,
+  reconcileMemoryItemsWithRawText,
+  resolveMemoryItems,
+  rewritePersonaNameInMemoryItems,
   rewritePersonaNameInMemoryText,
   sanitizeAboutYouProfile,
+  sanitizeMemoryItems,
+  serializeMemoryItemsToContent,
   shouldRunPostCallConsolidation,
 } from './utils/memoryHelpers';
-import type { AboutYouProfile, MemoryTranscriptLine } from './utils/memoryHelpers';
+import type { AboutYouProfile, MemoryItem, MemoryTranscriptLine } from './utils/memoryHelpers';
 import {
   getPersonaMemoryBundle,
   loadLocalMemoryStore,
@@ -770,6 +775,11 @@ export default function App() {
             ? {
                 existingGlobalMemory: currentMemState.global.content,
                 existingPersonaMemory: currentBundle.memory.content,
+                existingPersonaItems: resolveMemoryItems(
+                  currentBundle.memory.items,
+                  currentBundle.memory.content,
+                  currentBundle.memory.updatedAt
+                ),
                 memoryEnabled: currentBundle.memory.memoryEnabled,
                 autoUpdate: currentBundle.memory.autoUpdate,
                 useGlobalMemory: currentBundle.memory.useGlobalMemory,
@@ -978,6 +988,7 @@ export default function App() {
   const handleSavePersonaMemory = useCallback(
     async (patch: {
       content?: string;
+      items?: MemoryItem[];
       memoryEnabled?: boolean;
       autoUpdate?: boolean;
       useGlobalMemory?: boolean;
@@ -1003,6 +1014,20 @@ export default function App() {
       } else {
         setMemoryStore((prev) => {
           const prevBundle = getPersonaMemoryBundle(prev, personaId);
+          const existingItems = resolveMemoryItems(
+            prevBundle.memory.items,
+            prevBundle.memory.content,
+            prevBundle.memory.updatedAt
+          );
+          let nextItems = existingItems;
+          let nextContent = prevBundle.memory.content;
+          if (Array.isArray(patch.items)) {
+            nextItems = sanitizeMemoryItems(patch.items, nowIso);
+            nextContent = serializeMemoryItemsToContent(nextItems);
+          } else if (patch.content !== undefined) {
+            nextItems = reconcileMemoryItemsWithRawText(existingItems, patch.content, nowIso);
+            nextContent = serializeMemoryItemsToContent(nextItems);
+          }
           return {
             ...prev,
             byPersona: {
@@ -1011,7 +1036,8 @@ export default function App() {
                 ...prevBundle,
                 memory: {
                   ...prevBundle.memory,
-                  ...(patch.content !== undefined ? { content: patch.content.trim() } : {}),
+                  content: nextContent,
+                  items: nextItems,
                   ...(patch.memoryEnabled !== undefined
                     ? { memoryEnabled: patch.memoryEnabled }
                     : {}),
@@ -1307,16 +1333,30 @@ export default function App() {
         if (renamedFrom) {
           setMemoryStore((prev) => {
             const prevBundle = getPersonaMemoryBundle(prev, editingId);
-            const nextMemContent = rewritePersonaNameInMemoryText(
+            const existingItems = resolveMemoryItems(
+              prevBundle.memory.items,
               prevBundle.memory.content,
+              prevBundle.memory.updatedAt
+            );
+            const rewrittenItems = rewritePersonaNameInMemoryItems(
+              existingItems,
               renamedFrom,
               trimmedNextName
             );
+            const nextMemContent =
+              existingItems.length > 0
+                ? rewrittenItems.content
+                : rewritePersonaNameInMemoryText(
+                    prevBundle.memory.content,
+                    renamedFrom,
+                    trimmedNextName
+                  );
             const nextSummaries = prevBundle.summaries.map((s) => ({
               ...s,
               summary: rewritePersonaNameInMemoryText(s.summary, renamedFrom, trimmedNextName),
             }));
             const changed =
+              rewrittenItems.changed ||
               nextMemContent !== prevBundle.memory.content ||
               nextSummaries.some((s, idx) => s.summary !== prevBundle.summaries[idx]?.summary);
             if (!changed) return prev;
@@ -1325,7 +1365,11 @@ export default function App() {
               byPersona: {
                 ...prev.byPersona,
                 [editingId]: {
-                  memory: { ...prevBundle.memory, content: nextMemContent },
+                  memory: {
+                    ...prevBundle.memory,
+                    content: nextMemContent,
+                    items: rewrittenItems.items,
+                  },
                   summaries: nextSummaries,
                 },
               },

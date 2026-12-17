@@ -7,6 +7,7 @@ import {
   Globe,
   Loader2,
   Pencil,
+  Pin,
   Plus,
   Save,
   Sparkles,
@@ -19,9 +20,11 @@ import type { FormEvent } from 'react';
 import { formatCallDuration } from '../utils/captions';
 import {
   addMemoryBulletItem,
+  addMemoryItem,
   countWords,
   DEFAULT_MAX_INJECTED_SUMMARIES,
   formatBirthdayFact,
+  formatMemoryItemDisplayMeta,
   hasAboutYouProfileContent,
   MAX_ABOUT_YOU_FIELD_CHARS,
   MAX_GLOBAL_MEMORY_CHARS,
@@ -30,13 +33,18 @@ import {
   parseBirthdayInput,
   parseMemoryBulletItems,
   removeMemoryBulletItem,
+  removeMemoryItemById,
+  resolveMemoryItems,
   sanitizeAboutYouProfile,
+  sortMemoryItemsForDisplay,
   syncAboutYouToGlobalMemory,
+  togglePinMemoryItemById,
 } from '../utils/memoryHelpers';
 import type {
   AboutYouProfile,
   CallSummaryEntry,
   GlobalMemoryState,
+  MemoryItem,
   PersonaMemoryState,
 } from '../utils/memoryHelpers';
 import type { Persona } from '../utils/personaStorage';
@@ -56,6 +64,7 @@ interface MemoryDrawerProps {
   onClose: () => void;
   onSavePersonaMemory: (patch: {
     content?: string;
+    items?: MemoryItem[];
     memoryEnabled?: boolean;
     autoUpdate?: boolean;
     useGlobalMemory?: boolean;
@@ -162,8 +171,13 @@ export function MemoryDrawer({
   }, [isOpen, onClose]);
 
   const personaItems = useMemo(
-    () => parseMemoryBulletItems(personaMemory.content),
-    [personaMemory.content]
+    () =>
+      resolveMemoryItems(personaMemory.items, personaMemory.content, personaMemory.updatedAt),
+    [personaMemory.items, personaMemory.content, personaMemory.updatedAt]
+  );
+  const displayedPersonaItems = useMemo(
+    () => sortMemoryItemsForDisplay(personaItems),
+    [personaItems]
   );
   const globalItems = useMemo(
     () => parseMemoryBulletItems(globalMemory.content),
@@ -223,7 +237,7 @@ export function MemoryDrawer({
     const trimmed = newPersonaItem.trim();
     if (!trimmed) return;
     setInlineError(null);
-    const result = addMemoryBulletItem(personaMemory.content, trimmed, MAX_PERSONA_MEMORY_CHARS);
+    const result = addMemoryItem(personaItems, trimmed);
     if (result.duplicate) {
       flashNotice('That memory item is already saved.');
       setNewPersonaItem('');
@@ -232,7 +246,7 @@ export function MemoryDrawer({
     if (!result.added) return;
     setSavingPersona(true);
     try {
-      await onSavePersonaMemory({ content: result.content });
+      await onSavePersonaMemory({ items: result.items, content: result.content });
       setNewPersonaItem('');
     } catch (err) {
       setInlineError(err instanceof Error ? err.message : 'Failed to add memory item.');
@@ -241,18 +255,29 @@ export function MemoryDrawer({
     }
   };
 
-  const handleRemovePersonaItem = async (index: number) => {
+  const handleRemovePersonaItem = async (itemId: string) => {
     setSavingPersona(true);
     setInlineError(null);
     try {
-      const nextContent = removeMemoryBulletItem(
-        personaMemory.content,
-        index,
-        MAX_PERSONA_MEMORY_CHARS
-      );
-      await onSavePersonaMemory({ content: nextContent });
+      const result = removeMemoryItemById(personaItems, itemId);
+      if (!result.removed) return;
+      await onSavePersonaMemory({ items: result.items, content: result.content });
     } catch (err) {
       setInlineError(err instanceof Error ? err.message : 'Failed to remove memory item.');
+    } finally {
+      setSavingPersona(false);
+    }
+  };
+
+  const handleTogglePinPersonaItem = async (itemId: string) => {
+    setSavingPersona(true);
+    setInlineError(null);
+    try {
+      const result = togglePinMemoryItemById(personaItems, itemId);
+      if (!result.toggled) return;
+      await onSavePersonaMemory({ items: result.items, content: result.content });
+    } catch (err) {
+      setInlineError(err instanceof Error ? err.message : 'Failed to update pin state.');
     } finally {
       setSavingPersona(false);
     }
@@ -620,7 +645,7 @@ export function MemoryDrawer({
                       aria-label={`Raw memory notes for ${persona.name}`}
                       value={personaDraft}
                       onChange={(e) => setPersonaDraft(e.target.value)}
-                      maxLength={MAX_PERSONA_MEMORY_CHARS}
+                      maxLength={Math.max(MAX_PERSONA_MEMORY_CHARS, personaDraft.length)}
                       rows={9}
                       placeholder={`- Concise durable facts, preferences, and ongoing topics with ${persona.name}...`}
                       className="w-full resize-y rounded-xl border border-hairline bg-canvas px-3.5 py-3 text-sm leading-relaxed text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
@@ -665,30 +690,98 @@ export function MemoryDrawer({
                         className="space-y-1.5"
                         data-testid="persona-memory-items"
                       >
-                        {personaItems.map((item, idx) => (
-                          <li
-                            key={`${idx}-${item}`}
-                            className="group flex items-start justify-between gap-2 rounded-xl border border-hairline bg-[#131417] px-3 py-2 text-xs leading-relaxed text-[#E3E5E8]"
-                          >
-                            <div className="flex min-w-0 items-start gap-2">
-                              <span
-                                aria-hidden="true"
-                                className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-[#9BA6FA]/75"
-                              />
-                              <span className="break-words">{item}</span>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => void handleRemovePersonaItem(idx)}
-                              disabled={savingPersona}
-                              aria-label={`Delete memory item: ${item}`}
-                              title="Remove item"
-                              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[#6D717A] transition-colors hover:bg-[#2E1A1C] hover:text-[#F2797D] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                        {displayedPersonaItems.map((item) => {
+                          const meta = formatMemoryItemDisplayMeta(item);
+                          return (
+                            <li
+                              key={item.id}
+                              data-testid={`persona-memory-item-${item.id}`}
+                              className={`group flex items-start justify-between gap-2 rounded-xl border px-3 py-2 text-xs leading-relaxed text-[#E3E5E8] transition-colors ${
+                                item.pinned
+                                  ? 'border-[#5865F2]/35 bg-[#161824]'
+                                  : 'border-hairline bg-[#131417]'
+                              }`}
                             >
-                              <X className="h-3.5 w-3.5" aria-hidden="true" />
-                            </button>
-                          </li>
-                        ))}
+                              <div className="flex min-w-0 flex-1 items-start gap-2">
+                                <span
+                                  aria-hidden="true"
+                                  className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${
+                                    item.pinned ? 'bg-[#9BA6FA]' : 'bg-[#9BA6FA]/70'
+                                  }`}
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <span className="block break-words">{item.text}</span>
+                                  {(meta.compactLabel || item.mentions > 1 || item.pinned) && (
+                                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] leading-none text-[#7E838F]">
+                                      {meta.compactLabel && (
+                                        <time
+                                          dateTime={item.lastReinforcedAt || item.createdAt}
+                                          title={meta.tooltip}
+                                          className="font-mono tabular-nums"
+                                        >
+                                          {meta.compactLabel}
+                                        </time>
+                                      )}
+                                      {item.mentions > 1 && (
+                                        <span
+                                          data-testid={`persona-memory-mentions-${item.id}`}
+                                          title={`Reinforced across ${item.mentions} calls`}
+                                          className="inline-flex items-center rounded-full bg-[#5865F2]/18 px-1.5 py-0.5 font-mono text-[10px] font-medium leading-none tabular-nums text-[#B4BDFF]"
+                                        >
+                                          ×{item.mentions}
+                                        </span>
+                                      )}
+                                      {item.pinned && (
+                                        <span
+                                          data-testid={`persona-memory-pinned-badge-${item.id}`}
+                                          title="Locked against AI pruning or rewriting"
+                                          className="inline-flex items-center rounded-full bg-[#5865F2]/12 px-1.5 py-0.5 text-[10px] font-medium leading-none text-[#9BA6FA]"
+                                        >
+                                          Pinned
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleTogglePinPersonaItem(item.id)}
+                                  disabled={savingPersona}
+                                  aria-pressed={item.pinned}
+                                  aria-label={
+                                    item.pinned
+                                      ? `Unpin memory item: ${item.text}`
+                                      : `Pin memory item: ${item.text}`
+                                  }
+                                  title={
+                                    item.pinned
+                                      ? 'Pinned (protected from AI pruning) — click to unpin'
+                                      : 'Pin core memory (lock against AI pruning)'
+                                  }
+                                  className={`flex h-5 w-5 items-center justify-center rounded-md transition-colors disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
+                                    item.pinned
+                                      ? 'bg-[#5865F2]/20 text-[#9BA6FA] hover:bg-[#5865F2]/30 hover:text-[#D8DCFF]'
+                                      : 'text-[#6D717A] hover:bg-elevated-2 hover:text-[#DBDEE1]'
+                                  }`}
+                                >
+                                  <Pin className="h-3 w-3" aria-hidden="true" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleRemovePersonaItem(item.id)}
+                                  disabled={savingPersona}
+                                  aria-label={`Delete memory item: ${item.text}`}
+                                  title="Remove item"
+                                  className="flex h-5 w-5 items-center justify-center rounded-md text-[#6D717A] transition-colors hover:bg-[#2E1A1C] hover:text-[#F2797D] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                                >
+                                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                                </button>
+                              </div>
+                            </li>
+                          );
+                        })}
                       </ul>
                     )}
 

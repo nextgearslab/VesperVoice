@@ -145,6 +145,7 @@ CREATE TABLE IF NOT EXISTS persona_memory (
   user_id UUID NOT NULL,
   persona_id TEXT NOT NULL,
   content TEXT NOT NULL DEFAULT '',
+  items_json JSONB NOT NULL DEFAULT '[]'::jsonb,
   memory_enabled BOOLEAN NOT NULL DEFAULT true,
   auto_update BOOLEAN NOT NULL DEFAULT true,
   use_global_memory BOOLEAN NOT NULL DEFAULT true,
@@ -156,6 +157,7 @@ CREATE TABLE IF NOT EXISTS persona_memory (
 
 ALTER TABLE persona_memory ADD COLUMN IF NOT EXISTS memory_enabled BOOLEAN NOT NULL DEFAULT true;
 ALTER TABLE persona_memory ADD COLUMN IF NOT EXISTS inject_recaps BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE persona_memory ADD COLUMN IF NOT EXISTS items_json JSONB NOT NULL DEFAULT '[]'::jsonb;
 
 CREATE TABLE IF NOT EXISTS call_summaries (
   id UUID PRIMARY KEY,

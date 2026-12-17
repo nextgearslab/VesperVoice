@@ -4,8 +4,10 @@ import {
   MAX_CALL_SUMMARY_CHARS,
   MAX_GLOBAL_MEMORY_CHARS,
   MAX_PERSONA_MEMORY_CHARS,
+  resolveMemoryItems,
   sanitizeAboutYouProfile,
   sanitizeMemoryText,
+  serializeMemoryItemsToContent,
 } from './memoryHelpers.ts';
 import type {
   CallSummaryEntry,
@@ -89,18 +91,26 @@ export function loadLocalMemoryStore(storage?: StorageLike | null): LocalMemoryS
         if (!personaId || !rawBundle || typeof rawBundle !== 'object') continue;
         const bundle = rawBundle as Partial<PersonaMemoryBundle>;
         const memObj = bundle.memory && typeof bundle.memory === 'object' ? bundle.memory : undefined;
+        const updatedAt =
+          typeof memObj?.updatedAt === 'string' && Number.isFinite(Date.parse(memObj.updatedAt))
+            ? memObj.updatedAt
+            : null;
+        const rawContent = sanitizeMemoryText(memObj?.content, MAX_PERSONA_MEMORY_CHARS);
+        const resolvedItems = resolveMemoryItems(memObj?.items, rawContent, updatedAt);
+        const syncedContent =
+          resolvedItems.length > 0
+            ? serializeMemoryItemsToContent(resolvedItems, MAX_PERSONA_MEMORY_CHARS)
+            : rawContent;
         const memory: PersonaMemoryState = {
           personaId,
-          content: sanitizeMemoryText(memObj?.content, MAX_PERSONA_MEMORY_CHARS),
+          content: syncedContent,
+          items: resolvedItems,
           memoryEnabled: typeof memObj?.memoryEnabled === 'boolean' ? memObj.memoryEnabled : true,
           autoUpdate: typeof memObj?.autoUpdate === 'boolean' ? memObj.autoUpdate : true,
           useGlobalMemory:
             typeof memObj?.useGlobalMemory === 'boolean' ? memObj.useGlobalMemory : true,
           injectRecaps: typeof memObj?.injectRecaps === 'boolean' ? memObj.injectRecaps : false,
-          updatedAt:
-            typeof memObj?.updatedAt === 'string' && Number.isFinite(Date.parse(memObj.updatedAt))
-              ? memObj.updatedAt
-              : null,
+          updatedAt,
         };
         const summaries = Array.isArray(bundle.summaries)
           ? bundle.summaries
@@ -166,6 +176,7 @@ export function resetPersonaMemoryInStore(
           ...baseMemory,
           personaId,
           content: '',
+          items: [],
           updatedAt: null,
         },
         summaries: [],

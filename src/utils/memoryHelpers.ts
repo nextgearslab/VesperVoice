@@ -6,6 +6,23 @@ export const MAX_CALL_SUMMARY_CHARS = 360;
 export const MAX_CONSOLIDATION_TRANSCRIPT_LINES = 60;
 
 export const MAX_ABOUT_YOU_FIELD_CHARS = 120;
+export const MAX_MEMORY_ITEM_CHARS = 320;
+export const MAX_MEMORY_ITEM_MENTIONS = 9999;
+
+export interface MemoryItem {
+  id: string;
+  text: string;
+  createdAt: string;
+  lastReinforcedAt: string;
+  mentions: number;
+  pinned: boolean;
+}
+
+export interface ConsolidatedMemoryItemInput {
+  id?: string | null;
+  text: string;
+  reinforced?: boolean;
+}
 
 export interface AboutYouProfile {
   name: string;
@@ -24,6 +41,7 @@ export interface GlobalMemoryState {
 export interface PersonaMemoryState {
   personaId: string;
   content: string;
+  items?: MemoryItem[];
   memoryEnabled: boolean;
   autoUpdate: boolean;
   useGlobalMemory: boolean;
@@ -73,6 +91,7 @@ export interface ComposeMemoryInstructionInput {
 
 export interface ParsedMemoryConsolidation {
   personaMemory: string;
+  personaItems: MemoryItem[];
   globalMemory: string;
   globalMemoryUpdated: boolean;
   callSummary: string;
@@ -129,6 +148,7 @@ export function createDefaultPersonaMemory(personaId: string): PersonaMemoryStat
   return {
     personaId,
     content: '',
+    items: [],
     memoryEnabled: true,
     autoUpdate: true,
     useGlobalMemory: true,
@@ -338,6 +358,765 @@ export function removeMemoryBulletItem(
   }
   const next = existing.filter((_, idx) => idx !== index);
   return serializeMemoryBulletItems(next, maxChars);
+}
+
+// ---- Structured Per-Item Persona Memory Metadata & Smart Pruning ----
+
+function fnv1aHex(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+function toValidIsoTimestamp(raw: unknown, fallbackIso: string): string {
+  if (raw instanceof Date && Number.isFinite(raw.getTime())) {
+    return raw.toISOString();
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return new Date(raw).toISOString();
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const ms = Date.parse(raw);
+    if (Number.isFinite(ms)) {
+      return new Date(ms).toISOString();
+    }
+  }
+  return fallbackIso;
+}
+
+export function sanitizeMemoryItemText(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/[\r\n]+/g, ' ')
+    .replace(BULLET_PREFIX_PATTERN, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_MEMORY_ITEM_CHARS);
+}
+
+/**
+ * Produces a deterministic short ID (`m_<8hex>`) for lazy plain-text migration
+ * so repeated reads before the first write always assign identical IDs.
+ */
+export function createDeterministicMemoryItemId(text: string, collisionIndex = 0): string {
+  const key = normalizeBulletKey(text) || 'item';
+  const base = `m_${fnv1aHex(key)}`;
+  return collisionIndex > 0 ? `${base}_${collisionIndex}` : base;
+}
+
+/**
+ * Generates a compact collision-safe ID for brand-new memory items.
+ */
+export function generateMemoryItemId(existingIds: Set<string>, seedText = ''): string {
+  const seed = `${normalizeBulletKey(seedText)}|${Date.now()}|${Math.random().toString(36).slice(2, 8)}`;
+  const base = `m_${fnv1aHex(seed)}`;
+  let candidate = base;
+  let suffix = 1;
+  while (existingIds.has(candidate)) {
+    candidate = `${base}_${suffix}`;
+    suffix += 1;
+  }
+  return candidate;
+}
+
+export function sanitizeMemoryItem(
+  raw: unknown,
+  fallbackTimestampIso?: string | Date | number | null
+): MemoryItem | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const text = sanitizeMemoryItemText(obj.text);
+  if (!text) return null;
+
+  const fallbackIso = toValidIsoTimestamp(fallbackTimestampIso, new Date().toISOString());
+  const createdAt = toValidIsoTimestamp(obj.createdAt, fallbackIso);
+  let lastReinforcedAt = toValidIsoTimestamp(obj.lastReinforcedAt, createdAt);
+  if (Date.parse(lastReinforcedAt) < Date.parse(createdAt)) {
+    lastReinforcedAt = createdAt;
+  }
+
+  const rawMentions = Number(obj.mentions);
+  const mentions = Number.isFinite(rawMentions)
+    ? Math.min(MAX_MEMORY_ITEM_MENTIONS, Math.max(1, Math.floor(rawMentions)))
+    : 1;
+  const pinned = obj.pinned === true;
+
+  const rawId =
+    typeof obj.id === 'string'
+      ? obj.id.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)
+      : '';
+  const id = rawId || createDeterministicMemoryItemId(text);
+
+  return {
+    id,
+    text,
+    createdAt,
+    lastReinforcedAt,
+    mentions,
+    pinned,
+  };
+}
+
+/**
+ * Sanitizes a list of structured MemoryItems, deduplicating by normalized bullet text
+ * (merging pinned status, earliest createdAt, latest lastReinforcedAt, and highest mentions)
+ * and guaranteeing unique IDs.
+ */
+export function sanitizeMemoryItems(
+  raw: unknown,
+  fallbackTimestampIso?: string | Date | number | null
+): MemoryItem[] {
+  if (!Array.isArray(raw)) return [];
+  const fallbackIso = toValidIsoTimestamp(fallbackTimestampIso, new Date().toISOString());
+  const byKey = new Map<string, MemoryItem>();
+  const ordered: MemoryItem[] = [];
+  const usedIds = new Set<string>();
+
+  for (const entry of raw) {
+    const clean = sanitizeMemoryItem(entry, fallbackIso);
+    if (!clean) continue;
+    const key = normalizeBulletKey(clean.text);
+    if (!key) continue;
+
+    const existing = byKey.get(key);
+    if (existing) {
+      existing.pinned = existing.pinned || clean.pinned;
+      if (Date.parse(clean.createdAt) < Date.parse(existing.createdAt)) {
+        existing.createdAt = clean.createdAt;
+      }
+      if (Date.parse(clean.lastReinforcedAt) > Date.parse(existing.lastReinforcedAt)) {
+        existing.lastReinforcedAt = clean.lastReinforcedAt;
+      }
+      existing.mentions = Math.max(existing.mentions, clean.mentions);
+      continue;
+    }
+
+    let uniqueId = clean.id;
+    let suffix = 1;
+    while (usedIds.has(uniqueId)) {
+      uniqueId = `${clean.id.slice(0, 40)}_${suffix}`;
+      suffix += 1;
+    }
+    usedIds.add(uniqueId);
+    const finalized: MemoryItem = { ...clean, id: uniqueId };
+    byKey.set(key, finalized);
+    ordered.push(finalized);
+  }
+
+  return ordered;
+}
+
+/**
+ * Lazily migrates legacy plain-text bullet memory into structured MemoryItems
+ * (`mentions: 1`, `createdAt`/`lastReinforcedAt` from `fallbackTimestampIso` or `NOW()`, `pinned: false`).
+ */
+export function migratePlainTextToMemoryItems(
+  rawContent: string | null | undefined,
+  fallbackTimestampIso?: string | Date | number | null
+): MemoryItem[] {
+  const bullets = parseMemoryBulletItems(rawContent);
+  if (bullets.length === 0) return [];
+
+  const fallbackIso = toValidIsoTimestamp(fallbackTimestampIso, new Date().toISOString());
+  const seenKeys = new Set<string>();
+  const usedIds = new Set<string>();
+  const items: MemoryItem[] = [];
+
+  for (const rawBullet of bullets) {
+    const text = sanitizeMemoryItemText(rawBullet);
+    if (!text) continue;
+    const key = normalizeBulletKey(text);
+    if (!key || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+
+    let collision = 0;
+    let id = createDeterministicMemoryItemId(text, collision);
+    while (usedIds.has(id)) {
+      collision += 1;
+      id = createDeterministicMemoryItemId(text, collision);
+    }
+    usedIds.add(id);
+
+    items.push({
+      id,
+      text,
+      createdAt: fallbackIso,
+      lastReinforcedAt: fallbackIso,
+      mentions: 1,
+      pinned: false,
+    });
+  }
+
+  return items;
+}
+
+/**
+ * Resolves structured MemoryItems from either `items_json` (when populated) or lazily
+ * migrates legacy plain-text `content` when `items_json` is absent/empty.
+ */
+export function resolveMemoryItems(
+  rawItems: unknown,
+  rawContent: string | null | undefined,
+  fallbackTimestampIso?: string | Date | number | null
+): MemoryItem[] {
+  const cleaned = sanitizeMemoryItems(rawItems, fallbackTimestampIso);
+  if (cleaned.length > 0) {
+    return cleaned;
+  }
+  if (typeof rawContent === 'string' && rawContent.trim().length > 0) {
+    return migratePlainTextToMemoryItems(rawContent, fallbackTimestampIso);
+  }
+  return [];
+}
+
+/**
+ * Serializes structured MemoryItems into canonical `- ` bullet text for backwards-compatible
+ * storage (`persona_memory.content`), Start Call prompt injection, and exports.
+ * If pinned items alone exceed `maxChars`, raises the effective cap so locked core lore
+ * is never silently truncated mid-sentence.
+ */
+export function serializeMemoryItemsToContent(
+  items: MemoryItem[],
+  maxChars = MAX_PERSONA_MEMORY_CHARS
+): string {
+  if (!Array.isArray(items) || items.length === 0) return '';
+  const pinnedTextLength = items
+    .filter((item) => item.pinned)
+    .reduce((sum, item) => sum + item.text.length + 3, 0);
+  const effectiveMaxChars = Math.min(16_000, Math.max(maxChars, pinnedTextLength));
+  return serializeMemoryBulletItems(
+    items.map((item) => item.text),
+    effectiveMaxChars
+  );
+}
+
+/**
+ * Stable display sort: pinned core memories first, followed by unpinned items
+ * preserving their relative order.
+ */
+export function sortMemoryItemsForDisplay(items: MemoryItem[]): MemoryItem[] {
+  if (items.length <= 1) return items;
+  const pinned: MemoryItem[] = [];
+  const unpinned: MemoryItem[] = [];
+  for (const item of items) {
+    if (item.pinned) {
+      pinned.push(item);
+    } else {
+      unpinned.push(item);
+    }
+  }
+  return [...pinned, ...unpinned];
+}
+
+function tokenizeForSimilarity(text: string): Set<string> {
+  const tokens = normalizeBulletKey(text)
+    .split(/[^a-z0-9]+/i)
+    .filter((t) => t.length >= 2);
+  return new Set(tokens);
+}
+
+function tokenJaccardSimilarity(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let intersection = 0;
+  for (const token of a) {
+    if (b.has(token)) intersection += 1;
+  }
+  const union = a.size + b.size - intersection;
+  return union > 0 ? intersection / union : 0;
+}
+
+/**
+ * Reconciles user-edited Raw bullet text against existing structured MemoryItems:
+ * - Unchanged lines preserve exact `id`, timestamps, `mentions`, and `pinned`.
+ * - Lightly edited lines (token Jaccard >= 0.65) preserve metadata while updating `text`.
+ * - New lines receive fresh metadata (`mentions: 1`, `pinned: false`).
+ * - Removed lines are deleted cleanly.
+ */
+export function reconcileMemoryItemsWithRawText(
+  existingItems: MemoryItem[],
+  rawText: string,
+  now?: Date | string | number | null
+): MemoryItem[] {
+  const nowIso = toValidIsoTimestamp(now, new Date().toISOString());
+  const parsedLines = parseMemoryBulletItems(rawText)
+    .map((line) => sanitizeMemoryItemText(line))
+    .filter((line) => line.length > 0);
+  if (parsedLines.length === 0) return [];
+
+  // Deduplicate incoming lines by normalized key (keeping first occurrence)
+  const uniqueLines: string[] = [];
+  const seenKeys = new Set<string>();
+  for (const line of parsedLines) {
+    const key = normalizeBulletKey(line);
+    if (!key || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    uniqueLines.push(line);
+  }
+
+  const cleanExisting = sanitizeMemoryItems(existingItems, nowIso);
+  const claimedExistingIndices = new Set<number>();
+  const matchedByLineIndex = new Map<number, MemoryItem>();
+
+  // Pass 1: exact normalized key match
+  for (let lineIdx = 0; lineIdx < uniqueLines.length; lineIdx += 1) {
+    const lineKey = normalizeBulletKey(uniqueLines[lineIdx]);
+    const matchIdx = cleanExisting.findIndex(
+      (item, idx) => !claimedExistingIndices.has(idx) && normalizeBulletKey(item.text) === lineKey
+    );
+    if (matchIdx >= 0) {
+      claimedExistingIndices.add(matchIdx);
+      matchedByLineIndex.set(lineIdx, {
+        ...cleanExisting[matchIdx],
+        text: uniqueLines[lineIdx],
+      });
+    }
+  }
+
+  // Pass 2: high-overlap wording edit match (Jaccard >= 0.65)
+  for (let lineIdx = 0; lineIdx < uniqueLines.length; lineIdx += 1) {
+    if (matchedByLineIndex.has(lineIdx)) continue;
+    const lineTokens = tokenizeForSimilarity(uniqueLines[lineIdx]);
+    let bestIdx = -1;
+    let bestScore = 0;
+
+    for (let idx = 0; idx < cleanExisting.length; idx += 1) {
+      if (claimedExistingIndices.has(idx)) continue;
+      const score = tokenJaccardSimilarity(lineTokens, tokenizeForSimilarity(cleanExisting[idx].text));
+      if (score >= 0.65 && score > bestScore) {
+        bestScore = score;
+        bestIdx = idx;
+      }
+    }
+
+    if (bestIdx >= 0) {
+      claimedExistingIndices.add(bestIdx);
+      matchedByLineIndex.set(lineIdx, {
+        ...cleanExisting[bestIdx],
+        text: uniqueLines[lineIdx],
+      });
+    }
+  }
+
+  const usedIds = new Set<string>(
+    Array.from(matchedByLineIndex.values()).map((item) => item.id)
+  );
+  const result: MemoryItem[] = [];
+  for (let lineIdx = 0; lineIdx < uniqueLines.length; lineIdx += 1) {
+    const matched = matchedByLineIndex.get(lineIdx);
+    if (matched) {
+      result.push(matched);
+      continue;
+    }
+    const text = uniqueLines[lineIdx];
+    const id = generateMemoryItemId(usedIds, text);
+    usedIds.add(id);
+    result.push({
+      id,
+      text,
+      createdAt: nowIso,
+      lastReinforcedAt: nowIso,
+      mentions: 1,
+      pinned: false,
+    });
+  }
+
+  return result;
+}
+
+export function addMemoryItem(
+  existingItems: MemoryItem[],
+  newItemText: string,
+  now?: Date | string | number | null
+): { items: MemoryItem[]; content: string; added: boolean; duplicate: boolean } {
+  const nowIso = toValidIsoTimestamp(now, new Date().toISOString());
+  const cleanExisting = sanitizeMemoryItems(existingItems, nowIso);
+  const cleaned = sanitizeMemoryItemText(newItemText);
+  if (!cleaned) {
+    return {
+      items: cleanExisting,
+      content: serializeMemoryItemsToContent(cleanExisting),
+      added: false,
+      duplicate: false,
+    };
+  }
+
+  const candidateKey = normalizeBulletKey(cleaned);
+  if (cleanExisting.some((item) => normalizeBulletKey(item.text) === candidateKey)) {
+    return {
+      items: cleanExisting,
+      content: serializeMemoryItemsToContent(cleanExisting),
+      added: false,
+      duplicate: true,
+    };
+  }
+
+  const usedIds = new Set(cleanExisting.map((item) => item.id));
+  const nextItem: MemoryItem = {
+    id: generateMemoryItemId(usedIds, cleaned),
+    text: cleaned,
+    createdAt: nowIso,
+    lastReinforcedAt: nowIso,
+    mentions: 1,
+    pinned: false,
+  };
+  const nextItems = [...cleanExisting, nextItem];
+  return {
+    items: nextItems,
+    content: serializeMemoryItemsToContent(nextItems),
+    added: true,
+    duplicate: false,
+  };
+}
+
+export function removeMemoryItemById(
+  existingItems: MemoryItem[],
+  itemId: string
+): { items: MemoryItem[]; content: string; removed: boolean } {
+  const nextItems = existingItems.filter((item) => item.id !== itemId);
+  return {
+    items: nextItems,
+    content: serializeMemoryItemsToContent(nextItems),
+    removed: nextItems.length !== existingItems.length,
+  };
+}
+
+export function togglePinMemoryItemById(
+  existingItems: MemoryItem[],
+  itemId: string
+): { items: MemoryItem[]; content: string; toggled: boolean; pinned: boolean } {
+  let toggled = false;
+  let pinned = false;
+  const nextItems = existingItems.map((item) => {
+    if (item.id !== itemId) return item;
+    toggled = true;
+    pinned = !item.pinned;
+    return { ...item, pinned };
+  });
+  return {
+    items: nextItems,
+    content: serializeMemoryItemsToContent(nextItems),
+    toggled,
+    pinned,
+  };
+}
+
+export function rewritePersonaNameInMemoryItems(
+  items: MemoryItem[],
+  oldName: string,
+  newName: string
+): { items: MemoryItem[]; content: string; changed: boolean } {
+  let changed = false;
+  const nextItems = items.map((item) => {
+    const rewritten = rewritePersonaNameInMemoryText(item.text, oldName, newName);
+    if (rewritten !== item.text) {
+      changed = true;
+      return { ...item, text: rewritten };
+    }
+    return item;
+  });
+  return {
+    items: nextItems,
+    content: serializeMemoryItemsToContent(nextItems),
+    changed,
+  };
+}
+
+/**
+ * Deterministic ~400w budget compaction:
+ * - Pinned items are STRICTLY protected (never dropped, never crashes even if pinned items alone exceed budget).
+ * - Unpinned items are pruned lowest-priority first:
+ *   1) lowest `mentions` count (`mentions: 1` one-offs first)
+ *   2) oldest `lastReinforcedAt` (fallback `createdAt`)
+ *   3) oldest `createdAt`
+ * - Surviving items keep their relative order.
+ */
+export function enforcePersonaMemoryBudget(
+  items: MemoryItem[],
+  maxWords = MAX_PERSONA_MEMORY_WORDS,
+  maxChars = MAX_PERSONA_MEMORY_CHARS
+): MemoryItem[] {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const safeMaxWords = Math.max(1, Math.floor(maxWords));
+  const safeMaxChars = Math.max(1, Math.floor(maxChars));
+
+  const isWithinBudget = (list: MemoryItem[]): boolean => {
+    if (list.length === 0) return true;
+    const serialized = serializeMemoryBulletItems(
+      list.map((item) => item.text),
+      Number.MAX_SAFE_INTEGER
+    );
+    return countWords(serialized) <= safeMaxWords && serialized.length <= safeMaxChars;
+  };
+
+  if (isWithinBudget(items)) {
+    return items;
+  }
+
+  const unpinnedOrder = items
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => !item.pinned)
+    .sort((a, b) => {
+      if (a.item.mentions !== b.item.mentions) {
+        return a.item.mentions - b.item.mentions;
+      }
+      const aReinforced =
+        Date.parse(a.item.lastReinforcedAt) || Date.parse(a.item.createdAt) || 0;
+      const bReinforced =
+        Date.parse(b.item.lastReinforcedAt) || Date.parse(b.item.createdAt) || 0;
+      if (aReinforced !== bReinforced) {
+        return aReinforced - bReinforced;
+      }
+      const aCreated = Date.parse(a.item.createdAt) || 0;
+      const bCreated = Date.parse(b.item.createdAt) || 0;
+      if (aCreated !== bCreated) {
+        return aCreated - bCreated;
+      }
+      return b.index - a.index;
+    });
+
+  const droppedIndices = new Set<number>();
+  for (const candidate of unpinnedOrder) {
+    droppedIndices.add(candidate.index);
+    const remaining = items.filter((_, idx) => !droppedIndices.has(idx));
+    if (isWithinBudget(remaining)) {
+      return remaining;
+    }
+  }
+
+  // All unpinned items pruned; preserve every pinned item safely even if pinned alone > budget.
+  return items.filter((_, idx) => !droppedIndices.has(idx));
+}
+
+/**
+ * Merges structured consolidation output (`personaMemoryItems`) with existing metadata:
+ * - Hard-protects pinned items (verbatim text preserved; omitted pinned items re-injected).
+ * - Reinforces matched items (`mentions + 1`, `lastReinforcedAt = now`) without duplicating.
+ * - Matches by `id` first, then by normalized text key (catches dropped IDs cleanly).
+ * - Enforces ~400w budget via `enforcePersonaMemoryBudget`.
+ */
+export function mergeConsolidatedMemoryItems(
+  existingItems: MemoryItem[],
+  incomingRaw: ConsolidatedMemoryItemInput[],
+  now?: Date | string | number | null
+): MemoryItem[] {
+  const nowIso = toValidIsoTimestamp(now, new Date().toISOString());
+  const cleanExisting = sanitizeMemoryItems(existingItems, nowIso);
+  const existingById = new Map<string, MemoryItem>();
+  const existingByKey = new Map<string, MemoryItem>();
+  const usedIds = new Set<string>();
+
+  for (const item of cleanExisting) {
+    existingById.set(item.id, item);
+    existingByKey.set(normalizeBulletKey(item.text), item);
+    usedIds.add(item.id);
+  }
+
+  const merged: MemoryItem[] = [];
+  const mergedIndexById = new Map<string, number>();
+  const mergedIndexByKey = new Map<string, number>();
+  const reinforcedInCallIds = new Set<string>();
+
+  for (const raw of incomingRaw) {
+    if (!raw || typeof raw !== 'object') continue;
+    const cleanedText = sanitizeMemoryItemText(raw.text);
+    if (!cleanedText) continue;
+    const key = normalizeBulletKey(cleanedText);
+    if (!key) continue;
+
+    const requestedId =
+      typeof raw.id === 'string' && raw.id.trim().length > 0 ? raw.id.trim() : null;
+    const matchedExisting =
+      (requestedId ? existingById.get(requestedId) : undefined) ?? existingByKey.get(key);
+    const wantsReinforce = raw.reinforced === true;
+
+    if (matchedExisting) {
+      const existingMergedIdx = mergedIndexById.get(matchedExisting.id);
+      if (existingMergedIdx !== undefined) {
+        if (wantsReinforce && !reinforcedInCallIds.has(matchedExisting.id)) {
+          merged[existingMergedIdx] = {
+            ...merged[existingMergedIdx],
+            mentions: Math.min(MAX_MEMORY_ITEM_MENTIONS, merged[existingMergedIdx].mentions + 1),
+            lastReinforcedAt: nowIso,
+          };
+          reinforcedInCallIds.add(matchedExisting.id);
+        }
+        continue;
+      }
+
+      // Pinned items ALWAYS retain their locked text verbatim; unpinned items may be refined.
+      const finalText = matchedExisting.pinned ? matchedExisting.text : cleanedText;
+      const finalKey = normalizeBulletKey(finalText);
+      const duplicateKeyIdx = mergedIndexByKey.get(finalKey);
+      if (duplicateKeyIdx !== undefined) {
+        if (matchedExisting.pinned && !merged[duplicateKeyIdx].pinned) {
+          merged[duplicateKeyIdx] = {
+            ...matchedExisting,
+            mentions: Math.max(
+              matchedExisting.mentions + (wantsReinforce ? 1 : 0),
+              merged[duplicateKeyIdx].mentions
+            ),
+            lastReinforcedAt: wantsReinforce ? nowIso : matchedExisting.lastReinforcedAt,
+            pinned: true,
+          };
+          mergedIndexById.set(matchedExisting.id, duplicateKeyIdx);
+          if (wantsReinforce) reinforcedInCallIds.add(matchedExisting.id);
+        }
+        continue;
+      }
+
+      const nextMentions = wantsReinforce
+        ? Math.min(MAX_MEMORY_ITEM_MENTIONS, matchedExisting.mentions + 1)
+        : matchedExisting.mentions;
+      const nextReinforcedAt = wantsReinforce ? nowIso : matchedExisting.lastReinforcedAt;
+      if (wantsReinforce) {
+        reinforcedInCallIds.add(matchedExisting.id);
+      }
+
+      const nextItem: MemoryItem = {
+        id: matchedExisting.id,
+        text: finalText,
+        createdAt: matchedExisting.createdAt,
+        lastReinforcedAt: nextReinforcedAt,
+        mentions: nextMentions,
+        pinned: matchedExisting.pinned,
+      };
+      const idx = merged.length;
+      merged.push(nextItem);
+      mergedIndexById.set(nextItem.id, idx);
+      mergedIndexByKey.set(finalKey, idx);
+      continue;
+    }
+
+    // Brand-new fact
+    if (mergedIndexByKey.has(key)) {
+      continue;
+    }
+    const id = generateMemoryItemId(usedIds, cleanedText);
+    usedIds.add(id);
+    const nextItem: MemoryItem = {
+      id,
+      text: cleanedText,
+      createdAt: nowIso,
+      lastReinforcedAt: nowIso,
+      mentions: 1,
+      pinned: false,
+    };
+    const idx = merged.length;
+    merged.push(nextItem);
+    mergedIndexById.set(id, idx);
+    mergedIndexByKey.set(key, idx);
+  }
+
+  // Hard Pinned Protection: unconditionally re-inject any pinned item the LLM omitted.
+  const missingPinned = cleanExisting.filter(
+    (item) => item.pinned && !mergedIndexById.has(item.id)
+  );
+  const combined = missingPinned.length > 0 ? [...missingPinned, ...merged] : merged;
+
+  return enforcePersonaMemoryBudget(combined, MAX_PERSONA_MEMORY_WORDS, MAX_PERSONA_MEMORY_CHARS);
+}
+
+/**
+ * Compact age string for LLM consolidation prompts (e.g. "today", "1d", "14d", "2mo", "1y").
+ */
+export function formatMemoryItemAgeForPrompt(
+  iso: string | null | undefined,
+  now?: Date | string | number | null
+): string {
+  if (!iso) return 'today';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return 'today';
+  const refMs = resolveValidDate(now)?.getTime() ?? Date.now();
+  const diffDays = Math.max(0, Math.floor((refMs - ts) / 86_400_000));
+  if (diffDays === 0) return 'today';
+  if (diffDays < 30) return `${diffDays}d`;
+  if (diffDays < 365) return `${Math.floor(diffDays / 30)}mo`;
+  return `${Math.floor(diffDays / 365)}y`;
+}
+
+export interface FormattedMemoryItemMeta {
+  shortDate: string;
+  relativeAge: string;
+  compactLabel: string;
+  tooltip: string;
+}
+
+/**
+ * Formats subtle timestamp & relative age metadata for MemoryDrawer persona cards.
+ */
+export function formatMemoryItemDisplayMeta(
+  item: Pick<MemoryItem, 'createdAt' | 'lastReinforcedAt' | 'mentions'>,
+  now?: Date | string | number | null
+): FormattedMemoryItemMeta {
+  const refDate = resolveValidDate(now) ?? new Date();
+  const activeIso = item.lastReinforcedAt || item.createdAt;
+  const activeMs = Date.parse(activeIso);
+  const createdMs = Date.parse(item.createdAt);
+
+  if (!Number.isFinite(activeMs)) {
+    return {
+      shortDate: '',
+      relativeAge: '',
+      compactLabel: '',
+      tooltip: '',
+    };
+  }
+
+  const activeDate = new Date(activeMs);
+  const sameYear = activeDate.getFullYear() === refDate.getFullYear();
+  const shortDate = new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day: 'numeric',
+    ...(sameYear ? {} : { year: 'numeric' }),
+  }).format(activeDate);
+
+  const diffMs = Math.max(0, refDate.getTime() - activeMs);
+  const diffDays = Math.floor(diffMs / 86_400_000);
+  const sameLocalDay =
+    activeDate.getFullYear() === refDate.getFullYear() &&
+    activeDate.getMonth() === refDate.getMonth() &&
+    activeDate.getDate() === refDate.getDate();
+
+  let relativeAge = 'Today';
+  if (!sameLocalDay) {
+    if (diffDays <= 1) {
+      relativeAge = '1d ago';
+    } else if (diffDays < 14) {
+      relativeAge = `${diffDays}d ago`;
+    } else if (diffDays < 60) {
+      relativeAge = `${Math.floor(diffDays / 7)}w ago`;
+    } else if (diffDays < 365) {
+      relativeAge = `${Math.floor(diffDays / 30)}mo ago`;
+    } else {
+      relativeAge = `${Math.floor(diffDays / 365)}y ago`;
+    }
+  }
+
+  const compactLabel = sameLocalDay ? shortDate : `${shortDate} · ${relativeAge}`;
+
+  const fullDateFmt = new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
+  const addedFull = Number.isFinite(createdMs) ? fullDateFmt.format(new Date(createdMs)) : shortDate;
+  const reinforcedFull = fullDateFmt.format(activeDate);
+  const tooltipParts = [`Added ${addedFull}`];
+  if (item.mentions > 1) {
+    tooltipParts.push(`Reinforced ×${item.mentions} (last ${reinforcedFull})`);
+  } else if (reinforcedFull !== addedFull) {
+    tooltipParts.push(`Updated ${reinforcedFull}`);
+  }
+
+  return {
+    shortDate,
+    relativeAge,
+    compactLabel,
+    tooltip: tooltipParts.join(' · '),
+  };
 }
 
 const MONTH_SHORT_NAMES = [
@@ -1016,11 +1795,17 @@ export function composeSystemInstructionWithMemory(
 
 /**
  * Validates and normalizes JSON returned by gemini-3.5-flash-lite memory consolidation.
+ * Supports both structured `personaMemoryItems` (with id, reinforcement, pinned protection,
+ * and smart ~400w pruning) and legacy `personaMemory` plain-text responses.
  * Never wipes existing global memory when the model leaves globalMemory null/empty/unchanged.
  */
 export function parseMemoryConsolidationPayload(
   rawText: string,
-  existingGlobalMemory = ''
+  existingGlobalMemory = '',
+  options: {
+    existingPersonaItems?: MemoryItem[];
+    now?: Date | string | number | null;
+  } = {}
 ): ParsedMemoryConsolidation {
   const trimmed = (rawText || '').trim();
   if (!trimmed) {
@@ -1044,11 +1829,53 @@ export function parseMemoryConsolidationPayload(
   }
 
   const obj = parsed as Record<string, unknown>;
-  if (typeof obj.personaMemory !== 'string') {
-    throw new Error('Memory consolidation payload is missing personaMemory.');
+  const nowIso = toValidIsoTimestamp(options.now, new Date().toISOString());
+  const existingItems = Array.isArray(options.existingPersonaItems)
+    ? sanitizeMemoryItems(options.existingPersonaItems, nowIso)
+    : [];
+
+  let personaItems: MemoryItem[];
+  let personaMemory: string;
+
+  if (Array.isArray(obj.personaMemoryItems)) {
+    const rawItems: ConsolidatedMemoryItemInput[] = [];
+    for (const entry of obj.personaMemoryItems) {
+      if (typeof entry === 'string') {
+        rawItems.push({ id: null, text: entry, reinforced: false });
+      } else if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        const rec = entry as Record<string, unknown>;
+        if (typeof rec.text === 'string') {
+          rawItems.push({
+            id: typeof rec.id === 'string' ? rec.id : null,
+            text: rec.text,
+            reinforced: rec.reinforced === true,
+          });
+        }
+      }
+    }
+    personaItems = mergeConsolidatedMemoryItems(existingItems, rawItems, nowIso);
+    personaMemory = serializeMemoryItemsToContent(personaItems, MAX_PERSONA_MEMORY_CHARS);
+  } else if (typeof obj.personaMemory === 'string') {
+    if (existingItems.length > 0) {
+      const reconciled = reconcileMemoryItemsWithRawText(existingItems, obj.personaMemory, nowIso);
+      const reconciledIds = new Set(reconciled.map((item) => item.id));
+      const missingPinned = existingItems.filter(
+        (item) => item.pinned && !reconciledIds.has(item.id)
+      );
+      personaItems = enforcePersonaMemoryBudget(
+        [...missingPinned, ...reconciled],
+        MAX_PERSONA_MEMORY_WORDS,
+        MAX_PERSONA_MEMORY_CHARS
+      );
+      personaMemory = serializeMemoryItemsToContent(personaItems, MAX_PERSONA_MEMORY_CHARS);
+    } else {
+      personaMemory = trimMemoryToWordLimit(obj.personaMemory, MAX_PERSONA_MEMORY_WORDS);
+      personaItems = migratePlainTextToMemoryItems(personaMemory, nowIso);
+    }
+  } else {
+    throw new Error('Memory consolidation payload is missing personaMemoryItems.');
   }
 
-  const personaMemory = trimMemoryToWordLimit(obj.personaMemory, MAX_PERSONA_MEMORY_WORDS);
   const existingGlobalClean = sanitizeMemoryText(existingGlobalMemory, MAX_GLOBAL_MEMORY_CHARS);
 
   let globalMemory = existingGlobalClean;
@@ -1066,6 +1893,7 @@ export function parseMemoryConsolidationPayload(
 
   return {
     personaMemory,
+    personaItems,
     globalMemory,
     globalMemoryUpdated,
     callSummary,
