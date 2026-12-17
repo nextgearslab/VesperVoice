@@ -80,6 +80,7 @@ export function serializePersonaForExport(persona: Persona): ExportedPersona {
       speaker: entry.speaker,
       text: entry.text,
       timestamp: entry.timestamp,
+      createdAt: entry.createdAt ?? new Date(entry.timestamp).toISOString(),
       isFinal: true,
       ...(entry.interrupted ? { interrupted: true } : {}),
       ...(entry.grounded ? { grounded: true } : {}),
@@ -160,10 +161,17 @@ function sanitizeImportedCaptions(raw: unknown): CaptionEntry[] | null {
     ) {
       continue;
     }
+    const parsedCreatedAtMs =
+      typeof candidate.createdAt === 'string' ? Date.parse(candidate.createdAt) : NaN;
     const timestamp =
       typeof candidate.timestamp === 'number' && Number.isFinite(candidate.timestamp)
         ? candidate.timestamp
-        : Date.now();
+        : Number.isFinite(parsedCreatedAtMs)
+          ? parsedCreatedAtMs
+          : Date.now();
+    const createdAt = Number.isFinite(parsedCreatedAtMs)
+      ? new Date(parsedCreatedAtMs).toISOString()
+      : new Date(timestamp).toISOString();
     const id =
       typeof candidate.id === 'string' && candidate.id.trim().length > 0
         ? candidate.id.trim()
@@ -174,6 +182,7 @@ function sanitizeImportedCaptions(raw: unknown): CaptionEntry[] | null {
       speaker: candidate.speaker,
       text: candidate.text,
       timestamp,
+      createdAt,
       isFinal: true,
       interrupted: Boolean(candidate.interrupted),
       ...(candidate.grounded ? { grounded: true } : {}),

@@ -45,6 +45,11 @@ interface SettingsDrawerProps {
   personaStore: PersonaStoreState;
   activePersona: Persona;
   isCallActive: boolean;
+  authEnabled?: boolean;
+  hasSavedServerApiKey?: boolean;
+  savedApiKeyPreview?: string | null;
+  buildStamp?: { buildSha: string; buildTime: string; dbConnected?: boolean };
+  onClearSavedServerApiKey?: () => void;
   onClose: () => void;
   onChangeLiveModel: (model: LiveModelId) => void;
   onChangeMicDeviceId: (deviceId: string) => void;
@@ -75,6 +80,11 @@ export function SettingsDrawer({
   personaStore,
   activePersona,
   isCallActive,
+  authEnabled = false,
+  hasSavedServerApiKey = false,
+  savedApiKeyPreview = null,
+  buildStamp,
+  onClearSavedServerApiKey,
   onClose,
   onChangeLiveModel,
   onChangeMicDeviceId,
@@ -344,6 +354,21 @@ export function SettingsDrawer({
   const meterFillColor =
     meterPercent > 82 ? 'bg-[#DA373C]' : meterPercent > 58 ? 'bg-[#F0B232]' : 'bg-[#23A55A]';
 
+  const effectiveBuildSha =
+    buildStamp?.buildSha || (typeof __VESPER_BUILD_SHA__ !== 'undefined' ? __VESPER_BUILD_SHA__ : 'dev');
+  const effectiveBuildTime =
+    buildStamp?.buildTime || (typeof __VESPER_BUILD_TIME__ !== 'undefined' ? __VESPER_BUILD_TIME__ : '');
+  const formattedBuildTime = (() => {
+    const ms = Date.parse(effectiveBuildTime);
+    if (!Number.isFinite(ms)) return effectiveBuildTime || 'local';
+    return new Intl.DateTimeFormat(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(new Date(ms));
+  })();
+
   return (
     <div
       data-testid="settings-drawer-backdrop"
@@ -371,7 +396,9 @@ export function SettingsDrawer({
               Call Settings
             </h2>
             <p className="mt-0.5 text-xs text-[#949BA4]">
-              Saved locally in your browser
+              {authEnabled
+                ? 'Synced to your account · Mic device stays on this browser'
+                : 'Saved locally in your browser'}
             </p>
           </div>
 
@@ -398,7 +425,11 @@ export function SettingsDrawer({
                   Custom Gemini API Key
                 </label>
                 <span className="text-xs text-[#949BA4]">
-                  {hasCustomKey ? 'Custom key active' : 'Using default key'}
+                  {hasCustomKey
+                    ? 'Custom key active'
+                    : hasSavedServerApiKey
+                      ? `Account key saved${savedApiKeyPreview ? ` (${savedApiKeyPreview})` : ''}`
+                      : 'Using default key'}
                 </span>
               </div>
 
@@ -408,7 +439,11 @@ export function SettingsDrawer({
                   type={showApiKey ? 'text' : 'password'}
                   value={draftApiKey}
                   onChange={(e) => setDraftApiKey(e.target.value)}
-                  placeholder="AIza... (leave blank to use default key)"
+                  placeholder={
+                    hasSavedServerApiKey
+                      ? 'Saved encrypted in account (paste new key to replace)'
+                      : 'AIza... (leave blank to use default key)'
+                  }
                   autoComplete="off"
                   spellCheck={false}
                   className="w-full rounded-lg border border-[#2B2D31] bg-[#111214] py-2.5 pr-20 pl-3.5 font-mono text-sm text-[#F2F3F5] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
@@ -438,6 +473,21 @@ export function SettingsDrawer({
                   </button>
                 </div>
               </div>
+
+              {hasSavedServerApiKey && onClearSavedServerApiKey && (
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="text-[#57F287]">
+                    Encrypted at rest (AES-256-GCM) · never exposed in backups
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onClearSavedServerApiKey}
+                    className="shrink-0 font-medium text-[#F2797D] underline underline-offset-2 hover:text-[#F8D0D2]"
+                  >
+                    Remove saved key
+                  </button>
+                </div>
+              )}
 
               <p className="text-xs leading-relaxed text-[#80848E]">
                 If filled in, this key is always used instead of any default environment key—so you
@@ -834,6 +884,25 @@ export function SettingsDrawer({
                 Controls {activePersona.name}&apos;s persona and conversational pacing on the call.
                 {isCallActive ? ' Saving pushes updated instructions to your active session.' : ''}
               </p>
+            </div>
+
+            {/* Compact Deploy / Build Stamp Badge */}
+            <div
+              data-testid="build-stamp-badge"
+              className="flex flex-wrap items-center justify-between gap-2 border-t border-[#26282D] pt-4 text-[11px] text-[#6D717A]"
+            >
+              <span className="font-mono tabular-nums">
+                v · {effectiveBuildSha} · {formattedBuildTime}
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span
+                  aria-hidden="true"
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    buildStamp?.dbConnected ? 'bg-[#23A55A]' : 'bg-[#4E5058]'
+                  }`}
+                />
+                <span>{buildStamp?.dbConnected ? 'Postgres synced' : 'Local mode'}</span>
+              </span>
             </div>
           </div>
 

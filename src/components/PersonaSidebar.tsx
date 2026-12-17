@@ -1,13 +1,16 @@
-import { Copy, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { Copy, LogOut, Pencil, Plus, ShieldCheck, Trash2, X } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { extractSpokenCaptions } from '../utils/captions';
 import type { Persona } from '../utils/personaStorage';
+import type { AuthUser } from '../utils/syncClient';
 
 interface PersonaSidebarProps {
   personas: Persona[];
   activePersonaId: string;
   isCallActive: boolean;
   mobileOpen: boolean;
+  authUser?: AuthUser | null;
+  onLogout?: () => void;
   onCloseMobile: () => void;
   onSelectPersona: (id: string) => void;
   onCreatePersona: () => void;
@@ -21,6 +24,8 @@ export function PersonaSidebar({
   activePersonaId,
   isCallActive,
   mobileOpen,
+  authUser = null,
+  onLogout,
   onCloseMobile,
   onSelectPersona,
   onCreatePersona,
@@ -203,6 +208,43 @@ export function PersonaSidebar({
           );
         })}
       </nav>
+
+      {authUser && onLogout && (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-[#232428] bg-[#111214]/75 px-3 py-2.5">
+          <div className="flex min-w-0 items-center gap-2">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#2B2D31] text-xs font-semibold text-[#F2F3F5]">
+              {(authUser.username[0] || '?').toUpperCase()}
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <span className="truncate text-xs font-semibold text-[#F2F3F5]">
+                  {authUser.username}
+                </span>
+                {authUser.role === 'admin' && (
+                  <span
+                    title="Server Administrator"
+                    className="inline-flex shrink-0 items-center gap-0.5 rounded bg-[#5865F2]/20 px-1.5 py-0.5 text-[10px] font-medium text-[#C5CCFF]"
+                  >
+                    <ShieldCheck className="h-2.5 w-2.5" aria-hidden="true" />
+                    <span>Admin</span>
+                  </span>
+                )}
+              </div>
+              <p className="text-[10px] text-[#57F287]">Synced</p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onLogout}
+            aria-label="Sign out"
+            title="Sign out"
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#949BA4] transition-colors hover:bg-[#232428] hover:text-[#F8D0D2] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+          >
+            <LogOut className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+      )}
     </div>
   );
 

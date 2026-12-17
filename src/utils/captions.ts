@@ -6,12 +6,26 @@ export interface CaptionEntry {
   speaker: CaptionSpeaker;
   text: string;
   timestamp: number;
+  createdAt?: string;
   isFinal: boolean;
   interrupted?: boolean;
   grounded?: boolean;
   imageThumbnail?: string;
   kind?: 'message' | 'divider';
 }
+
+export type CaptionTimelineItem =
+  | {
+      kind: 'day_divider';
+      key: string;
+      dayKey: string;
+      label: string;
+      dateIso: string;
+    }
+  | {
+      kind: 'entry';
+      entry: CaptionEntry;
+    };
 
 export interface SpokenCaptionLine {
   speaker: 'user' | 'model';
@@ -75,6 +89,7 @@ export function appendCallMemoryDivider(
         ...last,
         text: label,
         timestamp: now,
+        createdAt: new Date(now).toISOString(),
       },
     ];
   }
@@ -86,6 +101,7 @@ export function appendCallMemoryDivider(
       speaker: 'system',
       text: label,
       timestamp: now,
+      createdAt: new Date(now).toISOString(),
       isFinal: true,
       kind: 'divider',
     },
@@ -141,6 +157,7 @@ export function appendCaptionDelta(
     speaker,
     text: trimmedStart,
     timestamp: now,
+    createdAt: new Date(now).toISOString(),
     isFinal,
     kind: 'message',
   };
@@ -177,6 +194,7 @@ export function setInterimUserCaption(
       speaker: 'user',
       text: cleaned,
       timestamp: now,
+      createdAt: new Date(now).toISOString(),
       isFinal: false,
       kind: 'message',
     },
@@ -247,6 +265,7 @@ export function appendUserTextCaption(
       speaker: 'user',
       text: cleaned,
       timestamp: now,
+      createdAt: new Date(now).toISOString(),
       isFinal: true,
       kind: 'message',
     },
@@ -271,6 +290,7 @@ export function appendUserImageCaption(
       speaker: 'user',
       text: label,
       timestamp: now,
+      createdAt: new Date(now).toISOString(),
       isFinal: true,
       imageThumbnail: thumbnailDataUrl,
       kind: 'message',
@@ -300,6 +320,7 @@ export function startTrackedCaption(
     speaker,
     text: '',
     timestamp: now,
+    createdAt: new Date(now).toISOString(),
     isFinal: false,
     kind: 'message',
   };
@@ -380,6 +401,7 @@ export function appendTrackedCaption(
     speaker,
     text: trimmedStart,
     timestamp: now,
+    createdAt: new Date(now).toISOString(),
     isFinal,
     kind: 'message',
   };
@@ -474,4 +496,94 @@ export function formatCaptionTime(timestamp: number): string {
   const hh = String(date.getHours()).padStart(2, '0');
   const mm = String(date.getMinutes()).padStart(2, '0');
   return `${hh}:${mm}`;
+}
+
+/**
+ * Resolves a numeric epoch timestamp from a CaptionEntry, honoring ISO `createdAt`
+ * when present while staying backward-compatible with legacy numeric-only entries.
+ */
+export function resolveCaptionTimestamp(
+  entry: Pick<CaptionEntry, 'timestamp' | 'createdAt'>
+): number {
+  if (typeof entry.createdAt === 'string' && entry.createdAt.trim().length > 0) {
+    const parsed = Date.parse(entry.createdAt);
+    if (Number.isFinite(parsed)) {
+      return parsed;
+    }
+  }
+  return Number.isFinite(entry.timestamp) ? entry.timestamp : Date.now();
+}
+
+/**
+ * Returns a local calendar day key ("YYYY-MM-DD") for grouping chat messages by day.
+ */
+export function getLocalCalendarDayKey(timestamp: number): string {
+  const d = new Date(timestamp);
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+/**
+ * Formats a Discord-style date divider label: "Today", "Yesterday", or "December 17, 2026".
+ */
+export function formatDayDividerLabel(timestamp: number, now = Date.now()): string {
+  const targetDate = new Date(timestamp);
+  const nowDate = new Date(now);
+
+  const startOfTarget = new Date(
+    targetDate.getFullYear(),
+    targetDate.getMonth(),
+    targetDate.getDate()
+  );
+  const startOfToday = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate());
+  const diffDays = Math.round((startOfToday.getTime() - startOfTarget.getTime()) / 86_400_000);
+
+  if (diffDays === 0) {
+    return 'Today';
+  }
+  if (diffDays === 1) {
+    return 'Yesterday';
+  }
+
+  return new Intl.DateTimeFormat('en-US', {
+    month: 'long',
+    day: 'numeric',
+    year: 'numeric',
+  }).format(targetDate);
+}
+
+/**
+ * Interleaves Discord-style day divider items between captions on different local calendar days.
+ * Pure & non-mutating: preserves every CaptionEntry and its Duplex `transcriptId` untouched.
+ */
+export function groupCaptionsWithDayDividers(
+  entries: CaptionEntry[],
+  now = Date.now()
+): CaptionTimelineItem[] {
+  if (entries.length === 0) return [];
+  const items: CaptionTimelineItem[] = [];
+  let lastDayKey: string | null = null;
+
+  for (const entry of entries) {
+    const ts = resolveCaptionTimestamp(entry);
+    const dayKey = getLocalCalendarDayKey(ts);
+    if (dayKey !== lastDayKey) {
+      lastDayKey = dayKey;
+      items.push({
+        kind: 'day_divider',
+        key: `day-${dayKey}`,
+        dayKey,
+        label: formatDayDividerLabel(ts, now),
+        dateIso: new Date(ts).toISOString(),
+      });
+    }
+    items.push({
+      kind: 'entry',
+      entry,
+    });
+  }
+
+  return items;
 }

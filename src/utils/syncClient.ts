@@ -1,0 +1,315 @@
+import type { LiveModelId } from '../constants/defaultPrompt';
+import type { CaptionEntry } from './captions';
+import { extractSpokenCaptions } from './captions';
+import {
+  createStarterPersonas,
+  loadPersonaStore,
+  PERSONAS_STORAGE_KEY,
+} from './personaStorage';
+import type { Persona, PersonaMode } from './personaStorage';
+import type { StorageLike } from './settingsStorage';
+
+export interface AuthUser {
+  id: string;
+  username: string;
+  role: 'admin' | 'user';
+}
+
+export interface AuthMeResponse {
+  authEnabled: boolean;
+  user: AuthUser | null;
+  allowRegistration: boolean;
+  hasUsers: boolean;
+}
+
+export interface HealthResponse {
+  ok: boolean;
+  hasDefaultApiKey: boolean;
+  dbConnected: boolean;
+  authEnabled: boolean;
+  buildSha: string;
+  buildTime: string;
+}
+
+export interface SyncedUserSettings {
+  liveModel: LiveModelId;
+  googleSearchEnabled: boolean;
+  pushToTalkEnabled: boolean;
+  callChimesEnabled: boolean;
+  aiVolume: number;
+  activePersonaId: string | null;
+}
+
+export interface SyncedSettingsResponse {
+  settings: SyncedUserSettings;
+  hasSavedCustomApiKey: boolean;
+  apiKeyPreview: string | null;
+}
+
+export interface LegacyLocalDataSummary {
+  hasData: boolean;
+  personaCount: number;
+  messageCount: number;
+  personas: Persona[];
+  activePersonaId: string;
+}
+
+async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+    ...init,
+  });
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    const errMsg =
+      typeof data.error === 'string' && data.error.trim()
+        ? data.error
+        : `Request failed (${res.status})`;
+    throw new Error(errMsg);
+  }
+  return data as T;
+}
+
+export async function fetchHealth(): Promise<HealthResponse> {
+  return apiJson<HealthResponse>('/api/health', { method: 'GET' });
+}
+
+export async function fetchAuthMe(): Promise<AuthMeResponse> {
+  return apiJson<AuthMeResponse>('/api/auth/me', { method: 'GET' });
+}
+
+export async function loginAccount(username: string, password: string): Promise<{ user: AuthUser }> {
+  return apiJson<{ user: AuthUser }>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ username, password }),
+  });
+}
+
+export async function registerAccount(
+  username: string,
+  password: string
+): Promise<{ user: AuthUser; allowRegistration: boolean }> {
+  return apiJson<{ user: AuthUser; allowRegistration: boolean }>('/api/auth/register', {
+    method: 'POST',
+    body: JSON.stringify({ username, password }),
+  });
+}
+
+export async function logoutAccount(): Promise<void> {
+  await apiJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
+}
+
+export async function fetchDbPersonas(): Promise<{
+  personas: Persona[];
+  isEmptyAccount: boolean;
+}> {
+  return apiJson<{ personas: Persona[]; isEmptyAccount: boolean }>('/api/personas', {
+    method: 'GET',
+  });
+}
+
+export async function createDbPersona(persona: Persona, sortOrder = 0): Promise<void> {
+  await apiJson('/api/personas', {
+    method: 'POST',
+    body: JSON.stringify({
+      id: persona.id,
+      name: persona.name,
+      avatarColor: persona.avatarColor,
+      voiceName: persona.voiceName,
+      mode: persona.mode,
+      systemInstruction: persona.systemInstruction,
+      sortOrder,
+    }),
+  });
+}
+
+export async function updateDbPersona(
+  id: string,
+  patch: Partial<{
+    name: string;
+    avatarColor: string;
+    voiceName: string;
+    mode: PersonaMode;
+    systemInstruction: string;
+    sortOrder: number;
+  }>
+): Promise<void> {
+  await apiJson(`/api/personas/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function deleteDbPersona(id: string): Promise<void> {
+  await apiJson(`/api/personas/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function saveDbMessage(personaId: string, entry: CaptionEntry): Promise<void> {
+  await apiJson(`/api/personas/${encodeURIComponent(personaId)}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({
+      id: entry.id,
+      role: entry.speaker,
+      text: entry.text,
+      imageDataUrl: entry.imageThumbnail ?? null,
+      createdAt: entry.createdAt ?? new Date(entry.timestamp).toISOString(),
+      timestamp: entry.timestamp,
+      kind: entry.kind ?? (entry.speaker === 'system' ? 'divider' : 'message'),
+      interrupted: Boolean(entry.interrupted),
+      grounded: Boolean(entry.grounded),
+      transcriptId: entry.transcriptId,
+    }),
+  });
+}
+
+export async function deleteDbMessage(personaId: string, messageId: string): Promise<void> {
+  await apiJson(
+    `/api/personas/${encodeURIComponent(personaId)}/messages/${encodeURIComponent(messageId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export async function clearDbMessages(personaId: string): Promise<void> {
+  await apiJson(`/api/personas/${encodeURIComponent(personaId)}/messages`, {
+    method: 'DELETE',
+  });
+}
+
+export async function fetchDbSettings(): Promise<SyncedSettingsResponse> {
+  return apiJson<SyncedSettingsResponse>('/api/settings', { method: 'GET' });
+}
+
+export async function saveDbSettings(payload: {
+  settings?: Partial<SyncedUserSettings>;
+  customApiKey?: string;
+  clearCustomApiKey?: boolean;
+}): Promise<SyncedSettingsResponse> {
+  return apiJson<SyncedSettingsResponse>('/api/settings', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function bulkImportToDb(payload: {
+  personas: Persona[];
+  activePersonaId?: string;
+  settings?: Partial<SyncedUserSettings>;
+}): Promise<{ ok: boolean; importedPersonas: number; importedMessages: number }> {
+  return apiJson<{ ok: boolean; importedPersonas: number; importedMessages: number }>(
+    '/api/import',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function startDbUsageSession(
+  personaId: string,
+  mode: PersonaMode
+): Promise<{ id: string }> {
+  return apiJson<{ id: string }>('/api/usage/start', {
+    method: 'POST',
+    body: JSON.stringify({ personaId, mode }),
+  });
+}
+
+export async function endDbUsageSession(
+  sessionId: string,
+  durationSeconds: number
+): Promise<void> {
+  await apiJson(`/api/usage/${encodeURIComponent(sessionId)}/end`, {
+    method: 'POST',
+    body: JSON.stringify({ durationSeconds }),
+  });
+}
+
+export function getLocalImportAckKey(userId: string): string {
+  return `vesper_local_import_ack_v1_${userId}`;
+}
+
+export function hasAcknowledgedLocalImport(
+  userId: string,
+  storage?: StorageLike | null
+): boolean {
+  const target =
+    storage !== undefined ? storage : typeof window !== 'undefined' ? window.localStorage : null;
+  if (!target) return false;
+  try {
+    return target.getItem(getLocalImportAckKey(userId)) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function markLocalImportAcknowledged(
+  userId: string,
+  storage?: StorageLike | null
+): void {
+  const target =
+    storage !== undefined ? storage : typeof window !== 'undefined' ? window.localStorage : null;
+  if (!target) return;
+  try {
+    target.setItem(getLocalImportAckKey(userId), '1');
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+/**
+ * Detects whether legacy localStorage contains meaningful saved personas or chat messages
+ * worth offering in the 1-click "Import existing local personas & chats" banner.
+ */
+export function detectLegacyLocalData(storage?: StorageLike | null): LegacyLocalDataSummary {
+  const target =
+    storage !== undefined ? storage : typeof window !== 'undefined' ? window.localStorage : null;
+  if (!target) {
+    return { hasData: false, personaCount: 0, messageCount: 0, personas: [], activePersonaId: '' };
+  }
+
+  try {
+    const raw = target.getItem(PERSONAS_STORAGE_KEY);
+    if (!raw) {
+      return { hasData: false, personaCount: 0, messageCount: 0, personas: [], activePersonaId: '' };
+    }
+  } catch {
+    return { hasData: false, personaCount: 0, messageCount: 0, personas: [], activePersonaId: '' };
+  }
+
+  const localState = loadPersonaStore(target);
+  const starters = createStarterPersonas();
+  const starterMap = new Map(starters.map((p) => [p.id, p]));
+
+  let messageCount = 0;
+  let hasCustomPersonaOrEdit = localState.personas.length !== starters.length;
+
+  for (const persona of localState.personas) {
+    messageCount += extractSpokenCaptions(persona.captions, 300).length;
+    const starter = starterMap.get(persona.id);
+    if (
+      !starter ||
+      starter.name !== persona.name ||
+      starter.voiceName !== persona.voiceName ||
+      starter.mode !== persona.mode ||
+      starter.avatarColor !== persona.avatarColor ||
+      starter.systemInstruction !== persona.systemInstruction
+    ) {
+      hasCustomPersonaOrEdit = true;
+    }
+  }
+
+  const hasData = messageCount > 0 || hasCustomPersonaOrEdit;
+  return {
+    hasData,
+    personaCount: localState.personas.length,
+    messageCount,
+    personas: localState.personas,
+    activePersonaId: localState.activePersonaId,
+  };
+}

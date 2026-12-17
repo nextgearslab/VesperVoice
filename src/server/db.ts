@@ -1,0 +1,172 @@
+import pg from 'pg';
+import { isUsingDevFallbackSecret, resolveSessionSecret } from './cryptoUtils.ts';
+
+const { Pool } = pg;
+
+let pool: pg.Pool | null = null;
+let dbConnected = false;
+
+export function isDbConfigured(): boolean {
+  return Boolean(process.env.DATABASE_URL?.trim());
+}
+
+export function isDbConnected(): boolean {
+  return dbConnected && pool !== null;
+}
+
+export function getPool(): pg.Pool {
+  if (!pool || !dbConnected) {
+    throw new Error('PostgreSQL database is not connected.');
+  }
+  return pool;
+}
+
+function resolveSslConfig(connectionString: string): boolean | { rejectUnauthorized: boolean } {
+  const sslEnv = process.env.DATABASE_SSL?.trim().toLowerCase();
+  if (sslEnv === 'false' || sslEnv === '0' || sslEnv === 'no') {
+    return false;
+  }
+  if (
+    sslEnv === 'true' ||
+    sslEnv === '1' ||
+    sslEnv === 'require' ||
+    connectionString.includes('sslmode=require') ||
+    connectionString.includes('sslmode=verify')
+  ) {
+    return { rejectUnauthorized: false };
+  }
+  return false;
+}
+
+const MIGRATION_SQL = `
+CREATE TABLE IF NOT EXISTS users (
+  id UUID PRIMARY KEY,
+  username TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('admin', 'user')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS user_settings (
+  user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  encrypted_api_key TEXT NULL,
+  settings_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS personas (
+  id TEXT NOT NULL,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  avatar_color TEXT NOT NULL,
+  voice_name TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'live',
+  system_instruction TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_personas_user_sort ON personas(user_id, sort_order, created_at);
+
+CREATE TABLE IF NOT EXISTS messages (
+  id TEXT NOT NULL,
+  persona_id TEXT NOT NULL,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role TEXT NOT NULL,
+  text TEXT NOT NULL,
+  image_data_url TEXT NULL,
+  meta_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, persona_id, id),
+  FOREIGN KEY (user_id, persona_id) REFERENCES personas(user_id, id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_user_persona_created
+  ON messages(user_id, persona_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS usage_sessions (
+  id UUID PRIMARY KEY,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  persona_id TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  ended_at TIMESTAMPTZ NULL,
+  duration_seconds INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_usage_sessions_user_started
+  ON usage_sessions(user_id, started_at DESC);
+`;
+
+export async function initDatabase(): Promise<{ configured: boolean; connected: boolean }> {
+  const connectionString = process.env.DATABASE_URL?.trim();
+  if (!connectionString) {
+    dbConnected = false;
+    pool = null;
+    console.log(
+      '[Vesper DB] DATABASE_URL is not set — running in local-only fallback mode (browser localStorage, auth disabled).'
+    );
+    return { configured: false, connected: false };
+  }
+
+  // Validate SESSION_SECRET eagerly at startup (throws in production if missing)
+  resolveSessionSecret({
+    envSecret: process.env.SESSION_SECRET,
+    hasDatabaseUrl: true,
+    isProduction: process.env.NODE_ENV === 'production',
+  });
+  if (isUsingDevFallbackSecret()) {
+    console.warn(
+      '[Vesper Auth] WARNING: SESSION_SECRET is unset in development — using deterministic dev fallback secret. Set SESSION_SECRET before deploying to production.'
+    );
+  }
+
+  const nextPool = new Pool({
+    connectionString,
+    ssl: resolveSslConfig(connectionString),
+    max: 10,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 10_000,
+  });
+
+  nextPool.on('error', (err) => {
+    console.error('[Vesper DB] Unexpected idle client error:', err.message);
+  });
+
+  try {
+    await nextPool.query('SELECT 1');
+    await nextPool.query(MIGRATION_SQL);
+    await nextPool.query('DELETE FROM sessions WHERE expires_at <= NOW()');
+    pool = nextPool;
+    dbConnected = true;
+    console.log('[Vesper DB] PostgreSQL connected and schema migrations verified.');
+    return { configured: true, connected: true };
+  } catch (err) {
+    dbConnected = false;
+    await nextPool.end().catch(() => {});
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`[Vesper DB] Failed to connect/migrate PostgreSQL: ${message}`);
+    throw err;
+  }
+}
+
+export async function closeDatabase(): Promise<void> {
+  dbConnected = false;
+  if (pool) {
+    const closing = pool;
+    pool = null;
+    await closing.end().catch(() => {});
+  }
+}

@@ -4,7 +4,9 @@ import type { CallStatus } from '../hooks/useLiveVoiceCall';
 import {
   extractSpokenCaptions,
   formatCaptionTime,
+  groupCaptionsWithDayDividers,
   isDividerEntry,
+  resolveCaptionTimestamp,
 } from '../utils/captions';
 import type { CaptionEntry } from '../utils/captions';
 import type { VoiceEngineMode } from '../utils/settingsStorage';
@@ -165,7 +167,31 @@ export function LiveCaptions({
           </div>
         ) : (
           <div className="space-y-4">
-            {captions.map((entry) => {
+            {groupCaptionsWithDayDividers(captions).map((item) => {
+              if (item.kind === 'day_divider') {
+                return (
+                  <div
+                    key={item.key}
+                    role="separator"
+                    data-testid={`day-divider-${item.dayKey}`}
+                    aria-label={item.label}
+                    className="flex items-center gap-3 pt-1 pb-0.5 text-[11px] font-semibold tracking-wide text-[#80848E]"
+                  >
+                    <span className="h-px flex-1 bg-[#26282D]" aria-hidden="true" />
+                    <time
+                      dateTime={item.dateIso}
+                      className="shrink-0 rounded-full border border-[#26282D] bg-[#1A1B1E] px-2.5 py-0.5 whitespace-nowrap"
+                    >
+                      {item.label}
+                    </time>
+                    <span className="h-px flex-1 bg-[#26282D]" aria-hidden="true" />
+                  </div>
+                );
+              }
+
+              const entry = item.entry;
+              const entryTs = resolveCaptionTimestamp(entry);
+
               if (isDividerEntry(entry)) {
                 return (
                   <div
@@ -180,10 +206,10 @@ export function LiveCaptions({
                         ·
                       </span>
                       <time
-                        dateTime={new Date(entry.timestamp).toISOString()}
+                        dateTime={entry.createdAt ?? new Date(entryTs).toISOString()}
                         className="font-mono tabular-nums"
                       >
-                        {formatCaptionTime(entry.timestamp)}
+                        {formatCaptionTime(entryTs)}
                       </time>
                     </span>
                     <span className="h-px flex-1 bg-[#26282D]" aria-hidden="true" />
@@ -210,10 +236,11 @@ export function LiveCaptions({
                           {speakerLabel}
                         </span>
                         <time
-                          dateTime={new Date(entry.timestamp).toISOString()}
+                          dateTime={entry.createdAt ?? new Date(entryTs).toISOString()}
+                          title={new Date(entryTs).toLocaleString()}
                           className="font-mono text-xs tabular-nums text-[#6D717A]"
                         >
-                          {formatCaptionTime(entry.timestamp)}
+                          {formatCaptionTime(entryTs)}
                         </time>
                         {isModel && entry.grounded && (
                           <span

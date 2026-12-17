@@ -1,0 +1,479 @@
+import crypto from 'node:crypto';
+import type http from 'node:http';
+import express from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import {
+  decryptSecret,
+  evaluateRegistrationPolicy,
+  generateSessionToken,
+  hashPassword,
+  hashSessionToken,
+  isRegistrationEnvAllowed,
+  parseCookieHeader,
+  resolveSessionSecret,
+  validateCredentials,
+  verifyPassword,
+} from './cryptoUtils.ts';
+import { getPool, isDbConfigured, isDbConnected } from './db.ts';
+
+export const SESSION_COOKIE_NAME = 'vesper_session';
+const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
+const SESSION_TTL_MS = SESSION_TTL_SECONDS * 1000;
+const SESSION_ROLLING_THRESHOLD_MS = 15 * 24 * 60 * 60 * 1000; // Roll cookie when < 15 days left
+const REGISTER_LOCK_KEY = 74202601;
+
+export interface AuthenticatedUser {
+  id: string;
+  username: string;
+  role: 'admin' | 'user';
+}
+
+export interface RequestWithAuth extends Request {
+  authUser?: AuthenticatedUser | null;
+}
+
+export interface WsUpgradeAuthResult {
+  ok: boolean;
+  user: AuthenticatedUser | null;
+  fallbackCustomApiKey: string | null;
+  statusCode?: number;
+  message?: string;
+}
+
+function getActiveSessionSecret(): string {
+  return resolveSessionSecret({
+    envSecret: process.env.SESSION_SECRET,
+    hasDatabaseUrl: isDbConfigured(),
+    isProduction: process.env.NODE_ENV === 'production',
+  });
+}
+
+function shouldUseSecureCookie(req: Request): boolean {
+  const override = process.env.COOKIE_SECURE?.trim().toLowerCase();
+  if (override === 'false' || override === '0') return false;
+  if (override === 'true' || override === '1') return true;
+  const forwardedProto = String(req.headers['x-forwarded-proto'] ?? '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  return process.env.NODE_ENV === 'production' || req.secure || forwardedProto === 'https';
+}
+
+function setSessionCookie(req: Request, res: Response, rawToken: string): void {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
+    'HttpOnly',
+    'Path=/',
+    'SameSite=Lax',
+    `Max-Age=${SESSION_TTL_SECONDS}`,
+  ];
+  if (shouldUseSecureCookie(req)) {
+    parts.push('Secure');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'HttpOnly',
+    'Path=/',
+    'SameSite=Lax',
+    'Max-Age=0',
+  ];
+  if (shouldUseSecureCookie(req)) {
+    parts.push('Secure');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+async function createSessionForUser(userId: string): Promise<string> {
+  const pool = getPool();
+  const rawToken = generateSessionToken();
+  const tokenHash = hashSessionToken(rawToken);
+  const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+
+  await pool.query(
+    `INSERT INTO sessions (token_hash, user_id, expires_at)
+     VALUES ($1, $2, $3)`,
+    [tokenHash, userId, expiresAt]
+  );
+
+  return rawToken;
+}
+
+async function resolveSessionFromCookieHeader(
+  cookieHeader?: string | null
+): Promise<{ user: AuthenticatedUser; rawToken: string; rolled: boolean } | null> {
+  if (!isDbConnected()) return null;
+  const cookies = parseCookieHeader(cookieHeader);
+  const rawToken = cookies[SESSION_COOKIE_NAME];
+  if (!rawToken) return null;
+
+  const tokenHash = hashSessionToken(rawToken);
+  const pool = getPool();
+  const result = await pool.query<{
+    user_id: string;
+    username: string;
+    role: string;
+    expires_at: Date | string;
+  }>(
+    `SELECT u.id AS user_id, u.username, u.role, s.expires_at
+     FROM sessions s
+     INNER JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = $1 AND s.expires_at > NOW()
+     LIMIT 1`,
+    [tokenHash]
+  );
+
+  const row = result.rows[0];
+  if (!row) return null;
+
+  const expiresAtMs = new Date(row.expires_at).getTime();
+  let rolled = false;
+  if (Number.isFinite(expiresAtMs) && expiresAtMs - Date.now() < SESSION_ROLLING_THRESHOLD_MS) {
+    const nextExpiry = new Date(Date.now() + SESSION_TTL_MS);
+    await pool.query(`UPDATE sessions SET expires_at = $1 WHERE token_hash = $2`, [
+      nextExpiry,
+      tokenHash,
+    ]);
+    rolled = true;
+  }
+
+  return {
+    user: {
+      id: row.user_id,
+      username: row.username,
+      role: row.role === 'admin' ? 'admin' : 'user',
+    },
+    rawToken,
+    rolled,
+  };
+}
+
+/**
+ * Fetches and decrypts the authenticated user's saved Gemini API key from Postgres.
+ * Returns null if none is stored or DB is not configured.
+ */
+export async function getUserDecryptedApiKey(userId: string | null | undefined): Promise<string | null> {
+  if (!userId || !isDbConnected()) {
+    return null;
+  }
+  try {
+    const pool = getPool();
+    const res = await pool.query<{ encrypted_api_key: string | null }>(
+      `SELECT encrypted_api_key FROM user_settings WHERE user_id = $1 LIMIT 1`,
+      [userId]
+    );
+    const encrypted = res.rows[0]?.encrypted_api_key;
+    if (!encrypted) return null;
+    const decrypted = decryptSecret(encrypted, getActiveSessionSecret());
+    return decrypted && decrypted.trim().length > 0 ? decrypted.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Express middleware that enforces session-cookie authentication when DATABASE_URL is configured.
+ * Passes through cleanly in local-only fallback mode when DATABASE_URL is unset.
+ */
+export async function requireAuth(
+  req: RequestWithAuth,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  if (!isDbConfigured()) {
+    req.authUser = null;
+    next();
+    return;
+  }
+  if (!isDbConnected()) {
+    res.status(503).json({ error: 'Database is currently unavailable.' });
+    return;
+  }
+
+  try {
+    const resolved = await resolveSessionFromCookieHeader(req.headers.cookie);
+    if (!resolved) {
+      res.status(401).json({ error: 'Authentication required. Please sign in.' });
+      return;
+    }
+    req.authUser = resolved.user;
+    if (resolved.rolled) {
+      setSessionCookie(req, res, resolved.rawToken);
+    }
+    next();
+  } catch {
+    res.status(500).json({ error: 'Failed to verify session.' });
+  }
+}
+
+/**
+ * Verifies WebSocket upgrade requests (/ws/live, /ws/duplex) via the HTTP-only session cookie
+ * and pre-fetches the user's decrypted DB customApiKey as an optional fallback.
+ */
+export async function authenticateWsUpgrade(
+  request: http.IncomingMessage
+): Promise<WsUpgradeAuthResult> {
+  if (!isDbConfigured()) {
+    return { ok: true, user: null, fallbackCustomApiKey: null };
+  }
+  if (!isDbConnected()) {
+    return {
+      ok: false,
+      user: null,
+      fallbackCustomApiKey: null,
+      statusCode: 503,
+      message: 'Database unavailable',
+    };
+  }
+
+  try {
+    const resolved = await resolveSessionFromCookieHeader(request.headers.cookie);
+    if (!resolved) {
+      return {
+        ok: false,
+        user: null,
+        fallbackCustomApiKey: null,
+        statusCode: 401,
+        message: 'Unauthorized',
+      };
+    }
+    const fallbackCustomApiKey = await getUserDecryptedApiKey(resolved.user.id);
+    return {
+      ok: true,
+      user: resolved.user,
+      fallbackCustomApiKey,
+    };
+  } catch {
+    return {
+      ok: false,
+      user: null,
+      fallbackCustomApiKey: null,
+      statusCode: 500,
+      message: 'Session check failed',
+    };
+  }
+}
+
+/**
+ * Mounts public auth routes:
+ *   GET  /api/auth/me
+ *   POST /api/auth/register
+ *   POST /api/auth/login
+ *   POST /api/auth/logout
+ */
+export function createAuthRouter(): express.Router {
+  const router = express.Router();
+
+  router.get('/me', async (req: Request, res: Response) => {
+    if (!isDbConfigured()) {
+      res.json({
+        authEnabled: false,
+        user: null,
+        allowRegistration: false,
+        hasUsers: false,
+      });
+      return;
+    }
+    if (!isDbConnected()) {
+      res.status(503).json({
+        authEnabled: true,
+        user: null,
+        error: 'Database is currently unavailable.',
+      });
+      return;
+    }
+
+    try {
+      const pool = getPool();
+      const [resolved, countRes] = await Promise.all([
+        resolveSessionFromCookieHeader(req.headers.cookie),
+        pool.query<{ count: string }>('SELECT COUNT(*)::text AS count FROM users'),
+      ]);
+      const existingCount = Number(countRes.rows[0]?.count ?? 0);
+      const policy = evaluateRegistrationPolicy({
+        existingUserCount: existingCount,
+        allowRegistrationEnv: process.env.ALLOW_REGISTRATION,
+      });
+
+      if (resolved?.rolled) {
+        setSessionCookie(req, res, resolved.rawToken);
+      }
+
+      res.json({
+        authEnabled: true,
+        user: resolved?.user ?? null,
+        allowRegistration: policy.allowed,
+        hasUsers: existingCount > 0,
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to check authentication state.' });
+    }
+  });
+
+  router.post('/register', async (req: Request, res: Response) => {
+    if (!isDbConfigured()) {
+      res.status(400).json({ error: 'Accounts are unavailable when DATABASE_URL is not configured.' });
+      return;
+    }
+    if (!isDbConnected()) {
+      res.status(503).json({ error: 'Database is currently unavailable.' });
+      return;
+    }
+
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const validation = validateCredentials(body.username, body.password);
+    if (!validation.ok) {
+      res.status(400).json({ error: validation.error });
+      return;
+    }
+
+    const pool = getPool();
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      // Serialize concurrent registration checks so first-ever user atomically gets admin
+      await client.query('SELECT pg_advisory_xact_lock($1)', [REGISTER_LOCK_KEY]);
+
+      const countRes = await client.query<{ count: string }>('SELECT COUNT(*)::text AS count FROM users');
+      const existingUserCount = Number(countRes.rows[0]?.count ?? 0);
+      const policy = evaluateRegistrationPolicy({
+        existingUserCount,
+        allowRegistrationEnv: process.env.ALLOW_REGISTRATION,
+      });
+
+      if (!policy.allowed) {
+        await client.query('ROLLBACK');
+        res.status(403).json({ error: policy.reason ?? 'Registration is disabled.' });
+        return;
+      }
+
+      const dupCheck = await client.query<{ id: string }>(
+        'SELECT id FROM users WHERE LOWER(username) = $1 LIMIT 1',
+        [validation.normalizedUsername]
+      );
+      if (dupCheck.rows.length > 0) {
+        await client.query('ROLLBACK');
+        res.status(409).json({ error: 'That username is already taken.' });
+        return;
+      }
+
+      const userId = crypto.randomUUID();
+      const passwordHash = await hashPassword(String(body.password));
+
+      await client.query(
+        `INSERT INTO users (id, username, password_hash, role)
+         VALUES ($1, $2, $3, $4)`,
+        [userId, validation.username, passwordHash, policy.role]
+      );
+
+      await client.query(
+        `INSERT INTO user_settings (user_id, encrypted_api_key, settings_json)
+         VALUES ($1, NULL, '{}'::jsonb)
+         ON CONFLICT (user_id) DO NOTHING`,
+        [userId]
+      );
+
+      await client.query('COMMIT');
+
+      const rawToken = await createSessionForUser(userId);
+      setSessionCookie(req, res, rawToken);
+
+      res.status(201).json({
+        user: {
+          id: userId,
+          username: validation.username,
+          role: policy.role,
+        },
+        allowRegistration: isRegistrationEnvAllowed(process.env.ALLOW_REGISTRATION),
+      });
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      const pgErr = err as { code?: string };
+      if (pgErr?.code === '23505') {
+        res.status(409).json({ error: 'That username is already taken.' });
+        return;
+      }
+      res.status(500).json({ error: 'Could not create account. Please try again.' });
+    } finally {
+      client.release();
+    }
+  });
+
+  router.post('/login', async (req: Request, res: Response) => {
+    if (!isDbConfigured()) {
+      res.status(400).json({ error: 'Authentication is unavailable when DATABASE_URL is not configured.' });
+      return;
+    }
+    if (!isDbConnected()) {
+      res.status(503).json({ error: 'Database is currently unavailable.' });
+      return;
+    }
+
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const username = typeof body.username === 'string' ? body.username.trim() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    if (!username || !password) {
+      res.status(400).json({ error: 'Enter your username and password.' });
+      return;
+    }
+
+    try {
+      const pool = getPool();
+      const result = await pool.query<{
+        id: string;
+        username: string;
+        password_hash: string;
+        role: string;
+      }>(
+        `SELECT id, username, password_hash, role
+         FROM users
+         WHERE LOWER(username) = $1
+         LIMIT 1`,
+        [username.toLowerCase()]
+      );
+
+      const userRow = result.rows[0];
+      const valid = userRow ? await verifyPassword(password, userRow.password_hash) : false;
+      if (!userRow || !valid) {
+        res.status(401).json({ error: 'Invalid username or password.' });
+        return;
+      }
+
+      const rawToken = await createSessionForUser(userRow.id);
+      setSessionCookie(req, res, rawToken);
+
+      res.json({
+        user: {
+          id: userRow.id,
+          username: userRow.username,
+          role: userRow.role === 'admin' ? 'admin' : 'user',
+        },
+      });
+    } catch {
+      res.status(500).json({ error: 'Could not sign in. Please try again.' });
+    }
+  });
+
+  router.post('/logout', async (req: Request, res: Response) => {
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const rawToken = cookies[SESSION_COOKIE_NAME];
+    if (rawToken && isDbConnected()) {
+      try {
+        const pool = getPool();
+        await pool.query('DELETE FROM sessions WHERE token_hash = $1', [
+          hashSessionToken(rawToken),
+        ]);
+      } catch {
+        // Always clear cookie even if DB delete fails
+      }
+    }
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
+  });
+
+  return router;
+}

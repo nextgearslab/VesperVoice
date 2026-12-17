@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   Camera,
   CheckCircle2,
+  Database,
   Globe,
   Loader2,
   Menu,
@@ -27,6 +28,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ActivityLogDrawer } from './components/ActivityLogDrawer';
+import { AuthScreen } from './components/AuthScreen';
 import { LiveCaptions } from './components/LiveCaptions';
 import { MiniCallOverlay } from './components/MiniCallOverlay';
 import { PersonaModal } from './components/PersonaModal';
@@ -50,6 +52,7 @@ import { imageBlobToVisionFrame } from './utils/imageFrame';
 import {
   clearPersonaChatInStore,
   createPersonaInStore,
+  createStarterPersonas,
   deletePersonaInStore,
   duplicatePersonaInStore,
   getActivePersona,
@@ -63,6 +66,27 @@ import {
   saveVoiceSettings,
 } from './utils/settingsStorage';
 import type { VoiceEngineMode } from './utils/settingsStorage';
+import {
+  bulkImportToDb,
+  clearDbMessages,
+  createDbPersona,
+  deleteDbMessage,
+  deleteDbPersona,
+  detectLegacyLocalData,
+  endDbUsageSession,
+  fetchAuthMe,
+  fetchDbPersonas,
+  fetchDbSettings,
+  fetchHealth,
+  hasAcknowledgedLocalImport,
+  logoutAccount,
+  markLocalImportAcknowledged,
+  saveDbMessage,
+  saveDbSettings,
+  startDbUsageSession,
+  updateDbPersona,
+} from './utils/syncClient';
+import type { AuthUser, LegacyLocalDataSummary } from './utils/syncClient';
 
 interface ToastBanner extends CallNotice {
   id: string;
@@ -101,6 +125,29 @@ export default function App() {
   );
 
   const [personaStore, setPersonaStore] = useState<PersonaStoreState>(() => loadPersonaStore());
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authEnabled, setAuthEnabled] = useState(false);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [allowRegistration, setAllowRegistration] = useState(true);
+  const [hasUsers, setHasUsers] = useState(false);
+  const [dbHydrated, setDbHydrated] = useState(false);
+  const [hasSavedServerApiKey, setHasSavedServerApiKey] = useState(false);
+  const [savedApiKeyPreview, setSavedApiKeyPreview] = useState<string | null>(null);
+  const [legacyImportBanner, setLegacyImportBanner] = useState<LegacyLocalDataSummary | null>(null);
+  const [isImportingLegacy, setIsImportingLegacy] = useState(false);
+  const [buildStamp, setBuildStamp] = useState<{
+    buildSha: string;
+    buildTime: string;
+    dbConnected: boolean;
+  }>({
+    buildSha: typeof __VESPER_BUILD_SHA__ !== 'undefined' ? __VESPER_BUILD_SHA__ : 'dev',
+    buildTime: typeof __VESPER_BUILD_TIME__ !== 'undefined' ? __VESPER_BUILD_TIME__ : '',
+    dbConnected: false,
+  });
+  const syncedMessageFingerprintsRef = useRef<Map<string, string>>(new Map());
+  const activeUsageSessionRef = useRef<{ id: string; startedAtMs: number } | null>(null);
+  const personaStoreRef = useRef<PersonaStoreState>(personaStore);
+  personaStoreRef.current = personaStore;
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [activityLogOpen, setActivityLogOpen] = useState(false);
   const [hasUnreadAlert, setHasUnreadAlert] = useState(false);
@@ -165,10 +212,156 @@ export default function App() {
 
   const activePersona = getActivePersona(personaStore);
 
-  // Persist persona store (including per-persona captions & handles) to localStorage
+  const seedSyncedFingerprints = useCallback((personas: Persona[]) => {
+    const map = new Map<string, string>();
+    for (const p of personas) {
+      for (const entry of p.captions) {
+        if (entry.isFinal) {
+          map.set(
+            `${p.id}::${entry.id}`,
+            `${entry.text}|${entry.interrupted ? 1 : 0}|${entry.grounded ? 1 : 0}|${entry.imageThumbnail ? entry.imageThumbnail.length : 0}`
+          );
+        }
+      }
+    }
+    syncedMessageFingerprintsRef.current = map;
+  }, []);
+
+  // Bootstrap auth status and server health / build stamp on mount
   useEffect(() => {
-    savePersonaStore(personaStore);
-  }, [personaStore]);
+    let cancelled = false;
+    const bootstrap = async () => {
+      const [authRes, healthRes] = await Promise.allSettled([fetchAuthMe(), fetchHealth()]);
+      if (cancelled) return;
+
+      if (healthRes.status === 'fulfilled') {
+        setBuildStamp({
+          buildSha: healthRes.value.buildSha || 'dev',
+          buildTime: healthRes.value.buildTime || '',
+          dbConnected: Boolean(healthRes.value.dbConnected),
+        });
+      }
+
+      if (authRes.status === 'fulfilled') {
+        setAuthEnabled(Boolean(authRes.value.authEnabled));
+        setAuthUser(authRes.value.user);
+        setAllowRegistration(Boolean(authRes.value.allowRegistration));
+        setHasUsers(Boolean(authRes.value.hasUsers));
+      } else {
+        setAuthEnabled(false);
+        setAuthUser(null);
+      }
+      setAuthChecked(true);
+    };
+    void bootstrap();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Hydrate Postgres-backed personas & settings once authenticated
+  useEffect(() => {
+    if (!authEnabled || !authUser) {
+      setDbHydrated(false);
+      setLegacyImportBanner(null);
+      return;
+    }
+
+    let cancelled = false;
+    const hydrateFromDb = async () => {
+      try {
+        const [personasRes, settingsRes] = await Promise.all([
+          fetchDbPersonas(),
+          fetchDbSettings(),
+        ]);
+        if (cancelled) return;
+
+        // Apply synced user settings while preserving local per-device micDeviceId
+        const s = settingsRes.settings;
+        setLiveModel(s.liveModel);
+        setGoogleSearchEnabled(s.googleSearchEnabled);
+        setPushToTalkEnabled(s.pushToTalkEnabled);
+        setCallChimesEnabled(s.callChimesEnabled);
+        setAiVolume(s.aiVolume);
+        if (s.aiVolume > 0) {
+          lastNonZeroVolumeRef.current = s.aiVolume;
+        }
+        setHasSavedServerApiKey(settingsRes.hasSavedCustomApiKey);
+        setSavedApiKeyPreview(settingsRes.apiKeyPreview);
+        if (settingsRes.hasSavedCustomApiKey) {
+          setCustomApiKey('');
+        }
+
+        let loadedPersonas = personasRes.personas;
+        if (loadedPersonas.length === 0) {
+          // Seed starter personas into the new account so immediate edits/chats have FK rows
+          const starters = createStarterPersonas();
+          loadedPersonas = starters;
+          void bulkImportToDb({
+            personas: starters,
+            activePersonaId: starters[0].id,
+          }).catch(() => {});
+        }
+
+        seedSyncedFingerprints(loadedPersonas);
+        const preferredActive =
+          s.activePersonaId && loadedPersonas.some((p) => p.id === s.activePersonaId)
+            ? s.activePersonaId
+            : loadedPersonas[0].id;
+        setPersonaStore({
+          personas: loadedPersonas,
+          activePersonaId: preferredActive,
+        });
+        setDbHydrated(true);
+
+        // Offer 1-click legacy localStorage import whenever un-imported local personas/chats exist
+        if (!hasAcknowledgedLocalImport(authUser.id)) {
+          const legacy = detectLegacyLocalData();
+          if (legacy.hasData) {
+            setLegacyImportBanner(legacy);
+          }
+        }
+      } catch (err) {
+        if (!cancelled) {
+          pushToast({
+            title: 'Could not sync account data',
+            detail: err instanceof Error ? err.message : 'Check your database connection.',
+            severity: 'error',
+          });
+        }
+      }
+    };
+
+    void hydrateFromDb();
+    return () => {
+      cancelled = true;
+    };
+  }, [authEnabled, authUser, pushToast, seedSyncedFingerprints]);
+
+  // Persist persona store to localStorage ONLY in local fallback mode (avoid clobbering legacy localStorage in DB mode)
+  useEffect(() => {
+    if (!authEnabled) {
+      savePersonaStore(personaStore);
+    }
+  }, [authEnabled, personaStore]);
+
+  // Sync newly finalized captions to Postgres automatically
+  useEffect(() => {
+    if (!authEnabled || !authUser || !dbHydrated) return;
+    const syncedMap = syncedMessageFingerprintsRef.current;
+    for (const persona of personaStore.personas) {
+      for (const entry of persona.captions) {
+        if (!entry.isFinal) continue;
+        if (!entry.text.trim() && !entry.imageThumbnail) continue;
+        const key = `${persona.id}::${entry.id}`;
+        const fingerprint = `${entry.text}|${entry.interrupted ? 1 : 0}|${entry.grounded ? 1 : 0}|${entry.imageThumbnail ? entry.imageThumbnail.length : 0}`;
+        if (syncedMap.get(key) !== fingerprint) {
+          syncedMap.set(key, fingerprint);
+          void saveDbMessage(persona.id, entry).catch(() => {});
+        }
+      }
+    }
+  }, [authEnabled, authUser, dbHydrated, personaStore.personas]);
 
   const handleUpdatePersonaCaptions = useCallback(
     (personaId: string, updater: (prev: CaptionEntry[]) => CaptionEntry[]) => {
@@ -281,6 +474,122 @@ export default function App() {
     height: 210,
     title: `${activePersona.name} · Vesper Voice`,
   });
+
+  // Track voice call usage sessions in Postgres when authenticated
+  useEffect(() => {
+    if (!authEnabled || !authUser) return;
+
+    if (status === 'connected' && !activeUsageSessionRef.current) {
+      const startedAtMs = Date.now();
+      let cancelled = false;
+      void startDbUsageSession(activePersona.id, activePersona.mode)
+        .then(({ id }) => {
+          if (!cancelled) {
+            activeUsageSessionRef.current = { id, startedAtMs };
+          }
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (status === 'idle' && activeUsageSessionRef.current) {
+      const current = activeUsageSessionRef.current;
+      activeUsageSessionRef.current = null;
+      const elapsedSec = Math.max(1, Math.round((Date.now() - current.startedAtMs) / 1000));
+      void endDbUsageSession(current.id, elapsedSec).catch(() => {});
+    }
+  }, [activePersona.id, activePersona.mode, authEnabled, authUser, status]);
+
+  const handleAuthenticated = useCallback((user: AuthUser) => {
+    setAuthUser(user);
+    setHasUsers(true);
+  }, []);
+
+  const handleLogout = useCallback(async () => {
+    if (isCallActive) {
+      endCall();
+    }
+    if (activeUsageSessionRef.current) {
+      const current = activeUsageSessionRef.current;
+      activeUsageSessionRef.current = null;
+      const elapsedSec = Math.max(1, Math.round((Date.now() - current.startedAtMs) / 1000));
+      void endDbUsageSession(current.id, elapsedSec).catch(() => {});
+    }
+    try {
+      await logoutAccount();
+    } catch {
+      // Clear local session state even if network call fails
+    }
+    setAuthUser(null);
+    setDbHydrated(false);
+    setHasSavedServerApiKey(false);
+    setSavedApiKeyPreview(null);
+    setCustomApiKey('');
+    setLegacyImportBanner(null);
+  }, [endCall, isCallActive]);
+
+  const handleImportLegacyLocalData = useCallback(async () => {
+    if (!authUser || !legacyImportBanner || isImportingLegacy) return;
+    setIsImportingLegacy(true);
+    try {
+      const result = await bulkImportToDb({
+        personas: legacyImportBanner.personas,
+        activePersonaId: legacyImportBanner.activePersonaId,
+      });
+      const refreshed = await fetchDbPersonas();
+      if (refreshed.personas.length > 0) {
+        seedSyncedFingerprints(refreshed.personas);
+        const preferredActive = refreshed.personas.some(
+          (p) => p.id === legacyImportBanner.activePersonaId
+        )
+          ? legacyImportBanner.activePersonaId
+          : refreshed.personas[0].id;
+        setPersonaStore({
+          personas: refreshed.personas,
+          activePersonaId: preferredActive,
+        });
+      }
+      markLocalImportAcknowledged(authUser.id);
+      setLegacyImportBanner(null);
+      showToast(
+        `Imported ${result.importedPersonas} ${result.importedPersonas === 1 ? 'persona' : 'personas'} & ${result.importedMessages} ${result.importedMessages === 1 ? 'message' : 'messages'} into your account.`
+      );
+    } catch (err) {
+      pushToast({
+        title: 'Import failed',
+        detail: err instanceof Error ? err.message : 'Could not import local personas & chats.',
+        severity: 'error',
+      });
+    } finally {
+      setIsImportingLegacy(false);
+    }
+  }, [authUser, isImportingLegacy, legacyImportBanner, pushToast, seedSyncedFingerprints, showToast]);
+
+  const handleDismissLegacyImport = useCallback(() => {
+    if (authUser) {
+      markLocalImportAcknowledged(authUser.id);
+    }
+    setLegacyImportBanner(null);
+  }, [authUser]);
+
+  const handleClearSavedServerApiKey = useCallback(async () => {
+    if (!authEnabled || !authUser) return;
+    try {
+      const res = await saveDbSettings({ clearCustomApiKey: true });
+      setHasSavedServerApiKey(res.hasSavedCustomApiKey);
+      setSavedApiKeyPreview(res.apiKeyPreview);
+      setCustomApiKey('');
+      showToast('Removed saved API key from your account.');
+    } catch (err) {
+      pushToast({
+        title: 'Could not remove saved API key',
+        detail: err instanceof Error ? err.message : 'Try again in Settings.',
+        severity: 'error',
+      });
+    }
+  }, [authEnabled, authUser, pushToast, showToast]);
   const clearActivityEvents = isDuplexMode
     ? duplexCall.clearActivityEvents
     : liveCall.clearActivityEvents;
@@ -304,8 +613,8 @@ export default function App() {
       callChimesEnabled?: boolean;
       aiVolume?: number;
     }) => {
-      return saveVoiceSettings({
-        customApiKey: patch.customApiKey ?? customApiKey,
+      const saved = saveVoiceSettings({
+        customApiKey: authEnabled ? '' : (patch.customApiKey ?? customApiKey),
         systemInstruction: patch.systemInstruction ?? activePersona.systemInstruction,
         liveModel: patch.liveModel ?? liveModel,
         micDeviceId: patch.micDeviceId ?? micDeviceId,
@@ -314,12 +623,49 @@ export default function App() {
         callChimesEnabled: patch.callChimesEnabled ?? callChimesEnabled,
         aiVolume: patch.aiVolume ?? aiVolume,
       });
+
+      if (authEnabled && authUser && dbHydrated) {
+        const hasSyncedField =
+          patch.liveModel !== undefined ||
+          patch.googleSearchEnabled !== undefined ||
+          patch.pushToTalkEnabled !== undefined ||
+          patch.callChimesEnabled !== undefined ||
+          patch.aiVolume !== undefined ||
+          (patch.customApiKey !== undefined && patch.customApiKey.trim().length > 0);
+        if (hasSyncedField) {
+          void saveDbSettings({
+            settings: {
+              liveModel: saved.liveModel,
+              googleSearchEnabled: saved.googleSearchEnabled,
+              pushToTalkEnabled: saved.pushToTalkEnabled,
+              callChimesEnabled: saved.callChimesEnabled,
+              aiVolume: saved.aiVolume,
+            },
+            ...(patch.customApiKey && patch.customApiKey.trim().length > 0
+              ? { customApiKey: patch.customApiKey.trim() }
+              : {}),
+          })
+            .then((res) => {
+              setHasSavedServerApiKey(res.hasSavedCustomApiKey);
+              setSavedApiKeyPreview(res.apiKeyPreview);
+              if (res.hasSavedCustomApiKey && patch.customApiKey?.trim()) {
+                setCustomApiKey('');
+              }
+            })
+            .catch(() => {});
+        }
+      }
+
+      return saved;
     },
     [
       activePersona.systemInstruction,
       aiVolume,
+      authEnabled,
+      authUser,
       callChimesEnabled,
       customApiKey,
+      dbHydrated,
       googleSearchEnabled,
       liveModel,
       micDeviceId,
@@ -337,8 +683,11 @@ export default function App() {
         ...prev,
         activePersonaId: id,
       }));
+      if (authEnabled && authUser && dbHydrated) {
+        void saveDbSettings({ settings: { activePersonaId: id } }).catch(() => {});
+      }
     },
-    [endCall, isCallActive, personaStore.activePersonaId]
+    [authEnabled, authUser, dbHydrated, endCall, isCallActive, personaStore.activePersonaId]
   );
 
   const handleSavePersonaModal = useCallback(
@@ -353,6 +702,9 @@ export default function App() {
           endCall();
         }
         setPersonaStore((prev) => updatePersonaInStore(prev, editingId, draft));
+        if (authEnabled && authUser && dbHydrated) {
+          void updateDbPersona(editingId, draft).catch(() => {});
+        }
         if (isCallActive && !modeChanged && instructionChanged) {
           syncLiveSystemInstruction(draft.systemInstruction);
         }
@@ -360,13 +712,23 @@ export default function App() {
         if (isCallActive) {
           endCall();
         }
-        setPersonaStore((prev) => createPersonaInStore(prev, draft));
+        const next = createPersonaInStore(personaStoreRef.current, draft);
+        const createdPersona = next.personas[next.personas.length - 1] ?? null;
+        const nextIndex = Math.max(0, next.personas.length - 1);
+        setPersonaStore(next);
+        if (authEnabled && authUser && dbHydrated && createdPersona) {
+          void createDbPersona(createdPersona, nextIndex).catch(() => {});
+          void saveDbSettings({ settings: { activePersonaId: createdPersona.id } }).catch(() => {});
+        }
       }
     },
     [
       activePersona.id,
       activePersona.mode,
       activePersona.systemInstruction,
+      authEnabled,
+      authUser,
+      dbHydrated,
       endCall,
       isCallActive,
       syncLiveSystemInstruction,
@@ -378,9 +740,16 @@ export default function App() {
       if (isCallActive) {
         endCall();
       }
-      setPersonaStore((prev) => duplicatePersonaInStore(prev, id));
+      const next = duplicatePersonaInStore(personaStoreRef.current, id);
+      const duplicatedIndex = next.personas.findIndex((p) => p.id === next.activePersonaId);
+      const duplicatedPersona = next.personas[duplicatedIndex] ?? null;
+      setPersonaStore(next);
+      if (authEnabled && authUser && dbHydrated && duplicatedPersona) {
+        void createDbPersona(duplicatedPersona, Math.max(0, duplicatedIndex)).catch(() => {});
+        void saveDbSettings({ settings: { activePersonaId: duplicatedPersona.id } }).catch(() => {});
+      }
     },
-    [endCall, isCallActive]
+    [authEnabled, authUser, dbHydrated, endCall, isCallActive]
   );
 
   const handleDeletePersona = useCallback(
@@ -388,9 +757,16 @@ export default function App() {
       if (id === activePersona.id && isCallActive) {
         endCall();
       }
-      setPersonaStore((prev) => deletePersonaInStore(prev, id));
+      const current = personaStoreRef.current;
+      const next = deletePersonaInStore(current, id);
+      const deleted = next !== current;
+      setPersonaStore(next);
+      if (deleted && authEnabled && authUser && dbHydrated) {
+        void deleteDbPersona(id).catch(() => {});
+        void saveDbSettings({ settings: { activePersonaId: next.activePersonaId } }).catch(() => {});
+      }
     },
-    [activePersona.id, endCall, isCallActive]
+    [activePersona.id, authEnabled, authUser, dbHydrated, endCall, isCallActive]
   );
 
   const handleNewChat = useCallback(() => {
@@ -398,15 +774,27 @@ export default function App() {
       endCall();
     }
     setPersonaStore((prev) => clearPersonaChatInStore(prev, activePersona.id));
-  }, [activePersona.id, endCall, isCallActive]);
+    if (authEnabled && authUser && dbHydrated) {
+      for (const key of Array.from(syncedMessageFingerprintsRef.current.keys())) {
+        if (key.startsWith(`${activePersona.id}::`)) {
+          syncedMessageFingerprintsRef.current.delete(key);
+        }
+      }
+      void clearDbMessages(activePersona.id).catch(() => {});
+    }
+  }, [activePersona.id, authEnabled, authUser, dbHydrated, endCall, isCallActive]);
 
   const handleDeleteCaption = useCallback(
     (captionId: string) => {
       handleUpdatePersonaCaptions(activePersona.id, (prev) =>
         deleteCaptionById(prev, captionId)
       );
+      if (authEnabled && authUser && dbHydrated) {
+        syncedMessageFingerprintsRef.current.delete(`${activePersona.id}::${captionId}`);
+        void deleteDbMessage(activePersona.id, captionId).catch(() => {});
+      }
     },
-    [activePersona.id, handleUpdatePersonaCaptions]
+    [activePersona.id, authEnabled, authUser, dbHydrated, handleUpdatePersonaCaptions]
   );
 
   const handleChangeLiveModel = useCallback(
@@ -469,9 +857,18 @@ export default function App() {
         endCall();
       }
       setPersonaStore(result.nextState);
+      if (authEnabled && authUser && dbHydrated) {
+        const importedPersonas = result.nextState.personas.filter((p) =>
+          result.importedPersonaIds.includes(p.id)
+        );
+        void bulkImportToDb({
+          personas: importedPersonas,
+          activePersonaId: result.nextState.activePersonaId,
+        }).catch(() => {});
+      }
       showToast(formatImportToastMessage(result));
     },
-    [activePersona.id, endCall, isCallActive, showToast]
+    [activePersona.id, authEnabled, authUser, dbHydrated, endCall, isCallActive, showToast]
   );
 
   const handleSaveSettings = useCallback(
@@ -500,6 +897,13 @@ export default function App() {
         })
       );
 
+      if (authEnabled && authUser && dbHydrated) {
+        void updateDbPersona(activePersona.id, {
+          voiceName: payload.voiceName,
+          systemInstruction: saved.systemInstruction,
+        }).catch(() => {});
+      }
+
       if (isCallActive && instructionChanged) {
         syncLiveSystemInstruction(saved.systemInstruction);
       }
@@ -507,6 +911,9 @@ export default function App() {
     [
       activePersona.id,
       activePersona.systemInstruction,
+      authEnabled,
+      authUser,
+      dbHydrated,
       isCallActive,
       persistPrefs,
       syncLiveSystemInstruction,
@@ -640,7 +1047,28 @@ export default function App() {
     }
   };
 
-  const hasCustomApiKey = customApiKey.trim().length > 0;
+  const hasCustomApiKey = customApiKey.trim().length > 0 || hasSavedServerApiKey;
+
+  if (!authChecked) {
+    return (
+      <div className="flex h-dvh items-center justify-center bg-[#111214] text-[#949BA4]">
+        <div className="flex items-center gap-2.5 text-sm">
+          <Loader2 className="h-4 w-4 animate-spin text-[#5865F2]" aria-hidden="true" />
+          <span>Loading Vesper Voice...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (authEnabled && !authUser) {
+    return (
+      <AuthScreen
+        allowRegistration={allowRegistration}
+        hasUsers={hasUsers}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
 
   return (
     <div
@@ -654,6 +1082,8 @@ export default function App() {
         activePersonaId={activePersona.id}
         isCallActive={isCallActive}
         mobileOpen={mobilePersonasOpen}
+        authUser={authEnabled ? authUser : null}
+        onLogout={authEnabled ? () => void handleLogout() : undefined}
         onCloseMobile={() => setMobilePersonasOpen(false)}
         onSelectPersona={handleSelectPersona}
         onCreatePersona={() => setPersonaModalState({ open: true, editing: null })}
@@ -685,7 +1115,7 @@ export default function App() {
             <span className="hidden text-sm text-[#949BA4] sm:inline whitespace-nowrap">
               {activePersona.voiceName}
             </span>
-            {customApiKey.trim().length > 0 && (
+            {hasCustomApiKey && (
               <>
                 <span aria-hidden="true" className="hidden text-[#4E5058] xl:inline">
                   ·
@@ -904,6 +1334,61 @@ export default function App() {
 
         {/* Main Content Workspace */}
         <main className="mx-auto flex min-h-0 w-full max-w-4xl flex-1 flex-col gap-3 px-4 py-4 sm:gap-3.5 sm:px-6 sm:py-5">
+          {/* 1-Click Legacy LocalStorage Migration Banner */}
+          {legacyImportBanner && (
+            <div
+              data-testid="legacy-import-banner"
+              className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[#5865F2]/40 bg-[#1B1D2A] px-3.5 py-2.5 text-xs text-[#DBDEE1]"
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <Database className="h-4 w-4 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                <span className="leading-snug">
+                  Found{' '}
+                  <strong className="font-semibold text-white">
+                    {legacyImportBanner.personaCount}{' '}
+                    {legacyImportBanner.personaCount === 1 ? 'persona' : 'personas'}
+                  </strong>
+                  {legacyImportBanner.messageCount > 0 && (
+                    <>
+                      {' '}
+                      &amp;{' '}
+                      <strong className="font-semibold text-white">
+                        {legacyImportBanner.messageCount}{' '}
+                        {legacyImportBanner.messageCount === 1 ? 'message' : 'messages'}
+                      </strong>
+                    </>
+                  )}{' '}
+                  saved in this browser — import into your synced account?
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleImportLegacyLocalData()}
+                  disabled={isImportingLegacy}
+                  className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-[#5865F2] px-3 text-xs font-semibold text-white transition-colors hover:bg-[#4752C4] disabled:opacity-60 whitespace-nowrap"
+                >
+                  {isImportingLegacy && (
+                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                  )}
+                  <span>
+                    {isImportingLegacy
+                      ? 'Importing...'
+                      : 'Import existing local personas & chats'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDismissLegacyImport}
+                  disabled={isImportingLegacy}
+                  className="rounded-lg px-2 py-1 text-xs text-[#949BA4] transition-colors hover:bg-[#26293B] hover:text-[#F2F3F5] whitespace-nowrap"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+
           <VoiceStage
             persona={activePersona}
             status={status}
@@ -1196,6 +1681,13 @@ export default function App() {
         personaStore={personaStore}
         activePersona={activePersona}
         isCallActive={isCallActive}
+        authEnabled={authEnabled}
+        hasSavedServerApiKey={hasSavedServerApiKey}
+        savedApiKeyPreview={savedApiKeyPreview}
+        buildStamp={buildStamp}
+        onClearSavedServerApiKey={
+          authEnabled && authUser ? () => void handleClearSavedServerApiKey() : undefined
+        }
         onClose={() => setSettingsOpen(false)}
         onChangeLiveModel={handleChangeLiveModel}
         onChangeMicDeviceId={handleChangeMicDeviceId}

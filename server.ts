@@ -29,6 +29,16 @@ import {
   extractVoicePreviewAudio,
 } from './src/server/voicePreview.ts';
 import { attachDuplexBridge } from './src/server/duplexBridge.ts';
+import {
+  authenticateWsUpgrade,
+  createAuthRouter,
+  getUserDecryptedApiKey,
+  requireAuth,
+} from './src/server/auth.ts';
+import type { RequestWithAuth } from './src/server/auth.ts';
+import { getBuildInfo } from './src/server/buildInfo.ts';
+import { initDatabase, isDbConfigured, isDbConnected } from './src/server/db.ts';
+import { createStorageRouter } from './src/server/storageRoutes.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -247,7 +257,10 @@ function sendJson(ws: WebSocket, payload: Record<string, unknown>): void {
   }
 }
 
-function attachLiveBridge(clientWs: WebSocket): void {
+function attachLiveBridge(
+  clientWs: WebSocket,
+  fallbackCustomApiKey?: string | null
+): void {
   let activeSession: Session | null = null;
   let sessionGeneration = 0;
   let userEnded = false;
@@ -773,7 +786,9 @@ function attachLiveBridge(clientWs: WebSocket): void {
       currentCustomApiKey =
         typeof parsed.customApiKey === 'string' && parsed.customApiKey.trim().length > 0
           ? parsed.customApiKey.trim()
-          : null;
+          : typeof fallbackCustomApiKey === 'string' && fallbackCustomApiKey.trim().length > 0
+            ? fallbackCustomApiKey.trim()
+            : null;
       currentLiveModel = normalizeLiveModelId(parsed.liveModel);
       currentVoiceName =
         typeof parsed.voiceName === 'string' && parsed.voiceName.trim().length > 0
@@ -905,21 +920,42 @@ function attachLiveBridge(clientWs: WebSocket): void {
 }
 
 async function startServer(): Promise<void> {
+  await initDatabase();
+
   const app = express();
+  app.set('trust proxy', 1);
+
+  // Route-specific body limits BEFORE global 64kb JSON parser:
+  // - POST /api/import supports up to 15mb for bulk backup/localStorage imports
+  // - /api/personas routes (including POST /api/personas/:id/messages) allow up to 2mb for base64 JPEG thumbnails
+  app.use('/api/import', express.json({ limit: '15mb' }));
+  app.use('/api/personas', express.json({ limit: '2mb' }));
   app.use(express.json({ limit: '64kb' }));
+
+  const buildInfo = getBuildInfo();
 
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
       hasDefaultApiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      dbConnected: isDbConnected(),
+      authEnabled: isDbConfigured(),
+      buildSha: buildInfo.buildSha,
+      buildTime: buildInfo.buildTime,
     });
   });
 
-  app.post('/api/personas/generate', async (req, res) => {
+  // Public auth endpoints
+  app.use('/api/auth', createAuthRouter());
+
+  // Protected persona generator (falls back to authenticated user's decrypted DB customApiKey)
+  app.post('/api/personas/generate', requireAuth, async (req: RequestWithAuth, res) => {
     const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
     const rawDescription = typeof body.description === 'string' ? body.description.trim() : '';
-    const rawCustomApiKey =
+    const clientCustomApiKey =
       typeof body.customApiKey === 'string' ? body.customApiKey.trim().slice(0, 256) : '';
+    const rawCustomApiKey =
+      clientCustomApiKey || (await getUserDecryptedApiKey(req.authUser?.id)) || '';
 
     if (!rawDescription) {
       res.status(400).json({ error: 'Describe a vibe, character, or dynamic first.' });
@@ -985,7 +1021,7 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/voices/preview', async (req, res) => {
+  app.post('/api/voices/preview', requireAuth, async (req: RequestWithAuth, res) => {
     const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
     const previewReq = buildVoicePreviewRequest(body.voiceName);
     if (!previewReq) {
@@ -993,8 +1029,10 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const rawCustomApiKey =
+    const clientCustomApiKey =
       typeof body.customApiKey === 'string' ? body.customApiKey.trim().slice(0, 256) : '';
+    const rawCustomApiKey =
+      clientCustomApiKey || (await getUserDecryptedApiKey(req.authUser?.id)) || '';
 
     const { client, source } = getTtsClient(rawCustomApiKey);
     if (!client) {
@@ -1053,6 +1091,9 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // Protected Postgres persistence & sync endpoints (/api/personas*, /api/settings, /api/import, /api/usage*)
+  app.use('/api', requireAuth, createStorageRouter());
+
   if (!IS_PRODUCTION) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -1076,27 +1117,47 @@ async function startServer(): Promise<void> {
     perMessageDeflate: false,
   });
 
+  const wsAuthContext = new WeakMap<http.IncomingMessage, { fallbackCustomApiKey: string | null }>();
+
   server.on('upgrade', (request, socket, head) => {
     const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
-    if (url.pathname === '/ws/live') {
-      wss.handleUpgrade(request, socket, head, (ws) => {
-        wss.emit('connection', ws, request);
-      });
-    } else if (url.pathname === '/ws/duplex') {
-      duplexWss.handleUpgrade(request, socket, head, (ws) => {
-        duplexWss.emit('connection', ws, request);
-      });
-    } else {
+    if (url.pathname !== '/ws/live' && url.pathname !== '/ws/duplex') {
       socket.destroy();
+      return;
     }
+
+    void (async () => {
+      const authResult = await authenticateWsUpgrade(request);
+      if (!authResult.ok) {
+        const status = authResult.statusCode ?? 401;
+        const statusText = status === 503 ? 'Service Unavailable' : 'Unauthorized';
+        socket.write(`HTTP/1.1 ${status} ${statusText}\r\nConnection: close\r\n\r\n`);
+        socket.destroy();
+        return;
+      }
+
+      wsAuthContext.set(request, { fallbackCustomApiKey: authResult.fallbackCustomApiKey });
+
+      if (url.pathname === '/ws/live') {
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          wss.emit('connection', ws, request);
+        });
+      } else {
+        duplexWss.handleUpgrade(request, socket, head, (ws) => {
+          duplexWss.emit('connection', ws, request);
+        });
+      }
+    })();
   });
 
-  wss.on('connection', (clientWs) => {
-    attachLiveBridge(clientWs);
+  wss.on('connection', (clientWs, request) => {
+    const ctx = wsAuthContext.get(request);
+    attachLiveBridge(clientWs, ctx?.fallbackCustomApiKey ?? null);
   });
 
-  duplexWss.on('connection', (clientWs) => {
-    attachDuplexBridge(clientWs);
+  duplexWss.on('connection', (clientWs, request) => {
+    const ctx = wsAuthContext.get(request);
+    attachDuplexBridge(clientWs, ctx?.fallbackCustomApiKey ?? null);
   });
 
   server.listen(PORT, '0.0.0.0', () => {

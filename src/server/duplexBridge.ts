@@ -89,7 +89,10 @@ function buildValidatedInteractionCreate(raw: Record<string, unknown> | null) {
  *   interaction.create, input.audio.append, input.video.append,
  *   input.audio.stop, interaction.update, interaction.disconnect.
  */
-export function attachDuplexBridge(clientWs: WebSocket): void {
+export function attachDuplexBridge(
+  clientWs: WebSocket,
+  fallbackCustomApiKey?: string | null
+): void {
   // Disable TCP Nagle buffering on the browser <-> proxy socket for low-jitter audio streaming
   const clientSocket = (clientWs as unknown as { _socket?: { setNoDelay?: (noDelay?: boolean) => void } })._socket;
   clientSocket?.setNoDelay?.(true);
@@ -141,7 +144,11 @@ export function attachDuplexBridge(clientWs: WebSocket): void {
       interactionStartInjected = false;
 
       const rawCustomKey =
-        typeof parsed.customApiKey === 'string' ? parsed.customApiKey.trim().slice(0, 256) : '';
+        typeof parsed.customApiKey === 'string' && parsed.customApiKey.trim().length > 0
+          ? parsed.customApiKey.trim().slice(0, 256)
+          : typeof fallbackCustomApiKey === 'string'
+            ? fallbackCustomApiKey.trim().slice(0, 256)
+            : '';
       const { apiKey, source } = resolveApiKey(rawCustomKey, process.env.GEMINI_API_KEY);
 
       if (!apiKey || source === 'none') {

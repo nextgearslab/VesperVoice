@@ -84,11 +84,17 @@ function sanitizeCaptions(raw: unknown): CaptionEntry[] {
     ) {
       continue;
     }
+    const createdAt =
+      typeof candidate.createdAt === 'string' && Number.isFinite(Date.parse(candidate.createdAt))
+        ? candidate.createdAt
+        : new Date(candidate.timestamp).toISOString();
     valid.push({
       id: candidate.id,
+      ...(typeof candidate.transcriptId === 'string' ? { transcriptId: candidate.transcriptId } : {}),
       speaker: candidate.speaker,
       text: candidate.text,
       timestamp: candidate.timestamp,
+      createdAt,
       // Persisted messages from prior sessions are always finalized
       isFinal: true,
       interrupted: Boolean(candidate.interrupted),
