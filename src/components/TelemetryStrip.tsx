@@ -11,8 +11,6 @@ import {
   Radio,
   RefreshCw,
   Video,
-  Volume2,
-  VolumeX,
   Zap,
 } from 'lucide-react';
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
@@ -20,12 +18,10 @@ import type { FocusEvent as ReactFocusEvent, PointerEvent as ReactPointerEvent }
 import type { LiveModelId } from '../constants/defaultPrompt';
 import { DUPLEX_MODEL_ID } from '../duplex/duplexClient';
 import type { VisionWatchSource } from '../utils/imageFrame';
-import type { ScreenAudioStatus } from '../utils/screenAudio';
 import type { VoiceEngineMode } from '../utils/settingsStorage';
 import {
   formatContextGaugeLabel,
   formatLatencyMs,
-  formatTelemetryScreenAudioBadge,
   formatTelemetryVisionLabel,
   getContextUsagePercent,
   isContextNearCompression,
@@ -49,7 +45,6 @@ interface TelemetryStripProps {
   isWatchingScreen: boolean;
   watchSource?: VisionWatchSource | null;
   watchNextFrameSeconds: number | null;
-  screenAudioStatus?: ScreenAudioStatus;
   alwaysShowTelemetry?: boolean;
 }
 
@@ -371,7 +366,6 @@ export function TelemetryStrip({
   isWatchingScreen,
   watchSource = null,
   watchNextFrameSeconds,
-  screenAudioStatus = 'off',
   alwaysShowTelemetry = false,
 }: TelemetryStripProps) {
   const [expanded, setExpanded] = useState(alwaysShowTelemetry);
@@ -408,9 +402,6 @@ export function TelemetryStrip({
     watchSource,
     watchNextFrameSeconds,
   });
-
-  const screenAudioBadge =
-    watchSource === 'screen' ? formatTelemetryScreenAudioBadge(screenAudioStatus) : null;
 
   const visionBadgeTestId = visionBadge
     ? isDuplex
@@ -460,13 +451,7 @@ export function TelemetryStrip({
               className="inline-flex items-center gap-1 rounded-full bg-[#23A55A]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#57F287] whitespace-nowrap"
             >
               <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#23A55A]" aria-hidden="true" />
-              <span>
-                {watchSource === 'camera'
-                  ? 'Cam'
-                  : screenAudioStatus === 'active'
-                    ? 'Screen + Audio'
-                    : 'Screen'}
-              </span>
+              <span>{watchSource === 'camera' ? 'Cam' : 'Screen'}</span>
             </span>
           )}
 
@@ -798,33 +783,6 @@ export function TelemetryStrip({
                   label={visionBadge.kind === 'camera' ? 'Camera Frame Cadence' : 'Screen Watch Cadence'}
                   text={TELEMETRY_TOOLTIPS[visionBadge.tooltipKey]}
                   testId="tip-vision"
-                />
-              </span>
-            )}
-
-            {/* Screen Audio Mix Badge (shown only when Watch Screen has audio active/muted/requested) */}
-            {screenAudioBadge && (
-              <span
-                data-testid="telemetry-screen-audio"
-                data-audio-status={screenAudioStatus}
-                className={`inline-flex h-6 items-center gap-1 rounded-md px-2 font-medium whitespace-nowrap ${
-                  screenAudioBadge.tone === 'emerald'
-                    ? 'bg-[#23A55A]/15 text-[#57F287]'
-                    : screenAudioBadge.tone === 'amber'
-                      ? 'bg-[#F0B232]/15 text-[#F0B232]'
-                      : 'bg-[#232630] text-[#B5BAC1]'
-                }`}
-              >
-                {screenAudioStatus === 'active' ? (
-                  <Volume2 className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
-                ) : (
-                  <VolumeX className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
-                )}
-                <span>{screenAudioBadge.label}</span>
-                <TelemetryInfoTip
-                  label="Screen Audio Mix"
-                  text={TELEMETRY_TOOLTIPS[screenAudioBadge.tooltipKey]}
-                  testId="tip-screen-audio"
                 />
               </span>
             )}

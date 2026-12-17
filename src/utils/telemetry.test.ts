@@ -24,7 +24,6 @@ import {
   formatContextGaugeLabel,
   formatLatencyMs,
   formatPlainEnglishError,
-  formatTelemetryScreenAudioBadge,
   formatTelemetryVisionLabel,
   getContextUsagePercent,
   isContextNearCompression,
@@ -265,24 +264,6 @@ test('formatTelemetryVisionLabel produces unambiguous Live 1 and Duplex 1 cadenc
     }),
     { kind: 'camera', label: 'Camera · 1 FPS', tooltipKey: 'camera_duplex' }
   );
-
-  // Screen Audio telemetry badges (omitted when off; descriptive when active/muted/no_audio_shared)
-  assert.equal(formatTelemetryScreenAudioBadge('off'), null);
-  assert.deepEqual(formatTelemetryScreenAudioBadge('active'), {
-    label: 'Screen Audio ON',
-    tone: 'emerald',
-    tooltipKey: 'screen_audio_on',
-  });
-  assert.deepEqual(formatTelemetryScreenAudioBadge('muted'), {
-    label: 'Screen Audio Muted',
-    tone: 'neutral',
-    tooltipKey: 'screen_audio_muted',
-  });
-  assert.deepEqual(formatTelemetryScreenAudioBadge('no_audio_shared'), {
-    label: 'Video Only (No Audio)',
-    tone: 'amber',
-    tooltipKey: 'screen_audio_none',
-  });
 
   // Every telemetry tooltip is a non-empty plain-English sentence
   for (const [key, copy] of Object.entries(TELEMETRY_TOOLTIPS)) {

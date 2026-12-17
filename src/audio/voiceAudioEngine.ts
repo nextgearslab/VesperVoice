@@ -6,12 +6,6 @@ import {
   TARGET_INPUT_SAMPLE_RATE,
 } from '../utils/audioCodec';
 import { buildMicTrackConstraints, formatMicError } from '../utils/audioDevices';
-import {
-  clampScreenAudioVolume,
-  DEFAULT_SCREEN_AUDIO_VOLUME,
-  isAnyOutgoingAudioActive,
-  resolveEffectiveScreenAudioGain,
-} from '../utils/screenAudio';
 
 const WORKLET_PROCESSOR_NAME = 'vesper-pcm-capture-processor';
 
@@ -73,10 +67,6 @@ export class VoiceAudioEngine {
   private outputCtx: AudioContext | null = null;
   private mediaStream: MediaStream | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
-  private micGainNode: GainNode | null = null;
-  private mixBusGain: GainNode | null = null;
-  private screenSourceNode: MediaStreamAudioSourceNode | null = null;
-  private screenGainNode: GainNode | null = null;
   private inputAnalyser: AnalyserNode | null = null;
   private workletNode: AudioWorkletNode | null = null;
   private scriptNode: ScriptProcessorNode | null = null;
@@ -88,8 +78,6 @@ export class VoiceAudioEngine {
   private activeSources = new Set<AudioBufferSourceNode>();
   private nextStartTime = 0;
   private isMuted = false;
-  private isScreenAudioMuted = false;
-  private screenAudioVolume = DEFAULT_SCREEN_AUDIO_VOLUME;
   private outputVolume = 1;
   private isModelSpeaking = false;
   private meterRafId: number | null = null;
@@ -110,93 +98,10 @@ export class VoiceAudioEngine {
     }
   }
 
-  private applyMicGain(): void {
-    if (!this.micGainNode || !this.inputCtx) return;
-    const target = this.isMuted ? 0 : 1;
-    const now = this.inputCtx.currentTime;
-    this.micGainNode.gain.cancelScheduledValues(now);
-    this.micGainNode.gain.setTargetAtTime(target, now, 0.015);
-  }
-
-  private applyScreenGain(): void {
-    if (!this.screenGainNode || !this.inputCtx) return;
-    const target = resolveEffectiveScreenAudioGain({
-      hasAudioTrack: Boolean(this.screenSourceNode),
-      isMuted: this.isScreenAudioMuted,
-      volume: this.screenAudioVolume,
-    });
-    const now = this.inputCtx.currentTime;
-    this.screenGainNode.gain.cancelScheduledValues(now);
-    this.screenGainNode.gain.setTargetAtTime(target, now, 0.015);
-  }
-
   setMuted(muted: boolean): void {
     this.isMuted = muted;
-    this.applyMicGain();
     if (muted) {
       this.callbacks.onUserLevel(0, false);
-    }
-  }
-
-  setScreenAudioMuted(muted: boolean): void {
-    this.isScreenAudioMuted = muted;
-    this.applyScreenGain();
-  }
-
-  setScreenAudioVolume(volume: number): void {
-    this.screenAudioVolume = clampScreenAudioVolume(volume, DEFAULT_SCREEN_AUDIO_VOLUME);
-    this.applyScreenGain();
-  }
-
-  /**
-   * Mixes an optional screen-share audio track cleanly into the mono capture bus
-   * before 16kHz PCM encoding. Never loops back to local speakers and never calls
-   * `track.stop()` (ScreenWatchController owns display track lifecycle).
-   */
-  attachScreenAudioTrack(track: MediaStreamTrack | null): boolean {
-    this.detachScreenAudio();
-
-    if (!track || track.readyState !== 'live' || !this.inputCtx || !this.mixBusGain) {
-      return false;
-    }
-
-    if (this.inputCtx.state === 'suspended') {
-      void this.inputCtx.resume().catch(() => {});
-    }
-
-    const audioOnlyStream = new MediaStream([track]);
-    const screenSource = this.inputCtx.createMediaStreamSource(audioOnlyStream);
-    const screenGain = this.inputCtx.createGain();
-    screenGain.gain.value = resolveEffectiveScreenAudioGain({
-      hasAudioTrack: true,
-      isMuted: this.isScreenAudioMuted,
-      volume: this.screenAudioVolume,
-    });
-
-    screenSource.connect(screenGain);
-    screenGain.connect(this.mixBusGain);
-
-    this.screenSourceNode = screenSource;
-    this.screenGainNode = screenGain;
-    return true;
-  }
-
-  detachScreenAudio(): void {
-    if (this.screenSourceNode) {
-      try {
-        this.screenSourceNode.disconnect();
-      } catch {
-        // Ignore disconnect errors
-      }
-      this.screenSourceNode = null;
-    }
-    if (this.screenGainNode) {
-      try {
-        this.screenGainNode.disconnect();
-      } catch {
-        // Ignore disconnect errors
-      }
-      this.screenGainNode = null;
     }
   }
 
@@ -264,43 +169,21 @@ export class VoiceAudioEngine {
     const source = inputCtx.createMediaStreamSource(stream);
     this.sourceNode = source;
 
-    // Dedicated mic-only AnalyserNode (pre-mix) so background screen audio never triggers mic speaking ring
+    // Dedicated mic AnalyserNode for smooth real-time loudness & clipping detection
     const inputAnalyser = inputCtx.createAnalyser();
     inputAnalyser.fftSize = 256;
     inputAnalyser.smoothingTimeConstant = 0.65;
     source.connect(inputAnalyser);
     this.inputAnalyser = inputAnalyser;
 
-    // Independent mic gain + mono summing bus so optional screen audio mixes cleanly before 16kHz PCM encoding
-    const micGain = inputCtx.createGain();
-    micGain.gain.value = this.isMuted ? 0 : 1;
-    this.micGainNode = micGain;
-
-    const mixBus = inputCtx.createGain();
-    mixBus.gain.value = 1;
-    mixBus.channelCount = 1;
-    mixBus.channelCountMode = 'explicit';
-    mixBus.channelInterpretation = 'speakers';
-    this.mixBusGain = mixBus;
-
-    source.connect(micGain);
-    micGain.connect(mixBus);
-
-    // Zero-gain sink so AudioWorklet / ScriptProcessor pulls audio without loopback echo
+    // Zero-gain sink so AudioWorklet / ScriptProcessor pulls audio without mic loopback echo
     const silentSink = inputCtx.createGain();
     silentSink.gain.value = 0;
     silentSink.connect(inputCtx.destination);
     this.silentSinkGain = silentSink;
 
-    const handleCaptureSamples = (samples: Float32Array) => {
-      if (
-        !isAnyOutgoingAudioActive({
-          isMicMuted: this.isMuted,
-          hasScreenAudioTrack: Boolean(this.screenSourceNode),
-          isScreenAudioMuted: this.isScreenAudioMuted,
-          screenAudioVolume: this.screenAudioVolume,
-        })
-      ) {
+    const handleMicSamples = (samples: Float32Array) => {
+      if (this.isMuted) {
         return;
       }
       const base64 = float32ToPcm16Base64(
@@ -329,27 +212,27 @@ export class VoiceAudioEngine {
         });
         workletNode.port.onmessage = (event: MessageEvent<Float32Array>) => {
           if (event.data instanceof Float32Array) {
-            handleCaptureSamples(event.data);
+            handleMicSamples(event.data);
           }
         };
-        mixBus.connect(workletNode);
+        source.connect(workletNode);
         workletNode.connect(silentSink);
         this.workletNode = workletNode;
       } catch {
         this.attachScriptProcessorFallback(
           inputCtx,
-          mixBus,
+          source,
           silentSink,
-          handleCaptureSamples,
+          handleMicSamples,
           workletBufferSize
         );
       }
     } else {
       this.attachScriptProcessorFallback(
         inputCtx,
-        mixBus,
+        source,
         silentSink,
-        handleCaptureSamples,
+        handleMicSamples,
         workletBufferSize
       );
     }
@@ -360,7 +243,7 @@ export class VoiceAudioEngine {
 
   private attachScriptProcessorFallback(
     ctx: AudioContext,
-    source: AudioNode,
+    source: MediaStreamAudioSourceNode,
     sink: GainNode,
     onSamples: (samples: Float32Array) => void,
     desiredBufferSize = 2048
@@ -549,7 +432,6 @@ export class VoiceAudioEngine {
     }
 
     this.interruptPlayback();
-    this.detachScreenAudio();
 
     if (this.workletNode) {
       this.workletNode.port.onmessage = null;
@@ -564,14 +446,6 @@ export class VoiceAudioEngine {
     if (this.inputAnalyser) {
       this.inputAnalyser.disconnect();
       this.inputAnalyser = null;
-    }
-    if (this.micGainNode) {
-      this.micGainNode.disconnect();
-      this.micGainNode = null;
-    }
-    if (this.mixBusGain) {
-      this.mixBusGain.disconnect();
-      this.mixBusGain = null;
     }
     if (this.sourceNode) {
       this.sourceNode.disconnect();

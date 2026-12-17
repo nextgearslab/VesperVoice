@@ -1,8 +1,3 @@
-import {
-  buildDisplayMediaOptions,
-  buildFallbackDisplayMediaOptions,
-} from './screenAudio';
-
 export const MAX_VISION_DIMENSION = 768;
 export const VISION_JPEG_QUALITY = 0.75;
 export const THUMBNAIL_MAX_DIMENSION = 180;
@@ -304,10 +299,8 @@ export async function captureSingleScreenFrame(options?: {
 interface WatchRuntimeOptions {
   onFrame: (frame: CapturedVisionFrame, isFirstFrame: boolean) => void;
   onStopped: () => void;
-  onAudioTrackEnded?: () => void;
   intervalMs: number;
   quality: number;
-  includeAudio: boolean;
 }
 
 /**
@@ -325,8 +318,7 @@ export class ScreenWatchController {
 
   private async acquireStream(
     source: VisionWatchSource,
-    facingMode: CameraFacingMode,
-    includeAudio = false
+    facingMode: CameraFacingMode
   ): Promise<MediaStream> {
     if (source === 'camera') {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -341,21 +333,10 @@ export class ScreenWatchController {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
       throw new Error('Screen capture is not supported in this browser.');
     }
-
-    const displayOptions = buildDisplayMediaOptions(includeAudio);
-    try {
-      return await navigator.mediaDevices.getDisplayMedia(displayOptions);
-    } catch (err) {
-      // Retry once with standard { video, audio: true } ONLY if browser rejects Chromium-specific constraints
-      const isConstraintRejection =
-        includeAudio &&
-        (err instanceof TypeError ||
-          (err instanceof DOMException && err.name === 'OverconstrainedError'));
-      if (isConstraintRejection) {
-        return navigator.mediaDevices.getDisplayMedia(buildFallbackDisplayMediaOptions());
-      }
-      throw err;
-    }
+    return navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: { ideal: 1, max: 5 } },
+      audio: false,
+    });
   }
 
   private clearActiveMediaOnly(): void {
@@ -409,18 +390,6 @@ export class ScreenWatchController {
       };
     }
 
-    const audioTrack = stream.getAudioTracks()[0];
-    if (audioTrack) {
-      audioTrack.onended = () => {
-        if (
-          this.stream === stream &&
-          stream.getVideoTracks().some((track) => track.readyState === 'live')
-        ) {
-          runtime.onAudioTrackEnded?.();
-        }
-      };
-    }
-
     try {
       await video.play();
       await waitForVideoReady(video);
@@ -457,18 +426,15 @@ export class ScreenWatchController {
   async start(options: {
     onFrame: (frame: CapturedVisionFrame, isFirstFrame: boolean) => void;
     onStopped: () => void;
-    onAudioTrackEnded?: () => void;
     intervalMs?: number;
     quality?: number;
     source?: VisionWatchSource;
     facingMode?: CameraFacingMode;
-    includeAudio?: boolean;
   }): Promise<void> {
     this.stop();
 
     const source: VisionWatchSource = options.source ?? 'screen';
     const facingMode: CameraFacingMode = options.facingMode ?? this.facingMode;
-    const includeAudio = source === 'screen' && Boolean(options.includeAudio);
     const intervalMs =
       typeof options.intervalMs === 'number' && options.intervalMs >= 250
         ? options.intervalMs
@@ -478,7 +444,7 @@ export class ScreenWatchController {
         ? options.quality
         : VISION_JPEG_QUALITY;
 
-    const stream = await this.acquireStream(source, facingMode, includeAudio);
+    const stream = await this.acquireStream(source, facingMode);
     await this.bindStreamAndCapture(
       stream,
       source,
@@ -486,10 +452,8 @@ export class ScreenWatchController {
       {
         onFrame: options.onFrame,
         onStopped: options.onStopped,
-        onAudioTrackEnded: options.onAudioTrackEnded,
         intervalMs,
         quality,
-        includeAudio,
       },
       true
     );
@@ -497,24 +461,16 @@ export class ScreenWatchController {
 
   /**
    * Acquires a new screen/window stream first; if the user cancels the picker,
-   * the existing screen share (and any attached audio track) continues uninterrupted.
+   * the existing screen share continues uninterrupted.
    */
-  async switchScreen(includeAudioOverride?: boolean): Promise<void> {
+  async switchScreen(): Promise<void> {
     if (this.source !== 'screen' || !this.activeOptions) {
       return;
     }
     const runtime = this.activeOptions;
-    const nextIncludeAudio =
-      includeAudioOverride !== undefined ? Boolean(includeAudioOverride) : runtime.includeAudio;
-    const nextStream = await this.acquireStream('screen', this.facingMode, nextIncludeAudio);
+    const nextStream = await this.acquireStream('screen', this.facingMode);
     this.clearActiveMediaOnly();
-    await this.bindStreamAndCapture(
-      nextStream,
-      'screen',
-      this.facingMode,
-      { ...runtime, includeAudio: nextIncludeAudio },
-      false
-    );
+    await this.bindStreamAndCapture(nextStream, 'screen', this.facingMode, runtime, false);
   }
 
   /**
@@ -565,15 +521,6 @@ export class ScreenWatchController {
 
   getTrackLabel(): string {
     return this.stream?.getVideoTracks()[0]?.label?.trim() || '';
-  }
-
-  getAudioTrack(): MediaStreamTrack | null {
-    const tracks = this.stream?.getAudioTracks() ?? [];
-    return tracks.find((track) => track.readyState === 'live') ?? null;
-  }
-
-  hasAudioTrack(): boolean {
-    return this.getAudioTrack() !== null;
   }
 
   stop(): void {
