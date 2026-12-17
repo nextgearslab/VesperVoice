@@ -16,6 +16,7 @@ export interface ExportedPersona {
   avatarColor: string;
   voiceName: GeminiLiveVoiceName;
   mode?: PersonaMode;
+  pinned?: boolean;
   systemInstruction: string;
   captions: CaptionEntry[];
 }
@@ -74,6 +75,7 @@ export function serializePersonaForExport(persona: Persona): ExportedPersona {
     avatarColor: persona.avatarColor,
     voiceName: persona.voiceName,
     mode: normalizePersonaMode(persona.mode),
+    ...(persona.pinned === true ? { pinned: true } : {}),
     systemInstruction: persona.systemInstruction,
     captions: persona.captions.map((entry) => ({
       id: entry.id,
@@ -238,6 +240,7 @@ function sanitizeImportedPersona(raw: unknown, index: number): Persona | null {
     avatarColor,
     voiceName,
     mode: normalizePersonaMode(candidate.mode),
+    ...(candidate.pinned === true ? { pinned: true } : {}),
     systemInstruction,
     captions,
     // Memory handoff: ALWAYS clear resumptionHandle on import so the next Start Call

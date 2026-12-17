@@ -587,3 +587,39 @@ export function groupCaptionsWithDayDividers(
 
   return items;
 }
+
+export interface HighlightSegment {
+  text: string;
+  matched: boolean;
+}
+
+/**
+ * Splits caption text into literal matched/unmatched segments for safe `<mark>` rendering
+ * without regex injection or `dangerouslySetInnerHTML`.
+ */
+export function splitTextByHighlightQuery(text: string, query: string): HighlightSegment[] {
+  if (!text) return [];
+  const needle = query.trim().toLowerCase();
+  if (!needle) {
+    return [{ text, matched: false }];
+  }
+
+  const lower = text.toLowerCase();
+  const segments: HighlightSegment[] = [];
+  let cursor = 0;
+
+  while (cursor < text.length) {
+    const idx = lower.indexOf(needle, cursor);
+    if (idx === -1) {
+      segments.push({ text: text.slice(cursor), matched: false });
+      break;
+    }
+    if (idx > cursor) {
+      segments.push({ text: text.slice(cursor, idx), matched: false });
+    }
+    segments.push({ text: text.slice(idx, idx + needle.length), matched: true });
+    cursor = idx + needle.length;
+  }
+
+  return segments;
+}

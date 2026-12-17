@@ -1,0 +1,141 @@
+import {
+  createDefaultPersonaMemory,
+  MAX_CALL_SUMMARY_CHARS,
+  MAX_GLOBAL_MEMORY_CHARS,
+  MAX_PERSONA_MEMORY_CHARS,
+  sanitizeMemoryText,
+} from './memoryHelpers.ts';
+import type {
+  CallSummaryEntry,
+  GlobalMemoryState,
+  PersonaMemoryBundle,
+  PersonaMemoryState,
+} from './memoryHelpers.ts';
+import type { StorageLike } from './settingsStorage.ts';
+
+export const MEMORY_STORAGE_KEY = 'vesper_memory_state_v1';
+const MAX_STORED_SUMMARIES_PER_PERSONA = 50;
+
+export interface LocalMemoryStoreState {
+  global: GlobalMemoryState;
+  byPersona: Record<string, PersonaMemoryBundle>;
+}
+
+function getTargetStorage(storage?: StorageLike | null): StorageLike | null {
+  if (storage !== undefined) return storage;
+  return typeof window !== 'undefined' ? window.localStorage : null;
+}
+
+function createEmptyMemoryStore(): LocalMemoryStoreState {
+  return {
+    global: { content: '', updatedAt: null },
+    byPersona: {},
+  };
+}
+
+function sanitizeSummary(raw: unknown, fallbackPersonaId: string): CallSummaryEntry | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : '';
+  const summary = sanitizeMemoryText(obj.summary, MAX_CALL_SUMMARY_CHARS).replace(/\n+/g, ' ');
+  if (!id || !summary) return null;
+  const createdAt =
+    typeof obj.createdAt === 'string' && Number.isFinite(Date.parse(obj.createdAt))
+      ? obj.createdAt
+      : new Date().toISOString();
+  return {
+    id,
+    personaId:
+      typeof obj.personaId === 'string' && obj.personaId.trim()
+        ? obj.personaId.trim()
+        : fallbackPersonaId,
+    mode: obj.mode === 'duplex' ? 'duplex' : 'live',
+    summary,
+    durationSeconds:
+      typeof obj.durationSeconds === 'number' && Number.isFinite(obj.durationSeconds)
+        ? Math.max(0, Math.floor(obj.durationSeconds))
+        : 0,
+    messageCount:
+      typeof obj.messageCount === 'number' && Number.isFinite(obj.messageCount)
+        ? Math.max(0, Math.floor(obj.messageCount))
+        : 0,
+    createdAt,
+  };
+}
+
+export function loadLocalMemoryStore(storage?: StorageLike | null): LocalMemoryStoreState {
+  const target = getTargetStorage(storage);
+  if (!target) return createEmptyMemoryStore();
+  try {
+    const raw = target.getItem(MEMORY_STORAGE_KEY);
+    if (!raw) return createEmptyMemoryStore();
+    const parsed = JSON.parse(raw) as Partial<LocalMemoryStoreState>;
+    const globalObj =
+      parsed.global && typeof parsed.global === 'object' ? parsed.global : { content: '', updatedAt: null };
+    const globalState: GlobalMemoryState = {
+      content: sanitizeMemoryText(globalObj.content, MAX_GLOBAL_MEMORY_CHARS),
+      updatedAt:
+        typeof globalObj.updatedAt === 'string' && Number.isFinite(Date.parse(globalObj.updatedAt))
+          ? globalObj.updatedAt
+          : null,
+    };
+
+    const byPersona: Record<string, PersonaMemoryBundle> = {};
+    if (parsed.byPersona && typeof parsed.byPersona === 'object' && !Array.isArray(parsed.byPersona)) {
+      for (const [personaId, rawBundle] of Object.entries(parsed.byPersona)) {
+        if (!personaId || !rawBundle || typeof rawBundle !== 'object') continue;
+        const bundle = rawBundle as Partial<PersonaMemoryBundle>;
+        const memObj = bundle.memory && typeof bundle.memory === 'object' ? bundle.memory : undefined;
+        const memory: PersonaMemoryState = {
+          personaId,
+          content: sanitizeMemoryText(memObj?.content, MAX_PERSONA_MEMORY_CHARS),
+          autoUpdate: typeof memObj?.autoUpdate === 'boolean' ? memObj.autoUpdate : true,
+          useGlobalMemory:
+            typeof memObj?.useGlobalMemory === 'boolean' ? memObj.useGlobalMemory : true,
+          updatedAt:
+            typeof memObj?.updatedAt === 'string' && Number.isFinite(Date.parse(memObj.updatedAt))
+              ? memObj.updatedAt
+              : null,
+        };
+        const summaries = Array.isArray(bundle.summaries)
+          ? bundle.summaries
+              .map((s) => sanitizeSummary(s, personaId))
+              .filter((s): s is CallSummaryEntry => s !== null)
+              .slice(0, MAX_STORED_SUMMARIES_PER_PERSONA)
+          : [];
+        byPersona[personaId] = { memory, summaries };
+      }
+    }
+
+    return { global: globalState, byPersona };
+  } catch {
+    return createEmptyMemoryStore();
+  }
+}
+
+export function saveLocalMemoryStore(
+  state: LocalMemoryStoreState,
+  storage?: StorageLike | null
+): LocalMemoryStoreState {
+  const target = getTargetStorage(storage);
+  if (target) {
+    try {
+      target.setItem(MEMORY_STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      // Ignore storage quota or private browsing errors
+    }
+  }
+  return state;
+}
+
+export function getPersonaMemoryBundle(
+  state: LocalMemoryStoreState,
+  personaId: string
+): PersonaMemoryBundle {
+  return (
+    state.byPersona[personaId] ?? {
+      memory: createDefaultPersonaMemory(personaId),
+      summaries: [],
+    }
+  );
+}

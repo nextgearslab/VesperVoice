@@ -10,11 +10,23 @@
   body,
   #root {
     height: 100%;
+    height: 100dvh;
+    min-height: 100dvh;
     background-color: #111214;
     color: #f2f3f5;
     font-family: var(--font-sans);
     letter-spacing: 0.005em;
+    overscroll-behavior-y: none;
+    -webkit-tap-highlight-color: transparent;
   }
+}
+
+.safe-area-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.safe-area-bottom {
+  padding-bottom: calc(0.75rem + env(safe-area-inset-bottom, 0px));
 }
 
 /* Minimal custom scrollbar matching Discord dark surfaces */

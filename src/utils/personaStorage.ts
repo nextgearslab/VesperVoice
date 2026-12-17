@@ -6,6 +6,7 @@ import {
 } from '../constants/personas.ts';
 import type { GeminiLiveVoiceName } from '../constants/personas.ts';
 import type { CaptionEntry } from './captions.ts';
+import { isDividerEntry, resolveCaptionTimestamp } from './captions.ts';
 import { SETTINGS_STORAGE_KEY } from './settingsStorage.ts';
 import type { StorageLike } from './settingsStorage.ts';
 
@@ -26,6 +27,10 @@ export interface Persona {
   systemInstruction: string;
   captions: CaptionEntry[];
   resumptionHandle: string | null;
+  pinned?: boolean;
+  lastMessageAt?: string | null;
+  updatedAt?: string | null;
+  sortOrder?: number;
 }
 
 export interface PersonaStoreState {
@@ -110,6 +115,20 @@ function sanitizeCaptions(raw: unknown): CaptionEntry[] {
   return valid.slice(-300);
 }
 
+function deriveLatestSpokenIso(captions: CaptionEntry[]): string | null {
+  for (let i = captions.length - 1; i >= 0; i -= 1) {
+    const entry = captions[i];
+    if (isDividerEntry(entry)) continue;
+    if (entry.speaker !== 'user' && entry.speaker !== 'model') continue;
+    if (!entry.text.trim() && !entry.imageThumbnail) continue;
+    const ts = resolveCaptionTimestamp(entry);
+    if (Number.isFinite(ts)) {
+      return new Date(ts).toISOString();
+    }
+  }
+  return null;
+}
+
 function sanitizePersona(raw: unknown, index: number): Persona | null {
   if (!raw || typeof raw !== 'object') return null;
   const candidate = raw as Partial<Persona>;
@@ -132,6 +151,15 @@ function sanitizePersona(raw: unknown, index: number): Persona | null {
     typeof candidate.systemInstruction === 'string' && candidate.systemInstruction.trim().length > 0
       ? candidate.systemInstruction
       : DEFAULT_SYSTEM_INSTRUCTIONS;
+  const captions = sanitizeCaptions(candidate.captions);
+  const lastMessageAt =
+    typeof candidate.lastMessageAt === 'string' && Number.isFinite(Date.parse(candidate.lastMessageAt))
+      ? candidate.lastMessageAt
+      : deriveLatestSpokenIso(captions);
+  const updatedAt =
+    typeof candidate.updatedAt === 'string' && Number.isFinite(Date.parse(candidate.updatedAt))
+      ? candidate.updatedAt
+      : null;
 
   return {
     id,
@@ -140,11 +168,17 @@ function sanitizePersona(raw: unknown, index: number): Persona | null {
     voiceName,
     mode: normalizePersonaMode(candidate.mode),
     systemInstruction,
-    captions: sanitizeCaptions(candidate.captions),
+    captions,
     resumptionHandle:
       typeof candidate.resumptionHandle === 'string' && candidate.resumptionHandle.trim().length > 0
         ? candidate.resumptionHandle.trim()
         : null,
+    ...(candidate.pinned === true ? { pinned: true } : {}),
+    ...(lastMessageAt ? { lastMessageAt } : {}),
+    ...(updatedAt ? { updatedAt } : {}),
+    ...(typeof candidate.sortOrder === 'number' && Number.isFinite(candidate.sortOrder)
+      ? { sortOrder: Math.floor(candidate.sortOrder) }
+      : {}),
   };
 }
 
@@ -271,6 +305,20 @@ export function updatePersonaInStore(
     ...state,
     personas: state.personas.map((persona) => {
       if (persona.id !== id) return persona;
+      const nextCaptions = patch.captions !== undefined ? patch.captions : persona.captions;
+      const nextLastMessageAt =
+        patch.lastMessageAt !== undefined
+          ? patch.lastMessageAt
+          : patch.captions !== undefined
+            ? deriveLatestSpokenIso(nextCaptions)
+            : persona.lastMessageAt;
+      const nextPinned =
+        patch.pinned !== undefined ? Boolean(patch.pinned) : persona.pinned;
+      const nextUpdatedAt =
+        patch.updatedAt !== undefined ? patch.updatedAt : persona.updatedAt;
+      const nextSortOrder =
+        patch.sortOrder !== undefined ? patch.sortOrder : persona.sortOrder;
+
       return {
         ...persona,
         name:
@@ -293,11 +341,15 @@ export function updatePersonaInStore(
           typeof patch.systemInstruction === 'string' && patch.systemInstruction.trim().length > 0
             ? patch.systemInstruction
             : persona.systemInstruction,
-        captions: patch.captions !== undefined ? patch.captions : persona.captions,
+        captions: nextCaptions,
         resumptionHandle:
           patch.resumptionHandle !== undefined
             ? patch.resumptionHandle
             : persona.resumptionHandle,
+        ...(nextPinned !== undefined ? { pinned: nextPinned } : {}),
+        ...(nextLastMessageAt !== undefined ? { lastMessageAt: nextLastMessageAt } : {}),
+        ...(nextUpdatedAt !== undefined ? { updatedAt: nextUpdatedAt } : {}),
+        ...(nextSortOrder !== undefined ? { sortOrder: nextSortOrder } : {}),
       };
     }),
   };
@@ -363,6 +415,7 @@ export function clearPersonaChatInStore(
   return updatePersonaInStore(state, id, {
     captions: [],
     resumptionHandle: null,
+    lastMessageAt: null,
   });
 }
 

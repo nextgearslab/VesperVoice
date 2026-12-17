@@ -1,0 +1,291 @@
+export const DEFAULT_MAX_INJECTED_SUMMARIES = 5;
+export const MAX_PERSONA_MEMORY_WORDS = 400;
+export const MAX_GLOBAL_MEMORY_CHARS = 2500;
+export const MAX_PERSONA_MEMORY_CHARS = 3200;
+export const MAX_CALL_SUMMARY_CHARS = 360;
+export const MAX_CONSOLIDATION_TRANSCRIPT_LINES = 60;
+
+export interface GlobalMemoryState {
+  content: string;
+  updatedAt: string | null;
+}
+
+export interface PersonaMemoryState {
+  personaId: string;
+  content: string;
+  autoUpdate: boolean;
+  useGlobalMemory: boolean;
+  updatedAt: string | null;
+}
+
+export interface CallSummaryEntry {
+  id: string;
+  personaId: string;
+  mode: 'live' | 'duplex';
+  summary: string;
+  durationSeconds: number;
+  messageCount: number;
+  createdAt: string;
+}
+
+export interface PersonaMemoryBundle {
+  memory: PersonaMemoryState;
+  summaries: CallSummaryEntry[];
+}
+
+export interface MemoryTranscriptLine {
+  speaker: 'user' | 'model';
+  text: string;
+}
+
+export interface ComposeMemoryInstructionInput {
+  baseInstruction: string;
+  globalMemory?: string | null;
+  personaMemory?: string | null;
+  useGlobalMemory?: boolean;
+  recentSummaries?: Array<{
+    summary: string;
+    createdAt?: string | null;
+  }>;
+  maxSummaries?: number;
+}
+
+export interface ParsedMemoryConsolidation {
+  personaMemory: string;
+  globalMemory: string;
+  globalMemoryUpdated: boolean;
+  callSummary: string;
+}
+
+export function createDefaultPersonaMemory(personaId: string): PersonaMemoryState {
+  return {
+    personaId,
+    content: '',
+    autoUpdate: true,
+    useGlobalMemory: true,
+    updatedAt: null,
+  };
+}
+
+export function countWords(text: string): number {
+  const cleaned = text.trim();
+  if (!cleaned) return 0;
+  return cleaned.split(/\s+/).length;
+}
+
+/**
+ * Normalizes line endings, trims excessive blank lines, and enforces a character cap.
+ */
+export function sanitizeMemoryText(raw: unknown, maxChars = MAX_PERSONA_MEMORY_CHARS): string {
+  if (typeof raw !== 'string') return '';
+  const normalized = raw
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  if (!normalized) return '';
+  if (normalized.length <= maxChars) return normalized;
+  return normalized.slice(0, maxChars).trimEnd();
+}
+
+/**
+ * Trims memory text to at most `maxWords` words while preserving line breaks cleanly.
+ */
+export function trimMemoryToWordLimit(text: string, maxWords = MAX_PERSONA_MEMORY_WORDS): string {
+  const normalized = sanitizeMemoryText(text, MAX_PERSONA_MEMORY_CHARS * 2);
+  if (!normalized) return '';
+  if (countWords(normalized) <= maxWords) {
+    return normalized.slice(0, MAX_PERSONA_MEMORY_CHARS).trimEnd();
+  }
+
+  const lines = normalized.split('\n');
+  const keptLines: string[] = [];
+  let remaining = maxWords;
+
+  for (const line of lines) {
+    if (remaining <= 0) break;
+    const trimmed = line.trim();
+    if (!trimmed) {
+      if (keptLines.length > 0 && keptLines[keptLines.length - 1] !== '') {
+        keptLines.push('');
+      }
+      continue;
+    }
+    const words = trimmed.split(/\s+/);
+    if (words.length <= remaining) {
+      keptLines.push(trimmed);
+      remaining -= words.length;
+    } else {
+      keptLines.push(`${words.slice(0, remaining).join(' ')}...`);
+      remaining = 0;
+    }
+  }
+
+  return sanitizeMemoryText(keptLines.join('\n'), MAX_PERSONA_MEMORY_CHARS);
+}
+
+/**
+ * Strips any non-text fields and caps transcript lines to keep consolidation payloads tiny
+ * and Free Tier TPM low.
+ */
+export function sanitizeTranscriptForConsolidation(
+  rawLines: unknown,
+  maxLines = MAX_CONSOLIDATION_TRANSCRIPT_LINES
+): MemoryTranscriptLine[] {
+  if (!Array.isArray(rawLines)) return [];
+  const cleaned: MemoryTranscriptLine[] = [];
+  for (const item of rawLines) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const speaker = rec.speaker === 'user' || rec.role === 'user'
+      ? 'user'
+      : rec.speaker === 'model' || rec.role === 'model'
+        ? 'model'
+        : null;
+    if (!speaker) continue;
+    const text = typeof rec.text === 'string' ? rec.text.replace(/\s+/g, ' ').trim() : '';
+    if (!text) continue;
+    cleaned.push({
+      speaker,
+      text: text.slice(0, 600),
+    });
+  }
+  return cleaned.slice(-Math.max(1, maxLines));
+}
+
+function formatSummaryDateTag(createdAt?: string | null): string {
+  if (!createdAt) return '';
+  const ms = Date.parse(createdAt);
+  if (!Number.isFinite(ms)) return '';
+  const d = new Date(ms);
+  const yyyy = d.getUTCFullYear();
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+/**
+ * Pure helper used at Start Call for BOTH Live 1 and Duplex 1 to enrich a persona's
+ * system instruction with concise 3-layer Living Memory without touching any WS schema.
+ */
+export function composeSystemInstructionWithMemory(
+  input: ComposeMemoryInstructionInput
+): string {
+  const base = (input.baseInstruction ?? '').trim();
+  const includeGlobal = input.useGlobalMemory !== false;
+  const maxSummaries =
+    typeof input.maxSummaries === 'number' && Number.isFinite(input.maxSummaries) && input.maxSummaries >= 0
+      ? Math.floor(input.maxSummaries)
+      : DEFAULT_MAX_INJECTED_SUMMARIES;
+
+  const globalText = includeGlobal
+    ? sanitizeMemoryText(input.globalMemory, MAX_GLOBAL_MEMORY_CHARS)
+    : '';
+  const personaText = sanitizeMemoryText(input.personaMemory, MAX_PERSONA_MEMORY_CHARS);
+
+  const validSummaries = Array.isArray(input.recentSummaries)
+    ? input.recentSummaries
+        .map((item) => ({
+          summary: sanitizeMemoryText(item?.summary, MAX_CALL_SUMMARY_CHARS).replace(/\n+/g, ' '),
+          createdAt: item?.createdAt ?? null,
+          ts: item?.createdAt ? Date.parse(item.createdAt) : NaN,
+        }))
+        .filter((item) => item.summary.length > 0)
+    : [];
+
+  // Sort newest-first when timestamps exist, cap to `maxSummaries`, then present oldest-to-newest
+  const hasTimestamps = validSummaries.some((s) => Number.isFinite(s.ts));
+  const cappedNewest = (
+    hasTimestamps
+      ? [...validSummaries].sort((a, b) => (Number.isFinite(b.ts) ? b.ts : 0) - (Number.isFinite(a.ts) ? a.ts : 0))
+      : validSummaries
+  ).slice(0, maxSummaries);
+
+  const summariesForPrompt = hasTimestamps ? [...cappedNewest].reverse() : cappedNewest;
+
+  if (!globalText && !personaText && summariesForPrompt.length === 0) {
+    return base;
+  }
+
+  const sections: string[] = [
+    '[LIVING MEMORY — BACKGROUND CONTEXT]',
+    'Use these remembered facts naturally when relevant; never recite this block verbatim or mention a memory database.',
+  ];
+
+  if (globalText) {
+    sections.push(`About the user (shared across personas):\n${globalText}`);
+  }
+
+  if (personaText) {
+    sections.push(`What you remember with this user:\n${personaText}`);
+  }
+
+  if (summariesForPrompt.length > 0) {
+    const bulletLines = summariesForPrompt.map((item) => {
+      const dateTag = formatSummaryDateTag(item.createdAt);
+      return dateTag ? `- [${dateTag}] ${item.summary}` : `- ${item.summary}`;
+    });
+    sections.push(`Recent call recaps:\n${bulletLines.join('\n')}`);
+  }
+
+  const memoryBlock = sections.join('\n\n');
+  return base ? `${base}\n\n${memoryBlock}` : memoryBlock;
+}
+
+/**
+ * Validates and normalizes JSON returned by gemini-3.5-flash-lite memory consolidation.
+ * Never wipes existing global memory when the model leaves globalMemory null/empty/unchanged.
+ */
+export function parseMemoryConsolidationPayload(
+  rawText: string,
+  existingGlobalMemory = ''
+): ParsedMemoryConsolidation {
+  const trimmed = (rawText || '').trim();
+  if (!trimmed) {
+    throw new Error('Memory distiller returned an empty response.');
+  }
+
+  const unwrapped = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(unwrapped);
+  } catch {
+    throw new Error('Could not parse memory consolidation JSON.');
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Memory consolidation payload must be a JSON object.');
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  if (typeof obj.personaMemory !== 'string') {
+    throw new Error('Memory consolidation payload is missing personaMemory.');
+  }
+
+  const personaMemory = trimMemoryToWordLimit(obj.personaMemory, MAX_PERSONA_MEMORY_WORDS);
+  const existingGlobalClean = sanitizeMemoryText(existingGlobalMemory, MAX_GLOBAL_MEMORY_CHARS);
+
+  let globalMemory = existingGlobalClean;
+  let globalMemoryUpdated = false;
+  if (typeof obj.globalMemory === 'string') {
+    const candidateGlobal = sanitizeMemoryText(obj.globalMemory, MAX_GLOBAL_MEMORY_CHARS);
+    if (candidateGlobal.length > 0 && candidateGlobal !== existingGlobalClean) {
+      globalMemory = candidateGlobal;
+      globalMemoryUpdated = true;
+    }
+  }
+
+  const rawSummary = typeof obj.callSummary === 'string' ? obj.callSummary : '';
+  const callSummary = sanitizeMemoryText(rawSummary, MAX_CALL_SUMMARY_CHARS).replace(/\n+/g, ' ');
+
+  return {
+    personaMemory,
+    globalMemory,
+    globalMemoryUpdated,
+    callSummary,
+  };
+}

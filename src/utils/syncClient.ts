@@ -1,6 +1,13 @@
 import type { LiveModelId } from '../constants/defaultPrompt';
 import type { CaptionEntry } from './captions';
 import { extractSpokenCaptions } from './captions';
+import type {
+  CallSummaryEntry,
+  GlobalMemoryState,
+  MemoryTranscriptLine,
+  PersonaMemoryBundle,
+  PersonaMemoryState,
+} from './memoryHelpers';
 import {
   createStarterPersonas,
   loadPersonaStore,
@@ -123,6 +130,7 @@ export async function createDbPersona(persona: Persona, sortOrder = 0): Promise<
       mode: persona.mode,
       systemInstruction: persona.systemInstruction,
       sortOrder,
+      pinned: Boolean(persona.pinned),
     }),
   });
 }
@@ -136,6 +144,7 @@ export async function updateDbPersona(
     mode: PersonaMode;
     systemInstruction: string;
     sortOrder: number;
+    pinned: boolean;
   }>
 ): Promise<void> {
   await apiJson(`/api/personas/${encodeURIComponent(id)}`, {
@@ -228,6 +237,107 @@ export async function endDbUsageSession(
     method: 'POST',
     body: JSON.stringify({ durationSeconds }),
   });
+}
+
+// ---- Living 3-Layer Memory API ----
+
+export async function fetchDbGlobalMemory(): Promise<GlobalMemoryState> {
+  return apiJson<GlobalMemoryState>('/api/memory/global', { method: 'GET' });
+}
+
+export async function saveDbGlobalMemory(content: string): Promise<GlobalMemoryState> {
+  return apiJson<GlobalMemoryState>('/api/memory/global', {
+    method: 'PUT',
+    body: JSON.stringify({ content }),
+  });
+}
+
+export async function fetchDbPersonaMemory(personaId: string): Promise<PersonaMemoryBundle> {
+  return apiJson<PersonaMemoryBundle>(`/api/personas/${encodeURIComponent(personaId)}/memory`, {
+    method: 'GET',
+  });
+}
+
+export async function saveDbPersonaMemory(
+  personaId: string,
+  patch: Partial<{
+    content: string;
+    autoUpdate: boolean;
+    useGlobalMemory: boolean;
+  }>
+): Promise<{ memory: PersonaMemoryState }> {
+  return apiJson<{ memory: PersonaMemoryState }>(
+    `/api/personas/${encodeURIComponent(personaId)}/memory`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }
+  );
+}
+
+export async function deleteDbCallSummary(personaId: string, summaryId: string): Promise<void> {
+  await apiJson(
+    `/api/personas/${encodeURIComponent(personaId)}/summaries/${encodeURIComponent(summaryId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export interface ConsolidateMemoryRequest {
+  personaName: string;
+  transcript: MemoryTranscriptLine[];
+  mode: PersonaMode;
+  durationSeconds?: number;
+  customApiKey?: string;
+  existingGlobalMemory?: string;
+  existingPersonaMemory?: string;
+  autoUpdate?: boolean;
+  useGlobalMemory?: boolean;
+}
+
+export interface ConsolidateMemoryResponse {
+  memory: PersonaMemoryState;
+  globalMemory: GlobalMemoryState;
+  globalMemoryUpdated: boolean;
+  callSummary: CallSummaryEntry | null;
+  model: string;
+}
+
+export async function consolidatePersonaMemory(
+  personaId: string,
+  payload: ConsolidateMemoryRequest
+): Promise<ConsolidateMemoryResponse> {
+  // Strictly send text-only speaker/text pairs so no imageDataUrl ever bloats TPM
+  const textOnlyTranscript = payload.transcript
+    .filter((line) => line.text.trim().length > 0)
+    .slice(-60)
+    .map((line) => ({
+      speaker: line.speaker,
+      text: line.text.trim(),
+    }));
+
+  return apiJson<ConsolidateMemoryResponse>(
+    `/api/personas/${encodeURIComponent(personaId)}/memory/consolidate`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        personaName: payload.personaName,
+        transcript: textOnlyTranscript,
+        mode: payload.mode,
+        durationSeconds: payload.durationSeconds ?? 0,
+        ...(payload.customApiKey?.trim() ? { customApiKey: payload.customApiKey.trim() } : {}),
+        ...(payload.existingGlobalMemory !== undefined
+          ? { existingGlobalMemory: payload.existingGlobalMemory }
+          : {}),
+        ...(payload.existingPersonaMemory !== undefined
+          ? { existingPersonaMemory: payload.existingPersonaMemory }
+          : {}),
+        ...(payload.autoUpdate !== undefined ? { autoUpdate: payload.autoUpdate } : {}),
+        ...(payload.useGlobalMemory !== undefined
+          ? { useGlobalMemory: payload.useGlobalMemory }
+          : {}),
+      }),
+    }
+  );
 }
 
 export function getLocalImportAckKey(userId: string): string {

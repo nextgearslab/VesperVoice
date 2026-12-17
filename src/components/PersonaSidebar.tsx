@@ -1,6 +1,12 @@
-import { Copy, LogOut, Pencil, Plus, ShieldCheck, Trash2, X } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { Copy, LogOut, Pencil, Pin, PinOff, Plus, Search, ShieldCheck, Trash2, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { extractSpokenCaptions } from '../utils/captions';
+import {
+  filterPersonasByQuery,
+  formatRelativeLastActive,
+  resolvePersonaLastActiveMs,
+  sortPersonasForSidebar,
+} from '../utils/personaSorting';
 import type { Persona } from '../utils/personaStorage';
 import type { AuthUser } from '../utils/syncClient';
 
@@ -17,6 +23,7 @@ interface PersonaSidebarProps {
   onEditPersona: (persona: Persona) => void;
   onDuplicatePersona: (id: string) => void;
   onDeletePersona: (id: string) => void;
+  onTogglePinPersona: (id: string) => void;
 }
 
 export function PersonaSidebar({
@@ -32,10 +39,26 @@ export function PersonaSidebar({
   onEditPersona,
   onDuplicatePersona,
   onDeletePersona,
+  onTogglePinPersona,
 }: PersonaSidebarProps) {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const backdropMouseDownRef = useRef(false);
   const canDelete = personas.length > 1;
+  const showSearch = personas.length > 1;
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const displayedPersonas = useMemo(() => {
+    const filtered = showSearch ? filterPersonasByQuery(personas, searchQuery) : personas;
+    return sortPersonasForSidebar(filtered);
+  }, [personas, searchQuery, showSearch]);
 
   const sidebarContent = (
     <div className="flex h-full w-64 flex-col border-r border-[#232428] bg-[#141518]">
@@ -64,14 +87,50 @@ export function PersonaSidebar({
         </div>
       </div>
 
+      {showSearch && (
+        <div className="shrink-0 border-b border-[#232428] px-2.5 py-2">
+          <div className="relative flex items-center">
+            <Search
+              className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[#6D717A]"
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search personas..."
+              aria-label="Search personas"
+              className="h-8 w-full rounded-lg border border-[#26282D] bg-[#111214] pr-7 pl-8 text-xs text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Clear persona search"
+                className="absolute right-1.5 flex h-5 w-5 items-center justify-center rounded text-[#80848E] hover:bg-[#232428] hover:text-white"
+              >
+                <X className="h-3 w-3" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       <nav
         aria-label="Persona switcher"
         className="min-h-0 flex-1 space-y-1 overflow-y-auto px-2.5 py-3"
       >
-        {personas.map((persona) => {
+        {displayedPersonas.length === 0 ? (
+          <div className="px-3 py-6 text-center text-xs text-[#80848E]">
+            No personas match &ldquo;{searchQuery.trim()}&rdquo;
+          </div>
+        ) : displayedPersonas.map((persona) => {
           const isActive = persona.id === activePersonaId;
           const isLive = isActive && isCallActive;
+          const isPinned = Boolean(persona.pinned);
           const spokenCount = extractSpokenCaptions(persona.captions, 300).length;
+          const lastActiveMs = resolvePersonaLastActiveMs(persona);
+          const relativeTime = formatRelativeLastActive(lastActiveMs, nowMs);
           const initial = (persona.name.trim()[0] || '?').toUpperCase();
           const confirmingDelete = confirmDeleteId === persona.id;
 
@@ -114,6 +173,12 @@ export function PersonaSidebar({
 
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5 min-w-0">
+                      {isPinned && (
+                        <Pin
+                          className="h-3 w-3 shrink-0 text-[#9BA6FA]"
+                          aria-label="Pinned"
+                        />
+                      )}
                       <span className="truncate text-sm font-medium leading-tight text-[#F2F3F5]">
                         {persona.name}
                       </span>
@@ -131,7 +196,19 @@ export function PersonaSidebar({
                       {spokenCount > 0 && (
                         <>
                           <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums">{spokenCount}</span>
+                          <span className="shrink-0 font-mono tabular-nums">{spokenCount}</span>
+                        </>
+                      )}
+                      {relativeTime && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span
+                            data-testid={`persona-relative-time-${persona.id}`}
+                            title={lastActiveMs ? new Date(lastActiveMs).toLocaleString() : undefined}
+                            className="shrink-0 font-mono text-[11px] tabular-nums text-[#6D717A]"
+                          >
+                            {relativeTime}
+                          </span>
                         </>
                       )}
                     </div>
@@ -172,6 +249,24 @@ export function PersonaSidebar({
                       : 'hidden group-hover:flex group-focus-within:flex'
                   }`}
                 >
+                  <button
+                    type="button"
+                    onClick={() => onTogglePinPersona(persona.id)}
+                    aria-pressed={isPinned}
+                    aria-label={isPinned ? `Unpin ${persona.name}` : `Pin ${persona.name}`}
+                    title={isPinned ? `Unpin ${persona.name}` : `Pin ${persona.name} to top`}
+                    className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
+                      isPinned
+                        ? 'text-[#9BA6FA] hover:bg-[#2E3036] hover:text-white'
+                        : 'text-[#949BA4] hover:bg-[#2E3036] hover:text-[#F2F3F5]'
+                    }`}
+                  >
+                    {isPinned ? (
+                      <PinOff className="h-3.5 w-3.5" aria-hidden="true" />
+                    ) : (
+                      <Pin className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                  </button>
                   <button
                     type="button"
                     onClick={() => onEditPersona(persona)}

@@ -108,6 +108,56 @@ CREATE TABLE IF NOT EXISTS usage_sessions (
 
 CREATE INDEX IF NOT EXISTS idx_usage_sessions_user_started
   ON usage_sessions(user_id, started_at DESC);
+
+ALTER TABLE personas ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE personas ADD COLUMN IF NOT EXISTS last_message_at TIMESTAMPTZ NULL;
+
+UPDATE personas p
+SET last_message_at = sub.max_created_at
+FROM (
+  SELECT user_id, persona_id, MAX(created_at) AS max_created_at
+  FROM messages
+  WHERE role IN ('user', 'model')
+  GROUP BY user_id, persona_id
+) sub
+WHERE p.user_id = sub.user_id
+  AND p.id = sub.persona_id
+  AND (p.last_message_at IS NULL OR p.last_message_at < sub.max_created_at);
+
+CREATE INDEX IF NOT EXISTS idx_personas_user_pinned_activity
+  ON personas(user_id, pinned DESC, last_message_at DESC NULLS LAST, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS user_global_memory (
+  user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  content TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS persona_memory (
+  user_id UUID NOT NULL,
+  persona_id TEXT NOT NULL,
+  content TEXT NOT NULL DEFAULT '',
+  auto_update BOOLEAN NOT NULL DEFAULT true,
+  use_global_memory BOOLEAN NOT NULL DEFAULT true,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, persona_id),
+  FOREIGN KEY (user_id, persona_id) REFERENCES personas(user_id, id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS call_summaries (
+  id UUID PRIMARY KEY,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  persona_id TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'live',
+  summary TEXT NOT NULL,
+  duration_seconds INTEGER NOT NULL DEFAULT 0,
+  message_count INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  FOREIGN KEY (user_id, persona_id) REFERENCES personas(user_id, id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_call_summaries_user_persona_created
+  ON call_summaries(user_id, persona_id, created_at DESC);
 `;
 
 export async function initDatabase(): Promise<{ configured: boolean; connected: boolean }> {

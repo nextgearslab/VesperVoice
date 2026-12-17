@@ -1,5 +1,17 @@
-import { ArrowDown, Globe, ImagePlus, Mic, SendHorizontal, SquarePen, Trash2 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import {
+  ArrowDown,
+  Check,
+  Copy,
+  Globe,
+  ImagePlus,
+  Mic,
+  Search,
+  SendHorizontal,
+  SquarePen,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { CallStatus } from '../hooks/useLiveVoiceCall';
 import {
   extractSpokenCaptions,
@@ -7,6 +19,7 @@ import {
   groupCaptionsWithDayDividers,
   isDividerEntry,
   resolveCaptionTimestamp,
+  splitTextByHighlightQuery,
 } from '../utils/captions';
 import type { CaptionEntry } from '../utils/captions';
 import type { VoiceEngineMode } from '../utils/settingsStorage';
@@ -36,16 +49,84 @@ export function LiveCaptions({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const bottomAnchorRef = useRef<HTMLDivElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const [autoScrollPinned, setAutoScrollPinned] = useState(true);
   const [confirmingNewChat, setConfirmingNewChat] = useState(false);
   const [draftText, setDraftText] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [copiedCaptionId, setCopiedCaptionId] = useState<string | null>(null);
 
   const spokenCount = extractSpokenCaptions(captions, 300).length;
   const canSendLive = status === 'connected';
+  const trimmedSearch = searchQuery.trim();
+  const isFiltering = trimmedSearch.length > 0;
+
+  const filteredCaptions = useMemo(() => {
+    if (!isFiltering) return captions;
+    const needle = trimmedSearch.toLowerCase();
+    return captions.filter(
+      (entry) => !isDividerEntry(entry) && entry.text.toLowerCase().includes(needle)
+    );
+  }, [captions, isFiltering, trimmedSearch]);
+
+  const timelineItems = useMemo(
+    () => groupCaptionsWithDayDividers(filteredCaptions),
+    [filteredCaptions]
+  );
 
   useEffect(() => {
     setConfirmingNewChat(false);
   }, [personaName, spokenCount]);
+
+  useEffect(() => {
+    setSearchOpen(false);
+    setSearchQuery('');
+  }, [personaName]);
+
+  useEffect(() => {
+    if (searchOpen) {
+      searchInputRef.current?.focus();
+    }
+  }, [searchOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyCaption = async (entry: CaptionEntry) => {
+    const text = entry.text.trim();
+    if (!text) return;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedCaptionId(entry.id);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedCaptionId((prev) => (prev === entry.id ? null : prev));
+        copyTimerRef.current = null;
+      }, 1500);
+    } catch {
+      // Ignore clipboard permission errors cleanly
+    }
+  };
 
   const handleScroll = () => {
     const el = scrollContainerRef.current;
@@ -55,10 +136,10 @@ export function LiveCaptions({
   };
 
   useEffect(() => {
-    if (autoScrollPinned && bottomAnchorRef.current) {
+    if (autoScrollPinned && !isFiltering && bottomAnchorRef.current) {
       bottomAnchorRef.current.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
-  }, [captions, autoScrollPinned]);
+  }, [captions, autoScrollPinned, isFiltering]);
 
   const jumpToLatest = () => {
     setAutoScrollPinned(true);
@@ -97,7 +178,7 @@ export function LiveCaptions({
       aria-label="Live captions"
       className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-[#26282D] bg-[#16171A]"
     >
-      <div className="flex min-h-[44px] shrink-0 items-center justify-between gap-3 border-b border-[#232428] px-5 py-2.5">
+      <div className="flex min-h-[44px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#232428] px-4 py-2 sm:px-5 sm:py-2.5">
         <div className="flex min-w-0 items-center gap-2 text-xs font-medium text-[#949BA4]">
           <span className="whitespace-nowrap">Live Captions</span>
           {spokenCount > 0 && (
@@ -110,39 +191,92 @@ export function LiveCaptions({
           )}
         </div>
 
-        {confirmingNewChat ? (
-          <div className="flex items-center gap-2 text-xs">
-            <span className="hidden text-[#B5BAC1] sm:inline whitespace-nowrap">
-              Wipe chat &amp; memory?
-            </span>
+        <div className="flex items-center gap-1.5">
+          {searchOpen ? (
+            <div className="flex items-center gap-1 rounded-lg border border-[#2B2D31] bg-[#111214] px-2 py-0.5">
+              <Search className="h-3.5 w-3.5 shrink-0 text-[#6D717A]" aria-hidden="true" />
+              <input
+                ref={searchInputRef}
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    setSearchQuery('');
+                    setSearchOpen(false);
+                  }
+                }}
+                placeholder="Search captions..."
+                aria-label="Search captions"
+                className="w-28 bg-transparent py-0.5 text-xs text-[#F2F3F5] placeholder-[#6D717A] focus:outline-none sm:w-40"
+              />
+              {isFiltering && (
+                <span
+                  data-testid="caption-search-count"
+                  className="shrink-0 font-mono text-[11px] tabular-nums text-[#9BA6FA]"
+                >
+                  {filteredCaptions.length}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setSearchOpen(false);
+                }}
+                aria-label="Close caption search"
+                className="flex h-5 w-5 items-center justify-center rounded text-[#80848E] hover:bg-[#232428] hover:text-white"
+              >
+                <X className="h-3 w-3" aria-hidden="true" />
+              </button>
+            </div>
+          ) : (
             <button
               type="button"
-              onClick={() => setConfirmingNewChat(false)}
-              className="rounded-md px-2 py-1 font-medium text-[#949BA4] transition-colors hover:bg-[#232428] hover:text-[#F2F3F5] whitespace-nowrap shrink-0"
+              onClick={() => setSearchOpen(true)}
+              disabled={spokenCount === 0}
+              aria-label="Search captions"
+              title="Search captions"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#949BA4] transition-colors hover:bg-[#232428] hover:text-[#F2F3F5] disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
             >
-              Cancel
+              <Search className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
+          )}
+
+          {confirmingNewChat ? (
+            <div className="flex items-center gap-2 text-xs">
+              <span className="hidden text-[#B5BAC1] sm:inline whitespace-nowrap">
+                Wipe chat &amp; memory?
+              </span>
+              <button
+                type="button"
+                onClick={() => setConfirmingNewChat(false)}
+                className="rounded-md px-2 py-1 font-medium text-[#949BA4] transition-colors hover:bg-[#232428] hover:text-[#F2F3F5] whitespace-nowrap shrink-0"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmNewChat}
+                className="rounded-md bg-[#DA373C] px-2.5 py-1 font-medium text-white transition-colors hover:bg-[#C12F34] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap shrink-0"
+              >
+                Confirm New Chat
+              </button>
+            </div>
+          ) : (
             <button
               type="button"
-              onClick={handleConfirmNewChat}
-              className="rounded-md bg-[#DA373C] px-2.5 py-1 font-medium text-white transition-colors hover:bg-[#C12F34] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap shrink-0"
+              onClick={handleNewChatClick}
+              disabled={spokenCount === 0}
+              aria-label={`Start new chat with ${personaName}`}
+              title="Clear this persona's saved chat log and start fresh"
+              className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium text-[#949BA4] transition-colors hover:bg-[#232428] hover:text-[#F2F3F5] disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
             >
-              Confirm New Chat
+              <SquarePen className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>New Chat</span>
             </button>
-          </div>
-        ) : (
-          <button
-            type="button"
-            onClick={handleNewChatClick}
-            disabled={spokenCount === 0}
-            aria-label={`Start new chat with ${personaName}`}
-            title="Clear this persona's saved chat log and start fresh"
-            className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium text-[#949BA4] transition-colors hover:bg-[#232428] hover:text-[#F2F3F5] disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
-          >
-            <SquarePen className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>New Chat</span>
-          </button>
-        )}
+          )}
+        </div>
       </div>
 
       <div
@@ -165,9 +299,22 @@ export function LiveCaptions({
                     : 'Channel is live. Start speaking, type below, or paste an image.'}
             </p>
           </div>
+        ) : timelineItems.length === 0 ? (
+          <div className="flex h-full min-h-[140px] flex-col items-center justify-center gap-2 text-center">
+            <p className="text-sm text-[#80848E]">
+              No captions match &ldquo;{trimmedSearch}&rdquo;
+            </p>
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              className="rounded-md px-2.5 py-1 text-xs font-medium text-[#9BA6FA] transition-colors hover:bg-[#232428] hover:text-white"
+            >
+              Clear search
+            </button>
+          </div>
         ) : (
           <div className="space-y-4">
-            {groupCaptionsWithDayDividers(captions).map((item) => {
+            {timelineItems.map((item) => {
               if (item.kind === 'day_divider') {
                 return (
                   <div
@@ -256,7 +403,20 @@ export function LiveCaptions({
                         )}
                       </div>
                       <p className="mt-1 break-words text-[15px] leading-relaxed text-[#DBDEE1]">
-                        {entry.text}
+                        {isFiltering
+                          ? splitTextByHighlightQuery(entry.text, trimmedSearch).map((seg, segIdx) =>
+                              seg.matched ? (
+                                <mark
+                                  key={segIdx}
+                                  className="rounded bg-[#5865F2]/40 px-0.5 text-white"
+                                >
+                                  {seg.text}
+                                </mark>
+                              ) : (
+                                <span key={segIdx}>{seg.text}</span>
+                              )
+                            )
+                          : entry.text}
                         {!entry.isFinal && (
                           <span
                             aria-hidden="true"
@@ -275,16 +435,46 @@ export function LiveCaptions({
                       )}
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => onDeleteCaption(entry.id)}
-                      data-testid={`delete-caption-${entry.id}`}
-                      aria-label={`Delete caption from ${speakerLabel}: ${entry.text.slice(0, 40)}`}
-                      title="Delete this caption line from saved memory"
-                      className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[#6D717A] opacity-0 transition-all hover:bg-[#2E1A1C] hover:text-[#F2797D] group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
+                    <div className="mt-0.5 flex shrink-0 items-center gap-0.5">
+                      {entry.text.trim().length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyCaption(entry)}
+                          data-testid={`copy-caption-${entry.id}`}
+                          aria-label={
+                            copiedCaptionId === entry.id
+                              ? 'Copied caption'
+                              : `Copy caption from ${speakerLabel}`
+                          }
+                          title={copiedCaptionId === entry.id ? 'Copied' : 'Copy caption'}
+                          className={`flex h-6 items-center justify-center gap-1 rounded-md px-1.5 text-[11px] transition-all focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
+                            copiedCaptionId === entry.id
+                              ? 'bg-[#182B20] text-[#57F287] opacity-100'
+                              : 'text-[#6D717A] opacity-0 hover:bg-[#232428] hover:text-[#F2F3F5] group-hover:opacity-100'
+                          }`}
+                        >
+                          {copiedCaptionId === entry.id ? (
+                            <>
+                              <Check className="h-3 w-3" aria-hidden="true" />
+                              <span>Copied</span>
+                            </>
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => onDeleteCaption(entry.id)}
+                        data-testid={`delete-caption-${entry.id}`}
+                        aria-label={`Delete caption from ${speakerLabel}: ${entry.text.slice(0, 40)}`}
+                        title="Delete this caption line from saved memory"
+                        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[#6D717A] opacity-0 transition-all hover:bg-[#2E1A1C] hover:text-[#F2797D] group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
                   </div>
                 </article>
               );

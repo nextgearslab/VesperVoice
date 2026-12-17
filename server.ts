@@ -1091,8 +1091,8 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // Protected Postgres persistence & sync endpoints (/api/personas*, /api/settings, /api/import, /api/usage*)
-  app.use('/api', requireAuth, createStorageRouter());
+  // Protected Postgres persistence & sync endpoints (/api/personas*, /api/memory*, /api/settings, /api/import, /api/usage*)
+  app.use('/api', requireAuth, createStorageRouter({ getTextClient }));
 
   if (!IS_PRODUCTION) {
     const { createServer: createViteServer } = await import('vite');

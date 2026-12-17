@@ -2,6 +2,7 @@ import {
   Activity,
   AlertCircle,
   AlertTriangle,
+  Brain,
   Camera,
   CheckCircle2,
   Database,
@@ -25,11 +26,12 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ActivityLogDrawer } from './components/ActivityLogDrawer';
 import { AuthScreen } from './components/AuthScreen';
 import { LiveCaptions } from './components/LiveCaptions';
+import { MemoryDrawer } from './components/MemoryDrawer';
 import { MiniCallOverlay } from './components/MiniCallOverlay';
 import { PersonaModal } from './components/PersonaModal';
 import { PersonaSidebar } from './components/PersonaSidebar';
@@ -46,9 +48,21 @@ import { useLiveVoiceCall } from './hooks/useLiveVoiceCall';
 import type { CallNotice } from './hooks/useLiveVoiceCall';
 import { formatImportToastMessage } from './utils/backupTransfer';
 import type { MergeImportResult } from './utils/backupTransfer';
-import { deleteCaptionById, formatCallDuration } from './utils/captions';
+import { deleteCaptionById, extractSpokenCaptions, formatCallDuration, isDividerEntry } from './utils/captions';
 import type { CaptionEntry } from './utils/captions';
 import { imageBlobToVisionFrame } from './utils/imageFrame';
+import {
+  composeSystemInstructionWithMemory,
+  createDefaultPersonaMemory,
+  MAX_CONSOLIDATION_TRANSCRIPT_LINES,
+} from './utils/memoryHelpers';
+import type { MemoryTranscriptLine } from './utils/memoryHelpers';
+import {
+  getPersonaMemoryBundle,
+  loadLocalMemoryStore,
+  saveLocalMemoryStore,
+} from './utils/memoryStorage';
+import type { LocalMemoryStoreState } from './utils/memoryStorage';
 import {
   clearPersonaChatInStore,
   createPersonaInStore,
@@ -60,7 +74,7 @@ import {
   savePersonaStore,
   updatePersonaInStore,
 } from './utils/personaStorage';
-import type { Persona, PersonaDraftInput, PersonaStoreState } from './utils/personaStorage';
+import type { Persona, PersonaDraftInput, PersonaMode, PersonaStoreState } from './utils/personaStorage';
 import {
   loadVoiceSettings,
   saveVoiceSettings,
@@ -69,19 +83,25 @@ import type { VoiceEngineMode } from './utils/settingsStorage';
 import {
   bulkImportToDb,
   clearDbMessages,
+  consolidatePersonaMemory,
   createDbPersona,
+  deleteDbCallSummary,
   deleteDbMessage,
   deleteDbPersona,
   detectLegacyLocalData,
   endDbUsageSession,
   fetchAuthMe,
+  fetchDbGlobalMemory,
+  fetchDbPersonaMemory,
   fetchDbPersonas,
   fetchDbSettings,
   fetchHealth,
   hasAcknowledgedLocalImport,
   logoutAccount,
   markLocalImportAcknowledged,
+  saveDbGlobalMemory,
   saveDbMessage,
+  saveDbPersonaMemory,
   saveDbSettings,
   startDbUsageSession,
   updateDbPersona,
@@ -150,6 +170,22 @@ export default function App() {
   personaStoreRef.current = personaStore;
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [activityLogOpen, setActivityLogOpen] = useState(false);
+  const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
+  const [memoryStore, setMemoryStore] = useState<LocalMemoryStoreState>(() =>
+    loadLocalMemoryStore()
+  );
+  const memoryStoreRef = useRef<LocalMemoryStoreState>(memoryStore);
+  memoryStoreRef.current = memoryStore;
+  const [loadingMemoryPersonaId, setLoadingMemoryPersonaId] = useState<string | null>(null);
+  const [consolidatingPersonaIds, setConsolidatingPersonaIds] = useState<string[]>([]);
+  const consolidatingIdsRef = useRef<Set<string>>(new Set());
+  const callStartSnapshotRef = useRef<{
+    personaId: string;
+    mode: PersonaMode;
+    startedAtMs: number;
+    existingIds: Set<string>;
+    hadConnected: boolean;
+  } | null>(null);
   const [hasUnreadAlert, setHasUnreadAlert] = useState(false);
   const [mobilePersonasOpen, setMobilePersonasOpen] = useState(false);
   const [isSnappingScreen, setIsSnappingScreen] = useState(false);
@@ -270,9 +306,10 @@ export default function App() {
     let cancelled = false;
     const hydrateFromDb = async () => {
       try {
-        const [personasRes, settingsRes] = await Promise.all([
+        const [personasRes, settingsRes, globalMemRes] = await Promise.all([
           fetchDbPersonas(),
           fetchDbSettings(),
+          fetchDbGlobalMemory().catch(() => ({ content: '', updatedAt: null })),
         ]);
         if (cancelled) return;
 
@@ -312,6 +349,19 @@ export default function App() {
           personas: loadedPersonas,
           activePersonaId: preferredActive,
         });
+
+        const initialPersonaMem = await fetchDbPersonaMemory(preferredActive).catch(() => ({
+          memory: createDefaultPersonaMemory(preferredActive),
+          summaries: [],
+        }));
+        if (cancelled) return;
+
+        setMemoryStore({
+          global: globalMemRes,
+          byPersona: {
+            [preferredActive]: initialPersonaMem,
+          },
+        });
         setDbHydrated(true);
 
         // Offer 1-click legacy localStorage import whenever un-imported local personas/chats exist
@@ -338,12 +388,49 @@ export default function App() {
     };
   }, [authEnabled, authUser, pushToast, seedSyncedFingerprints]);
 
-  // Persist persona store to localStorage ONLY in local fallback mode (avoid clobbering legacy localStorage in DB mode)
+  // Persist persona store & memory store to localStorage ONLY in local fallback mode
   useEffect(() => {
     if (!authEnabled) {
       savePersonaStore(personaStore);
     }
   }, [authEnabled, personaStore]);
+
+  useEffect(() => {
+    if (!authEnabled) {
+      saveLocalMemoryStore(memoryStore);
+    }
+  }, [authEnabled, memoryStore]);
+
+  // Hydrate active persona's Living Memory from Postgres whenever switching personas or opening drawer
+  useEffect(() => {
+    if (!authEnabled || !authUser || !dbHydrated) return;
+    const personaId = activePersona.id;
+    let cancelled = false;
+    const alreadyCached = Boolean(memoryStoreRef.current.byPersona[personaId]);
+    if (!alreadyCached) {
+      setLoadingMemoryPersonaId(personaId);
+    }
+    void fetchDbPersonaMemory(personaId)
+      .then((bundle) => {
+        if (cancelled) return;
+        setMemoryStore((prev) => ({
+          ...prev,
+          byPersona: {
+            ...prev.byPersona,
+            [personaId]: bundle,
+          },
+        }));
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingMemoryPersonaId((curr) => (curr === personaId ? null : curr));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activePersona.id, authEnabled, authUser, dbHydrated, memoryDrawerOpen]);
 
   // Sync newly finalized captions to Postgres automatically
   useEffect(() => {
@@ -385,8 +472,28 @@ export default function App() {
     []
   );
 
+  const activeMemoryBundle = getPersonaMemoryBundle(memoryStore, activePersona.id);
+  const effectiveSystemInstruction = useMemo(
+    () =>
+      composeSystemInstructionWithMemory({
+        baseInstruction: activePersona.systemInstruction,
+        globalMemory: memoryStore.global.content,
+        personaMemory: activeMemoryBundle.memory.content,
+        useGlobalMemory: activeMemoryBundle.memory.useGlobalMemory,
+        recentSummaries: activeMemoryBundle.summaries,
+      }),
+    [
+      activePersona.systemInstruction,
+      activeMemoryBundle.memory.content,
+      activeMemoryBundle.memory.useGlobalMemory,
+      activeMemoryBundle.summaries,
+      memoryStore.global.content,
+    ]
+  );
+
   const liveCall = useLiveVoiceCall({
     activePersona,
+    composedSystemInstruction: effectiveSystemInstruction,
     customApiKey,
     liveModel,
     micDeviceId,
@@ -401,6 +508,7 @@ export default function App() {
 
   const duplexCall = useDuplexVoiceCall({
     activePersona,
+    composedSystemInstruction: effectiveSystemInstruction,
     customApiKey,
     micDeviceId,
     pushToTalkEnabled,
@@ -502,6 +610,274 @@ export default function App() {
     }
   }, [activePersona.id, activePersona.mode, authEnabled, authUser, status]);
 
+  const runMemoryConsolidation = useCallback(
+    async (
+      personaId: string,
+      options: {
+        trigger: 'auto' | 'manual';
+        transcriptOverride?: MemoryTranscriptLine[];
+        durationSeconds?: number;
+        mode?: PersonaMode;
+      }
+    ): Promise<void> => {
+      // Strictly guard against duplicate concurrent consolidation requests for the same persona
+      if (consolidatingIdsRef.current.has(personaId)) {
+        if (options.trigger === 'manual') {
+          throw new Error('Memory consolidation is already running for this persona.');
+        }
+        return;
+      }
+
+      const persona = personaStoreRef.current.personas.find((p) => p.id === personaId);
+      if (!persona) return;
+
+      const currentMemState = memoryStoreRef.current;
+      const currentBundle = getPersonaMemoryBundle(currentMemState, personaId);
+      if (options.trigger === 'auto' && !currentBundle.memory.autoUpdate) {
+        return;
+      }
+
+      // Text-only spoken caption lines (never include imageThumbnail / imageDataUrl)
+      const transcript: MemoryTranscriptLine[] =
+        options.transcriptOverride ??
+        extractSpokenCaptions(persona.captions, MAX_CONSOLIDATION_TRANSCRIPT_LINES);
+
+      const totalChars = transcript.reduce((sum, line) => sum + line.text.trim().length, 0);
+      if (transcript.length < 2 || totalChars < 10) {
+        if (options.trigger === 'manual') {
+          throw new Error('Need at least 2 spoken conversation turns before consolidating memory.');
+        }
+        return;
+      }
+
+      consolidatingIdsRef.current.add(personaId);
+      setConsolidatingPersonaIds(Array.from(consolidatingIdsRef.current));
+
+      try {
+        const isDbMode = Boolean(authEnabled && authUser && dbHydrated);
+        const result = await consolidatePersonaMemory(personaId, {
+          personaName: persona.name,
+          transcript,
+          mode: options.mode ?? persona.mode,
+          durationSeconds: options.durationSeconds ?? 0,
+          customApiKey: customApiKey.trim() || undefined,
+          ...(!isDbMode
+            ? {
+                existingGlobalMemory: currentMemState.global.content,
+                existingPersonaMemory: currentBundle.memory.content,
+                autoUpdate: currentBundle.memory.autoUpdate,
+                useGlobalMemory: currentBundle.memory.useGlobalMemory,
+              }
+            : {}),
+        });
+
+        setMemoryStore((prev) => {
+          const prevBundle = getPersonaMemoryBundle(prev, personaId);
+          const nextSummaries = result.callSummary
+            ? [
+                result.callSummary,
+                ...prevBundle.summaries.filter((s) => s.id !== result.callSummary!.id),
+              ].slice(0, 50)
+            : prevBundle.summaries;
+
+          return {
+            global: result.globalMemoryUpdated
+              ? {
+                  content: result.globalMemory.content,
+                  updatedAt: result.globalMemory.updatedAt ?? new Date().toISOString(),
+                }
+              : prev.global,
+            byPersona: {
+              ...prev.byPersona,
+              [personaId]: {
+                memory: {
+                  ...prevBundle.memory,
+                  ...result.memory,
+                },
+                summaries: nextSummaries,
+              },
+            },
+          };
+        });
+
+        if (options.trigger === 'manual') {
+          showToast(
+            result.globalMemoryUpdated
+              ? `Updated ${persona.name}'s memory, global memory, and call recap.`
+              : `Updated ${persona.name}'s memory and saved a call recap.`
+          );
+        }
+      } catch (err) {
+        if (options.trigger === 'auto') {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(`[Vesper Memory] Background consolidation skipped for ${persona.name}:`, msg);
+          return;
+        }
+        throw err;
+      } finally {
+        consolidatingIdsRef.current.delete(personaId);
+        setConsolidatingPersonaIds(Array.from(consolidatingIdsRef.current));
+      }
+    },
+    [authEnabled, authUser, customApiKey, dbHydrated, showToast]
+  );
+
+  // Track call start/end lifecycle and automatically trigger non-blocking post-call memory consolidation
+  useEffect(() => {
+    if (isCallActive) {
+      if (!callStartSnapshotRef.current) {
+        callStartSnapshotRef.current = {
+          personaId: activePersona.id,
+          mode: activePersona.mode,
+          startedAtMs: Date.now(),
+          existingIds: new Set(activePersona.captions.map((c) => c.id)),
+          hadConnected: status === 'connected',
+        };
+      } else if (status === 'connected') {
+        callStartSnapshotRef.current.hadConnected = true;
+      }
+      return;
+    }
+
+    const snapshot = callStartSnapshotRef.current;
+    if (!snapshot) return;
+    callStartSnapshotRef.current = null;
+
+    if (!snapshot.hadConnected) {
+      return;
+    }
+
+    const elapsedSec = Math.max(1, Math.round((Date.now() - snapshot.startedAtMs) / 1000));
+    const timer = window.setTimeout(() => {
+      const targetPersona = personaStoreRef.current.personas.find(
+        (p) => p.id === snapshot.personaId
+      );
+      if (!targetPersona) return;
+
+      const newSpokenTurns: MemoryTranscriptLine[] = targetPersona.captions
+        .filter(
+          (entry): entry is CaptionEntry & { speaker: 'user' | 'model' } =>
+            !snapshot.existingIds.has(entry.id) &&
+            !isDividerEntry(entry) &&
+            (entry.speaker === 'user' || entry.speaker === 'model') &&
+            entry.text.trim().length > 0
+        )
+        .map((entry) => ({
+          speaker: entry.speaker,
+          text: entry.text.trim(),
+        }))
+        .slice(-MAX_CONSOLIDATION_TRANSCRIPT_LINES);
+
+      if (newSpokenTurns.length >= 2) {
+        void runMemoryConsolidation(snapshot.personaId, {
+          trigger: 'auto',
+          transcriptOverride: newSpokenTurns,
+          durationSeconds: elapsedSec,
+          mode: snapshot.mode,
+        });
+      }
+    }, 200);
+
+    return () => window.clearTimeout(timer);
+  }, [activePersona.captions, activePersona.id, activePersona.mode, isCallActive, runMemoryConsolidation, status]);
+
+  const handleSavePersonaMemory = useCallback(
+    async (patch: { content?: string; autoUpdate?: boolean; useGlobalMemory?: boolean }) => {
+      const personaId = activePersona.id;
+      const nowIso = new Date().toISOString();
+      if (authEnabled && authUser && dbHydrated) {
+        const res = await saveDbPersonaMemory(personaId, patch);
+        setMemoryStore((prev) => {
+          const prevBundle = getPersonaMemoryBundle(prev, personaId);
+          return {
+            ...prev,
+            byPersona: {
+              ...prev.byPersona,
+              [personaId]: {
+                ...prevBundle,
+                memory: res.memory,
+              },
+            },
+          };
+        });
+      } else {
+        setMemoryStore((prev) => {
+          const prevBundle = getPersonaMemoryBundle(prev, personaId);
+          return {
+            ...prev,
+            byPersona: {
+              ...prev.byPersona,
+              [personaId]: {
+                ...prevBundle,
+                memory: {
+                  ...prevBundle.memory,
+                  ...(patch.content !== undefined ? { content: patch.content.trim() } : {}),
+                  ...(patch.autoUpdate !== undefined ? { autoUpdate: patch.autoUpdate } : {}),
+                  ...(patch.useGlobalMemory !== undefined
+                    ? { useGlobalMemory: patch.useGlobalMemory }
+                    : {}),
+                  updatedAt: nowIso,
+                },
+              },
+            },
+          };
+        });
+      }
+    },
+    [activePersona.id, authEnabled, authUser, dbHydrated]
+  );
+
+  const handleSaveGlobalMemory = useCallback(
+    async (content: string) => {
+      if (authEnabled && authUser && dbHydrated) {
+        const saved = await saveDbGlobalMemory(content);
+        setMemoryStore((prev) => ({
+          ...prev,
+          global: saved,
+        }));
+      } else {
+        setMemoryStore((prev) => ({
+          ...prev,
+          global: {
+            content: content.trim(),
+            updatedAt: new Date().toISOString(),
+          },
+        }));
+      }
+    },
+    [authEnabled, authUser, dbHydrated]
+  );
+
+  const handleDeleteCallSummary = useCallback(
+    async (summaryId: string) => {
+      const personaId = activePersona.id;
+      if (authEnabled && authUser && dbHydrated) {
+        await deleteDbCallSummary(personaId, summaryId);
+      }
+      setMemoryStore((prev) => {
+        const prevBundle = getPersonaMemoryBundle(prev, personaId);
+        return {
+          ...prev,
+          byPersona: {
+            ...prev.byPersona,
+            [personaId]: {
+              ...prevBundle,
+              summaries: prevBundle.summaries.filter((s) => s.id !== summaryId),
+            },
+          },
+        };
+      });
+    },
+    [activePersona.id, authEnabled, authUser, dbHydrated]
+  );
+
+  const handleConsolidateNow = useCallback(async () => {
+    await runMemoryConsolidation(activePersona.id, {
+      trigger: 'manual',
+      mode: activePersona.mode,
+    });
+  }, [activePersona.id, activePersona.mode, runMemoryConsolidation]);
+
   const handleAuthenticated = useCallback((user: AuthUser) => {
     setAuthUser(user);
     setHasUsers(true);
@@ -524,6 +900,8 @@ export default function App() {
     }
     setAuthUser(null);
     setDbHydrated(false);
+    setMemoryDrawerOpen(false);
+    setMemoryStore({ global: { content: '', updatedAt: null }, byPersona: {} });
     setHasSavedServerApiKey(false);
     setSavedApiKeyPreview(null);
     setCustomApiKey('');
@@ -706,7 +1084,16 @@ export default function App() {
           void updateDbPersona(editingId, draft).catch(() => {});
         }
         if (isCallActive && !modeChanged && instructionChanged) {
-          syncLiveSystemInstruction(draft.systemInstruction);
+          const latestBundle = getPersonaMemoryBundle(memoryStoreRef.current, editingId);
+          syncLiveSystemInstruction(
+            composeSystemInstructionWithMemory({
+              baseInstruction: draft.systemInstruction,
+              globalMemory: memoryStoreRef.current.global.content,
+              personaMemory: latestBundle.memory.content,
+              useGlobalMemory: latestBundle.memory.useGlobalMemory,
+              recentSummaries: latestBundle.summaries,
+            })
+          );
         }
       } else {
         if (isCallActive) {
@@ -761,12 +1148,34 @@ export default function App() {
       const next = deletePersonaInStore(current, id);
       const deleted = next !== current;
       setPersonaStore(next);
+      if (deleted) {
+        setMemoryStore((prev) => {
+          if (!(id in prev.byPersona)) return prev;
+          const nextByPersona = { ...prev.byPersona };
+          delete nextByPersona[id];
+          return { ...prev, byPersona: nextByPersona };
+        });
+      }
       if (deleted && authEnabled && authUser && dbHydrated) {
         void deleteDbPersona(id).catch(() => {});
         void saveDbSettings({ settings: { activePersonaId: next.activePersonaId } }).catch(() => {});
       }
     },
     [activePersona.id, authEnabled, authUser, dbHydrated, endCall, isCallActive]
+  );
+
+  const handleTogglePinPersona = useCallback(
+    (id: string) => {
+      const target = personaStoreRef.current.personas.find((p) => p.id === id);
+      if (!target) return;
+      const nextPinned = !Boolean(target.pinned);
+      // Pinning/unpinning never alters lastMessageAt so unpinning returns to true chronological spot
+      setPersonaStore((prev) => updatePersonaInStore(prev, id, { pinned: nextPinned }));
+      if (authEnabled && authUser && dbHydrated) {
+        void updateDbPersona(id, { pinned: nextPinned }).catch(() => {});
+      }
+    },
+    [authEnabled, authUser, dbHydrated]
   );
 
   const handleNewChat = useCallback(() => {
@@ -905,7 +1314,16 @@ export default function App() {
       }
 
       if (isCallActive && instructionChanged) {
-        syncLiveSystemInstruction(saved.systemInstruction);
+        const latestBundle = getPersonaMemoryBundle(memoryStoreRef.current, activePersona.id);
+        syncLiveSystemInstruction(
+          composeSystemInstructionWithMemory({
+            baseInstruction: saved.systemInstruction,
+            globalMemory: memoryStoreRef.current.global.content,
+            personaMemory: latestBundle.memory.content,
+            useGlobalMemory: latestBundle.memory.useGlobalMemory,
+            recentSummaries: latestBundle.summaries,
+          })
+        );
       }
     },
     [
@@ -960,7 +1378,13 @@ export default function App() {
   // Global Ctrl+V image paste anywhere while on an active connected call
   useEffect(() => {
     const handlePaste = (event: ClipboardEvent) => {
-      if (status !== 'connected' || settingsOpen || activityLogOpen || personaModalState.open) {
+      if (
+        status !== 'connected' ||
+        settingsOpen ||
+        activityLogOpen ||
+        memoryDrawerOpen ||
+        personaModalState.open
+      ) {
         return;
       }
       const items = event.clipboardData?.items;
@@ -978,12 +1402,12 @@ export default function App() {
     };
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
-  }, [activityLogOpen, handleImageBlobSend, personaModalState.open, settingsOpen, status]);
+  }, [activityLogOpen, handleImageBlobSend, memoryDrawerOpen, personaModalState.open, settingsOpen, status]);
 
   // Global keyboard shortcuts: M to toggle mute, Space for Push-to-Talk
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (settingsOpen || activityLogOpen || personaModalState.open) return;
+      if (settingsOpen || activityLogOpen || memoryDrawerOpen || personaModalState.open) return;
       if (isTypingTarget(event.target)) return;
 
       // Push-to-Talk: Hold Space to talk (ignore button focus so Space doesn't double-click)
@@ -1032,6 +1456,7 @@ export default function App() {
   }, [
     activityLogOpen,
     isCallActive,
+    memoryDrawerOpen,
     personaModalState.open,
     pushToTalkEnabled,
     setPttHolding,
@@ -1048,6 +1473,14 @@ export default function App() {
   };
 
   const hasCustomApiKey = customApiKey.trim().length > 0 || hasSavedServerApiKey;
+  const isActivePersonaConsolidating = consolidatingPersonaIds.includes(activePersona.id);
+  const hasActiveLivingMemory = Boolean(
+    activeMemoryBundle.memory.content.trim() ||
+      (activeMemoryBundle.memory.useGlobalMemory && memoryStore.global.content.trim()) ||
+      activeMemoryBundle.summaries.length > 0
+  );
+  const canConsolidateActivePersona =
+    extractSpokenCaptions(activePersona.captions, MAX_CONSOLIDATION_TRANSCRIPT_LINES).length >= 2;
 
   if (!authChecked) {
     return (
@@ -1090,12 +1523,13 @@ export default function App() {
         onEditPersona={(persona) => setPersonaModalState({ open: true, editing: persona })}
         onDuplicatePersona={handleDuplicatePersona}
         onDeletePersona={handleDeletePersona}
+        onTogglePinPersona={handleTogglePinPersona}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Top Bar */}
-        <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[#232428] bg-[#141518] px-3 sm:gap-3 sm:px-6">
-          <div className="flex min-w-0 items-center gap-2">
+        <header className="safe-area-top flex min-h-14 shrink-0 items-center justify-between gap-1.5 border-b border-[#232428] bg-[#141518] px-2.5 sm:gap-3 sm:px-6">
+          <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
             <button
               type="button"
               onClick={() => setMobilePersonasOpen(true)}
@@ -1106,7 +1540,7 @@ export default function App() {
             </button>
 
             <Volume2 className="hidden h-5 w-5 shrink-0 text-[#80848E] sm:block" aria-hidden="true" />
-            <h1 className="truncate text-base font-semibold tracking-tight text-[#F2F3F5] whitespace-nowrap">
+            <h1 className="truncate text-sm font-semibold tracking-tight text-[#F2F3F5] sm:text-base whitespace-nowrap">
               {activePersona.name}
             </h1>
             <span aria-hidden="true" className="hidden text-[#4E5058] sm:inline">
@@ -1127,8 +1561,8 @@ export default function App() {
             )}
           </div>
 
-          {/* Right controls: Read-Only Persona Mode Badge + AI Volume Slider + Live Telemetry Pill + Settings */}
-          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
+          {/* Right controls: Read-Only Persona Mode Badge + AI Volume Slider + Live Telemetry Pill + Memory + Activity + Settings */}
+          <div className="flex shrink-0 items-center gap-1 sm:gap-2">
             {/* Read-only Mode Badge driven by active persona */}
             <div
               data-testid="active-mode-badge"
@@ -1137,7 +1571,7 @@ export default function App() {
                   ? 'This persona uses Duplex 1 (Full-Duplex voice + 1 FPS screen share). Edit persona to change.'
                   : 'This persona uses Live 1 (voice, hybrid text, memory & search). Edit persona to change.'
               }
-              className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2.5 text-xs font-medium whitespace-nowrap ${
+              className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium whitespace-nowrap sm:px-2.5 sm:text-xs ${
                 isDuplexMode
                   ? 'border-[#5865F2]/45 bg-[#5865F2]/15 text-[#C5CCFF]'
                   : 'border-[#2B2D31] bg-[#1E1F22] text-[#B5BAC1]'
@@ -1295,6 +1729,47 @@ export default function App() {
               </button>
             )}
 
+            {/* Living Memory Button (icon-only on small/mobile screens to keep single-row header clean) */}
+            <button
+              type="button"
+              onClick={() => setMemoryDrawerOpen(true)}
+              aria-label="Open Living Memory"
+              aria-expanded={memoryDrawerOpen}
+              data-testid="memory-drawer-button"
+              title={
+                isActivePersonaConsolidating
+                  ? `Consolidating ${activePersona.name}'s living memory...`
+                  : hasActiveLivingMemory
+                    ? `Living Memory active for ${activePersona.name}`
+                    : `Open Living Memory for ${activePersona.name}`
+              }
+              className={`relative inline-flex h-9 items-center gap-1.5 rounded-lg border px-2 sm:px-2.5 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 ${
+                memoryDrawerOpen
+                  ? 'border-[#5865F2]/60 bg-[#23263A] text-[#D8DCFF]'
+                  : 'border-[#2B2D31] bg-[#1E1F22] text-[#DBDEE1] hover:bg-[#2B2D31] hover:text-white'
+              }`}
+            >
+              {isActivePersonaConsolidating ? (
+                <Loader2 className="h-4 w-4 animate-spin text-[#9BA6FA]" aria-hidden="true" />
+              ) : (
+                <Brain
+                  className={`h-4 w-4 ${hasActiveLivingMemory ? 'text-[#9BA6FA]' : 'text-[#949BA4]'}`}
+                  aria-hidden="true"
+                />
+              )}
+              <span className="hidden xl:inline">Memory</span>
+              {(hasActiveLivingMemory || isActivePersonaConsolidating) && (
+                <span
+                  aria-hidden="true"
+                  className={`absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full ${
+                    isActivePersonaConsolidating
+                      ? 'animate-pulse bg-[#57F287]'
+                      : 'bg-[#9BA6FA]'
+                  }`}
+                />
+              )}
+            </button>
+
             {/* Activity Log (Pulse) Button */}
             <button
               type="button"
@@ -1305,7 +1780,7 @@ export default function App() {
               aria-label="Open Activity Log"
               aria-expanded={activityLogOpen}
               title="Live Activity Log (last 60 session events)"
-              className="relative inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#2B2D31] bg-[#1E1F22] px-2.5 text-sm font-medium text-[#DBDEE1] transition-colors hover:bg-[#2B2D31] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
+              className="relative inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#2B2D31] bg-[#1E1F22] px-2 sm:px-2.5 text-sm font-medium text-[#DBDEE1] transition-colors hover:bg-[#2B2D31] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
             >
               <Activity
                 className={`h-4 w-4 ${hasUnreadAlert ? 'text-[#F0B232]' : 'text-[#949BA4]'}`}
@@ -1324,7 +1799,7 @@ export default function App() {
               type="button"
               onClick={() => setSettingsOpen(true)}
               aria-label="Open Settings"
-              className="inline-flex h-9 items-center gap-2 rounded-lg border border-[#2B2D31] bg-[#1E1F22] px-2.5 sm:px-3 text-sm font-medium text-[#DBDEE1] transition-colors hover:bg-[#2B2D31] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
+              className="inline-flex h-9 items-center gap-2 rounded-lg border border-[#2B2D31] bg-[#1E1F22] px-2 sm:px-3 text-sm font-medium text-[#DBDEE1] transition-colors hover:bg-[#2B2D31] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
             >
               <Settings className="h-4 w-4 text-[#949BA4]" aria-hidden="true" />
               <span className="hidden sm:inline">Settings</span>
@@ -1458,7 +1933,7 @@ export default function App() {
         </main>
 
         {/* Bottom Call Control Dock */}
-        <footer className="shrink-0 border-t border-[#232428] bg-[#141518] px-3 py-3 sm:px-6 sm:py-3.5">
+        <footer className="safe-area-bottom shrink-0 border-t border-[#232428] bg-[#141518] px-3 pt-3 sm:px-6 sm:pt-3.5">
           <div className="mx-auto flex max-w-4xl items-center justify-center gap-1.5 sm:gap-2.5">
             {/* Mute / Push-to-Talk Control */}
             <button
@@ -1702,6 +2177,23 @@ export default function App() {
         events={activityEvents}
         onClose={() => setActivityLogOpen(false)}
         onClear={clearActivityEvents}
+      />
+
+      <MemoryDrawer
+        isOpen={memoryDrawerOpen}
+        persona={activePersona}
+        globalMemory={memoryStore.global}
+        personaMemory={activeMemoryBundle.memory}
+        summaries={activeMemoryBundle.summaries}
+        isConsolidating={isActivePersonaConsolidating}
+        canConsolidate={canConsolidateActivePersona}
+        isLoading={loadingMemoryPersonaId === activePersona.id}
+        isSyncedMode={Boolean(authEnabled && authUser && dbHydrated)}
+        onClose={() => setMemoryDrawerOpen(false)}
+        onSavePersonaMemory={handleSavePersonaMemory}
+        onSaveGlobalMemory={handleSaveGlobalMemory}
+        onDeleteSummary={handleDeleteCallSummary}
+        onConsolidateNow={handleConsolidateNow}
       />
 
       <PersonaModal

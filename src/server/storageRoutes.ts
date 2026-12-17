@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type { GoogleGenAI } from '@google/genai';
 import express from 'express';
 import type { Response } from 'express';
 import {
@@ -7,6 +8,7 @@ import {
   normalizeLiveModelId,
 } from '../constants/defaultPrompt.ts';
 import { AVATAR_COLOR_OPTIONS, isValidVoiceName } from '../constants/personas.ts';
+import { getUserDecryptedApiKey } from './auth.ts';
 import type { RequestWithAuth } from './auth.ts';
 import {
   decryptSecret,
@@ -15,6 +17,27 @@ import {
   resolveSessionSecret,
 } from './cryptoUtils.ts';
 import { getPool, isDbConfigured, isDbConnected } from './db.ts';
+import {
+  buildMemoryConsolidationSystemInstruction,
+  buildMemoryConsolidationUserPrompt,
+  MAX_CONSOLIDATION_TRANSCRIPT_LINES,
+  MEMORY_CONSOLIDATION_MODEL,
+  MEMORY_CONSOLIDATION_RESPONSE_SCHEMA,
+  parseMemoryConsolidationPayload,
+  sanitizeMemoryText,
+  sanitizeTranscriptForConsolidation,
+} from './memoryEngine.ts';
+import type { CallSummaryEntry } from '../utils/memoryHelpers.ts';
+import { MAX_GLOBAL_MEMORY_CHARS, MAX_PERSONA_MEMORY_CHARS } from '../utils/memoryHelpers.ts';
+
+export type TextClientResolver = (customApiKey?: string | null) => {
+  client: GoogleGenAI | null;
+  source: 'custom' | 'env' | 'none';
+};
+
+export interface StorageRouterOptions {
+  getTextClient?: TextClientResolver;
+}
 
 interface PersonaRow {
   id: string;
@@ -24,8 +47,20 @@ interface PersonaRow {
   mode: string;
   system_instruction: string;
   sort_order: number;
+  pinned: boolean;
+  last_message_at: Date | string | null;
   created_at: Date | string;
   updated_at: Date | string;
+}
+
+interface CallSummaryRow {
+  id: string;
+  persona_id: string;
+  mode: string;
+  summary: string;
+  duration_seconds: number;
+  message_count: number;
+  created_at: Date | string;
 }
 
 interface MessageRow {
@@ -83,6 +118,7 @@ function sanitizePersonaInput(raw: unknown, fallbackIndex = 0) {
     typeof obj.sortOrder === 'number' && Number.isFinite(obj.sortOrder)
       ? Math.floor(obj.sortOrder)
       : fallbackIndex;
+  const pinned = obj.pinned === true;
 
   return {
     id,
@@ -92,6 +128,7 @@ function sanitizePersonaInput(raw: unknown, fallbackIndex = 0) {
     mode,
     systemInstruction,
     sortOrder,
+    pinned,
   };
 }
 
@@ -205,8 +242,24 @@ function sanitizeSyncedSettingsPatch(raw: unknown): Record<string, unknown> {
   return patch;
 }
 
-export function createStorageRouter(): express.Router {
+export function createStorageRouter(options: StorageRouterOptions = {}): express.Router {
   const router = express.Router();
+  const inFlightConsolidations = new Set<string>();
+
+  function mapCallSummaryRow(row: CallSummaryRow) {
+    const createdAtDate = new Date(row.created_at);
+    return {
+      id: row.id,
+      personaId: row.persona_id,
+      mode: row.mode === 'duplex' ? ('duplex' as const) : ('live' as const),
+      summary: row.summary,
+      durationSeconds: Math.max(0, Number(row.duration_seconds) || 0),
+      messageCount: Math.max(0, Number(row.message_count) || 0),
+      createdAt: Number.isFinite(createdAtDate.getTime())
+        ? createdAtDate.toISOString()
+        : new Date().toISOString(),
+    };
+  }
 
   // ---- Personas CRUD ----
 
@@ -217,10 +270,10 @@ export function createStorageRouter(): express.Router {
     try {
       const pool = getPool();
       const personasRes = await pool.query<PersonaRow>(
-        `SELECT id, name, avatar_color, voice_name, mode, system_instruction, sort_order, created_at, updated_at
+        `SELECT id, name, avatar_color, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
          FROM personas
          WHERE user_id = $1
-         ORDER BY sort_order ASC, created_at ASC`,
+         ORDER BY pinned DESC, last_message_at DESC NULLS LAST, updated_at DESC, sort_order ASC, created_at ASC`,
         [auth.userId]
       );
 
@@ -250,16 +303,27 @@ export function createStorageRouter(): express.Router {
         messagesByPersona.set(row.persona_id, list);
       }
 
-      const personas = personasRes.rows.map((p) => ({
-        id: p.id,
-        name: p.name,
-        avatarColor: p.avatar_color,
-        voiceName: isValidVoiceName(p.voice_name) ? p.voice_name : 'Aoede',
-        mode: p.mode === 'duplex' ? 'duplex' : 'live',
-        systemInstruction: p.system_instruction,
-        captions: messagesByPersona.get(p.id) ?? [],
-        resumptionHandle: null,
-      }));
+      const personas = personasRes.rows.map((p) => {
+        const lastMsgDate = p.last_message_at ? new Date(p.last_message_at) : null;
+        const updatedDate = new Date(p.updated_at);
+        return {
+          id: p.id,
+          name: p.name,
+          avatarColor: p.avatar_color,
+          voiceName: isValidVoiceName(p.voice_name) ? p.voice_name : 'Aoede',
+          mode: p.mode === 'duplex' ? 'duplex' : 'live',
+          systemInstruction: p.system_instruction,
+          captions: messagesByPersona.get(p.id) ?? [],
+          resumptionHandle: null,
+          pinned: Boolean(p.pinned),
+          lastMessageAt:
+            lastMsgDate && Number.isFinite(lastMsgDate.getTime())
+              ? lastMsgDate.toISOString()
+              : null,
+          updatedAt: Number.isFinite(updatedDate.getTime()) ? updatedDate.toISOString() : null,
+          sortOrder: p.sort_order,
+        };
+      });
 
       res.json({ personas, isEmptyAccount: false });
     } catch {
@@ -280,8 +344,8 @@ export function createStorageRouter(): express.Router {
     try {
       const pool = getPool();
       await pool.query(
-        `INSERT INTO personas (id, user_id, name, avatar_color, voice_name, mode, system_instruction, sort_order)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        `INSERT INTO personas (id, user_id, name, avatar_color, voice_name, mode, system_instruction, sort_order, pinned)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          ON CONFLICT (user_id, id) DO UPDATE SET
            name = EXCLUDED.name,
            avatar_color = EXCLUDED.avatar_color,
@@ -289,6 +353,7 @@ export function createStorageRouter(): express.Router {
            mode = EXCLUDED.mode,
            system_instruction = EXCLUDED.system_instruction,
            sort_order = EXCLUDED.sort_order,
+           pinned = EXCLUDED.pinned,
            updated_at = NOW()`,
         [
           clean.id,
@@ -299,6 +364,7 @@ export function createStorageRouter(): express.Router {
           clean.mode,
           clean.systemInstruction,
           clean.sortOrder,
+          clean.pinned,
         ]
       );
 
@@ -307,6 +373,8 @@ export function createStorageRouter(): express.Router {
           ...clean,
           captions: [],
           resumptionHandle: null,
+          lastMessageAt: null,
+          updatedAt: new Date().toISOString(),
         },
       });
     } catch {
@@ -328,7 +396,7 @@ export function createStorageRouter(): express.Router {
     try {
       const pool = getPool();
       const existingRes = await pool.query<PersonaRow>(
-        `SELECT id, name, avatar_color, voice_name, mode, system_instruction, sort_order
+        `SELECT id, name, avatar_color, voice_name, mode, system_instruction, sort_order, pinned
          FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1`,
         [auth.userId, personaId]
       );
@@ -340,8 +408,8 @@ export function createStorageRouter(): express.Router {
           return;
         }
         await pool.query(
-          `INSERT INTO personas (id, user_id, name, avatar_color, voice_name, mode, system_instruction, sort_order)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          `INSERT INTO personas (id, user_id, name, avatar_color, voice_name, mode, system_instruction, sort_order, pinned)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
           [
             created.id,
             auth.userId,
@@ -351,9 +419,10 @@ export function createStorageRouter(): express.Router {
             created.mode,
             created.systemInstruction,
             created.sortOrder,
+            created.pinned,
           ]
         );
-        res.json({ ok: true, id: created.id });
+        res.json({ ok: true, id: created.id, pinned: created.pinned });
         return;
       }
 
@@ -379,25 +448,42 @@ export function createStorageRouter(): express.Router {
         typeof body.sortOrder === 'number' && Number.isFinite(body.sortOrder)
           ? Math.floor(body.sortOrder)
           : existing.sort_order;
+      const nextPinned = typeof body.pinned === 'boolean' ? body.pinned : Boolean(existing.pinned);
+
+      // Keep last_message_at strictly message-driven; only bump updated_at when non-pin fields change
+      const hasContentChange =
+        nextName !== existing.name ||
+        nextColor !== existing.avatar_color ||
+        nextVoice !== existing.voice_name ||
+        nextMode !== existing.mode ||
+        nextInstruction !== existing.system_instruction ||
+        nextSortOrder !== existing.sort_order;
 
       await pool.query(
-        `UPDATE personas
-         SET name = $3, avatar_color = $4, voice_name = $5, mode = $6,
-             system_instruction = $7, sort_order = $8, updated_at = NOW()
-         WHERE user_id = $1 AND id = $2`,
-        [
-          auth.userId,
-          personaId,
-          nextName,
-          nextColor,
-          nextVoice,
-          nextMode,
-          nextInstruction,
-          nextSortOrder,
-        ]
+        hasContentChange
+          ? `UPDATE personas
+             SET name = $3, avatar_color = $4, voice_name = $5, mode = $6,
+                 system_instruction = $7, sort_order = $8, pinned = $9, updated_at = NOW()
+             WHERE user_id = $1 AND id = $2`
+          : `UPDATE personas
+             SET pinned = $3
+             WHERE user_id = $1 AND id = $2`,
+        hasContentChange
+          ? [
+              auth.userId,
+              personaId,
+              nextName,
+              nextColor,
+              nextVoice,
+              nextMode,
+              nextInstruction,
+              nextSortOrder,
+              nextPinned,
+            ]
+          : [auth.userId, personaId, nextPinned]
       );
 
-      res.json({ ok: true, id: personaId });
+      res.json({ ok: true, id: personaId, pinned: nextPinned });
     } catch {
       res.status(500).json({ error: 'Failed to update persona.' });
     }
@@ -496,6 +582,7 @@ export function createStorageRouter(): express.Router {
         return;
       }
 
+      let latestSpokenAt: Date | null = null;
       for (const msg of sanitized) {
         await pool.query(
           `INSERT INTO messages (id, persona_id, user_id, role, text, image_data_url, meta_json, created_at)
@@ -515,9 +602,28 @@ export function createStorageRouter(): express.Router {
             msg.createdAtDate,
           ]
         );
+        if (
+          (msg.role === 'user' || msg.role === 'model') &&
+          (!latestSpokenAt || msg.createdAtDate.getTime() > latestSpokenAt.getTime())
+        ) {
+          latestSpokenAt = msg.createdAtDate;
+        }
       }
 
-      res.status(201).json({ ok: true, savedCount: sanitized.length });
+      if (latestSpokenAt) {
+        await pool.query(
+          `UPDATE personas
+           SET last_message_at = GREATEST(COALESCE(last_message_at, to_timestamp(0)), $3::timestamptz)
+           WHERE user_id = $1 AND id = $2`,
+          [auth.userId, personaId, latestSpokenAt]
+        );
+      }
+
+      res.status(201).json({
+        ok: true,
+        savedCount: sanitized.length,
+        ...(latestSpokenAt ? { lastMessageAt: latestSpokenAt.toISOString() } : {}),
+      });
     } catch {
       res.status(500).json({ error: 'Failed to persist message.' });
     }
@@ -535,6 +641,16 @@ export function createStorageRouter(): express.Router {
       await pool.query(
         'DELETE FROM messages WHERE user_id = $1 AND persona_id = $2 AND id = $3',
         [auth.userId, personaId, messageId]
+      );
+      await pool.query(
+        `UPDATE personas
+         SET last_message_at = (
+           SELECT MAX(created_at)
+           FROM messages
+           WHERE user_id = $1 AND persona_id = $2 AND role IN ('user', 'model')
+         )
+         WHERE user_id = $1 AND id = $2`,
+        [auth.userId, personaId]
       );
       res.json({ ok: true });
     } catch {
@@ -554,6 +670,10 @@ export function createStorageRouter(): express.Router {
         auth.userId,
         personaId,
       ]);
+      await pool.query(
+        'UPDATE personas SET last_message_at = NULL WHERE user_id = $1 AND id = $2',
+        [auth.userId, personaId]
+      );
       res.json({ ok: true });
     } catch {
       res.status(500).json({ error: 'Failed to clear chat history.' });
@@ -703,8 +823,8 @@ export function createStorageRouter(): express.Router {
         if (!cleanPersona) continue;
 
         await client.query(
-          `INSERT INTO personas (id, user_id, name, avatar_color, voice_name, mode, system_instruction, sort_order)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+          `INSERT INTO personas (id, user_id, name, avatar_color, voice_name, mode, system_instruction, sort_order, pinned)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
            ON CONFLICT (user_id, id) DO UPDATE SET
              name = EXCLUDED.name,
              avatar_color = EXCLUDED.avatar_color,
@@ -712,6 +832,7 @@ export function createStorageRouter(): express.Router {
              mode = EXCLUDED.mode,
              system_instruction = EXCLUDED.system_instruction,
              sort_order = EXCLUDED.sort_order,
+             pinned = COALESCE(personas.pinned, false) OR EXCLUDED.pinned,
              updated_at = NOW()`,
           [
             cleanPersona.id,
@@ -722,6 +843,7 @@ export function createStorageRouter(): express.Router {
             cleanPersona.mode,
             cleanPersona.systemInstruction,
             cleanPersona.sortOrder,
+            cleanPersona.pinned,
           ]
         );
         importedPersonas += 1;
@@ -755,6 +877,17 @@ export function createStorageRouter(): express.Router {
           );
           importedMessages += 1;
         }
+
+        await client.query(
+          `UPDATE personas
+           SET last_message_at = (
+             SELECT MAX(created_at)
+             FROM messages
+             WHERE user_id = $1 AND persona_id = $2 AND role IN ('user', 'model')
+           )
+           WHERE user_id = $1 AND id = $2`,
+          [auth.userId, cleanPersona.id]
+        );
       }
 
       // Optionally merge safe non-secret preferences if provided
@@ -786,6 +919,503 @@ export function createStorageRouter(): express.Router {
       client.release();
     }
   });
+
+  // ---- Living 3-Layer Memory Engine (Global Memory, Persona Memory, Call Summaries, Consolidation) ----
+
+  router.get('/memory/global', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    try {
+      const pool = getPool();
+      const result = await pool.query<{ content: string; updated_at: Date | string }>(
+        `SELECT content, updated_at FROM user_global_memory WHERE user_id = $1 LIMIT 1`,
+        [auth.userId]
+      );
+      const row = result.rows[0];
+      res.json({
+        content: row?.content ?? '',
+        updatedAt: row?.updated_at ? new Date(row.updated_at).toISOString() : null,
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to load global memory.' });
+    }
+  });
+
+  router.put('/memory/global', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const content = sanitizeMemoryText(body.content, MAX_GLOBAL_MEMORY_CHARS);
+
+    try {
+      const pool = getPool();
+      const result = await pool.query<{ content: string; updated_at: Date | string }>(
+        `INSERT INTO user_global_memory (user_id, content, updated_at)
+         VALUES ($1, $2, NOW())
+         ON CONFLICT (user_id) DO UPDATE SET
+           content = EXCLUDED.content,
+           updated_at = NOW()
+         RETURNING content, updated_at`,
+        [auth.userId, content]
+      );
+      const row = result.rows[0];
+      res.json({
+        content: row?.content ?? content,
+        updatedAt: row?.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to save global memory.' });
+    }
+  });
+
+  router.get('/personas/:id/memory', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    const personaId = String(req.params.id ?? '').trim().slice(0, 120);
+    if (!personaId) {
+      res.status(400).json({ error: 'Invalid persona ID.' });
+      return;
+    }
+
+    try {
+      const pool = getPool();
+      const [memRes, sumRes] = await Promise.all([
+        pool.query<{
+          content: string;
+          auto_update: boolean;
+          use_global_memory: boolean;
+          updated_at: Date | string;
+        }>(
+          `SELECT content, auto_update, use_global_memory, updated_at
+           FROM persona_memory
+           WHERE user_id = $1 AND persona_id = $2
+           LIMIT 1`,
+          [auth.userId, personaId]
+        ),
+        pool.query<CallSummaryRow>(
+          `SELECT id, persona_id, mode, summary, duration_seconds, message_count, created_at
+           FROM call_summaries
+           WHERE user_id = $1 AND persona_id = $2
+           ORDER BY created_at DESC
+           LIMIT 50`,
+          [auth.userId, personaId]
+        ),
+      ]);
+
+      const memRow = memRes.rows[0];
+      res.json({
+        memory: {
+          personaId,
+          content: memRow?.content ?? '',
+          autoUpdate: memRow ? Boolean(memRow.auto_update) : true,
+          useGlobalMemory: memRow ? Boolean(memRow.use_global_memory) : true,
+          updatedAt: memRow?.updated_at ? new Date(memRow.updated_at).toISOString() : null,
+        },
+        summaries: sumRes.rows.map(mapCallSummaryRow),
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to load persona memory.' });
+    }
+  });
+
+  router.put('/personas/:id/memory', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    const personaId = String(req.params.id ?? '').trim().slice(0, 120);
+    if (!personaId) {
+      res.status(400).json({ error: 'Invalid persona ID.' });
+      return;
+    }
+
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+
+    try {
+      const pool = getPool();
+      const ownerCheck = await pool.query<{ id: string }>(
+        'SELECT id FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1',
+        [auth.userId, personaId]
+      );
+      if (ownerCheck.rows.length === 0) {
+        res.status(404).json({ error: 'Persona not found.' });
+        return;
+      }
+
+      const existingRes = await pool.query<{
+        content: string;
+        auto_update: boolean;
+        use_global_memory: boolean;
+      }>(
+        `SELECT content, auto_update, use_global_memory
+         FROM persona_memory
+         WHERE user_id = $1 AND persona_id = $2
+         LIMIT 1`,
+        [auth.userId, personaId]
+      );
+      const existing = existingRes.rows[0];
+
+      const nextContent =
+        typeof body.content === 'string'
+          ? sanitizeMemoryText(body.content, MAX_PERSONA_MEMORY_CHARS)
+          : existing?.content ?? '';
+      const nextAutoUpdate =
+        typeof body.autoUpdate === 'boolean'
+          ? body.autoUpdate
+          : existing
+            ? Boolean(existing.auto_update)
+            : true;
+      const nextUseGlobal =
+        typeof body.useGlobalMemory === 'boolean'
+          ? body.useGlobalMemory
+          : existing
+            ? Boolean(existing.use_global_memory)
+            : true;
+
+      const savedRes = await pool.query<{
+        content: string;
+        auto_update: boolean;
+        use_global_memory: boolean;
+        updated_at: Date | string;
+      }>(
+        `INSERT INTO persona_memory (user_id, persona_id, content, auto_update, use_global_memory, updated_at)
+         VALUES ($1, $2, $3, $4, $5, NOW())
+         ON CONFLICT (user_id, persona_id) DO UPDATE SET
+           content = EXCLUDED.content,
+           auto_update = EXCLUDED.auto_update,
+           use_global_memory = EXCLUDED.use_global_memory,
+           updated_at = NOW()
+         RETURNING content, auto_update, use_global_memory, updated_at`,
+        [auth.userId, personaId, nextContent, nextAutoUpdate, nextUseGlobal]
+      );
+
+      const saved = savedRes.rows[0];
+      res.json({
+        memory: {
+          personaId,
+          content: saved?.content ?? nextContent,
+          autoUpdate: saved ? Boolean(saved.auto_update) : nextAutoUpdate,
+          useGlobalMemory: saved ? Boolean(saved.use_global_memory) : nextUseGlobal,
+          updatedAt: saved?.updated_at
+            ? new Date(saved.updated_at).toISOString()
+            : new Date().toISOString(),
+        },
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to save persona memory.' });
+    }
+  });
+
+  router.delete(
+    '/personas/:id/summaries/:summaryId',
+    async (req: RequestWithAuth, res: Response) => {
+      const auth = requireAuthedDbUser(req, res);
+      if (!auth) return;
+
+      const personaId = String(req.params.id ?? '').trim().slice(0, 120);
+      const summaryId = String(req.params.summaryId ?? '').trim().slice(0, 120);
+      if (!personaId || !summaryId) {
+        res.status(400).json({ error: 'Invalid persona or summary ID.' });
+        return;
+      }
+
+      try {
+        const pool = getPool();
+        await pool.query(
+          `DELETE FROM call_summaries
+           WHERE user_id = $1 AND persona_id = $2 AND id = $3`,
+          [auth.userId, personaId, summaryId]
+        );
+        res.json({ ok: true });
+      } catch {
+        res.status(500).json({ error: 'Failed to delete call summary.' });
+      }
+    }
+  );
+
+  router.post(
+    '/personas/:id/memory/consolidate',
+    async (req: RequestWithAuth, res: Response) => {
+      const dbEnabled = isDbConfigured();
+      if (dbEnabled && !isDbConnected()) {
+        res.status(503).json({ error: 'Database persistence is currently unavailable.' });
+        return;
+      }
+      if (dbEnabled && !req.authUser?.id) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+
+      const personaId = String(req.params.id ?? '').trim().slice(0, 120);
+      if (!personaId) {
+        res.status(400).json({ error: 'Invalid persona ID.' });
+        return;
+      }
+
+      const lockKey = `${req.authUser?.id ?? 'local'}::${personaId}`;
+      if (inFlightConsolidations.has(lockKey)) {
+        res.status(409).json({
+          error: 'Memory consolidation is already running for this persona.',
+          code: 'already_consolidating',
+        });
+        return;
+      }
+
+      const body =
+        req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const durationSeconds =
+        typeof body.durationSeconds === 'number' && Number.isFinite(body.durationSeconds)
+          ? Math.max(0, Math.floor(body.durationSeconds))
+          : 0;
+      const mode: 'live' | 'duplex' = body.mode === 'duplex' ? 'duplex' : 'live';
+      const clientCustomApiKey =
+        typeof body.customApiKey === 'string' ? body.customApiKey.trim().slice(0, 256) : '';
+
+      inFlightConsolidations.add(lockKey);
+      try {
+        let personaName =
+          typeof body.personaName === 'string' && body.personaName.trim()
+            ? body.personaName.trim().slice(0, 60)
+            : 'Persona';
+        let existingGlobalMemory =
+          typeof body.existingGlobalMemory === 'string'
+            ? sanitizeMemoryText(body.existingGlobalMemory, MAX_GLOBAL_MEMORY_CHARS)
+            : '';
+        let existingPersonaMemory =
+          typeof body.existingPersonaMemory === 'string'
+            ? sanitizeMemoryText(body.existingPersonaMemory, MAX_PERSONA_MEMORY_CHARS)
+            : '';
+        let autoUpdate = typeof body.autoUpdate === 'boolean' ? body.autoUpdate : true;
+        let useGlobalMemory =
+          typeof body.useGlobalMemory === 'boolean' ? body.useGlobalMemory : true;
+
+        // Strictly text-only transcript lines (strips any imageDataUrl / imageThumbnail)
+        let transcript = sanitizeTranscriptForConsolidation(
+          body.transcript,
+          MAX_CONSOLIDATION_TRANSCRIPT_LINES
+        );
+
+        const userId = req.authUser?.id ?? null;
+
+        if (dbEnabled && userId) {
+          const pool = getPool();
+          const personaRes = await pool.query<{ id: string; name: string }>(
+            'SELECT id, name FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1',
+            [userId, personaId]
+          );
+          const personaRow = personaRes.rows[0];
+          if (!personaRow) {
+            res.status(404).json({ error: 'Persona not found.' });
+            return;
+          }
+          personaName = personaRow.name;
+
+          const [globalRes, memRes] = await Promise.all([
+            pool.query<{ content: string }>(
+              'SELECT content FROM user_global_memory WHERE user_id = $1 LIMIT 1',
+              [userId]
+            ),
+            pool.query<{
+              content: string;
+              auto_update: boolean;
+              use_global_memory: boolean;
+            }>(
+              `SELECT content, auto_update, use_global_memory
+               FROM persona_memory
+               WHERE user_id = $1 AND persona_id = $2
+               LIMIT 1`,
+              [userId, personaId]
+            ),
+          ]);
+
+          existingGlobalMemory = globalRes.rows[0]?.content ?? '';
+          if (memRes.rows[0]) {
+            existingPersonaMemory = memRes.rows[0].content ?? '';
+            autoUpdate = Boolean(memRes.rows[0].auto_update);
+            useGlobalMemory = Boolean(memRes.rows[0].use_global_memory);
+          }
+
+          // Fallback to latest ~60 text-only DB messages if caller didn't pass transcript lines
+          if (transcript.length < 2) {
+            const msgRes = await pool.query<{ role: string; text: string }>(
+              `SELECT role, text
+               FROM (
+                 SELECT role, text, created_at, id
+                 FROM messages
+                 WHERE user_id = $1 AND persona_id = $2 AND role IN ('user', 'model')
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT $3
+               ) recent
+               ORDER BY created_at ASC, id ASC`,
+              [userId, personaId, MAX_CONSOLIDATION_TRANSCRIPT_LINES]
+            );
+            transcript = sanitizeTranscriptForConsolidation(
+              msgRes.rows,
+              MAX_CONSOLIDATION_TRANSCRIPT_LINES
+            );
+          }
+        }
+
+        if (transcript.length < 2) {
+          res.status(400).json({
+            error: 'Need at least 2 spoken conversation turns to consolidate memory.',
+          });
+          return;
+        }
+
+        const rawCustomApiKey =
+          clientCustomApiKey || (userId ? await getUserDecryptedApiKey(userId) : null) || '';
+        const resolver = options.getTextClient;
+        if (!resolver) {
+          res.status(500).json({ error: 'Memory distiller client is not configured.' });
+          return;
+        }
+        const { client } = resolver(rawCustomApiKey);
+        if (!client) {
+          res.status(400).json({
+            error: 'No Gemini API key configured. Open Settings to paste your Custom API Key.',
+          });
+          return;
+        }
+
+        const response = await client.models.generateContent({
+          model: MEMORY_CONSOLIDATION_MODEL,
+          contents: buildMemoryConsolidationUserPrompt({
+            personaName,
+            existingGlobalMemory,
+            existingPersonaMemory,
+            transcript,
+          }),
+          config: {
+            systemInstruction: buildMemoryConsolidationSystemInstruction(personaName),
+            responseMimeType: 'application/json',
+            responseSchema: MEMORY_CONSOLIDATION_RESPONSE_SCHEMA,
+          },
+        });
+
+        const parsed = parseMemoryConsolidationPayload(
+          response.text ?? '',
+          existingGlobalMemory
+        );
+
+        const nowIso = new Date().toISOString();
+        let savedSummary: CallSummaryEntry | null = parsed.callSummary
+          ? {
+              id: crypto.randomUUID(),
+              personaId,
+              mode,
+              summary: parsed.callSummary,
+              durationSeconds,
+              messageCount: transcript.length,
+              createdAt: nowIso,
+            }
+          : null;
+
+        let savedPersonaUpdatedAt = nowIso;
+        let savedGlobalUpdatedAt: string | null = parsed.globalMemoryUpdated ? nowIso : null;
+
+        if (dbEnabled && userId) {
+          const pool = getPool();
+          const memSaveRes = await pool.query<{ updated_at: Date | string }>(
+            `INSERT INTO persona_memory (user_id, persona_id, content, auto_update, use_global_memory, updated_at)
+             VALUES ($1, $2, $3, $4, $5, NOW())
+             ON CONFLICT (user_id, persona_id) DO UPDATE SET
+               content = EXCLUDED.content,
+               updated_at = NOW()
+             RETURNING updated_at`,
+            [userId, personaId, parsed.personaMemory, autoUpdate, useGlobalMemory]
+          );
+          if (memSaveRes.rows[0]?.updated_at) {
+            savedPersonaUpdatedAt = new Date(memSaveRes.rows[0].updated_at).toISOString();
+          }
+
+          if (parsed.globalMemoryUpdated) {
+            const globalSaveRes = await pool.query<{ updated_at: Date | string }>(
+              `INSERT INTO user_global_memory (user_id, content, updated_at)
+               VALUES ($1, $2, NOW())
+               ON CONFLICT (user_id) DO UPDATE SET
+                 content = EXCLUDED.content,
+                 updated_at = NOW()
+               RETURNING updated_at`,
+              [userId, parsed.globalMemory]
+            );
+            if (globalSaveRes.rows[0]?.updated_at) {
+              savedGlobalUpdatedAt = new Date(globalSaveRes.rows[0].updated_at).toISOString();
+            }
+          }
+
+          if (savedSummary) {
+            const sumSaveRes = await pool.query<CallSummaryRow>(
+              `INSERT INTO call_summaries (id, user_id, persona_id, mode, summary, duration_seconds, message_count, created_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+               RETURNING id, persona_id, mode, summary, duration_seconds, message_count, created_at`,
+              [
+                savedSummary.id,
+                userId,
+                personaId,
+                mode,
+                savedSummary.summary,
+                durationSeconds,
+                transcript.length,
+              ]
+            );
+            if (sumSaveRes.rows[0]) {
+              savedSummary = mapCallSummaryRow(sumSaveRes.rows[0]);
+            }
+          }
+        }
+
+        res.json({
+          memory: {
+            personaId,
+            content: parsed.personaMemory,
+            autoUpdate,
+            useGlobalMemory,
+            updatedAt: savedPersonaUpdatedAt,
+          },
+          globalMemory: {
+            content: parsed.globalMemory,
+            updatedAt: savedGlobalUpdatedAt,
+          },
+          globalMemoryUpdated: parsed.globalMemoryUpdated,
+          callSummary: savedSummary,
+          model: MEMORY_CONSOLIDATION_MODEL,
+        });
+      } catch (err) {
+        const rawMessage = err instanceof Error ? err.message : 'Memory consolidation failed.';
+        const lower = rawMessage.toLowerCase();
+        if (
+          lower.includes('429') ||
+          lower.includes('quota') ||
+          lower.includes('resource_exhausted')
+        ) {
+          res.status(429).json({
+            error: 'Rate limit hit (429) — memory update skipped for now. Try again shortly.',
+          });
+          return;
+        }
+        if (
+          lower.includes('api_key_invalid') ||
+          lower.includes('api key not valid') ||
+          lower.includes('permission_denied') ||
+          lower.includes('403') ||
+          lower.includes('401')
+        ) {
+          res.status(401).json({
+            error: 'API key rejected — check your Custom API Key in Settings.',
+          });
+          return;
+        }
+        res.status(500).json({
+          error: rawMessage || 'Could not consolidate memory. Please try again.',
+        });
+      } finally {
+        inFlightConsolidations.delete(lockKey);
+      }
+    }
+  );
 
   // ---- Usage Session Tracking ----
 
