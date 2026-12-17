@@ -771,3 +771,209 @@ test('per-persona mode defaults existing/legacy personas to live, persists duple
     assert.equal(parsedSingle.personas[0].mode, 'duplex');
   }
 });
+
+test('Duplex transcript.start/delta/end/complete preserves saved user role from transcript_id Map, saves transcriptId on bubbles, never creates blank bubbles, and finalizes only the matching bubble', () => {
+  const streamState = new DuplexSessionStreamState();
+  let captions: CaptionEntry[] = [];
+
+  // 1. User transcript.start (source omitted / client -> saved as "user"). No blank bubble created!
+  const userStart = parseDuplexServerEvents(
+    JSON.stringify({
+      event_type: 'transcript.start',
+      transcript_id: 'tr_0',
+      source: 'user',
+    })
+  );
+  assert.equal(userStart.length, 1);
+  assert.equal(userStart[0].kind, 'transcript.start');
+  if (userStart[0].kind === 'transcript.start') {
+    assert.equal(userStart[0].role, 'user');
+    streamState.startTranscript(userStart[0].transcriptId, userStart[0].role, 2000);
+  }
+  assert.equal(captions.length, 0);
+
+  // 2. Model transcript.start (stream_id: "out_0" -> saved as "model"). No blank bubble created!
+  const modelStart = parseDuplexServerEvents(
+    JSON.stringify({
+      event_type: 'output.transcript.start',
+      transcript_id: 'tr_1',
+      stream_id: 'out_0',
+      source: 'model',
+    })
+  );
+  assert.equal(modelStart.length, 1);
+  assert.equal(modelStart[0].kind, 'transcript.start');
+  if (modelStart[0].kind === 'transcript.start') {
+    assert.equal(modelStart[0].role, 'model');
+    streamState.startTranscript(modelStart[0].transcriptId, modelStart[0].role, 2001);
+  }
+  assert.equal(captions.length, 0);
+
+  // 3. transcript.delta arrives for tr_0 WITHOUT source -> MUST keep saved "user" role from Map
+  const userDelta1 = parseDuplexServerEvents(
+    JSON.stringify({
+      event_type: 'transcript.delta',
+      transcript_id: 'tr_0',
+      delta: 'Do you really want ',
+    })
+  );
+  assert.equal(userDelta1.length, 1);
+  assert.equal(userDelta1[0].kind, 'transcript.append');
+  if (userDelta1[0].kind === 'transcript.append') {
+    assert.equal(userDelta1[0].transcriptId, 'tr_0');
+    assert.equal(userDelta1[0].roleHint, undefined);
+    const { ref } = streamState.getOrCreateTranscript(
+      userDelta1[0].transcriptId!,
+      userDelta1[0].roleHint ?? 'model'
+    );
+    assert.equal(ref.role, 'user');
+    captions = appendTrackedCaption(
+      captions,
+      ref.captionId,
+      ref.role,
+      userDelta1[0].text,
+      userDelta1[0].finished,
+      2010,
+      ref.transcriptId
+    );
+  }
+
+  // 4. output.transcript.delta arrives for tr_1 WITHOUT source -> routes strictly to tr_1 ("model")
+  const modelDelta1 = parseDuplexServerEvents(
+    JSON.stringify({
+      event_type: 'output.transcript.delta',
+      transcript_id: 'tr_1',
+      text: 'Oh, we are jumping ',
+    })
+  );
+  assert.equal(modelDelta1.length, 1);
+  assert.equal(modelDelta1[0].kind, 'transcript.append');
+  if (modelDelta1[0].kind === 'transcript.append') {
+    const { ref } = streamState.getOrCreateTranscript(
+      modelDelta1[0].transcriptId!,
+      modelDelta1[0].roleHint ?? 'model'
+    );
+    assert.equal(ref.role, 'model');
+    captions = appendTrackedCaption(
+      captions,
+      ref.captionId,
+      ref.role,
+      modelDelta1[0].text,
+      modelDelta1[0].finished,
+      2020,
+      ref.transcriptId
+    );
+  }
+
+  // 5. Second user delta arrives AFTER model bubble opened -> MUST append ONLY to tr_0 ("user")
+  const userDelta2 = parseDuplexServerEvents(
+    JSON.stringify({
+      event_type: 'output.transcript.delta',
+      transcript_id: 'tr_0',
+      text: 'to fight me?',
+    })
+  );
+  assert.equal(userDelta2.length, 1);
+  assert.equal(userDelta2[0].kind, 'transcript.append');
+  if (userDelta2[0].kind === 'transcript.append') {
+    const { ref } = streamState.getOrCreateTranscript(
+      userDelta2[0].transcriptId!,
+      userDelta2[0].roleHint ?? 'model'
+    );
+    assert.equal(ref.role, 'user');
+    captions = appendTrackedCaption(
+      captions,
+      ref.captionId,
+      ref.role,
+      userDelta2[0].text,
+      userDelta2[0].finished,
+      2030,
+      ref.transcriptId
+    );
+  }
+
+  // 6. content.delta carrying transcript_id ALSO routes through transcript.append + Map lookup
+  const modelDelta2 = parseDuplexServerEvents(
+    JSON.stringify({
+      event_type: 'content.delta',
+      transcript_id: 'tr_1',
+      delta: { type: 'text', text: 'straight in!' },
+    })
+  );
+  assert.equal(modelDelta2.length, 1);
+  assert.equal(modelDelta2[0].kind, 'transcript.append');
+  if (modelDelta2[0].kind === 'transcript.append') {
+    const { ref } = streamState.getOrCreateTranscript(
+      modelDelta2[0].transcriptId!,
+      modelDelta2[0].roleHint ?? 'model'
+    );
+    assert.equal(ref.role, 'model');
+    captions = appendTrackedCaption(
+      captions,
+      ref.captionId,
+      ref.role,
+      modelDelta2[0].text,
+      modelDelta2[0].finished,
+      2040,
+      ref.transcriptId
+    );
+  }
+
+  // Verify bubbles are isolated with transcriptId saved on each
+  assert.equal(captions.length, 2);
+  assert.equal(captions[0].speaker, 'user');
+  assert.equal(captions[0].transcriptId, 'tr_0');
+  assert.equal(captions[0].text, 'Do you really want to fight me?');
+  assert.equal(captions[0].isFinal, false);
+  assert.equal(captions[1].speaker, 'model');
+  assert.equal(captions[1].transcriptId, 'tr_1');
+  assert.equal(captions[1].text, 'Oh, we are jumping straight in!');
+  assert.equal(captions[1].isFinal, false);
+
+  // 7. transcript.end for tr_0 finalizes ONLY tr_0 (tr_1 stays open!) and removes tr_0 from Map
+  const userEnd = parseDuplexServerEvents(
+    JSON.stringify({ event_type: 'transcript.end', transcript_id: 'tr_0' })
+  );
+  assert.equal(userEnd.length, 1);
+  assert.equal(userEnd[0].kind, 'transcript.stop');
+  const stoppedUser = streamState.stopTranscript('tr_0');
+  assert.ok(stoppedUser);
+  captions = finalizeTrackedCaption(captions, stoppedUser.transcriptId, false);
+
+  assert.equal(captions[0].isFinal, true);
+  assert.equal(captions[1].isFinal, false);
+  assert.equal(streamState.getActiveTranscriptCount(), 1);
+
+  // 8. output.transcript.complete for tr_1 finalizes tr_1 and removes it from Map
+  const modelComplete = parseDuplexServerEvents(
+    JSON.stringify({ event_type: 'output.transcript.complete', transcript_id: 'tr_1' })
+  );
+  assert.equal(modelComplete.length, 1);
+  assert.equal(modelComplete[0].kind, 'transcript.stop');
+  const stoppedModel = streamState.stopTranscript('tr_1');
+  assert.ok(stoppedModel);
+  captions = finalizeTrackedCaption(captions, stoppedModel.transcriptId, false);
+
+  assert.equal(captions[1].isFinal, true);
+  assert.equal(streamState.getActiveTranscriptCount(), 0);
+
+  // 9. Next call reuses transcript_id "tr_0" -> must create a brand-new bubble instead of mutating finalized tr_0
+  const newCallRef = streamState.startTranscript('tr_0', 'model', 3000);
+  captions = appendTrackedCaption(
+    captions,
+    newCallRef.captionId,
+    newCallRef.role,
+    'Welcome back!',
+    false,
+    3010,
+    newCallRef.transcriptId
+  );
+  assert.equal(captions.length, 3);
+  assert.equal(captions[0].text, 'Do you really want to fight me?');
+  assert.equal(captions[0].speaker, 'user');
+  assert.equal(captions[2].speaker, 'model');
+  assert.equal(captions[2].transcriptId, 'tr_0');
+  assert.equal(captions[2].text, 'Welcome back!');
+  assert.equal(captions[2].isFinal, false);
+});
+

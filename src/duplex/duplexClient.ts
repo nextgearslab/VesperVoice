@@ -535,7 +535,7 @@ export class DuplexSessionStreamState {
   ): DuplexTranscriptRef {
     const id = transcriptId || `tr_${++this.counter}`;
     const existing = this.transcripts.get(id);
-    if (existing) {
+    if (existing && existing.role === role) {
       return existing;
     }
     this.counter += 1;
@@ -773,7 +773,9 @@ export function parseDuplexServerEvents(rawData: string): ParsedDuplexServerEven
   const contentObj = asRecord(obj.content);
   const streamId = typeof obj.stream_id === 'string' && obj.stream_id ? obj.stream_id : undefined;
   const transcriptId =
-    typeof obj.transcript_id === 'string' && obj.transcript_id ? obj.transcript_id : undefined;
+    (typeof obj.transcript_id === 'string' && obj.transcript_id) ||
+    (typeof deltaObj?.transcript_id === 'string' && deltaObj.transcript_id) ||
+    undefined;
   const topKeys = Object.keys(obj).filter((k) => k !== 'keySource');
 
   // 5. Interruption / barge-in events (including output.audio.cancel/clear/interrupt and
@@ -838,13 +840,17 @@ export function parseDuplexServerEvents(rawData: string): ParsedDuplexServerEven
     ];
   }
 
-  // 7. Google Live Interactions transcript lifecycle events (output/input.transcript.start/append/stop)
-  if (
-    eventType === 'output.transcript.start' ||
-    eventType === 'input.transcript.start' ||
-    eventType === 'output.transcription.start' ||
-    eventType === 'input.transcription.start'
-  ) {
+  // 7. Google Live Interactions transcript lifecycle events:
+  //    start / delta / append / end / stop / complete (with or without output./input. prefix)
+  const isTranscriptStartEvent =
+    eventTypeLower === 'transcript.start' ||
+    eventTypeLower === 'output.transcript.start' ||
+    eventTypeLower === 'input.transcript.start' ||
+    eventTypeLower === 'transcription.start' ||
+    eventTypeLower === 'output.transcription.start' ||
+    eventTypeLower === 'input.transcription.start';
+
+  if (isTranscriptStartEvent) {
     const rawSource = typeof obj.source === 'string' && obj.source ? obj.source : undefined;
     const role = resolveDuplexTranscriptRole(obj, eventType);
     return [
@@ -859,18 +865,29 @@ export function parseDuplexServerEvents(rawData: string): ParsedDuplexServerEven
     ];
   }
 
-  if (
-    eventType === 'output.transcript.append' ||
-    eventType === 'input.transcript.append' ||
-    eventType === 'output.transcription.append' ||
-    eventType === 'input.transcription.append'
-  ) {
+  const isTranscriptDeltaEvent =
+    eventTypeLower === 'transcript.delta' ||
+    eventTypeLower === 'output.transcript.delta' ||
+    eventTypeLower === 'input.transcript.delta' ||
+    eventTypeLower === 'transcript.append' ||
+    eventTypeLower === 'output.transcript.append' ||
+    eventTypeLower === 'input.transcript.append' ||
+    eventTypeLower === 'transcription.delta' ||
+    eventTypeLower === 'output.transcription.delta' ||
+    eventTypeLower === 'input.transcription.delta' ||
+    eventTypeLower === 'transcription.append' ||
+    eventTypeLower === 'output.transcription.append' ||
+    eventTypeLower === 'input.transcription.append';
+
+  if (isTranscriptDeltaEvent) {
     const text =
       (typeof obj.text === 'string' && obj.text) ||
       (typeof obj.delta === 'string' && obj.delta) ||
       (typeof obj.transcript === 'string' && obj.transcript) ||
       (typeof deltaObj?.text === 'string' && deltaObj.text) ||
       (typeof deltaObj?.transcript === 'string' && deltaObj.transcript) ||
+      (typeof deltaObj?.delta === 'string' && deltaObj.delta) ||
+      (typeof contentObj?.text === 'string' && contentObj.text) ||
       '';
     const hasExplicitRoleSignal =
       eventTypeLower.startsWith('input.') ||
@@ -895,12 +912,33 @@ export function parseDuplexServerEvents(rawData: string): ParsedDuplexServerEven
     ];
   }
 
-  if (
-    eventType === 'output.transcript.stop' ||
-    eventType === 'input.transcript.stop' ||
-    eventType === 'output.transcription.stop' ||
-    eventType === 'input.transcription.stop'
-  ) {
+  const isTranscriptEndEvent =
+    eventTypeLower === 'transcript.stop' ||
+    eventTypeLower === 'output.transcript.stop' ||
+    eventTypeLower === 'input.transcript.stop' ||
+    eventTypeLower === 'transcript.end' ||
+    eventTypeLower === 'output.transcript.end' ||
+    eventTypeLower === 'input.transcript.end' ||
+    eventTypeLower === 'transcript.complete' ||
+    eventTypeLower === 'output.transcript.complete' ||
+    eventTypeLower === 'input.transcript.complete' ||
+    eventTypeLower === 'transcript.done' ||
+    eventTypeLower === 'output.transcript.done' ||
+    eventTypeLower === 'input.transcript.done' ||
+    eventTypeLower === 'transcription.stop' ||
+    eventTypeLower === 'output.transcription.stop' ||
+    eventTypeLower === 'input.transcription.stop' ||
+    eventTypeLower === 'transcription.end' ||
+    eventTypeLower === 'output.transcription.end' ||
+    eventTypeLower === 'input.transcription.end' ||
+    eventTypeLower === 'transcription.complete' ||
+    eventTypeLower === 'output.transcription.complete' ||
+    eventTypeLower === 'input.transcription.complete' ||
+    eventTypeLower === 'transcription.done' ||
+    eventTypeLower === 'output.transcription.done' ||
+    eventTypeLower === 'input.transcription.done';
+
+  if (isTranscriptEndEvent) {
     const hasExplicitRoleSignal =
       eventTypeLower.startsWith('input.') ||
       typeof obj.source === 'string' ||
@@ -1044,29 +1082,56 @@ export function parseDuplexServerEvents(rawData: string): ParsedDuplexServerEven
       '';
 
     if (directText) {
-      const isUserRole =
-        obj.role === 'user' ||
-        obj.source === 'user' ||
-        deltaObj?.role === 'user' ||
-        eventTypeLower.startsWith('input.') ||
-        eventTypeLower.includes('user') ||
-        deltaTypeLower.includes('input') ||
-        deltaTypeLower.includes('user');
+      // If a transcript_id is present on any delta event, route through transcript.append
+      // so DuplexClient always resolves the speaker role from the transcript_id lookup Map first.
+      if (transcriptId) {
+        const hasExplicitRoleSignal =
+          eventTypeLower.startsWith('input.') ||
+          typeof obj.source === 'string' ||
+          typeof obj.role === 'string' ||
+          typeof deltaObj?.role === 'string' ||
+          Boolean(streamId);
+        const roleHint: 'user' | 'model' | undefined = hasExplicitRoleSignal
+          ? resolveDuplexTranscriptRole(
+              {
+                ...obj,
+                ...(typeof deltaObj?.role === 'string' && !obj.role ? { role: deltaObj.role } : {}),
+              },
+              eventType
+            )
+          : undefined;
+        events.push({
+          kind: 'transcript.append',
+          transcriptId,
+          text: directText,
+          ...(roleHint ? { roleHint } : {}),
+          finished: isFinished,
+        });
+      } else {
+        const isUserRole =
+          obj.role === 'user' ||
+          obj.source === 'user' ||
+          deltaObj?.role === 'user' ||
+          eventTypeLower.startsWith('input.') ||
+          eventTypeLower.includes('user') ||
+          deltaTypeLower.includes('input') ||
+          deltaTypeLower.includes('user');
 
-      if (isUserRole) {
-        if (!parsedInputContainer) {
+        if (isUserRole) {
+          if (!parsedInputContainer) {
+            events.push({
+              kind: 'input.transcript',
+              text: directText,
+              finished: isFinished,
+            });
+          }
+        } else if (!parsedOutputContainer) {
           events.push({
-            kind: 'input.transcript',
+            kind: 'output.transcript',
             text: directText,
             finished: isFinished,
           });
         }
-      } else if (!parsedOutputContainer) {
-        events.push({
-          kind: 'output.transcript',
-          text: directText,
-          finished: isFinished,
-        });
       }
     }
 
@@ -1393,13 +1458,12 @@ export class DuplexClient {
           }
           case 'transcript.append': {
             if (parsed.transcriptId && this.callbacks.onTranscriptAppend) {
-              const { ref, created } = this.streamState.getOrCreateTranscript(
+              // ALWAYS look up the saved role from the transcript_id Map first so a saved "user"
+              // role is never overwritten with "model" when source is omitted on the delta.
+              const { ref } = this.streamState.getOrCreateTranscript(
                 parsed.transcriptId,
                 parsed.roleHint ?? 'model'
               );
-              if (created) {
-                this.callbacks.onTranscriptStart?.(ref);
-              }
               this.callbacks.onTranscriptAppend({
                 ...ref,
                 text: parsed.text,
@@ -1415,9 +1479,13 @@ export class DuplexClient {
           case 'transcript.stop': {
             if (parsed.transcriptId && this.callbacks.onTranscriptStop) {
               const ref = this.streamState.stopTranscript(parsed.transcriptId);
-              if (ref) {
-                this.callbacks.onTranscriptStop(ref);
-              }
+              this.callbacks.onTranscriptStop(
+                ref ?? {
+                  transcriptId: parsed.transcriptId,
+                  captionId: parsed.transcriptId,
+                  role: parsed.roleHint ?? 'model',
+                }
+              );
             } else if (parsed.roleHint !== 'user') {
               this.callbacks.onTurnComplete();
             }

@@ -475,19 +475,19 @@ export function useDuplexVoiceCall({
         turnRequestStartedAtRef.current = null;
       },
       onTranscriptStart: () => {
-        // Tracked inside DuplexClient's transcript_id Map; wait until real text arrives before rendering a caption line
+        // Saved in DuplexClient's per-session transcript_id -> role Map; never create a blank bubble here.
       },
-      onTranscriptAppend: ({ captionId, role, text, finished }) => {
+      onTranscriptAppend: ({ transcriptId, captionId, role, text, finished }) => {
         if (userEndedRef.current || duplexClientRef.current !== client) return;
         if (!text && !finished) return;
         onUpdateCaptionsRef.current(targetPersonaId, (prev) =>
-          appendTrackedCaption(prev, captionId, role, text, finished)
+          appendTrackedCaption(prev, captionId, role, text, finished, undefined, transcriptId)
         );
       },
-      onTranscriptStop: ({ captionId }) => {
+      onTranscriptStop: ({ transcriptId, captionId }) => {
         if (userEndedRef.current || duplexClientRef.current !== client) return;
         onUpdateCaptionsRef.current(targetPersonaId, (prev) =>
-          finalizeTrackedCaption(prev, captionId, false)
+          finalizeTrackedCaption(prev, transcriptId || captionId, false)
         );
       },
       onInputTranscript: (text, finished) => {

@@ -2,6 +2,7 @@ export type CaptionSpeaker = 'user' | 'model' | 'system';
 
 export interface CaptionEntry {
   id: string;
+  transcriptId?: string;
   speaker: CaptionSpeaker;
   text: string;
   timestamp: number;
@@ -286,7 +287,8 @@ export function startTrackedCaption(
   entries: CaptionEntry[],
   captionId: string,
   speaker: 'user' | 'model',
-  now = Date.now()
+  now = Date.now(),
+  transcriptId?: string
 ): CaptionEntry[] {
   if (!captionId) return entries;
   if (entries.some((entry) => entry.id === captionId)) {
@@ -294,6 +296,7 @@ export function startTrackedCaption(
   }
   const nextEntry: CaptionEntry = {
     id: captionId,
+    ...(transcriptId ? { transcriptId } : {}),
     speaker,
     text: '',
     timestamp: now,
@@ -306,8 +309,32 @@ export function startTrackedCaption(
 }
 
 /**
- * Appends incremental text strictly to the caption entry matching `captionId`.
- * If `captionId` is not yet present (e.g., if `append` arrived without `start`), creates it.
+ * Finds the most recent open (non-final) caption bubble matching an explicit `transcriptId`
+ * (or `captionId` fallback) so overlapping full-duplex deltas update ONLY their matching bubble
+ * and never mutate a finalized bubble from an earlier call that reused `tr_0`.
+ */
+function findOpenTrackedCaptionIndex(
+  entries: CaptionEntry[],
+  captionId: string,
+  transcriptId?: string
+): number {
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    if (entry.isFinal) continue;
+    if (transcriptId && entry.transcriptId === transcriptId) {
+      return i;
+    }
+    if (captionId && (entry.id === captionId || entry.transcriptId === captionId)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Appends incremental text strictly to the open caption bubble matching `transcriptId` (or `captionId`).
+ * If no matching open bubble exists and `deltaText` is non-empty, creates a brand-new caption bubble
+ * saving `transcriptId` so subsequent deltas append ONLY to it. Never creates blank bubbles.
  */
 export function appendTrackedCaption(
   entries: CaptionEntry[],
@@ -315,21 +342,28 @@ export function appendTrackedCaption(
   speaker: 'user' | 'model',
   deltaText: string,
   isFinal = false,
-  now = Date.now()
+  now = Date.now(),
+  transcriptId?: string
 ): CaptionEntry[] {
-  if (!captionId) {
+  const effectiveTranscriptId = transcriptId || captionId;
+  if (!effectiveTranscriptId) {
     return appendCaptionDelta(entries, speaker, deltaText, isFinal, now);
   }
 
-  const index = entries.findIndex((entry) => entry.id === captionId);
+  const index = findOpenTrackedCaptionIndex(entries, captionId, effectiveTranscriptId);
   if (index >= 0) {
     const existing = entries[index];
-    const nextText = existing.text.length === 0 ? deltaText.replace(/^\s+/, '') : `${existing.text}${deltaText}`;
     if (!deltaText && !isFinal) {
       return entries;
     }
+    const nextText =
+      existing.text.length === 0 ? deltaText.replace(/^\s+/, '') : `${existing.text}${deltaText}`;
+    if (isFinal && nextText.trim().length === 0 && !existing.imageThumbnail) {
+      return [...entries.slice(0, index), ...entries.slice(index + 1)];
+    }
     const updated: CaptionEntry = {
       ...existing,
+      transcriptId: existing.transcriptId ?? effectiveTranscriptId,
       text: nextText,
       isFinal: isFinal || existing.isFinal,
     };
@@ -341,7 +375,8 @@ export function appendTrackedCaption(
     return entries;
   }
   const nextEntry: CaptionEntry = {
-    id: captionId,
+    id: captionId || createCaptionId(speaker, now),
+    transcriptId: effectiveTranscriptId,
     speaker,
     text: trimmedStart,
     timestamp: now,
@@ -354,24 +389,21 @@ export function appendTrackedCaption(
 }
 
 /**
- * Finalizes the caption entry matching `captionId` (removing its blinking cursor).
+ * Finalizes ONLY the open caption bubble matching `idOrTranscriptId` (stopping its blinking cursor).
  * If the entry never received any non-whitespace text, removes it cleanly so no ghost row remains.
  */
 export function finalizeTrackedCaption(
   entries: CaptionEntry[],
-  captionId: string,
+  idOrTranscriptId: string,
   interrupted = false
 ): CaptionEntry[] {
-  if (!captionId) return entries;
-  const index = entries.findIndex((entry) => entry.id === captionId);
+  if (!idOrTranscriptId) return entries;
+  const index = findOpenTrackedCaptionIndex(entries, idOrTranscriptId, idOrTranscriptId);
   if (index < 0) return entries;
 
   const existing = entries[index];
   if (existing.text.trim().length === 0 && !existing.imageThumbnail) {
     return [...entries.slice(0, index), ...entries.slice(index + 1)];
-  }
-  if (existing.isFinal && (!interrupted || existing.interrupted)) {
-    return entries;
   }
   const updated: CaptionEntry = {
     ...existing,
