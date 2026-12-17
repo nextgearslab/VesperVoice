@@ -1,5 +1,6 @@
 import {
   Brain,
+  Calendar,
   Check,
   Clock,
   Copy,
@@ -20,11 +21,13 @@ import {
   addMemoryBulletItem,
   countWords,
   DEFAULT_MAX_INJECTED_SUMMARIES,
+  formatBirthdayFact,
   hasAboutYouProfileContent,
   MAX_ABOUT_YOU_FIELD_CHARS,
   MAX_GLOBAL_MEMORY_CHARS,
   MAX_PERSONA_MEMORY_CHARS,
   MAX_PERSONA_MEMORY_WORDS,
+  parseBirthdayInput,
   parseMemoryBulletItems,
   removeMemoryBulletItem,
   sanitizeAboutYouProfile,
@@ -123,6 +126,7 @@ export function MemoryDrawer({
   const [inlineError, setInlineError] = useState<string | null>(null);
   const [inlineNotice, setInlineNotice] = useState<string | null>(null);
   const backdropMouseDownRef = useRef(false);
+  const birthdayDatePickerRef = useRef<HTMLInputElement | null>(null);
 
   const savedProfile = useMemo(
     () => sanitizeAboutYouProfile(globalMemory.profile),
@@ -169,6 +173,14 @@ export function MemoryDrawer({
     () => syncAboutYouToGlobalMemory(globalMemory.content, profileDraft),
     [globalMemory.content, profileDraft]
   );
+  const birthdayFactPreview = useMemo(
+    () => formatBirthdayFact(profileDraft.birthdayOrAge),
+    [profileDraft.birthdayOrAge]
+  );
+  const parsedBirthdayPreview = useMemo(
+    () => parseBirthdayInput(profileDraft.birthdayOrAge),
+    [profileDraft.birthdayOrAge]
+  );
 
   if (!isOpen) {
     return null;
@@ -180,7 +192,9 @@ export function MemoryDrawer({
   const profileDirty = !profilesEqual(profileDraft, savedProfile);
   const personaWordCount = countWords(editPersonaRaw ? personaDraft : personaMemory.content);
   const hasProfileValues = hasAboutYouProfileContent(profileDraft);
-  const missingProfileCount = missingProfileSyncPreview.addedItems.length;
+  const pendingProfileSyncCount =
+    missingProfileSyncPreview.addedItems.length + missingProfileSyncPreview.updatedItems.length;
+  const hasPendingProfileSync = missingProfileSyncPreview.changed;
 
   const flashNotice = (msg: string) => {
     setInlineNotice(msg);
@@ -309,14 +323,19 @@ export function MemoryDrawer({
         const synced = syncAboutYouToGlobalMemory(globalMemory.content, cleanProfile);
         await onSaveGlobalMemory({
           profile: cleanProfile,
-          ...(synced.addedItems.length > 0 ? { content: synced.content } : {}),
+          ...(synced.changed ? { content: synced.content } : {}),
         });
+        const totalSynced = synced.addedItems.length + synced.updatedItems.length;
         const feedback =
-          synced.addedItems.length > 0
-            ? `Saved · added ${synced.addedItems.length} ${synced.addedItems.length === 1 ? 'item' : 'items'} to Global Memory`
-            : forceCopyToGlobal
-              ? 'Already in Global Memory'
-              : 'Profile saved';
+          synced.updatedItems.length > 0 && synced.addedItems.length === 0
+            ? `Saved · updated ${synced.updatedItems.length} ${synced.updatedItems.length === 1 ? 'item' : 'items'} in Global Memory`
+            : totalSynced > 0
+              ? `Saved · synced ${totalSynced} ${totalSynced === 1 ? 'item' : 'items'} to Global Memory`
+              : synced.changed
+                ? 'Saved · cleaned up duplicates in Global Memory'
+                : forceCopyToGlobal
+                  ? 'Already up to date in Global Memory'
+                  : 'Profile saved';
         setProfileFeedback(feedback);
         window.setTimeout(() => {
           setProfileFeedback((curr) => (curr === feedback ? null : curr));
@@ -929,24 +948,81 @@ export function MemoryDrawer({
                   </div>
 
                   <div className="space-y-1">
-                    <label
-                      htmlFor="about-you-birthday"
-                      className="block text-[11px] font-medium text-[#B5BAC1]"
-                    >
-                      Birthday / Age
-                    </label>
-                    <input
-                      id="about-you-birthday"
-                      type="text"
-                      autoComplete="bday"
-                      maxLength={MAX_ABOUT_YOU_FIELD_CHARS}
-                      value={profileDraft.birthdayOrAge}
-                      onChange={(e) =>
-                        setProfileDraft((prev) => ({ ...prev, birthdayOrAge: e.target.value }))
-                      }
-                      placeholder="e.g. Oct 12 / 28"
-                      className="h-8 w-full rounded-lg border border-hairline bg-canvas px-2.5 text-xs text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
-                    />
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor="about-you-birthday"
+                        className="block text-[11px] font-medium text-[#B5BAC1]"
+                      >
+                        Birthday
+                      </label>
+                      {birthdayFactPreview?.parsed?.year != null && birthdayFactPreview.age !== null && (
+                        <span
+                          data-testid="about-you-calculated-age"
+                          className="rounded bg-[#23A55A]/15 px-1.5 py-0.5 font-mono text-[10px] font-medium leading-none text-[#57F287]"
+                        >
+                          Age {birthdayFactPreview.age}
+                        </span>
+                      )}
+                    </div>
+                    <div className="relative flex items-center">
+                      <input
+                        id="about-you-birthday"
+                        type="text"
+                        autoComplete="bday"
+                        maxLength={MAX_ABOUT_YOU_FIELD_CHARS}
+                        value={profileDraft.birthdayOrAge}
+                        onChange={(e) =>
+                          setProfileDraft((prev) => ({ ...prev, birthdayOrAge: e.target.value }))
+                        }
+                        placeholder="e.g. Jan 1, 1999 or Oct 12"
+                        title="Enter YYYY-MM-DD, Jan 1, 1999, or Oct 12 (birth year optional — age auto-calculates when year is included)"
+                        className="h-8 w-full rounded-lg border border-hairline bg-canvas pr-8 pl-2.5 text-xs text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
+                      />
+                      <input
+                        ref={birthdayDatePickerRef}
+                        type="date"
+                        tabIndex={-1}
+                        aria-label="Pick birthday from calendar"
+                        value={parsedBirthdayPreview?.isoDate ?? ''}
+                        max={new Date().toISOString().slice(0, 10)}
+                        min="1900-01-01"
+                        onChange={(e) => {
+                          const picked = e.target.value;
+                          if (!picked) return;
+                          const parsed = parseBirthdayInput(picked);
+                          setProfileDraft((prev) => ({
+                            ...prev,
+                            birthdayOrAge: parsed?.formattedDate ?? picked,
+                          }));
+                        }}
+                        className="pointer-events-none absolute right-0 h-0 w-0 opacity-0"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const picker = birthdayDatePickerRef.current as
+                            | (HTMLInputElement & { showPicker?: () => void })
+                            | null;
+                          if (!picker) return;
+                          try {
+                            if (typeof picker.showPicker === 'function') {
+                              picker.showPicker();
+                            } else {
+                              picker.focus();
+                              picker.click();
+                            }
+                          } catch {
+                            picker.focus();
+                            picker.click();
+                          }
+                        }}
+                        aria-label="Choose birthday date"
+                        title="Pick birthday from calendar (or type e.g. Jan 1, 1999 or Oct 12)"
+                        className="absolute right-1 flex h-6 w-6 items-center justify-center rounded-md text-[#80848E] transition-colors hover:bg-elevated-2 hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                      >
+                        <Calendar className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
                   </div>
 
                   <div className="space-y-1">
@@ -1008,12 +1084,12 @@ export function MemoryDrawer({
                   </label>
 
                   <div className="flex items-center gap-1.5">
-                    {hasProfileValues && missingProfileCount > 0 && !profileDraft.syncToGlobalMemory && (
+                    {hasProfileValues && hasPendingProfileSync && !profileDraft.syncToGlobalMemory && (
                       <button
                         type="button"
                         onClick={() => void handleSaveAboutYouProfile(true)}
                         disabled={savingProfile}
-                        title="Add missing About You facts to Global Memory without duplicates"
+                        title="Sync About You facts to Global Memory (updates existing items cleanly without duplicates)"
                         className="inline-flex h-8 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2.5 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white disabled:opacity-45"
                       >
                         <Copy className="h-3 w-3" aria-hidden="true" />
@@ -1027,7 +1103,7 @@ export function MemoryDrawer({
                       disabled={
                         savingProfile ||
                         (!profileDirty &&
-                          !(Boolean(profileDraft.syncToGlobalMemory) && missingProfileCount > 0))
+                          !(Boolean(profileDraft.syncToGlobalMemory) && hasPendingProfileSync))
                       }
                       className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#5865F2] px-3 text-xs font-semibold text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-elevated-2 disabled:text-[#80848E] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
                     >
@@ -1037,7 +1113,8 @@ export function MemoryDrawer({
                         <Save className="h-3.5 w-3.5" aria-hidden="true" />
                       )}
                       <span>
-                        {profileDraft.syncToGlobalMemory && missingProfileCount > 0
+                        {profileDraft.syncToGlobalMemory &&
+                        (pendingProfileSyncCount > 0 || hasPendingProfileSync)
                           ? 'Save & Copy'
                           : 'Save Profile'}
                       </span>

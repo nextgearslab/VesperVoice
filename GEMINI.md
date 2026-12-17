@@ -45,7 +45,7 @@ Critical engine invariants to preserve:
 - `src/server/db.ts` — PostgreSQL 16 `pg` pool and idempotent auto-migrations (`MIGRATION_SQL`).
 - `src/server/auth.ts` — Auth routes (`/api/auth/me`, `/register`, `/login`, `/logout`), 30-day HTTP-only session cookies, `requireAuth`, `requireAdmin`, `authenticateWsUpgrade`, and `getUserDecryptedApiKey`.
 - `src/server/cryptoUtils.ts` — Pure-JS `node:crypto` AES-256-GCM API key encryption/decryption and `SESSION_SECRET` helpers.
-- `src/server/storageRoutes.ts` — Protected REST API (`/api/personas*`, `/api/personas/:id/messages*`, `/api/personas/:id/reset`, `/api/settings`, `/api/import`, `/api/memory/global`, `/api/personas/:id/memory`, `/api/personas/:id/memory/consolidate`, `/api/personas/:id/summaries/:summaryId`, `/api/usage/*`, `/api/stats`).
+- `src/server/storageRoutes.ts` — Protected REST API (`/api/personas*`, `/api/personas/:id/messages*`, `/api/personas/:id/reset`, `/api/templates*`, `/api/settings`, `/api/import`, `/api/memory/global`, `/api/personas/:id/memory`, `/api/personas/:id/memory/consolidate`, `/api/personas/:id/summaries/:summaryId`, `/api/usage/*`, `/api/stats`).
 - `src/server/memoryEngine.ts` — 3-layer memory distiller (`gemini-3.5-flash-lite`) schema & prompt builders; re-exports pure helpers from `src/utils/memoryHelpers.ts`.
 - `src/server/adminRoutes.ts` — Admin-only endpoints (`/api/admin/overview`, `/config`, `/invites`, `/invites/:code`) for `VSP-XXXX-XXXX` invites & public registration toggle (`app_config`).
 - `src/server/usageSessions.ts` — Usage session duration clamping & heartbeat helpers.
@@ -64,8 +64,8 @@ Critical engine invariants to preserve:
 - `src/components/MiniCallOverlay.tsx` — Document Picture-in-Picture mini call overlay.
 - `src/components/PersonaAvatar.tsx` — Color, icon, or image avatar renderer for personas.
 - `src/components/TelemetryStrip.tsx` — Compact Discord-style Signal Pill (default) expanding to full Pro Telemetry strip.
-- `src/components/MemoryDrawer.tsx` — 3-layer Living Memory drawer (`Persona`, `Global` with compact `About You` structured profile & `Copy to Global Memory`, `Recaps` tabs; individual pruneable bullet items with `+ Add item` + optional raw edit; unambiguous `Memory Enabled`, `Include Global & About You`, `Auto-update after calls`, and `Include Call Recaps in calls` toggles; manual `Consolidate Now`; 1-click recap delete).
-- `src/components/PersonaModal.tsx` — Persona Customize / Create / AI Generate modal (voice preview, mode, avatar, raw `System Instructions`).
+- `src/components/MemoryDrawer.tsx` — 3-layer Living Memory drawer (`Persona`, `Global` with compact `About You` structured profile, clear `Birthday` input + calendar picker + auto-calculated age badge & `Copy to Global Memory`, `Recaps` tabs; individual pruneable bullet items with `+ Add item` + optional raw edit; unambiguous `Memory Enabled`, `Include Global & About You`, `Auto-update after calls`, and `Include Call Recaps in calls` toggles; manual `Consolidate Now`; 1-click recap delete).
+- `src/components/PersonaModal.tsx` — Persona Customize / Create / AI Generate modal (voice preview, mode, avatar, raw `System Instructions`, `Save as Template`, and `Templates` tab with user custom templates CRUD + 6 built-in starters, primary `Use Template` editor load + secondary `Quick Add`).
 - `src/components/SettingsDrawer.tsx` — Call Settings drawer (BYOK API key, Live model, Google Search toggle, PTT, audio devices, JSON export/import).
 - `src/components/ActivityLogDrawer.tsx` — Live call & memory event log drawer.
 - `src/components/StatsModal.tsx` — Talk time, mode split, and persona usage analytics modal.
@@ -73,8 +73,8 @@ Critical engine invariants to preserve:
 - `src/components/AuthScreen.tsx` — Login / invite-gated registration screen.
 
 ### Hooks, Transport, Audio & Constants
-- `src/hooks/useLiveVoiceCall.ts` — Live 1 WebSocket (`/ws/live`) lifecycle, VAD/mic/PTT, vision watch, session resumption, and 30-line fallback transcript seeding.
-- `src/hooks/useDuplexVoiceCall.ts` — Duplex 1 (`/ws/duplex`) call lifecycle, 1 FPS vision streaming, and `composedSystemInstruction` handoff.
+- `src/hooks/useLiveVoiceCall.ts` — Live 1 WebSocket (`/ws/live`) lifecycle, VAD/mic/PTT, vision watch, session resumption, fresh Start Call `resolveSystemInstruction` handoff, and 30-line fallback transcript seeding.
+- `src/hooks/useDuplexVoiceCall.ts` — Duplex 1 (`/ws/duplex`) call lifecycle, 1 FPS vision streaming, and fresh Start Call `resolveSystemInstruction` / `composedSystemInstruction` handoff.
 - `src/hooks/useUsageSessionTracker.ts` — Tracks active call sessions (`/api/usage/start`, 20s heartbeat, `/end`).
 - `src/hooks/useDocumentPip.ts` — Document Picture-in-Picture window lifecycle for `MiniCallOverlay`.
 - `src/duplex/duplexClient.ts` *(DO NOT REGRESS)* — Duplex 1 client transport and `transcript_id` role separation.
@@ -82,18 +82,19 @@ Critical engine invariants to preserve:
 - `src/constants/defaultPrompt.ts`, `src/constants/personas.ts`, `src/constants/personaTemplates.ts` — Default Live model IDs, voice catalog, starter personas, and prompt templates.
 
 ### Client Storage, API Sync & Pure Utilities (`src/utils/`)
-- `src/utils/syncClient.ts` — Typed REST client for auth, personas, messages (`clearDbMessages`, `deleteDbMessage`, `resetDbPersona`), settings, bulk import, usage/stats, admin, and 3-layer memory endpoints.
-- `src/utils/memoryHelpers.ts` — Pure 3-layer memory types (`AboutYouProfile`, `GlobalMemoryState`, `PersonaMemoryState`), defaults (`memoryEnabled: true`, `injectRecaps: false`), `ensurePersonaNameInInstruction`, `systemInstructionMentionsPersonaName`, `composeSystemInstructionWithMemory`, `parseMemoryBulletItems`, `serializeMemoryBulletItems`, `addMemoryBulletItem`, `removeMemoryBulletItem`, `syncAboutYouToGlobalMemory`, `parseMemoryConsolidationPayload`, `rewritePersonaNameInMemoryText`, `formatMemoryInjectionLog`, `shouldRunPostCallConsolidation`, and sanitizers.
+- `src/utils/syncClient.ts` — Typed REST client for auth, personas, custom persona templates (`/api/templates*`), messages (`clearDbMessages`, `deleteDbMessage`, `resetDbPersona`), settings, bulk import, usage/stats, admin, and 3-layer memory endpoints.
+- `src/utils/memoryHelpers.ts` — Pure 3-layer memory types (`AboutYouProfile`, `GlobalMemoryState`, `PersonaMemoryState`), defaults (`memoryEnabled: true`, `injectRecaps: false`), Start Call local date/time formatting & injection (`formatCurrentLocalDateTime`, `buildCurrentLocalDateTimeLine`, `ensureCurrentLocalDateTimeInInstruction`), birthday/age parsing & auto-calculation (`parseBirthdayInput`, `calculateAgeFromBirthday`, `formatBirthdayFact`), `ensurePersonaNameInInstruction`, `systemInstructionMentionsPersonaName`, `composeSystemInstructionWithMemory`, `dedupeMemoryBulletItems`, `parseMemoryBulletItems`, `serializeMemoryBulletItems`, `addMemoryBulletItem`, `removeMemoryBulletItem`, `syncAboutYouToGlobalMemory`, `parseMemoryConsolidationPayload`, `rewritePersonaNameInMemoryText`, `formatMemoryInjectionLog`, `shouldRunPostCallConsolidation`, and sanitizers.
 - `src/utils/memoryStorage.ts` — Local-only fallback persistence (`vesper_memory_state_v1`) for global memory, per-persona memory, call summaries, and `resetPersonaMemoryInStore`.
 - `src/utils/personaStorage.ts` — Persona store types, starter creation, CRUD, and `clearPersonaChatInStore`.
+- `src/utils/personaTemplateStorage.ts` — Custom persona template types, sanitizers, persona↔template conversion helpers (`createTemplateInputFromPersona`, `buildPersonaDraftFromTemplate`), and local-only fallback persistence (`vesper_custom_persona_templates_v1`).
 - `src/utils/settingsStorage.ts` — Local settings persistence and `VoiceEngineMode` types.
 - `src/utils/captions.ts` — Caption types, day dividers, `appendCallMemoryDivider`, `extractSpokenCaptions`, and search highlighting.
 - `src/utils/backupTransfer.ts` — JSON export/import and merge helpers (never exports raw API keys).
 - `src/utils/activityLog.ts`, `src/utils/audioCodec.ts`, `src/utils/audioDevices.ts`, `src/utils/imageFrame.ts`, `src/utils/personaAvatar.ts`, `src/utils/personaSorting.ts`, `src/utils/statsHelpers.ts`, `src/utils/telemetry.ts`, `src/utils/usageTracking.ts`, `src/utils/visualizerMath.ts`, `src/utils/voicePreviewCache.ts` — Pure frontend helpers.
-- `src/utils/*.test.ts` — DB-free unit tests (`audioCodec`, `backupTransfer`, `duplexClient`, `liveSessionLogic`, `overhaulFeatures`, `personaGenerator`, `personaStorage`, `phase1–4Features`, `telemetry`, `upgradeFeatures`, `voicePreview`; `90/90` passing baseline).
+- `src/utils/*.test.ts` — DB-free unit tests (`audioCodec`, `backupTransfer`, `duplexClient`, `liveSessionLogic`, `overhaulFeatures`, `personaGenerator`, `personaStorage`, `phase1–4Features`, `telemetry`, `upgradeFeatures`, `voicePreview`; `99/99` passing baseline).
 
 ### Postgres Schema Overview (`src/server/db.ts`)
-- `users`, `sessions` (30-day HTTP-only cookie), `user_settings` (AES-256-GCM encrypted API key), `personas`, `messages`, `usage_sessions`, `user_global_memory` (`content`, `profile_json` JSONB), `persona_memory` (`content`, `memory_enabled`, `auto_update`, `use_global_memory`, `inject_recaps`), `call_summaries`, `invite_codes`, `app_config`.
+- `users`, `sessions` (30-day HTTP-only cookie), `user_settings` (AES-256-GCM encrypted API key), `personas`, `persona_templates` (user-scoped custom persona templates), `messages`, `usage_sessions`, `user_global_memory` (`content`, `profile_json` JSONB), `persona_memory` (`content`, `memory_enabled`, `auto_update`, `use_global_memory`, `inject_recaps`), `call_summaries`, `invite_codes`, `app_config`.
 
 ## 5. Persona & Voice Style Baseline
 - Natural spoken English, dynamic pacing, tangents, real pushback/banter (PG-13 / Google ToS compliant).
@@ -112,3 +113,4 @@ Always end every code-editing task with a ready-to-paste `git commit` command (n
 - **2026-12-17:** Created `docs/VISION.md` and `GEMINI.md` to lock in the personal-first Discord Workbench vision, define honest session-reset & opt-in/non-harping memory rails, and establish a living codebase map.
 - **2026-12-17:** Replaced `"New Chat"` with explicit `Clear Chat` and `Full Reset` actions (`POST /api/personas/:id/reset`, local fallback reset, and active-call consolidation suppression guards).
 - **2026-12-17:** Implemented Step 2 memory & identity upgrades: persona name self-awareness injection for Live 1 & Duplex 1, strict Persona-bullet vs 1-sentence Recap distiller separation (and legacy-name suppression), master `memory_enabled` & `inject_recaps` columns/toggles with `Memory: Off` UI indicator, structured `About You` profile (`profile_json`) with deduplicated `Copy to Global Memory`, and individual pruneable bullet items with `+ Add item`.
+- **2026-12-17:** Implemented Step 3 upgrades: fresh Start Call current local date/time injection for Live 1 & Duplex 1 + About You / Global Memory deduplication, clear `Birthday` input with calendar picker + auto-calculated current age (`Birthday: Jan 1, 1999 (Age: 27)`) and clean in-place Global Memory updates, and reusable Custom Persona Templates (`persona_templates` Postgres table + `/api/templates*` routes + local fallback + `Save as Template` + primary `Use Template` editor flow & secondary `Quick Add`).

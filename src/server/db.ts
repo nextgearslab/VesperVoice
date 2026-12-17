@@ -194,6 +194,26 @@ CREATE TABLE IF NOT EXISTS app_config (
   value TEXT NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS persona_templates (
+  id TEXT NOT NULL,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  default_name TEXT NOT NULL,
+  tagline TEXT NOT NULL DEFAULT '',
+  avatar_color TEXT NOT NULL,
+  avatar_icon TEXT NULL,
+  avatar_image_url TEXT NULL,
+  voice_name TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'live',
+  system_instruction TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_persona_templates_user_updated
+  ON persona_templates(user_id, updated_at DESC, created_at DESC);
 `;
 
 export async function initDatabase(): Promise<{ configured: boolean; connected: boolean }> {

@@ -54,6 +54,10 @@ export interface MemoryTranscriptLine {
 export interface ComposeMemoryInstructionInput {
   baseInstruction: string;
   personaName?: string | null;
+  /** Optional reference Date/epoch for injecting current local date & time and auto-calculating age. */
+  now?: Date | number | string | null;
+  /** Optional IANA time zone override (defaults to user's local system time zone). */
+  timeZone?: string;
   memoryEnabled?: boolean;
   globalMemory?: string | null;
   aboutYouProfile?: AboutYouProfile | null;
@@ -98,9 +102,13 @@ export function sanitizeAboutYouProfile(raw: unknown): AboutYouProfile {
     return createEmptyAboutYouProfile();
   }
   const obj = raw as Record<string, unknown>;
+  const rawBirthday =
+    typeof obj.birthdayOrAge === 'string' && obj.birthdayOrAge.trim()
+      ? obj.birthdayOrAge
+      : obj.birthday;
   return {
     name: sanitizeProfileField(obj.name),
-    birthdayOrAge: sanitizeProfileField(obj.birthdayOrAge),
+    birthdayOrAge: sanitizeProfileField(rawBirthday),
     gender: sanitizeProfileField(obj.gender),
     location: sanitizeProfileField(obj.location),
     syncToGlobalMemory: obj.syncToGlobalMemory === true,
@@ -332,15 +340,389 @@ export function removeMemoryBulletItem(
   return serializeMemoryBulletItems(next, maxChars);
 }
 
+const MONTH_SHORT_NAMES = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+] as const;
+
+const MONTH_NAME_LOOKUP: Record<string, number> = {
+  jan: 1,
+  january: 1,
+  feb: 2,
+  february: 2,
+  mar: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  may: 5,
+  jun: 6,
+  june: 6,
+  jul: 7,
+  july: 7,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  dec: 12,
+  december: 12,
+};
+
+export interface ParsedBirthday {
+  month: number;
+  day: number;
+  year: number | null;
+  isoDate: string | null;
+  formattedDate: string;
+}
+
+export interface FormattedBirthdayFact {
+  label: 'Birthday' | 'Age';
+  value: string;
+  bullet: string;
+  parsed: ParsedBirthday | null;
+  age: number | null;
+}
+
+function resolveValidDate(input?: Date | number | string | null): Date | null {
+  if (input === null || input === undefined) return null;
+  const date = input instanceof Date ? input : new Date(input);
+  return Number.isFinite(date.getTime()) ? date : null;
+}
+
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) {
+    return false;
+  }
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return (
+    d.getUTCFullYear() === year &&
+    d.getUTCMonth() === month - 1 &&
+    d.getUTCDate() === day
+  );
+}
+
+function buildParsedBirthday(month: number, day: number, year: number | null): ParsedBirthday | null {
+  if (year !== null && (year < 1900 || year > 2100)) return null;
+  // Use leap year 2000 when birth year is omitted so Feb 29 is valid while Feb 30 is rejected
+  const checkYear = year ?? 2000;
+  if (!isValidCalendarDate(checkYear, month, day)) return null;
+  const monthLabel = MONTH_SHORT_NAMES[month - 1];
+  const formattedDate = year !== null ? `${monthLabel} ${day}, ${year}` : `${monthLabel} ${day}`;
+  const isoDate =
+    year !== null
+      ? `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+      : null;
+  return {
+    month,
+    day,
+    year,
+    isoDate,
+    formattedDate,
+  };
+}
+
+/**
+ * Parses common Birthday inputs while supporting optional birth year:
+ * - YYYY-MM-DD (e.g. "1999-01-01")
+ * - Month Day, Year (e.g. "Jan 1, 1999", "January 1 1999", "Oct 12th")
+ * - Day Month Year (e.g. "1 Jan 1999", "12 Oct")
+ * - Numeric MM/DD/YYYY (e.g. "01/01/1999")
+ * - Partial ISO "--MM-DD"
+ */
+export function parseBirthdayInput(raw: string | null | undefined): ParsedBirthday | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.replace(/\s+/g, ' ').trim();
+  if (!trimmed) return null;
+
+  // 1. YYYY-MM-DD / YYYY/MM/DD / YYYY.MM.DD
+  const isoMatch = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/.exec(trimmed);
+  if (isoMatch) {
+    return buildParsedBirthday(Number(isoMatch[2]), Number(isoMatch[3]), Number(isoMatch[1]));
+  }
+
+  // 2. Partial ISO --MM-DD
+  const partialIsoMatch = /^--(\d{1,2})-(\d{1,2})$/.exec(trimmed);
+  if (partialIsoMatch) {
+    return buildParsedBirthday(Number(partialIsoMatch[1]), Number(partialIsoMatch[2]), null);
+  }
+
+  // 3. Month Day[, Year] (e.g. "Jan 1, 1999", "October 12", "Oct 12th, 1998")
+  const monthFirstMatch =
+    /^([a-z]+)\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:(?:,\s*|\s+)(\d{4}))?$/i.exec(trimmed);
+  if (monthFirstMatch) {
+    const month = MONTH_NAME_LOOKUP[monthFirstMatch[1].toLowerCase()];
+    if (month) {
+      const day = Number(monthFirstMatch[2]);
+      const year = monthFirstMatch[3] ? Number(monthFirstMatch[3]) : null;
+      return buildParsedBirthday(month, day, year);
+    }
+  }
+
+  // 4. Day Month[, Year] (e.g. "1 Jan 1999", "12 Oct")
+  const dayFirstMatch =
+    /^(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]+)\.?(?:(?:,\s*|\s+)(\d{4}))?$/i.exec(trimmed);
+  if (dayFirstMatch) {
+    const month = MONTH_NAME_LOOKUP[dayFirstMatch[2].toLowerCase()];
+    if (month) {
+      const day = Number(dayFirstMatch[1]);
+      const year = dayFirstMatch[3] ? Number(dayFirstMatch[3]) : null;
+      return buildParsedBirthday(month, day, year);
+    }
+  }
+
+  // 5. Numeric MM/DD/YYYY (or DD/MM/YYYY when first part > 12)
+  const slashMatch = /^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/.exec(trimmed);
+  if (slashMatch) {
+    const first = Number(slashMatch[1]);
+    const second = Number(slashMatch[2]);
+    const year = Number(slashMatch[3]);
+    if (first >= 1 && first <= 12) {
+      return buildParsedBirthday(first, second, year);
+    }
+    if (first > 12 && second >= 1 && second <= 12) {
+      return buildParsedBirthday(second, first, year);
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Calculates current whole-year age from a parsed birthday with a birth year.
+ */
+export function calculateAgeFromBirthday(
+  parsed: ParsedBirthday | null | undefined,
+  now?: Date | number | string | null,
+  timeZone?: string
+): number | null {
+  if (!parsed || parsed.year === null) return null;
+  const refDate = resolveValidDate(now) ?? new Date();
+
+  let refYear = refDate.getFullYear();
+  let refMonth = refDate.getMonth() + 1;
+  let refDay = refDate.getDate();
+
+  if (timeZone) {
+    try {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone,
+        year: 'numeric',
+        month: 'numeric',
+        day: 'numeric',
+      }).formatToParts(refDate);
+      const y = Number(parts.find((p) => p.type === 'year')?.value);
+      const m = Number(parts.find((p) => p.type === 'month')?.value);
+      const d = Number(parts.find((p) => p.type === 'day')?.value);
+      if (Number.isFinite(y) && Number.isFinite(m) && Number.isFinite(d)) {
+        refYear = y;
+        refMonth = m;
+        refDay = d;
+      }
+    } catch {
+      // Fall back to local calendar parts if timeZone is invalid
+    }
+  }
+
+  let age = refYear - parsed.year;
+  if (refMonth < parsed.month || (refMonth === parsed.month && refDay < parsed.day)) {
+    age -= 1;
+  }
+  if (age < 0 || age > 130) return null;
+  return age;
+}
+
+/**
+ * Formats a birthday (or legacy saved birthday/age value) into a clean Global Memory fact,
+ * auto-calculating current age whenever a birth year is present.
+ */
+export function formatBirthdayFact(
+  raw: string | null | undefined,
+  now?: Date | number | string | null,
+  timeZone?: string
+): FormattedBirthdayFact | null {
+  const clean = sanitizeProfileField(raw);
+  if (!clean) return null;
+
+  const parsed = parseBirthdayInput(clean);
+  if (parsed) {
+    const age = calculateAgeFromBirthday(parsed, now, timeZone);
+    const value =
+      age !== null ? `${parsed.formattedDate} (Age: ${age})` : parsed.formattedDate;
+    return {
+      label: 'Birthday',
+      value,
+      bullet: `Birthday: ${value}`,
+      parsed,
+      age,
+    };
+  }
+
+  // Backwards compatibility for legacy age-only values (e.g. "28")
+  if (/^\d{1,3}$/.test(clean)) {
+    const ageNum = Number(clean);
+    if (ageNum >= 1 && ageNum <= 130) {
+      return {
+        label: 'Age',
+        value: clean,
+        bullet: `Age: ${clean}`,
+        parsed: null,
+        age: ageNum,
+      };
+    }
+  }
+
+  // Backwards compatibility for any legacy freeform value (e.g. "Jan 1 / 27")
+  return {
+    label: 'Birthday',
+    value: clean,
+    bullet: `Birthday: ${clean}`,
+    parsed: null,
+    age: null,
+  };
+}
+
+/**
+ * Formats a Date into a clear local date, day of week, and time string for Start Call
+ * (e.g. "Thursday, December 17, 2026, 1:15 PM EST").
+ */
+export function formatCurrentLocalDateTime(
+  now?: Date | number | string | null,
+  timeZone?: string
+): string {
+  const date = resolveValidDate(now);
+  if (!date) return '';
+
+  const options: Intl.DateTimeFormatOptions = {
+    weekday: 'long',
+    month: 'long',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+    timeZoneName: 'short',
+    ...(timeZone ? { timeZone } : {}),
+  };
+
+  let parts: Intl.DateTimeFormatPart[];
+  try {
+    parts = new Intl.DateTimeFormat('en-US', options).formatToParts(date);
+  } catch {
+    const { timeZone: _ignored, ...fallbackOptions } = options;
+    void _ignored;
+    parts = new Intl.DateTimeFormat('en-US', fallbackOptions).formatToParts(date);
+  }
+
+  const getPart = (type: Intl.DateTimeFormatPartTypes): string =>
+    parts.find((p) => p.type === type)?.value?.trim() ?? '';
+
+  const weekday = getPart('weekday');
+  const month = getPart('month');
+  const day = getPart('day');
+  const year = getPart('year');
+  const hour = getPart('hour');
+  const minute = getPart('minute');
+  const dayPeriod = getPart('dayPeriod');
+  const tzName = getPart('timeZoneName');
+
+  if (!weekday || !month || !day || !year || !hour || !minute) {
+    return date.toString();
+  }
+
+  const timeStr = dayPeriod ? `${hour}:${minute} ${dayPeriod}` : `${hour}:${minute}`;
+  return `${weekday}, ${month} ${day}, ${year}, ${timeStr}${tzName ? ` ${tzName}` : ''}`;
+}
+
+export function buildCurrentLocalDateTimeLine(
+  now?: Date | number | string | null,
+  timeZone?: string
+): string {
+  const formatted = formatCurrentLocalDateTime(now, timeZone);
+  return formatted ? `Current local date & time: ${formatted}.` : '';
+}
+
+const CURRENT_TIME_LINE_PATTERN = /^Current local date & time:[^\n]*$/im;
+
+/**
+ * Injects or refreshes the current local date & time line at the top of a systemInstruction
+ * (immediately below any leading `Your name is "...".` identity line).
+ */
+export function ensureCurrentLocalDateTimeInInstruction(
+  instruction: string,
+  now?: Date | number | string | null,
+  timeZone?: string
+): string {
+  const timeLine = buildCurrentLocalDateTimeLine(now, timeZone);
+  const text = (instruction ?? '').trim();
+  if (!timeLine) return text;
+
+  if (CURRENT_TIME_LINE_PATTERN.test(text)) {
+    return text.replace(CURRENT_TIME_LINE_PATTERN, timeLine);
+  }
+
+  if (!text) return timeLine;
+
+  const leadingIdentityMatch = /^(Your name is "[^"\n]+".)(?:\n\n|\n)?([\s\S]*)$/.exec(text);
+  if (leadingIdentityMatch) {
+    const identityLine = leadingIdentityMatch[1];
+    const rest = leadingIdentityMatch[2].trim();
+    return rest ? `${identityLine}\n${timeLine}\n\n${rest}` : `${identityLine}\n${timeLine}`;
+  }
+
+  return `${timeLine}\n\n${text}`;
+}
+
+/**
+ * Deduplicates bullet items (case-insensitive, punctuation-insensitive) while preserving order.
+ */
+export function dedupeMemoryBulletItems(
+  rawText: string | null | undefined,
+  maxChars = MAX_GLOBAL_MEMORY_CHARS
+): string {
+  const items = parseMemoryBulletItems(rawText);
+  if (items.length === 0) return '';
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const item of items) {
+    const key = normalizeBulletKey(item);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    unique.push(item);
+  }
+  return serializeMemoryBulletItems(unique, maxChars);
+}
+
 interface StructuredAboutYouFact {
   field: 'name' | 'birthdayOrAge' | 'gender' | 'location';
   label: string;
   value: string;
+  matchValues: string[];
   bullet: string;
+  prefixPattern: RegExp;
   cuePattern: RegExp;
 }
 
-function getStructuredAboutYouFacts(profile?: AboutYouProfile | null): StructuredAboutYouFact[] {
+function getStructuredAboutYouFacts(
+  profile?: AboutYouProfile | null,
+  now?: Date | number | string | null,
+  timeZone?: string
+): StructuredAboutYouFact[] {
   const clean = sanitizeAboutYouProfile(profile);
   const facts: StructuredAboutYouFact[] = [];
   if (clean.name) {
@@ -348,25 +730,38 @@ function getStructuredAboutYouFacts(profile?: AboutYouProfile | null): Structure
       field: 'name',
       label: 'Name',
       value: clean.name,
+      matchValues: [clean.name],
       bullet: `Name: ${clean.name}`,
+      prefixPattern: /^(?:name(?:\s*\/\s*nickname)?|nickname)\s*:/i,
       cuePattern: /\b(?:name|nickname|called|goes by)\b/i,
     });
   }
   if (clean.birthdayOrAge) {
-    facts.push({
-      field: 'birthdayOrAge',
-      label: 'Birthday / Age',
-      value: clean.birthdayOrAge,
-      bullet: `Birthday / Age: ${clean.birthdayOrAge}`,
-      cuePattern: /\b(?:birthday|born|age|years?\s+old)\b/i,
-    });
+    const formattedBday = formatBirthdayFact(clean.birthdayOrAge, now, timeZone);
+    if (formattedBday) {
+      const matchValues = [formattedBday.value];
+      if (formattedBday.parsed?.formattedDate && formattedBday.parsed.formattedDate !== formattedBday.value) {
+        matchValues.push(formattedBday.parsed.formattedDate);
+      }
+      facts.push({
+        field: 'birthdayOrAge',
+        label: formattedBday.label,
+        value: formattedBday.value,
+        matchValues,
+        bullet: formattedBday.bullet,
+        prefixPattern: /^(?:birthday(?:\s*\/\s*age)?|age)\s*:/i,
+        cuePattern: /\b(?:birthday|born|age|years?\s+old)\b/i,
+      });
+    }
   }
   if (clean.gender) {
     facts.push({
       field: 'gender',
       label: 'Gender',
       value: clean.gender,
+      matchValues: [clean.gender],
       bullet: `Gender: ${clean.gender}`,
+      prefixPattern: /^gender\s*:/i,
       cuePattern: /\b(?:gender|pronouns?|identifies?\s+as)\b/i,
     });
   }
@@ -375,55 +770,103 @@ function getStructuredAboutYouFacts(profile?: AboutYouProfile | null): Structure
       field: 'location',
       label: 'Location',
       value: clean.location,
+      matchValues: [clean.location],
       bullet: `Location: ${clean.location}`,
+      prefixPattern: /^location\s*:/i,
       cuePattern: /\b(?:location|lives?\s+in|based\s+in|located\s+in|from)\b/i,
     });
   }
   return facts;
 }
 
-export function formatAboutYouProfileBullets(profile?: AboutYouProfile | null): string[] {
-  return getStructuredAboutYouFacts(profile).map((fact) => fact.bullet);
+export function formatAboutYouProfileBullets(
+  profile?: AboutYouProfile | null,
+  now?: Date | number | string | null,
+  timeZone?: string
+): string[] {
+  return getStructuredAboutYouFacts(profile, now, timeZone).map((fact) => fact.bullet);
 }
 
 function hasEquivalentAboutYouFact(existingItems: string[], fact: StructuredAboutYouFact): boolean {
   const factKey = normalizeBulletKey(fact.bullet);
-  const valueBoundary = new RegExp(
-    `(?<![\\p{L}\\p{N}_])${escapeRegExp(fact.value)}(?![\\p{L}\\p{N}_])`,
-    'iu'
+  const valuePatterns = fact.matchValues.map(
+    (v) =>
+      new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRegExp(v)}(?![\\p{L}\\p{N}_])`, 'iu')
   );
   return existingItems.some((item) => {
     if (normalizeBulletKey(item) === factKey) return true;
-    return fact.cuePattern.test(item) && valueBoundary.test(item);
+    return fact.cuePattern.test(item) && valuePatterns.some((pattern) => pattern.test(item));
   });
 }
 
 /**
- * Adds any missing structured About You profile facts as individual Global Memory bullet items
- * without duplicating facts that already exist in Global Memory.
+ * Syncs structured About You profile facts into Global Memory bullet items:
+ * - Updates any existing structured `Name:`, `Birthday:` / `Birthday / Age:`, `Gender:`, or `Location:`
+ *   item in-place (and collapses redundant duplicate label lines) so ages never go stale.
+ * - Avoids duplicating facts already expressed in Global Memory.
  */
 export function syncAboutYouToGlobalMemory(
   existingContent: string,
-  profile?: AboutYouProfile | null
-): { content: string; addedItems: string[] } {
-  const existingItems = parseMemoryBulletItems(existingContent);
-  const facts = getStructuredAboutYouFacts(profile);
+  profile?: AboutYouProfile | null,
+  now?: Date | number | string | null,
+  timeZone?: string
+): { content: string; addedItems: string[]; updatedItems: string[]; changed: boolean } {
+  const rawItems = parseMemoryBulletItems(existingContent);
+  const seenKeys = new Set<string>();
+  const merged: string[] = [];
+  let collapsedDuplicates = false;
+  for (const item of rawItems) {
+    const key = normalizeBulletKey(item);
+    if (!key || seenKeys.has(key)) {
+      collapsedDuplicates = true;
+      continue;
+    }
+    seenKeys.add(key);
+    merged.push(item);
+  }
+
+  const facts = getStructuredAboutYouFacts(profile, now, timeZone);
   const addedItems: string[] = [];
-  const merged = [...existingItems];
+  const updatedItems: string[] = [];
 
   for (const fact of facts) {
+    const matchingIndices: number[] = [];
+    for (let i = 0; i < merged.length; i += 1) {
+      if (fact.prefixPattern.test(merged[i])) {
+        matchingIndices.push(i);
+      }
+    }
+
+    if (matchingIndices.length > 0) {
+      const primaryIdx = matchingIndices[0];
+      const previousBullet = merged[primaryIdx];
+      const changedPrimary = normalizeBulletKey(previousBullet) !== normalizeBulletKey(fact.bullet);
+      const hasExtraPrefixDuplicates = matchingIndices.length > 1;
+      if (changedPrimary || hasExtraPrefixDuplicates) {
+        merged[primaryIdx] = fact.bullet;
+        for (let k = matchingIndices.length - 1; k >= 1; k -= 1) {
+          merged.splice(matchingIndices[k], 1);
+        }
+        updatedItems.push(fact.bullet);
+      }
+      continue;
+    }
+
     if (!hasEquivalentAboutYouFact(merged, fact)) {
       merged.push(fact.bullet);
       addedItems.push(fact.bullet);
     }
   }
 
+  const changed = addedItems.length > 0 || updatedItems.length > 0 || collapsedDuplicates;
+
   return {
-    content:
-      addedItems.length > 0
-        ? serializeMemoryBulletItems(merged, MAX_GLOBAL_MEMORY_CHARS)
-        : sanitizeMemoryText(existingContent, MAX_GLOBAL_MEMORY_CHARS),
+    content: changed
+      ? serializeMemoryBulletItems(merged, MAX_GLOBAL_MEMORY_CHARS)
+      : sanitizeMemoryText(existingContent, MAX_GLOBAL_MEMORY_CHARS),
     addedItems,
+    updatedItems,
+    changed,
   };
 }
 
@@ -485,10 +928,15 @@ export function composeSystemInstructionWithMemory(
     input.baseInstruction ?? '',
     input.personaName
   );
+  const baseWithIdentityAndTime =
+    input.now !== undefined && input.now !== null
+      ? ensureCurrentLocalDateTimeInInstruction(baseWithIdentity, input.now, input.timeZone)
+      : baseWithIdentity;
 
   // Master Read & Learn toggle: when OFF, skip ALL memory, profile, and recap injection
+  // (persona self-identity and current local date & time still apply)
   if (input.memoryEnabled === false) {
-    return baseWithIdentity;
+    return baseWithIdentityAndTime;
   }
 
   const includeGlobal = input.useGlobalMemory !== false;
@@ -502,10 +950,15 @@ export function composeSystemInstructionWithMemory(
   if (includeGlobal) {
     const rawGlobal = sanitizeMemoryText(input.globalMemory, MAX_GLOBAL_MEMORY_CHARS);
     if (hasAboutYouProfileContent(input.aboutYouProfile)) {
-      const mergedGlobal = syncAboutYouToGlobalMemory(rawGlobal, input.aboutYouProfile);
+      const mergedGlobal = syncAboutYouToGlobalMemory(
+        rawGlobal,
+        input.aboutYouProfile,
+        input.now,
+        input.timeZone
+      );
       globalText = mergedGlobal.content;
-    } else {
-      globalText = rawGlobal;
+    } else if (rawGlobal) {
+      globalText = dedupeMemoryBulletItems(rawGlobal, MAX_GLOBAL_MEMORY_CHARS);
     }
   }
 
@@ -533,7 +986,7 @@ export function composeSystemInstructionWithMemory(
   const summariesForPrompt = hasTimestamps ? [...cappedNewest].reverse() : cappedNewest;
 
   if (!globalText && !personaText && summariesForPrompt.length === 0) {
-    return baseWithIdentity;
+    return baseWithIdentityAndTime;
   }
 
   const sections: string[] = [
@@ -558,7 +1011,7 @@ export function composeSystemInstructionWithMemory(
   }
 
   const memoryBlock = sections.join('\n\n');
-  return baseWithIdentity ? `${baseWithIdentity}\n\n${memoryBlock}` : memoryBlock;
+  return baseWithIdentityAndTime ? `${baseWithIdentityAndTime}\n\n${memoryBlock}` : memoryBlock;
 }
 
 /**

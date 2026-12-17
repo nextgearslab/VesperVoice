@@ -88,6 +88,16 @@ import {
 } from './utils/personaStorage';
 import type { Persona, PersonaDraftInput, PersonaMode, PersonaStoreState } from './utils/personaStorage';
 import {
+  deleteCustomTemplateFromList,
+  loadLocalCustomTemplates,
+  saveLocalCustomTemplates,
+  upsertCustomTemplateInList,
+} from './utils/personaTemplateStorage';
+import type {
+  CustomPersonaTemplate,
+  CustomPersonaTemplateInput,
+} from './utils/personaTemplateStorage';
+import {
   loadVoiceSettings,
   saveVoiceSettings,
 } from './utils/settingsStorage';
@@ -95,12 +105,15 @@ import type { VoiceEngineMode } from './utils/settingsStorage';
 import {
   bulkImportToDb,
   consolidatePersonaMemory,
+  createDbCustomTemplate,
   createDbPersona,
   deleteDbCallSummary,
+  deleteDbCustomTemplate,
   deleteDbMessage,
   deleteDbPersona,
   detectLegacyLocalData,
   fetchAuthMe,
+  fetchDbCustomTemplates,
   fetchDbGlobalMemory,
   fetchDbPersonaMemory,
   fetchDbPersonas,
@@ -114,6 +127,7 @@ import {
   saveDbMessage,
   saveDbPersonaMemory,
   saveDbSettings,
+  updateDbCustomTemplate,
   updateDbPersona,
 } from './utils/syncClient';
 import type { AuthUser, LegacyLocalDataSummary } from './utils/syncClient';
@@ -188,6 +202,11 @@ export default function App() {
   const [memoryStore, setMemoryStore] = useState<LocalMemoryStoreState>(() =>
     loadLocalMemoryStore()
   );
+  const [customTemplates, setCustomTemplates] = useState<CustomPersonaTemplate[]>(() =>
+    loadLocalCustomTemplates()
+  );
+  const customTemplatesRef = useRef<CustomPersonaTemplate[]>(customTemplates);
+  customTemplatesRef.current = customTemplates;
   const memoryStoreRef = useRef<LocalMemoryStoreState>(memoryStore);
   memoryStoreRef.current = memoryStore;
   const [loadingMemoryPersonaId, setLoadingMemoryPersonaId] = useState<string | null>(null);
@@ -326,7 +345,7 @@ export default function App() {
     let cancelled = false;
     const hydrateFromDb = async () => {
       try {
-        const [personasRes, settingsRes, globalMemRes] = await Promise.all([
+        const [personasRes, settingsRes, globalMemRes, templatesRes] = await Promise.all([
           fetchDbPersonas(),
           fetchDbSettings(),
           fetchDbGlobalMemory().catch(() => ({
@@ -334,8 +353,10 @@ export default function App() {
             profile: createEmptyAboutYouProfile(),
             updatedAt: null,
           })),
+          fetchDbCustomTemplates().catch(() => ({ templates: [] })),
         ]);
         if (cancelled) return;
+        setCustomTemplates(templatesRes.templates);
 
         // Apply synced user settings while preserving local per-device micDeviceId
         const s = settingsRes.settings;
@@ -426,6 +447,12 @@ export default function App() {
     }
   }, [authEnabled, memoryStore]);
 
+  useEffect(() => {
+    if (!authEnabled) {
+      saveLocalCustomTemplates(customTemplates);
+    }
+  }, [authEnabled, customTemplates]);
+
   // Hydrate active persona's Living Memory from Postgres whenever switching personas or opening drawer
   useEffect(() => {
     if (!authEnabled || !authUser || !dbHydrated) return;
@@ -498,11 +525,30 @@ export default function App() {
   );
 
   const activeMemoryBundle = getPersonaMemoryBundle(memoryStore, activePersona.id);
+  const buildSystemInstructionForActivePersona = useCallback(() => {
+    const persona = getActivePersona(personaStoreRef.current);
+    const currentMem = memoryStoreRef.current;
+    const bundle = getPersonaMemoryBundle(currentMem, persona.id);
+    return composeSystemInstructionWithMemory({
+      baseInstruction: persona.systemInstruction,
+      personaName: persona.name,
+      now: new Date(),
+      memoryEnabled: bundle.memory.memoryEnabled,
+      globalMemory: currentMem.global.content,
+      aboutYouProfile: currentMem.global.profile,
+      personaMemory: bundle.memory.content,
+      useGlobalMemory: bundle.memory.useGlobalMemory,
+      injectRecaps: bundle.memory.injectRecaps,
+      recentSummaries: bundle.summaries,
+    });
+  }, []);
+
   const effectiveSystemInstruction = useMemo(
     () =>
       composeSystemInstructionWithMemory({
         baseInstruction: activePersona.systemInstruction,
         personaName: activePersona.name,
+        now: new Date(),
         memoryEnabled: activeMemoryBundle.memory.memoryEnabled,
         globalMemory: memoryStore.global.content,
         aboutYouProfile: memoryStore.global.profile,
@@ -527,6 +573,7 @@ export default function App() {
   const liveCall = useLiveVoiceCall({
     activePersona,
     composedSystemInstruction: effectiveSystemInstruction,
+    resolveSystemInstruction: buildSystemInstructionForActivePersona,
     customApiKey,
     liveModel,
     micDeviceId,
@@ -542,6 +589,7 @@ export default function App() {
   const duplexCall = useDuplexVoiceCall({
     activePersona,
     composedSystemInstruction: effectiveSystemInstruction,
+    resolveSystemInstruction: buildSystemInstructionForActivePersona,
     customApiKey,
     micDeviceId,
     pushToTalkEnabled,
@@ -1055,6 +1103,7 @@ export default function App() {
       global: { content: '', profile: createEmptyAboutYouProfile(), updatedAt: null },
       byPersona: {},
     });
+    setCustomTemplates([]);
     setHasSavedServerApiKey(false);
     setSavedApiKeyPreview(null);
     setCustomApiKey('');
@@ -1307,6 +1356,7 @@ export default function App() {
             composeSystemInstructionWithMemory({
               baseInstruction: draft.systemInstruction,
               personaName: trimmedNextName || prevPersona?.name,
+              now: new Date(),
               memoryEnabled: latestBundle.memory.memoryEnabled,
               globalMemory: memoryStoreRef.current.global.content,
               aboutYouProfile: memoryStoreRef.current.global.profile,
@@ -1426,6 +1476,42 @@ export default function App() {
       }
     },
     [activePersona.createdAt, activePersona.id, activePersona.mode, authEnabled, authUser, dbHydrated, isCallActive]
+  );
+
+  const handleSaveCustomTemplate = useCallback(
+    async (
+      input: CustomPersonaTemplateInput,
+      editingTemplateId?: string | null
+    ): Promise<CustomPersonaTemplate> => {
+      if (authEnabled && authUser && dbHydrated) {
+        const res = editingTemplateId
+          ? await updateDbCustomTemplate(editingTemplateId, input)
+          : await createDbCustomTemplate(input);
+        setCustomTemplates((prev) => [
+          res.template,
+          ...prev.filter((t) => t.id !== res.template.id),
+        ]);
+        return res.template;
+      }
+      const next = upsertCustomTemplateInList(
+        customTemplatesRef.current,
+        input,
+        editingTemplateId
+      );
+      setCustomTemplates(next.templates);
+      return next.saved;
+    },
+    [authEnabled, authUser, dbHydrated]
+  );
+
+  const handleDeleteCustomTemplate = useCallback(
+    async (templateId: string): Promise<void> => {
+      if (authEnabled && authUser && dbHydrated) {
+        await deleteDbCustomTemplate(templateId);
+      }
+      setCustomTemplates((prev) => deleteCustomTemplateFromList(prev, templateId));
+    },
+    [authEnabled, authUser, dbHydrated]
   );
 
   const openCustomizeActivePersona = useCallback(() => {
@@ -2649,9 +2735,12 @@ export default function App() {
         isOpen={personaModalState.open}
         editingPersona={personaModalState.editing}
         initialTab={personaModalState.initialTab}
+        customTemplates={customTemplates}
         customApiKey={customApiKey}
         onClose={() => setPersonaModalState({ open: false, editing: null })}
         onSave={handleSavePersonaModal}
+        onSaveCustomTemplate={handleSaveCustomTemplate}
+        onDeleteCustomTemplate={handleDeleteCustomTemplate}
         onNotifyToast={showToast}
       />
 

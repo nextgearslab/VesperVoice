@@ -36,6 +36,11 @@ import {
 } from '../utils/memoryHelpers.ts';
 import { sanitizeAvatarIcon, sanitizeAvatarImageUrl } from '../utils/personaAvatar.ts';
 import {
+  MAX_CUSTOM_PERSONA_TEMPLATES,
+  sanitizeCustomTemplateInput,
+} from '../utils/personaTemplateStorage.ts';
+import type { CustomPersonaTemplate } from '../utils/personaTemplateStorage.ts';
+import {
   build14DayActivitySeries,
   computeConsecutiveDayStreak,
   sortPersonaBreakdown,
@@ -70,6 +75,21 @@ interface PersonaRow {
   sort_order: number;
   pinned: boolean;
   last_message_at: Date | string | null;
+  created_at: Date | string;
+  updated_at: Date | string;
+}
+
+interface PersonaTemplateRow {
+  id: string;
+  title: string;
+  default_name: string;
+  tagline: string;
+  avatar_color: string;
+  avatar_icon: string | null;
+  avatar_image_url: string | null;
+  voice_name: string;
+  mode: string;
+  system_instruction: string;
   created_at: Date | string;
   updated_at: Date | string;
 }
@@ -292,6 +312,26 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
   const router = express.Router();
   const inFlightConsolidations = new Set<string>();
   const resetEpochByKey = new Map<string, number>();
+
+  function mapPersonaTemplateRow(row: PersonaTemplateRow): CustomPersonaTemplate {
+    const avatarIcon = sanitizeAvatarIcon(row.avatar_icon);
+    const avatarImageUrl = sanitizeAvatarImageUrl(row.avatar_image_url);
+    return {
+      id: row.id,
+      title: row.title,
+      defaultName: row.default_name,
+      tagline: row.tagline ?? '',
+      avatarColor: row.avatar_color,
+      ...(avatarIcon ? { avatarIcon } : {}),
+      ...(avatarImageUrl ? { avatarImageUrl } : {}),
+      voiceName: isValidVoiceName(row.voice_name) ? row.voice_name : 'Aoede',
+      mode: row.mode === 'duplex' ? 'duplex' : 'live',
+      systemInstruction: row.system_instruction,
+      createdAt: toIsoOrNull(row.created_at),
+      updatedAt: toIsoOrNull(row.updated_at),
+      isCustom: true,
+    };
+  }
 
   function mapCallSummaryRow(row: CallSummaryRow) {
     const createdAtDate = new Date(row.created_at);
@@ -696,6 +736,181 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       res.json({ ok: true });
     } catch {
       res.status(500).json({ error: 'Failed to delete persona.' });
+    }
+  });
+
+  // ---- Custom Persona Templates CRUD ----
+
+  router.get('/templates', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    try {
+      const pool = getPool();
+      const result = await pool.query<PersonaTemplateRow>(
+        `SELECT id, title, default_name, tagline, avatar_color, avatar_icon, avatar_image_url,
+                voice_name, mode, system_instruction, created_at, updated_at
+         FROM persona_templates
+         WHERE user_id = $1
+         ORDER BY updated_at DESC, created_at DESC
+         LIMIT $2`,
+        [auth.userId, MAX_CUSTOM_PERSONA_TEMPLATES]
+      );
+      res.json({ templates: result.rows.map(mapPersonaTemplateRow) });
+    } catch {
+      res.status(500).json({ error: 'Failed to load custom persona templates.' });
+    }
+  });
+
+  router.post('/templates', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    const clean = sanitizeCustomTemplateInput(req.body);
+    if (!clean) {
+      res.status(400).json({ error: 'Template title is required.' });
+      return;
+    }
+
+    try {
+      const pool = getPool();
+      const result = await pool.query<PersonaTemplateRow>(
+        `INSERT INTO persona_templates (
+           id, user_id, title, default_name, tagline, avatar_color, avatar_icon,
+           avatar_image_url, voice_name, mode, system_instruction, created_at, updated_at
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW(), NOW())
+         ON CONFLICT (user_id, id) DO UPDATE SET
+           title = EXCLUDED.title,
+           default_name = EXCLUDED.default_name,
+           tagline = EXCLUDED.tagline,
+           avatar_color = EXCLUDED.avatar_color,
+           avatar_icon = EXCLUDED.avatar_icon,
+           avatar_image_url = EXCLUDED.avatar_image_url,
+           voice_name = EXCLUDED.voice_name,
+           mode = EXCLUDED.mode,
+           system_instruction = EXCLUDED.system_instruction,
+           updated_at = NOW()
+         RETURNING id, title, default_name, tagline, avatar_color, avatar_icon,
+                   avatar_image_url, voice_name, mode, system_instruction, created_at, updated_at`,
+        [
+          clean.id,
+          auth.userId,
+          clean.title,
+          clean.defaultName,
+          clean.tagline,
+          clean.avatarColor,
+          clean.avatarIcon ?? null,
+          clean.avatarImageUrl ?? null,
+          clean.voiceName,
+          clean.mode,
+          clean.systemInstruction,
+        ]
+      );
+      res.status(201).json({ template: mapPersonaTemplateRow(result.rows[0]) });
+    } catch {
+      res.status(500).json({ error: 'Failed to save custom persona template.' });
+    }
+  });
+
+  router.put('/templates/:id', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    const templateId = String(req.params.id ?? '').trim().slice(0, 120);
+    if (!templateId) {
+      res.status(400).json({ error: 'Invalid template ID.' });
+      return;
+    }
+
+    const body =
+      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+
+    try {
+      const pool = getPool();
+      const existingRes = await pool.query<PersonaTemplateRow>(
+        `SELECT id, title, default_name, tagline, avatar_color, avatar_icon, avatar_image_url,
+                voice_name, mode, system_instruction, created_at, updated_at
+         FROM persona_templates
+         WHERE user_id = $1 AND id = $2
+         LIMIT 1`,
+        [auth.userId, templateId]
+      );
+      const existing = existingRes.rows[0];
+      if (!existing) {
+        res.status(404).json({ error: 'Template not found.' });
+        return;
+      }
+
+      const merged = sanitizeCustomTemplateInput(
+        {
+          id: templateId,
+          title: 'title' in body ? body.title : existing.title,
+          defaultName: 'defaultName' in body ? body.defaultName : existing.default_name,
+          tagline: 'tagline' in body ? body.tagline : existing.tagline,
+          avatarColor: 'avatarColor' in body ? body.avatarColor : existing.avatar_color,
+          avatarIcon: 'avatarIcon' in body ? body.avatarIcon : existing.avatar_icon,
+          avatarImageUrl: 'avatarImageUrl' in body ? body.avatarImageUrl : existing.avatar_image_url,
+          voiceName: 'voiceName' in body ? body.voiceName : existing.voice_name,
+          mode: 'mode' in body ? body.mode : existing.mode,
+          systemInstruction:
+            'systemInstruction' in body ? body.systemInstruction : existing.system_instruction,
+        },
+        templateId
+      );
+
+      if (!merged) {
+        res.status(400).json({ error: 'Template title is required.' });
+        return;
+      }
+
+      const updatedRes = await pool.query<PersonaTemplateRow>(
+        `UPDATE persona_templates
+         SET title = $3, default_name = $4, tagline = $5, avatar_color = $6,
+             avatar_icon = $7, avatar_image_url = $8, voice_name = $9, mode = $10,
+             system_instruction = $11, updated_at = NOW()
+         WHERE user_id = $1 AND id = $2
+         RETURNING id, title, default_name, tagline, avatar_color, avatar_icon,
+                   avatar_image_url, voice_name, mode, system_instruction, created_at, updated_at`,
+        [
+          auth.userId,
+          templateId,
+          merged.title,
+          merged.defaultName,
+          merged.tagline,
+          merged.avatarColor,
+          merged.avatarIcon ?? null,
+          merged.avatarImageUrl ?? null,
+          merged.voiceName,
+          merged.mode,
+          merged.systemInstruction,
+        ]
+      );
+      res.json({ template: mapPersonaTemplateRow(updatedRes.rows[0]) });
+    } catch {
+      res.status(500).json({ error: 'Failed to update custom persona template.' });
+    }
+  });
+
+  router.delete('/templates/:id', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    const templateId = String(req.params.id ?? '').trim().slice(0, 120);
+    if (!templateId) {
+      res.status(400).json({ error: 'Invalid template ID.' });
+      return;
+    }
+
+    try {
+      const pool = getPool();
+      await pool.query('DELETE FROM persona_templates WHERE user_id = $1 AND id = $2', [
+        auth.userId,
+        templateId,
+      ]);
+      res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'Failed to delete custom persona template.' });
     }
   });
 

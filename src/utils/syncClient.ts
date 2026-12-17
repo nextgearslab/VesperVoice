@@ -16,6 +16,10 @@ import {
   PERSONAS_STORAGE_KEY,
 } from './personaStorage';
 import type { Persona, PersonaMode } from './personaStorage';
+import type {
+  CustomPersonaTemplate,
+  CustomPersonaTemplateInput,
+} from './personaTemplateStorage';
 import type { StorageLike } from './settingsStorage';
 import type { UserStatsResponse } from './statsHelpers';
 
@@ -217,6 +221,42 @@ export async function updateDbPersona(
 
 export async function deleteDbPersona(id: string): Promise<void> {
   await apiJson(`/api/personas/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+// ---- Custom Persona Templates API ----
+
+export async function fetchDbCustomTemplates(): Promise<{ templates: CustomPersonaTemplate[] }> {
+  return apiJson<{ templates: CustomPersonaTemplate[] }>('/api/templates', {
+    method: 'GET',
+  });
+}
+
+export async function createDbCustomTemplate(
+  template: CustomPersonaTemplateInput
+): Promise<{ template: CustomPersonaTemplate }> {
+  return apiJson<{ template: CustomPersonaTemplate }>('/api/templates', {
+    method: 'POST',
+    body: JSON.stringify(template),
+  });
+}
+
+export async function updateDbCustomTemplate(
+  id: string,
+  patch: Partial<CustomPersonaTemplateInput>
+): Promise<{ template: CustomPersonaTemplate }> {
+  return apiJson<{ template: CustomPersonaTemplate }>(
+    `/api/templates/${encodeURIComponent(id)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }
+  );
+}
+
+export async function deleteDbCustomTemplate(id: string): Promise<void> {
+  await apiJson(`/api/templates/${encodeURIComponent(id)}`, {
     method: 'DELETE',
   });
 }

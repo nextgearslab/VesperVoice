@@ -6,10 +6,17 @@ import {
 } from '../server/memoryEngine.ts';
 import {
   addMemoryBulletItem,
+  buildCurrentLocalDateTimeLine,
+  calculateAgeFromBirthday,
   composeSystemInstructionWithMemory,
   createDefaultPersonaMemory,
+  dedupeMemoryBulletItems,
+  ensureCurrentLocalDateTimeInInstruction,
   ensurePersonaNameInInstruction,
+  formatBirthdayFact,
+  formatCurrentLocalDateTime,
   formatMemoryInjectionLog,
+  parseBirthdayInput,
   parseMemoryBulletItems,
   removeMemoryBulletItem,
   rewritePersonaNameInMemoryText,
@@ -18,6 +25,16 @@ import {
   syncAboutYouToGlobalMemory,
   systemInstructionMentionsPersonaName,
 } from './memoryHelpers.ts';
+import { PERSONA_LIBRARY_TEMPLATES } from '../constants/personaTemplates.ts';
+import {
+  buildPersonaDraftFromTemplate,
+  createTemplateInputFromPersona,
+  deleteCustomTemplateFromList,
+  loadLocalCustomTemplates,
+  sanitizeCustomTemplateInput,
+  saveLocalCustomTemplates,
+  upsertCustomTemplateInList,
+} from './personaTemplateStorage.ts';
 import {
   loadLocalMemoryStore,
   resetPersonaMemoryInStore,
@@ -680,14 +697,14 @@ test('About You profile syncs missing structured facts to Global Memory without 
   const existingGlobal = '- User lives in Toronto, EST\n- Name: Alex\n- Uses Galaxy S25 Ultra';
   const synced = syncAboutYouToGlobalMemory(existingGlobal, profile);
 
-  // Only Birthday / Age and Gender were missing
-  assert.deepEqual(synced.addedItems, ['Birthday / Age: Oct 12', 'Gender: Non-binary']);
+  // Only Birthday and Gender were missing
+  assert.deepEqual(synced.addedItems, ['Birthday: Oct 12', 'Gender: Non-binary']);
   const items = parseMemoryBulletItems(synced.content);
   assert.deepEqual(items, [
     'User lives in Toronto, EST',
     'Name: Alex',
     'Uses Galaxy S25 Ultra',
-    'Birthday / Age: Oct 12',
+    'Birthday: Oct 12',
     'Gender: Non-binary',
   ]);
 
@@ -790,4 +807,248 @@ test('memory distiller prompt separates durable persona bullets from 1-sentence 
   assert.ok(userPrompt.includes('AI: Nice, how is it feeling?'));
   assert.ok(!userPrompt.includes('Maya:'));
 });
+
+test('Start Call local date & time injection formats accurately, stays idempotent, and applies even when memory is OFF', () => {
+  // 2026-12-17T18:15:00Z === Thursday, December 17, 2026, 1:15 PM EST (America/New_York)
+  const sampleDate = new Date('2026-12-17T18:15:00.000Z');
+  const formatted = formatCurrentLocalDateTime(sampleDate, 'America/New_York');
+  assert.equal(formatted, 'Thursday, December 17, 2026, 1:15 PM EST');
+  assert.equal(
+    buildCurrentLocalDateTimeLine(sampleDate, 'America/New_York'),
+    'Current local date & time: Thursday, December 17, 2026, 1:15 PM EST.'
+  );
+
+  // Injects directly below persona identity for both memory ON and memory OFF
+  const composedWithMemoryOff = composeSystemInstructionWithMemory({
+    baseInstruction: 'You are a sharp late-night buddy.',
+    personaName: 'Maya',
+    now: sampleDate,
+    timeZone: 'America/New_York',
+    memoryEnabled: false,
+    personaMemory: '- Should not be injected',
+  });
+  assert.equal(
+    composedWithMemoryOff,
+    'Your name is "Maya".\nCurrent local date & time: Thursday, December 17, 2026, 1:15 PM EST.\n\nYou are a sharp late-night buddy.'
+  );
+
+  // Re-running with a later timestamp replaces the existing timestamp line instead of duplicating it
+  const laterDate = new Date('2026-12-17T19:45:00.000Z');
+  const refreshed = ensureCurrentLocalDateTimeInInstruction(
+    composedWithMemoryOff,
+    laterDate,
+    'America/New_York'
+  );
+  assert.equal((refreshed.match(/Current local date & time:/g) ?? []).length, 1);
+  assert.ok(refreshed.includes('Thursday, December 17, 2026, 2:45 PM EST.'));
+
+  // When persona name is already in base prompt, time line prepends cleanly at top
+  const explicitPrompt = composeSystemInstructionWithMemory({
+    baseInstruction: 'You are Maya, a warm friend.',
+    personaName: 'Maya',
+    now: sampleDate,
+    timeZone: 'America/New_York',
+    memoryEnabled: true,
+    personaMemory: '- Plays indie roguelikes',
+  });
+  assert.ok(
+    explicitPrompt.startsWith(
+      'Current local date & time: Thursday, December 17, 2026, 1:15 PM EST.\n\nYou are Maya, a warm friend.'
+    )
+  );
+  assert.ok(explicitPrompt.includes('Plays indie roguelikes'));
+});
+
+test('birthday parsing, auto-calculated age, backwards compatibility, and in-place Global Memory dedupe', () => {
+  const refDate = new Date('2026-12-17T18:15:00.000Z'); // Dec 17, 2026 EST
+
+  // ISO YYYY-MM-DD with birth year
+  const isoParsed = parseBirthdayInput('1999-01-01');
+  assert.deepEqual(isoParsed, {
+    month: 1,
+    day: 1,
+    year: 1999,
+    isoDate: '1999-01-01',
+    formattedDate: 'Jan 1, 1999',
+  });
+  assert.equal(calculateAgeFromBirthday(isoParsed, refDate, 'America/New_York'), 27);
+  assert.equal(
+    formatBirthdayFact('1999-01-01', refDate, 'America/New_York')?.bullet,
+    'Birthday: Jan 1, 1999 (Age: 27)'
+  );
+
+  // Birthday later in the same calendar year has not occurred yet
+  assert.equal(
+    formatBirthdayFact('Dec 25, 1999', refDate, 'America/New_York')?.bullet,
+    'Birthday: Dec 25, 1999 (Age: 26)'
+  );
+  // Birthday on exact same day increments age
+  assert.equal(
+    formatBirthdayFact('Dec 17, 1999', refDate, 'America/New_York')?.bullet,
+    'Birthday: Dec 17, 1999 (Age: 27)'
+  );
+
+  // Optional birth year (month + day only) omits age cleanly
+  const noYear = parseBirthdayInput('Oct 12');
+  assert.equal(noYear?.year, null);
+  assert.equal(noYear?.formattedDate, 'Oct 12');
+  assert.equal(formatBirthdayFact('Oct 12', refDate, 'America/New_York')?.bullet, 'Birthday: Oct 12');
+  assert.equal(formatBirthdayFact('Feb 29', refDate, 'America/New_York')?.bullet, 'Birthday: Feb 29');
+
+  // Invalid calendar dates return null from parser
+  assert.equal(parseBirthdayInput('2026-02-30'), null);
+  assert.equal(parseBirthdayInput('Feb 30, 1999'), null);
+
+  // Backwards compatibility with legacy saved values
+  assert.equal(
+    formatBirthdayFact('Jan 1 / 27', refDate, 'America/New_York')?.bullet,
+    'Birthday: Jan 1 / 27'
+  );
+  assert.equal(formatBirthdayFact('28', refDate, 'America/New_York')?.bullet, 'Age: 28');
+
+  // Updating stale Birthday / Age and deduplicating overlapping About You + Global Memory lines
+  const staleGlobal = [
+    '- Name: Noah',
+    '- Birthday / Age: Jan 1 / 26',
+    '- Birthday: Jan 1, 1999 (Age: 26)',
+    '- Gender: Male',
+    '- Location: Georgia, EST',
+    '- location: georgia, est.',
+    '- Uses Galaxy S25 Ultra',
+  ].join('\n');
+
+  const profile = {
+    name: 'Noah',
+    birthdayOrAge: '1999-01-01',
+    gender: 'Male',
+    location: 'Georgia, EST',
+    syncToGlobalMemory: true,
+  };
+
+  const synced = syncAboutYouToGlobalMemory(staleGlobal, profile, refDate, 'America/New_York');
+  assert.equal(synced.changed, true);
+  assert.deepEqual(synced.addedItems, []);
+  assert.deepEqual(synced.updatedItems, ['Birthday: Jan 1, 1999 (Age: 27)']);
+  assert.deepEqual(parseMemoryBulletItems(synced.content), [
+    'Name: Noah',
+    'Birthday: Jan 1, 1999 (Age: 27)',
+    'Gender: Male',
+    'Location: Georgia, EST',
+    'Uses Galaxy S25 Ultra',
+  ]);
+
+  // Prompt composition never injects duplicate About You facts or stale ages
+  const composed = composeSystemInstructionWithMemory({
+    baseInstruction: 'You are Maya.',
+    personaName: 'Maya',
+    now: refDate,
+    timeZone: 'America/New_York',
+    memoryEnabled: true,
+    useGlobalMemory: true,
+    globalMemory: staleGlobal,
+    aboutYouProfile: profile,
+  });
+  assert.equal((composed.match(/Name: Noah/g) ?? []).length, 1);
+  assert.equal((composed.match(/Location: Georgia, EST/gi) ?? []).length, 1);
+  assert.equal((composed.match(/Birthday/g) ?? []).length, 1);
+  assert.ok(composed.includes('Birthday: Jan 1, 1999 (Age: 27)'));
+  assert.ok(!composed.includes('Age: 26'));
+
+  // Standalone dedupeMemoryBulletItems collapses case-insensitive duplicates
+  assert.equal(
+    dedupeMemoryBulletItems('- Lives in Georgia\n- lives in georgia.\n- Owns a cat'),
+    '- Lives in Georgia\n- Owns a cat'
+  );
+});
+
+test('custom persona template helpers sanitize, persist locally, edit, delete, and convert cleanly into PersonaDraftInput', () => {
+  const map = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => map.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      map.set(k, v);
+    },
+  };
+
+  const validAvatarJpeg = `data:image/jpeg;base64,${'A'.repeat(120)}`;
+
+  // Convert tuned persona -> custom template input
+  const tplInput = createTemplateInputFromPersona(
+    {
+      name: 'Maya',
+      avatarColor: '#8B5CF6',
+      avatarIcon: 'sparkles',
+      avatarImageUrl: validAvatarJpeg,
+      voiceName: 'Aoede',
+      mode: 'duplex',
+      systemInstruction: 'You are Maya, quick-witted late-night co-pilot.',
+    },
+    {
+      title: 'Late-Night Co-Pilot',
+      tagline: 'Tuned Duplex 1 screen-share buddy',
+    }
+  );
+  assert.equal(tplInput.title, 'Late-Night Co-Pilot');
+  assert.equal(tplInput.defaultName, 'Maya');
+  assert.equal(tplInput.mode, 'duplex');
+  assert.equal(tplInput.avatarIcon, 'sparkles');
+
+  // Create + persist + reload
+  const first = upsertCustomTemplateInList([], tplInput);
+  assert.equal(first.templates.length, 1);
+  assert.equal(first.saved.isCustom, true);
+  saveLocalCustomTemplates(first.templates, storage);
+  const reloaded = loadLocalCustomTemplates(storage);
+  assert.equal(reloaded.length, 1);
+  assert.equal(reloaded[0].title, 'Late-Night Co-Pilot');
+  assert.equal(reloaded[0].mode, 'duplex');
+  assert.equal(reloaded[0].avatarIcon, 'sparkles');
+
+  // Edit existing custom template preserves ID & createdAt while updating fields
+  const edited = upsertCustomTemplateInList(
+    reloaded,
+    {
+      ...tplInput,
+      title: 'Late-Night Co-Pilot v2',
+      voiceName: 'Gacrux',
+      mode: 'live',
+    },
+    reloaded[0].id
+  );
+  assert.equal(edited.templates.length, 1);
+  assert.equal(edited.saved.id, reloaded[0].id);
+  assert.equal(edited.saved.title, 'Late-Night Co-Pilot v2');
+  assert.equal(edited.saved.voiceName, 'Gacrux');
+  assert.equal(edited.saved.mode, 'live');
+
+  // Custom template -> PersonaDraftInput preserves avatarIcon, avatarImageUrl, and saved mode
+  const fromCustom = buildPersonaDraftFromTemplate(edited.saved, 'duplex');
+  assert.equal(fromCustom.name, 'Maya');
+  assert.equal(fromCustom.voiceName, 'Gacrux');
+  assert.equal(fromCustom.mode, 'live');
+  assert.equal(fromCustom.avatarIcon, 'sparkles');
+  assert.equal(fromCustom.avatarImageUrl, validAvatarJpeg);
+
+  // Built-in starter template -> PersonaDraftInput respects caller's selected fallback mode
+  const fromStarter = buildPersonaDraftFromTemplate(PERSONA_LIBRARY_TEMPLATES[0], 'duplex');
+  assert.equal(fromStarter.name, PERSONA_LIBRARY_TEMPLATES[0].defaultName);
+  assert.equal(fromStarter.mode, 'duplex');
+  assert.equal(fromStarter.avatarIcon, null);
+
+  // Rejects blank title/name and sanitizes XSS SVG avatar URLs
+  assert.equal(sanitizeCustomTemplateInput({ title: '   ', defaultName: '' }), null);
+  const sanitizedSvg = sanitizeCustomTemplateInput({
+    title: 'Safe Template',
+    avatarImageUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
+    voiceName: 'InvalidVoice',
+  });
+  assert.ok(sanitizedSvg);
+  assert.equal(sanitizedSvg.avatarImageUrl, undefined);
+  assert.equal(sanitizedSvg.voiceName, 'Aoede');
+
+  // Delete removes target cleanly
+  const afterDelete = deleteCustomTemplateFromList(edited.templates, edited.saved.id);
+  assert.deepEqual(afterDelete, []);
+});
+
 

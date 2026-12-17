@@ -1,14 +1,18 @@
 import {
   AlertCircle,
+  ArrowLeft,
+  BookmarkPlus,
   Check,
   ChevronDown,
   ChevronUp,
   ImagePlus,
   Layers,
   Loader2,
+  Pencil,
   Play,
   Plus,
   RotateCcw,
+  Save,
   Sparkles,
   Square,
   Trash2,
@@ -26,7 +30,6 @@ import {
 } from '../constants/personas';
 import type { GeminiLiveVoiceName } from '../constants/personas';
 import { PERSONA_LIBRARY_TEMPLATES } from '../constants/personaTemplates';
-import type { PersonaLibraryTemplate } from '../constants/personaTemplates';
 import {
   estimateDataUrlDecodedBytes,
   PERSONA_AVATAR_ICONS,
@@ -34,6 +37,18 @@ import {
 } from '../utils/personaAvatar';
 import type { PersonaAvatarIconId } from '../utils/personaAvatar';
 import type { Persona, PersonaDraftInput, PersonaMode } from '../utils/personaStorage';
+import {
+  buildPersonaDraftFromTemplate,
+  createTemplateInputFromPersona,
+  isCustomPersonaTemplate,
+  MAX_TEMPLATE_TAGLINE_CHARS,
+  MAX_TEMPLATE_TITLE_CHARS,
+} from '../utils/personaTemplateStorage';
+import type {
+  AnyPersonaTemplate,
+  CustomPersonaTemplate,
+  CustomPersonaTemplateInput,
+} from '../utils/personaTemplateStorage';
 import { hexToRgba } from '../utils/visualizerMath';
 import {
   createPlayableAudioBlob,
@@ -46,9 +61,15 @@ interface PersonaModalProps {
   isOpen: boolean;
   editingPersona: Persona | null;
   initialTab?: ModalTab;
+  customTemplates?: CustomPersonaTemplate[];
   customApiKey: string;
   onClose: () => void;
   onSave: (draft: PersonaDraftInput, editingId: string | null) => void;
+  onSaveCustomTemplate?: (
+    input: CustomPersonaTemplateInput,
+    editingTemplateId?: string | null
+  ) => Promise<CustomPersonaTemplate>;
+  onDeleteCustomTemplate?: (templateId: string) => Promise<void>;
   onNotifyToast?: (message: string) => void;
 }
 
@@ -69,9 +90,12 @@ export function PersonaModal({
   isOpen,
   editingPersona,
   initialTab = 'custom',
+  customTemplates = [],
   customApiKey,
   onClose,
   onSave,
+  onSaveCustomTemplate,
+  onDeleteCustomTemplate,
   onNotifyToast,
 }: PersonaModalProps) {
   const [activeTab, setActiveTab] = useState<ModalTab>('custom');
@@ -93,11 +117,22 @@ export function PersonaModal({
   const [generateSuccess, setGenerateSuccess] = useState<string | null>(null);
   const [expandedTemplateId, setExpandedTemplateId] = useState<string | null>(null);
 
+  // Custom Template save/edit/delete state
+  const [saveTemplateOpen, setSaveTemplateOpen] = useState(false);
+  const [templateTitle, setTemplateTitle] = useState('');
+  const [templateTagline, setTemplateTagline] = useState('');
+  const [editingTemplate, setEditingTemplate] = useState<CustomPersonaTemplate | null>(null);
+  const [isSavingTemplate, setIsSavingTemplate] = useState(false);
+  const [templateError, setTemplateError] = useState<string | null>(null);
+  const [confirmDeleteTemplateId, setConfirmDeleteTemplateId] = useState<string | null>(null);
+  const [deletingTemplateId, setDeletingTemplateId] = useState<string | null>(null);
+
   const [isPreviewLoading, setIsPreviewLoading] = useState(false);
   const [isPreviewPlaying, setIsPreviewPlaying] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
   const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const templateTitleInputRef = useRef<HTMLInputElement | null>(null);
   const avatarFileInputRef = useRef<HTMLInputElement | null>(null);
   const backdropMouseDownRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
@@ -145,6 +180,14 @@ export function PersonaModal({
     setAvatarUploadError(null);
     setIsProcessingAvatar(false);
     setExpandedTemplateId(null);
+    setSaveTemplateOpen(false);
+    setTemplateTitle('');
+    setTemplateTagline('');
+    setEditingTemplate(null);
+    setIsSavingTemplate(false);
+    setTemplateError(null);
+    setConfirmDeleteTemplateId(null);
+    setDeletingTemplateId(null);
     stopVoicePreview();
 
     if (editingPersona) {
@@ -185,16 +228,29 @@ export function PersonaModal({
     if (!isOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (saveTemplateOpen) {
+          setSaveTemplateOpen(false);
+          setTemplateError(null);
+          return;
+        }
+        if (editingTemplate) {
+          setEditingTemplate(null);
+          setTemplateError(null);
+          setActiveTab('templates');
+          return;
+        }
         onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
+  }, [editingTemplate, isOpen, onClose, saveTemplateOpen]);
 
   if (!isOpen) return null;
 
   const isCreateMode = !editingPersona;
+  const isEditingCustomTemplate = Boolean(editingTemplate);
+  const totalTemplatesCount = customTemplates.length + PERSONA_LIBRARY_TEMPLATES.length;
   const defaultPrompt = editingPersona
     ? getDefaultPromptForPersonaId(editingPersona.id)
     : DEFAULT_SYSTEM_INSTRUCTIONS;
@@ -202,7 +258,9 @@ export function PersonaModal({
 
   const effectivePreviewIcon = avatarMode === 'icon' ? avatarIcon : null;
   const effectivePreviewImage = avatarMode === 'image' ? avatarImageUrl : null;
-  const previewName = name.trim() || (editingPersona ? editingPersona.name : 'New Persona');
+  const previewName = isEditingCustomTemplate
+    ? templateTitle.trim() || editingTemplate?.title || 'Edit Template'
+    : name.trim() || (editingPersona ? editingPersona.name : 'New Persona');
   const uploadedKb = avatarImageUrl
     ? Math.max(1, Math.round(estimateDataUrlDecodedBytes(avatarImageUrl) / 1024))
     : null;
@@ -371,40 +429,168 @@ export function PersonaModal({
     }
   };
 
-  const handleQuickAddTemplate = (template: PersonaLibraryTemplate) => {
-    onSave(
-      {
-        name: template.defaultName,
-        avatarColor: template.avatarColor,
-        avatarIcon: null,
-        avatarImageUrl: null,
-        voiceName: template.voiceName,
-        mode,
-        systemInstruction: template.systemInstruction,
-      },
-      null
-    );
-    const modeSuffix = mode === 'duplex' ? ' · Duplex 1' : '';
+  const handleQuickAddTemplate = (template: AnyPersonaTemplate) => {
+    const draft = buildPersonaDraftFromTemplate(template, mode);
+    onSave(draft, null);
+    const modeSuffix = draft.mode === 'duplex' ? ' · Duplex 1' : '';
     onNotifyToast?.(
-      `Added "${template.defaultName}" (${template.voiceName}${modeSuffix}) from Templates`
+      `Added "${draft.name}" (${draft.voiceName}${modeSuffix}) from Templates`
     );
     onClose();
   };
 
-  const handleLoadTemplateIntoEditor = (template: PersonaLibraryTemplate) => {
+  const handleLoadTemplateIntoEditor = (template: AnyPersonaTemplate) => {
+    const draft = buildPersonaDraftFromTemplate(template, mode);
+    setEditingTemplate(null);
+    setSaveTemplateOpen(false);
+    setTemplateError(null);
+    setName(draft.name);
+    setAvatarColor(draft.avatarColor);
+    if (draft.avatarImageUrl) {
+      setAvatarMode('image');
+      setAvatarImageUrl(draft.avatarImageUrl);
+      setAvatarIcon(draft.avatarIcon ?? 'sparkles');
+    } else if (draft.avatarIcon) {
+      setAvatarMode('icon');
+      setAvatarIcon(draft.avatarIcon);
+      setAvatarImageUrl(null);
+    } else {
+      setAvatarMode('letter');
+      setAvatarIcon('sparkles');
+      setAvatarImageUrl(null);
+    }
+    setVoiceName(draft.voiceName);
+    if (isCustomPersonaTemplate(template)) {
+      setMode(draft.mode ?? 'live');
+    }
+    setSystemInstruction(draft.systemInstruction);
+    setGenerateError(null);
+    setGenerateSuccess(
+      `Loaded "${template.title}" — review, tweak anything below, then click Create Persona.`
+    );
+    setActiveTab('custom');
+    window.setTimeout(() => nameInputRef.current?.focus(), 20);
+  };
+
+  const handleStartEditCustomTemplate = (template: CustomPersonaTemplate) => {
+    setEditingTemplate(template);
+    setSaveTemplateOpen(false);
+    setTemplateError(null);
+    setGenerateError(null);
+    setGenerateSuccess(null);
+    setTemplateTitle(template.title);
+    setTemplateTagline(template.tagline);
     setName(template.defaultName);
     setAvatarColor(template.avatarColor);
-    setAvatarMode('letter');
-    setAvatarImageUrl(null);
+    if (template.avatarImageUrl) {
+      setAvatarMode('image');
+      setAvatarImageUrl(template.avatarImageUrl);
+      setAvatarIcon(template.avatarIcon ?? 'sparkles');
+    } else if (template.avatarIcon) {
+      setAvatarMode('icon');
+      setAvatarIcon(template.avatarIcon);
+      setAvatarImageUrl(null);
+    } else {
+      setAvatarMode('letter');
+      setAvatarIcon('sparkles');
+      setAvatarImageUrl(null);
+    }
     setVoiceName(template.voiceName);
+    setMode(template.mode ?? 'live');
     setSystemInstruction(template.systemInstruction);
-    setGenerateError(null);
-    setGenerateSuccess(`Loaded "${template.title}" template — customize anything below.`);
     setActiveTab('custom');
+    window.setTimeout(() => templateTitleInputRef.current?.focus(), 20);
+  };
+
+  const handleCancelEditCustomTemplate = () => {
+    setEditingTemplate(null);
+    setTemplateError(null);
+    setActiveTab('templates');
+  };
+
+  const handleOpenSaveAsTemplate = () => {
+    setTemplateError(null);
+    setTemplateTitle((prev) => prev.trim() || name.trim() || editingPersona?.name || '');
+    setTemplateTagline('');
+    setSaveTemplateOpen(true);
+    window.setTimeout(() => templateTitleInputRef.current?.focus(), 20);
+  };
+
+  const handleSaveCurrentAsTemplate = async () => {
+    if (!onSaveCustomTemplate || isSavingTemplate) return;
+    const trimmedTitle = templateTitle.trim();
+    const fallbackName = name.trim() || editingPersona?.name || '';
+    if (!trimmedTitle && !fallbackName) {
+      setTemplateError('Enter a template title before saving.');
+      templateTitleInputRef.current?.focus();
+      return;
+    }
+
+    setIsSavingTemplate(true);
+    setTemplateError(null);
+    try {
+      const input = createTemplateInputFromPersona(
+        {
+          name: fallbackName || trimmedTitle,
+          avatarColor,
+          avatarIcon: avatarMode === 'icon' ? avatarIcon : null,
+          avatarImageUrl: avatarMode === 'image' && avatarImageUrl ? avatarImageUrl : null,
+          voiceName,
+          mode,
+          systemInstruction:
+            systemInstruction.trim().length > 0 ? systemInstruction : defaultPrompt,
+        },
+        {
+          title: trimmedTitle || fallbackName,
+          tagline: templateTagline,
+        }
+      );
+      const saved = await onSaveCustomTemplate(input, editingTemplate?.id ?? null);
+      if (editingTemplate) {
+        onNotifyToast?.(`Updated custom template "${saved.title}"`);
+        setEditingTemplate(null);
+        setActiveTab('templates');
+      } else {
+        onNotifyToast?.(`Saved "${saved.title}" to Custom Templates`);
+        setSaveTemplateOpen(false);
+        setTemplateTitle('');
+        setTemplateTagline('');
+      }
+    } catch (err) {
+      setTemplateError(
+        err instanceof Error ? err.message : 'Could not save custom template.'
+      );
+    } finally {
+      setIsSavingTemplate(false);
+    }
+  };
+
+  const handleDeleteTemplateClick = async (template: CustomPersonaTemplate) => {
+    if (!onDeleteCustomTemplate || deletingTemplateId) return;
+    setDeletingTemplateId(template.id);
+    setTemplateError(null);
+    try {
+      await onDeleteCustomTemplate(template.id);
+      setConfirmDeleteTemplateId(null);
+      if (expandedTemplateId === template.id) {
+        setExpandedTemplateId(null);
+      }
+      onNotifyToast?.(`Deleted template "${template.title}"`);
+    } catch (err) {
+      setTemplateError(
+        err instanceof Error ? err.message : 'Could not delete custom template.'
+      );
+    } finally {
+      setDeletingTemplateId(null);
+    }
   };
 
   const handleSubmit = (event: React.FormEvent) => {
     event.preventDefault();
+    if (isEditingCustomTemplate) {
+      void handleSaveCurrentAsTemplate();
+      return;
+    }
     const trimmedName = name.trim();
     if (!trimmedName) {
       setActiveTab('custom');
@@ -480,7 +666,11 @@ export function PersonaModal({
                     color: '#E6E8FF',
                   }}
                 >
-                  {editingPersona ? 'Profile' : 'New'}
+                  {isEditingCustomTemplate
+                    ? 'Edit Template'
+                    : editingPersona
+                      ? 'Profile'
+                      : 'New'}
                 </span>
               </div>
               <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-[#949BA4]">
@@ -511,7 +701,19 @@ export function PersonaModal({
 
         {/* Engine Mode selector (+ Create Tabs when creating a new persona) */}
         <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-hairline bg-sidebar px-5 py-2.5 sm:px-6">
-          {isCreateMode ? (
+          {isEditingCustomTemplate ? (
+            <div className="flex items-center gap-2 text-xs text-[#949BA4]">
+              <button
+                type="button"
+                onClick={handleCancelEditCustomTemplate}
+                className="inline-flex items-center gap-1 rounded-md border border-hairline bg-elevated px-2 py-1 text-xs font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Templates</span>
+              </button>
+              <span className="font-medium text-[#DBDEE1]">Editing Custom Template</span>
+            </div>
+          ) : isCreateMode ? (
             <div
               role="tablist"
               aria-label="Create persona mode"
@@ -543,7 +745,7 @@ export function PersonaModal({
                 }`}
               >
                 <Layers className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>Templates ({PERSONA_LIBRARY_TEMPLATES.length})</span>
+                <span>Templates ({totalTemplatesCount})</span>
               </button>
             </div>
           ) : (
@@ -601,98 +803,307 @@ export function PersonaModal({
         </div>
 
         {/* Templates Tab View (Create Mode Only) */}
-        {isCreateMode && activeTab === 'templates' ? (
+        {isCreateMode && !isEditingCustomTemplate && activeTab === 'templates' ? (
           <div className="flex min-h-0 flex-1 flex-col">
-            <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-5 py-4 sm:px-6">
+            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 sm:px-6">
               <p className="text-xs text-[#949BA4]">
-                Preview any starter persona and add it to your sidebar with one click.
+                Load any template into the editor to review and tweak before creating, or use{' '}
+                <strong className="text-[#DBDEE1]">Quick Add</strong> for 1-click creation.
               </p>
 
-              <div className="space-y-2.5" data-testid="persona-templates-list">
-                {PERSONA_LIBRARY_TEMPLATES.map((template) => {
-                  const isExpanded = expandedTemplateId === template.id;
-                  return (
-                    <div
-                      key={template.id}
-                      data-testid={`template-card-${template.id}`}
-                      className="rounded-xl border border-hairline bg-sidebar p-3.5 transition-colors hover:border-[#343740]"
-                    >
-                      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                        <div className="flex min-w-0 items-start gap-3">
-                          <PersonaAvatar
-                            name={template.defaultName}
-                            avatarColor={template.avatarColor}
-                            size="sm"
-                            className="mt-0.5"
-                          />
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                              <h3 className="text-sm font-semibold text-[#F2F3F5]">
-                                {template.title}
-                              </h3>
-                              <span className="text-xs text-[#80848E]">
-                                {template.voiceName}
-                              </span>
+              {templateError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-1.5 rounded-lg border border-[#DA373C]/50 bg-[#2A1719] px-3 py-2 text-xs text-[#F8D0D2]"
+                >
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>{templateError}</span>
+                </div>
+              )}
+
+              {/* User's Saved Custom Templates */}
+              <div className="space-y-2.5" data-testid="custom-persona-templates-section">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold tracking-wide text-[#DBDEE1] uppercase">
+                    Your Templates ({customTemplates.length})
+                  </h3>
+                  {customTemplates.length === 0 && (
+                    <span className="text-[11px] text-[#80848E]">
+                      Save any persona via Customize → Save as Template
+                    </span>
+                  )}
+                </div>
+
+                {customTemplates.length > 0 && (
+                  <div className="space-y-2.5" data-testid="custom-persona-templates-list">
+                    {customTemplates.map((template) => {
+                      const isExpanded = expandedTemplateId === template.id;
+                      const isConfirmingDelete = confirmDeleteTemplateId === template.id;
+                      const isDeleting = deletingTemplateId === template.id;
+                      return (
+                        <div
+                          key={template.id}
+                          data-testid={`custom-template-card-${template.id}`}
+                          className="rounded-xl border border-[#2F3346] bg-sidebar p-3.5 transition-colors hover:border-[#434963]"
+                        >
+                          <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                            <div className="flex min-w-0 items-start gap-3">
+                              <PersonaAvatar
+                                name={template.defaultName}
+                                avatarColor={template.avatarColor}
+                                avatarIcon={template.avatarIcon}
+                                avatarImageUrl={template.avatarImageUrl}
+                                size="sm"
+                                className="mt-0.5"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                                  <h4 className="text-sm font-semibold text-[#F2F3F5]">
+                                    {template.title}
+                                  </h4>
+                                  <span className="rounded-full border border-[#5865F2]/40 bg-[#5865F2]/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[#C9D0FF]">
+                                    Custom
+                                  </span>
+                                  <span className="text-xs text-[#80848E]">
+                                    {template.voiceName}
+                                  </span>
+                                  <span
+                                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none ${
+                                      template.mode === 'duplex'
+                                        ? 'bg-[#5865F2]/20 text-[#B4BDFF]'
+                                        : 'bg-elevated-2 text-[#B5BAC1]'
+                                    }`}
+                                  >
+                                    {template.mode === 'duplex' ? 'Duplex 1' : 'Live 1'}
+                                  </span>
+                                </div>
+                                <p className="mt-0.5 text-xs leading-relaxed text-[#949BA4]">
+                                  {template.tagline || `Default name: ${template.defaultName}`}
+                                </p>
+                              </div>
                             </div>
-                            <p className="mt-0.5 text-xs leading-relaxed text-[#949BA4]">
-                              {template.tagline}
-                            </p>
+
+                            <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5 sm:justify-start">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedTemplateId(isExpanded ? null : template.id)
+                                }
+                                aria-expanded={isExpanded}
+                                aria-label={`Preview ${template.title}`}
+                                className="inline-flex h-8 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2 text-xs font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 whitespace-nowrap"
+                              >
+                                <span>Preview</span>
+                                {isExpanded ? (
+                                  <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                                ) : (
+                                  <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                                )}
+                              </button>
+
+                              {onSaveCustomTemplate && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleStartEditCustomTemplate(template)}
+                                  aria-label={`Edit template ${template.title}`}
+                                  title="Edit template"
+                                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-hairline bg-elevated text-[#B5BAC1] transition-colors hover:bg-elevated-2 hover:text-white"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                                </button>
+                              )}
+
+                              {onDeleteCustomTemplate &&
+                                (isConfirmingDelete ? (
+                                  <div className="inline-flex items-center gap-1 rounded-lg border border-[#DA373C]/50 bg-[#2A1719] px-1.5 py-0.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleDeleteTemplateClick(template)}
+                                      disabled={isDeleting}
+                                      className="px-1.5 py-0.5 text-[11px] font-semibold text-[#F8D0D2] hover:text-white disabled:opacity-50"
+                                    >
+                                      {isDeleting ? 'Deleting...' : 'Delete'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteTemplateId(null)}
+                                      disabled={isDeleting}
+                                      className="px-1 py-0.5 text-[11px] text-[#949BA4] hover:text-white"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteTemplateId(template.id)}
+                                    aria-label={`Delete template ${template.title}`}
+                                    title="Delete template"
+                                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-hairline bg-elevated text-[#949BA4] transition-colors hover:bg-[#2E1A1C] hover:text-[#F2797D]"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                  </button>
+                                ))}
+
+                              <button
+                                type="button"
+                                onClick={() => handleQuickAddTemplate(template)}
+                                aria-label={`Quick add ${template.title}`}
+                                title="Create persona immediately with 1 click"
+                                className="inline-flex h-8 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2.5 text-xs font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white whitespace-nowrap"
+                              >
+                                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>Quick Add</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => handleLoadTemplateIntoEditor(template)}
+                                aria-label={`Use template ${template.title}`}
+                                className="inline-flex h-8 items-center gap-1 rounded-lg bg-[#5865F2] px-3 text-xs font-medium text-white transition-colors hover:bg-[#4752C4] whitespace-nowrap"
+                              >
+                                <span>Use Template</span>
+                              </button>
+                            </div>
                           </div>
+
+                          {isExpanded && (
+                            <div className="mt-3 space-y-2.5 border-t border-hairline pt-3">
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#80848E]">
+                                <span>
+                                  Default name:{' '}
+                                  <strong className="text-[#DBDEE1]">{template.defaultName}</strong>{' '}
+                                  · Voice:{' '}
+                                  <strong className="text-[#DBDEE1]">{template.voiceName}</strong> ·
+                                  Mode:{' '}
+                                  <strong className="text-[#DBDEE1]">
+                                    {template.mode === 'duplex' ? 'Duplex 1' : 'Live 1'}
+                                  </strong>
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleLoadTemplateIntoEditor(template)}
+                                  className="font-medium text-[#9BA6FA] transition-colors hover:text-white whitespace-nowrap"
+                                >
+                                  Open in Editor →
+                                </button>
+                              </div>
+                              <pre className="max-h-40 overflow-y-auto rounded-lg border border-hairline bg-canvas p-3 font-sans text-xs leading-relaxed whitespace-pre-wrap text-[#B5BAC1]">
+                                {template.systemInstruction}
+                              </pre>
+                            </div>
+                          )}
                         </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
 
-                        <div className="flex shrink-0 items-center justify-end gap-1.5 sm:justify-start">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedTemplateId(isExpanded ? null : template.id)
-                            }
-                            aria-expanded={isExpanded}
-                            aria-label={`Preview ${template.title}`}
-                            className="inline-flex h-8 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2.5 text-xs font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 whitespace-nowrap"
-                          >
-                            <span>Preview</span>
-                            {isExpanded ? (
-                              <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
-                            ) : (
-                              <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-                            )}
-                          </button>
+              {/* Built-in Starter Templates */}
+              <div className="space-y-2.5">
+                <h3 className="text-xs font-semibold tracking-wide text-[#DBDEE1] uppercase">
+                  Starter Templates ({PERSONA_LIBRARY_TEMPLATES.length})
+                </h3>
 
-                          <button
-                            type="button"
-                            onClick={() => handleQuickAddTemplate(template)}
-                            aria-label={`Add ${template.title}`}
-                            className="inline-flex h-8 items-center gap-1 rounded-lg bg-[#5865F2] px-3 text-xs font-medium text-white transition-colors hover:bg-[#4752C4] whitespace-nowrap"
-                          >
-                            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>Add</span>
-                          </button>
-                        </div>
-                      </div>
+                <div className="space-y-2.5" data-testid="persona-templates-list">
+                  {PERSONA_LIBRARY_TEMPLATES.map((template) => {
+                    const isExpanded = expandedTemplateId === template.id;
+                    return (
+                      <div
+                        key={template.id}
+                        data-testid={`template-card-${template.id}`}
+                        className="rounded-xl border border-hairline bg-sidebar p-3.5 transition-colors hover:border-[#343740]"
+                      >
+                        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                          <div className="flex min-w-0 items-start gap-3">
+                            <PersonaAvatar
+                              name={template.defaultName}
+                              avatarColor={template.avatarColor}
+                              size="sm"
+                              className="mt-0.5"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                                <h4 className="text-sm font-semibold text-[#F2F3F5]">
+                                  {template.title}
+                                </h4>
+                                <span className="text-xs text-[#80848E]">
+                                  {template.voiceName}
+                                </span>
+                              </div>
+                              <p className="mt-0.5 text-xs leading-relaxed text-[#949BA4]">
+                                {template.tagline}
+                              </p>
+                            </div>
+                          </div>
 
-                      {isExpanded && (
-                        <div className="mt-3 space-y-2.5 border-t border-hairline pt-3">
-                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#80848E]">
-                            <span>
-                              Default name: <strong className="text-[#DBDEE1]">{template.defaultName}</strong> · Voice:{' '}
-                              <strong className="text-[#DBDEE1]">{template.voiceName}</strong>
-                            </span>
+                          <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5 sm:justify-start">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedTemplateId(isExpanded ? null : template.id)
+                              }
+                              aria-expanded={isExpanded}
+                              aria-label={`Preview ${template.title}`}
+                              className="inline-flex h-8 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2.5 text-xs font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 whitespace-nowrap"
+                            >
+                              <span>Preview</span>
+                              {isExpanded ? (
+                                <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                              ) : (
+                                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                              )}
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleQuickAddTemplate(template)}
+                              aria-label={`Quick add ${template.title}`}
+                              title="Create persona immediately with 1 click"
+                              className="inline-flex h-8 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2.5 text-xs font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white whitespace-nowrap"
+                            >
+                              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Quick Add</span>
+                            </button>
+
                             <button
                               type="button"
                               onClick={() => handleLoadTemplateIntoEditor(template)}
-                              className="font-medium text-[#9BA6FA] transition-colors hover:text-white whitespace-nowrap"
+                              aria-label={`Use template ${template.title}`}
+                              className="inline-flex h-8 items-center gap-1 rounded-lg bg-[#5865F2] px-3 text-xs font-medium text-white transition-colors hover:bg-[#4752C4] whitespace-nowrap"
                             >
-                              Customize in Editor
+                              <span>Use Template</span>
                             </button>
                           </div>
-                          <pre className="max-h-40 overflow-y-auto rounded-lg border border-hairline bg-canvas p-3 font-sans text-xs leading-relaxed whitespace-pre-wrap text-[#B5BAC1]">
-                            {template.systemInstruction}
-                          </pre>
                         </div>
-                      )}
-                    </div>
-                  );
-                })}
+
+                        {isExpanded && (
+                          <div className="mt-3 space-y-2.5 border-t border-hairline pt-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#80848E]">
+                              <span>
+                                Default name:{' '}
+                                <strong className="text-[#DBDEE1]">{template.defaultName}</strong> ·
+                                Voice:{' '}
+                                <strong className="text-[#DBDEE1]">{template.voiceName}</strong>
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleLoadTemplateIntoEditor(template)}
+                                className="font-medium text-[#9BA6FA] transition-colors hover:text-white whitespace-nowrap"
+                              >
+                                Edit &amp; Create →
+                              </button>
+                            </div>
+                            <pre className="max-h-40 overflow-y-auto rounded-lg border border-hairline bg-canvas p-3 font-sans text-xs leading-relaxed whitespace-pre-wrap text-[#B5BAC1]">
+                              {template.systemInstruction}
+                            </pre>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             </div>
 
@@ -707,81 +1118,136 @@ export function PersonaModal({
             </div>
           </div>
         ) : (
-          /* Custom / Edit Persona Profile Form */
+          /* Custom / Edit Persona (or Edit Custom Template) Profile Form */
           <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
             <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 sm:px-6">
-              {/* Compact "Generate with AI" Bar */}
-              <div
-                data-testid="ai-persona-generator"
-                className="rounded-xl border border-[#2C2F3E] bg-[#14151B] p-3"
-              >
-                <div className="flex items-center gap-2">
-                  <Sparkles className="h-4 w-4 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
-                  <input
-                    type="text"
-                    value={aiPrompt}
-                    onChange={(e) => setAiPrompt(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        void handleGenerateWithAi();
-                      }
-                    }}
-                    disabled={isGenerating}
-                    maxLength={600}
-                    placeholder="Describe any vibe, character, or dynamic..."
-                    aria-label="Describe persona to generate with AI"
-                    className="min-w-0 flex-1 bg-transparent text-sm text-[#F2F3F5] placeholder-[#6D717A] focus:outline-none disabled:opacity-60"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void handleGenerateWithAi()}
-                    disabled={isGenerating || aiPrompt.trim().length === 0}
-                    data-testid="ai-generate-button"
-                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[#5865F2] px-3 text-xs font-medium text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-[#262834] disabled:text-[#6D717A] whitespace-nowrap"
-                  >
-                    {isGenerating ? (
-                      <>
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                        <span>Generating...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Generate</span>
-                      </>
-                    )}
-                  </button>
+              {isEditingCustomTemplate && (
+                <div
+                  data-testid="edit-custom-template-meta"
+                  className="grid grid-cols-1 gap-3 rounded-xl border border-[#5865F2]/35 bg-[#181B2C] p-3.5 sm:grid-cols-2"
+                >
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="custom-template-title"
+                      className="block text-xs font-medium text-[#E0E4FF]"
+                    >
+                      Template Title
+                    </label>
+                    <input
+                      ref={templateTitleInputRef}
+                      id="custom-template-title"
+                      type="text"
+                      required
+                      maxLength={MAX_TEMPLATE_TITLE_CHARS}
+                      value={templateTitle}
+                      onChange={(e) => setTemplateTitle(e.target.value)}
+                      placeholder="e.g. Late-Night Co-Pilot"
+                      className="w-full rounded-lg border border-hairline bg-canvas px-3 py-2 text-sm text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="custom-template-tagline"
+                      className="block text-xs font-medium text-[#E0E4FF]"
+                    >
+                      Description / Tagline
+                    </label>
+                    <input
+                      id="custom-template-tagline"
+                      type="text"
+                      maxLength={MAX_TEMPLATE_TAGLINE_CHARS}
+                      value={templateTagline}
+                      onChange={(e) => setTemplateTagline(e.target.value)}
+                      placeholder="Optional short description"
+                      className="w-full rounded-lg border border-hairline bg-canvas px-3 py-2 text-sm text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
+                    />
+                  </div>
+                  {templateError && (
+                    <p
+                      role="alert"
+                      className="flex items-start gap-1.5 text-xs text-[#F2797D] sm:col-span-2"
+                    >
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>{templateError}</span>
+                    </p>
+                  )}
                 </div>
+              )}
 
-                {generateError && (
-                  <p
-                    role="alert"
-                    data-testid="ai-generate-error"
-                    className="mt-2 flex items-start gap-1.5 text-xs text-[#F2797D]"
-                  >
-                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span>{generateError}</span>
-                  </p>
-                )}
+              {/* Compact "Generate with AI" Bar */}
+              {!isEditingCustomTemplate && (
+                <div
+                  data-testid="ai-persona-generator"
+                  className="rounded-xl border border-[#2C2F3E] bg-[#14151B] p-3"
+                >
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="h-4 w-4 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                    <input
+                      type="text"
+                      value={aiPrompt}
+                      onChange={(e) => setAiPrompt(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleGenerateWithAi();
+                        }
+                      }}
+                      disabled={isGenerating}
+                      maxLength={600}
+                      placeholder="Describe any vibe, character, or dynamic..."
+                      aria-label="Describe persona to generate with AI"
+                      className="min-w-0 flex-1 bg-transparent text-sm text-[#F2F3F5] placeholder-[#6D717A] focus:outline-none disabled:opacity-60"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleGenerateWithAi()}
+                      disabled={isGenerating || aiPrompt.trim().length === 0}
+                      data-testid="ai-generate-button"
+                      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[#5865F2] px-3 text-xs font-medium text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-[#262834] disabled:text-[#6D717A] whitespace-nowrap"
+                    >
+                      {isGenerating ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          <span>Generating...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Generate</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
 
-                {generateSuccess && (
-                  <p
-                    role="status"
-                    data-testid="ai-generate-success"
-                    className="mt-2 flex items-start gap-1.5 text-xs text-[#57F287]"
-                  >
-                    <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span>{generateSuccess}</span>
-                  </p>
-                )}
-              </div>
+                  {generateError && (
+                    <p
+                      role="alert"
+                      data-testid="ai-generate-error"
+                      className="mt-2 flex items-start gap-1.5 text-xs text-[#F2797D]"
+                    >
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>{generateError}</span>
+                    </p>
+                  )}
+
+                  {generateSuccess && (
+                    <p
+                      role="status"
+                      data-testid="ai-generate-success"
+                      className="mt-2 flex items-start gap-1.5 text-xs text-[#57F287]"
+                    >
+                      <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>{generateSuccess}</span>
+                    </p>
+                  )}
+                </div>
+              )}
 
               {/* Name & Voice Row */}
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="space-y-1.5">
                   <label htmlFor="persona-name" className="text-sm font-medium text-[#F2F3F5]">
-                    Persona Name
+                    {isEditingCustomTemplate ? 'Default Persona Name' : 'Persona Name'}
                   </label>
                   <input
                     ref={nameInputRef}
@@ -1115,20 +1581,145 @@ export function PersonaModal({
               </div>
             </div>
 
-            <div className="flex items-center justify-end gap-3 border-t border-hairline bg-sidebar px-5 py-3.5 sm:px-6">
-              <button
-                type="button"
-                onClick={onClose}
-                className="rounded-lg px-4 py-2 text-sm font-medium text-[#B5BAC1] transition-colors hover:bg-elevated-2 hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
+            {/* Inline "Save as Template" Bar */}
+            {!isEditingCustomTemplate && saveTemplateOpen && onSaveCustomTemplate && (
+              <div
+                data-testid="save-as-template-panel"
+                className="border-t border-[#32364C] bg-[#161824] px-5 py-3 sm:px-6"
               >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="rounded-lg bg-[#5865F2] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#4752C4] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
-              >
-                {editingPersona ? 'Save Persona' : 'Create Persona'}
-              </button>
+                <div className="flex flex-col gap-2.5 sm:flex-row sm:items-end">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <label
+                      htmlFor="save-template-title"
+                      className="block text-[11px] font-medium text-[#C9D0FF]"
+                    >
+                      Template Title
+                    </label>
+                    <input
+                      ref={templateTitleInputRef}
+                      id="save-template-title"
+                      type="text"
+                      maxLength={MAX_TEMPLATE_TITLE_CHARS}
+                      value={templateTitle}
+                      onChange={(e) => setTemplateTitle(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleSaveCurrentAsTemplate();
+                        }
+                      }}
+                      placeholder="e.g. Dry Late-Night Co-Pilot"
+                      className="h-8 w-full rounded-lg border border-hairline bg-canvas px-2.5 text-xs text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
+                    />
+                  </div>
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <label
+                      htmlFor="save-template-tagline"
+                      className="block text-[11px] font-medium text-[#B5BAC1]"
+                    >
+                      Description (optional)
+                    </label>
+                    <input
+                      id="save-template-tagline"
+                      type="text"
+                      maxLength={MAX_TEMPLATE_TAGLINE_CHARS}
+                      value={templateTagline}
+                      onChange={(e) => setTemplateTagline(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleSaveCurrentAsTemplate();
+                        }
+                      }}
+                      placeholder="Short note about vibe or role"
+                      className="h-8 w-full rounded-lg border border-hairline bg-canvas px-2.5 text-xs text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
+                    />
+                  </div>
+                  <div className="flex shrink-0 items-center justify-end gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSaveTemplateOpen(false);
+                        setTemplateError(null);
+                      }}
+                      disabled={isSavingTemplate}
+                      className="h-8 rounded-lg px-2.5 text-xs font-medium text-[#949BA4] hover:bg-elevated-2 hover:text-white"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveCurrentAsTemplate()}
+                      disabled={isSavingTemplate}
+                      data-testid="confirm-save-template-button"
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#5865F2] px-3 text-xs font-semibold text-white transition-colors hover:bg-[#4752C4] disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {isSavingTemplate ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      <span>{isSavingTemplate ? 'Saving...' : 'Save Template'}</span>
+                    </button>
+                  </div>
+                </div>
+                {templateError && (
+                  <p role="alert" className="mt-2 flex items-start gap-1.5 text-xs text-[#F2797D]">
+                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>{templateError}</span>
+                  </p>
+                )}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-hairline bg-sidebar px-5 py-3.5 sm:px-6">
+              <div>
+                {!isEditingCustomTemplate && onSaveCustomTemplate && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      saveTemplateOpen ? setSaveTemplateOpen(false) : handleOpenSaveAsTemplate()
+                    }
+                    data-testid="save-as-template-button"
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap ${
+                      saveTemplateOpen
+                        ? 'border-[#5865F2]/60 bg-[#5865F2]/20 text-[#E0E4FF]'
+                        : 'border-hairline bg-elevated text-[#DBDEE1] hover:bg-elevated-2 hover:text-white'
+                    }`}
+                  >
+                    <BookmarkPlus className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
+                    <span>Save as Template</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={isEditingCustomTemplate ? handleCancelEditCustomTemplate : onClose}
+                  className="rounded-lg px-4 py-2 text-sm font-medium text-[#B5BAC1] transition-colors hover:bg-elevated-2 hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
+                >
+                  {isEditingCustomTemplate ? 'Back to Templates' : 'Cancel'}
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingTemplate}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#5865F2] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#4752C4] disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
+                >
+                  {isSavingTemplate && (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  )}
+                  <span>
+                    {isEditingCustomTemplate
+                      ? isSavingTemplate
+                        ? 'Saving...'
+                        : 'Save Template'
+                      : editingPersona
+                        ? 'Save Persona'
+                        : 'Create Persona'}
+                  </span>
+                </button>
+              </div>
             </div>
           </form>
         )}

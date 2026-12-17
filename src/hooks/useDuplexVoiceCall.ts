@@ -52,6 +52,8 @@ interface WakeLockSentinelLike {
 export interface UseDuplexVoiceCallParams {
   activePersona: Persona;
   composedSystemInstruction?: string;
+  /** Optional fresh resolver invoked at Start Call so local date & time are never stale. */
+  resolveSystemInstruction?: () => string;
   customApiKey: string;
   micDeviceId: string;
   pushToTalkEnabled: boolean;
@@ -123,6 +125,7 @@ const NO_MIC_SIGNAL_DELAY_MS = 5000;
 export function useDuplexVoiceCall({
   activePersona,
   composedSystemInstruction,
+  resolveSystemInstruction,
   customApiKey,
   micDeviceId,
   pushToTalkEnabled,
@@ -160,6 +163,9 @@ export function useDuplexVoiceCall({
 
   const composedSystemInstructionRef = useRef<string | undefined>(composedSystemInstruction);
   composedSystemInstructionRef.current = composedSystemInstruction;
+
+  const resolveSystemInstructionRef = useRef<(() => string) | undefined>(resolveSystemInstruction);
+  resolveSystemInstructionRef.current = resolveSystemInstruction;
 
   const customApiKeyRef = useRef(customApiKey);
   customApiKeyRef.current = customApiKey;
@@ -581,7 +587,10 @@ export function useDuplexVoiceCall({
     duplexClientRef.current = client;
     client.connect({
       customApiKey: customApiKeyRef.current,
-      systemInstruction: composedSystemInstructionRef.current ?? persona.systemInstruction,
+      systemInstruction:
+        resolveSystemInstructionRef.current?.() ??
+        composedSystemInstructionRef.current ??
+        persona.systemInstruction,
       voiceName: persona.voiceName,
     });
   }, [armNoMicSignalCheck, logActivityEvent, pushNotice, teardownCall]);

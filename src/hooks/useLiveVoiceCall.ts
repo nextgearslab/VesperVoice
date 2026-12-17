@@ -121,6 +121,8 @@ interface WakeLockSentinelLike {
 export interface UseLiveVoiceCallParams {
   activePersona: Persona;
   composedSystemInstruction?: string;
+  /** Optional fresh resolver invoked at Start Call / reconnect so local date & time are never stale. */
+  resolveSystemInstruction?: () => string;
   customApiKey: string;
   liveModel: LiveModelId;
   micDeviceId: string;
@@ -206,6 +208,7 @@ function getLiveWebSocketUrl(): string {
 export function useLiveVoiceCall({
   activePersona,
   composedSystemInstruction,
+  resolveSystemInstruction,
   customApiKey,
   liveModel,
   micDeviceId,
@@ -260,6 +263,9 @@ export function useLiveVoiceCall({
 
   const composedSystemInstructionRef = useRef<string | undefined>(composedSystemInstruction);
   composedSystemInstructionRef.current = composedSystemInstruction;
+
+  const resolveSystemInstructionRef = useRef<(() => string) | undefined>(resolveSystemInstruction);
+  resolveSystemInstructionRef.current = resolveSystemInstruction;
 
   const customApiKeyRef = useRef(customApiKey);
   customApiKeyRef.current = customApiKey;
@@ -803,7 +809,10 @@ export function useLiveVoiceCall({
             customApiKey: customApiKeyRef.current,
             liveModel: selectedModel,
             voiceName: persona.voiceName,
-            systemInstruction: composedSystemInstructionRef.current ?? persona.systemInstruction,
+            systemInstruction:
+              resolveSystemInstructionRef.current?.() ??
+              composedSystemInstructionRef.current ??
+              persona.systemInstruction,
             googleSearchEnabled: googleSearchEnabledRef.current,
             resumeHandle: isReconnect ? resumptionHandleRef.current : null,
             seedCaptions: seedCaptions && seedCaptions.length > 0 ? seedCaptions : undefined,
