@@ -1039,17 +1039,75 @@ export function formatMemoryItemAgeForPrompt(
 
 export interface FormattedMemoryItemMeta {
   shortDate: string;
+  shortTime: string;
   relativeAge: string;
   compactLabel: string;
   tooltip: string;
 }
 
+function normalizeFormattedTimeSpaces(value: string): string {
+  return value.replace(/[\u00a0\u202f]+/g, ' ').trim();
+}
+
+function getCalendarPartsInZone(
+  date: Date,
+  timeZone?: string
+): { year: number; month: number; day: number } {
+  if (!timeZone) {
+    return {
+      year: date.getFullYear(),
+      month: date.getMonth() + 1,
+      day: date.getDate(),
+    };
+  }
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: 'numeric',
+      day: 'numeric',
+    }).formatToParts(date);
+    const year = Number(parts.find((p) => p.type === 'year')?.value);
+    const month = Number(parts.find((p) => p.type === 'month')?.value);
+    const day = Number(parts.find((p) => p.type === 'day')?.value);
+    if (Number.isFinite(year) && Number.isFinite(month) && Number.isFinite(day)) {
+      return { year, month, day };
+    }
+  } catch {
+    // Fallback to local Date methods if timezone is unavailable
+  }
+  return {
+    year: date.getFullYear(),
+    month: date.getMonth() + 1,
+    day: date.getDate(),
+  };
+}
+
+function formatWithSafeZone(
+  date: Date,
+  options: Intl.DateTimeFormatOptions,
+  timeZone?: string
+): string {
+  if (timeZone) {
+    try {
+      return normalizeFormattedTimeSpaces(
+        new Intl.DateTimeFormat('en-US', { ...options, timeZone }).format(date)
+      );
+    } catch {
+      // Fall back to local timezone
+    }
+  }
+  return normalizeFormattedTimeSpaces(new Intl.DateTimeFormat('en-US', options).format(date));
+}
+
 /**
- * Formats subtle timestamp & relative age metadata for MemoryDrawer persona cards.
+ * Formats inline date + local time metadata (e.g. "Dec 17 · 5:17 PM") for MemoryDrawer persona cards
+ * so timestamps are immediately legible on mobile without hovering.
  */
 export function formatMemoryItemDisplayMeta(
   item: Pick<MemoryItem, 'createdAt' | 'lastReinforcedAt' | 'mentions'>,
-  now?: Date | string | number | null
+  now?: Date | string | number | null,
+  timeZone?: string
 ): FormattedMemoryItemMeta {
   const refDate = resolveValidDate(now) ?? new Date();
   const activeIso = item.lastReinforcedAt || item.createdAt;
@@ -1059,6 +1117,7 @@ export function formatMemoryItemDisplayMeta(
   if (!Number.isFinite(activeMs)) {
     return {
       shortDate: '',
+      shortTime: '',
       relativeAge: '',
       compactLabel: '',
       tooltip: '',
@@ -1066,19 +1125,34 @@ export function formatMemoryItemDisplayMeta(
   }
 
   const activeDate = new Date(activeMs);
-  const sameYear = activeDate.getFullYear() === refDate.getFullYear();
-  const shortDate = new Intl.DateTimeFormat('en-US', {
-    month: 'short',
-    day: 'numeric',
-    ...(sameYear ? {} : { year: 'numeric' }),
-  }).format(activeDate);
+  const activeParts = getCalendarPartsInZone(activeDate, timeZone);
+  const refParts = getCalendarPartsInZone(refDate, timeZone);
+  const sameYear = activeParts.year === refParts.year;
+
+  const shortDate = formatWithSafeZone(
+    activeDate,
+    {
+      month: 'short',
+      day: 'numeric',
+      ...(sameYear ? {} : { year: 'numeric' }),
+    },
+    timeZone
+  );
+  const shortTime = formatWithSafeZone(
+    activeDate,
+    {
+      hour: 'numeric',
+      minute: '2-digit',
+    },
+    timeZone
+  );
 
   const diffMs = Math.max(0, refDate.getTime() - activeMs);
   const diffDays = Math.floor(diffMs / 86_400_000);
   const sameLocalDay =
-    activeDate.getFullYear() === refDate.getFullYear() &&
-    activeDate.getMonth() === refDate.getMonth() &&
-    activeDate.getDate() === refDate.getDate();
+    activeParts.year === refParts.year &&
+    activeParts.month === refParts.month &&
+    activeParts.day === refParts.day;
 
   let relativeAge = 'Today';
   if (!sameLocalDay) {
@@ -1095,15 +1169,21 @@ export function formatMemoryItemDisplayMeta(
     }
   }
 
-  const compactLabel = sameLocalDay ? shortDate : `${shortDate} · ${relativeAge}`;
+  const compactLabel = shortTime ? `${shortDate} · ${shortTime}` : shortDate;
 
-  const fullDateFmt = new Intl.DateTimeFormat('en-US', {
+  const fullDateOpts: Intl.DateTimeFormatOptions = {
     month: 'short',
     day: 'numeric',
     year: 'numeric',
-  });
-  const addedFull = Number.isFinite(createdMs) ? fullDateFmt.format(new Date(createdMs)) : shortDate;
-  const reinforcedFull = fullDateFmt.format(activeDate);
+  };
+  const timeOpts: Intl.DateTimeFormatOptions = {
+    hour: 'numeric',
+    minute: '2-digit',
+  };
+  const createdDate = Number.isFinite(createdMs) ? new Date(createdMs) : activeDate;
+  const addedFull = `${formatWithSafeZone(createdDate, fullDateOpts, timeZone)} · ${formatWithSafeZone(createdDate, timeOpts, timeZone)}`;
+  const reinforcedFull = `${formatWithSafeZone(activeDate, fullDateOpts, timeZone)} · ${shortTime}`;
+
   const tooltipParts = [`Added ${addedFull}`];
   if (item.mentions > 1) {
     tooltipParts.push(`Reinforced ×${item.mentions} (last ${reinforcedFull})`);
@@ -1113,6 +1193,7 @@ export function formatMemoryItemDisplayMeta(
 
   return {
     shortDate,
+    shortTime,
     relativeAge,
     compactLabel,
     tooltip: tooltipParts.join(' · '),

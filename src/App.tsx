@@ -770,6 +770,7 @@ export default function App() {
           mode: options.mode ?? persona.mode,
           durationSeconds: options.durationSeconds ?? 0,
           skipCallSummary: options.trigger === 'checkpoint',
+          trigger: options.trigger,
           customApiKey: customApiKey.trim() || undefined,
           ...(!isDbMode
             ? {

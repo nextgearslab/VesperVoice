@@ -3,6 +3,7 @@ import {
   AppWindow,
   BarChart3,
   Clock,
+  Coins,
   Cpu,
   Flame,
   Image as ImageIcon,
@@ -14,11 +15,17 @@ import {
   Phone,
   RefreshCw,
   Smartphone,
+  Sparkles,
   Video,
   X,
   Zap,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ESTIMATED_PAID_VALUE_BADGE,
+  formatCompactTokens,
+  formatUsd,
+} from '../utils/costEstimator';
 import type { LocalMemoryStoreState } from '../utils/memoryStorage';
 import type { Persona } from '../utils/personaStorage';
 import {
@@ -250,6 +257,35 @@ export function StatsModal({
       : 50;
   const aiMsgPct = msgBreakdown.total > 0 ? 100 - userMsgPct : 50;
   const trackedInputTotal = msgBreakdown.voiceMessages + msgBreakdown.typedMessages;
+
+  const flashLiteUsage = activeStats.flashLiteUsage ?? {
+    model: 'gemini-3.5-flash-lite',
+    runs: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+  };
+  const costEstimate = activeStats.costEstimate ?? {
+    live1Cost: 0,
+    duplex1Cost: 0,
+    flashLiteCost: 0,
+    totalEstimatedCost: 0,
+    dailyAverageCost: 0,
+    projectedMonthlyCost: 0,
+    windowDays: 1,
+  };
+  const live1CostPct = computePercentageShare(
+    costEstimate.live1Cost,
+    costEstimate.totalEstimatedCost
+  );
+  const duplex1CostPct = computePercentageShare(
+    costEstimate.duplex1Cost,
+    costEstimate.totalEstimatedCost
+  );
+  const flashLiteCostPct =
+    costEstimate.totalEstimatedCost > 0
+      ? Math.max(0, 100 - live1CostPct - duplex1CostPct)
+      : 0;
 
   const maxPersonaActivity = Math.max(
     1,
@@ -710,6 +746,220 @@ export function StatsModal({
                     )}
                   </div>
                 </div>
+              </div>
+
+              {/* API Usage & Estimated Paid-Tier Value */}
+              <div
+                data-testid="stats-api-cost-card"
+                className="rounded-xl border border-hairline bg-sidebar p-4"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Coins className="h-4 w-4 text-[#57F287]" aria-hidden="true" />
+                    <h3 className="text-sm font-medium text-[#F2F3F5]">
+                      API Usage &amp; Estimated Value
+                    </h3>
+                  </div>
+                  <span className="inline-flex items-center gap-1 rounded-full border border-[#23A55A]/40 bg-[#182B20] px-2.5 py-0.5 text-[10px] font-medium text-[#57F287]">
+                    {ESTIMATED_PAID_VALUE_BADGE}
+                  </span>
+                </div>
+
+                {/* Top Summary Tiles */}
+                <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  <div className="rounded-lg border border-hairline bg-canvas/70 px-3 py-2.5">
+                    <div className="text-[11px] text-[#80848E]">Total Saved on Free Tier</div>
+                    <p
+                      data-testid="stat-total-saved"
+                      className="mt-1 font-mono text-lg font-semibold tabular-nums text-[#57F287]"
+                    >
+                      {formatUsd(costEstimate.totalEstimatedCost)}
+                    </p>
+                    <p className="mt-0.5 text-[10px] text-[#6D717A]">Actual Free Tier spend: $0.00</p>
+                  </div>
+
+                  <div className="rounded-lg border border-hairline bg-canvas/70 px-3 py-2.5">
+                    <div className="text-[11px] text-[#80848E]">Projected 30-Day Pace</div>
+                    <p
+                      data-testid="stat-projected-monthly"
+                      className="mt-1 font-mono text-lg font-semibold tabular-nums text-[#F2F3F5]"
+                    >
+                      {formatUsd(costEstimate.projectedMonthlyCost)}
+                      <span className="ml-1 text-[11px] font-normal text-[#80848E]">/mo</span>
+                    </p>
+                    <p className="mt-0.5 font-mono text-[10px] tabular-nums text-[#6D717A]">
+                      Avg {formatUsd(costEstimate.dailyAverageCost)}/day ({costEstimate.windowDays}d
+                      basis)
+                    </p>
+                  </div>
+
+                  <div className="rounded-lg border border-hairline bg-canvas/70 px-3 py-2.5">
+                    <div className="flex items-center justify-between gap-1 text-[11px] text-[#80848E]">
+                      <span>Flash-Lite (Exact)</span>
+                      <span className="rounded bg-[#06B6D4]/15 px-1.5 py-0.5 font-mono text-[9px] text-[#67E8F9]">
+                        logged
+                      </span>
+                    </div>
+                    <p
+                      data-testid="stat-flash-lite-cost"
+                      className="mt-1 font-mono text-lg font-semibold tabular-nums text-[#67E8F9]"
+                    >
+                      {formatUsd(costEstimate.flashLiteCost)}
+                    </p>
+                    <p className="mt-0.5 font-mono text-[10px] tabular-nums text-[#6D717A]">
+                      {flashLiteUsage.runs.toLocaleString()}{' '}
+                      {flashLiteUsage.runs === 1 ? 'run' : 'runs'} ·{' '}
+                      {formatCompactTokens(flashLiteUsage.totalTokens)} tok
+                    </p>
+                  </div>
+                </div>
+
+                {/* Detailed Split: Exact Flash-Lite Tokens + Paid-Tier Value Breakdown */}
+                <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
+                  {/* Left: Exact gemini-3.5-flash-lite stats */}
+                  <div className="rounded-lg border border-hairline bg-canvas/60 p-3">
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="inline-flex items-center gap-1.5 font-medium text-[#DBDEE1]">
+                        <Sparkles className="h-3.5 w-3.5 text-[#06B6D4]" aria-hidden="true" />
+                        <span className="font-mono">{flashLiteUsage.model}</span>
+                      </span>
+                      <span className="font-mono text-[10px] text-[#6D717A]">
+                        $0.30 in / $2.50 out per 1M
+                      </span>
+                    </div>
+
+                    <div className="mt-2.5 grid grid-cols-2 gap-2 font-mono text-xs tabular-nums">
+                      <div className="rounded-md border border-hairline/70 bg-sidebar/60 px-2.5 py-1.5">
+                        <div className="text-[10px] text-[#80848E]">Consolidations</div>
+                        <div className="mt-0.5 font-semibold text-[#F2F3F5]">
+                          {flashLiteUsage.runs.toLocaleString()}
+                        </div>
+                      </div>
+                      <div className="rounded-md border border-hairline/70 bg-sidebar/60 px-2.5 py-1.5">
+                        <div className="text-[10px] text-[#80848E]">Exact Value</div>
+                        <div className="mt-0.5 font-semibold text-[#67E8F9]">
+                          {formatUsd(costEstimate.flashLiteCost)}
+                        </div>
+                      </div>
+                      <div className="rounded-md border border-hairline/70 bg-sidebar/60 px-2.5 py-1.5">
+                        <div className="text-[10px] text-[#80848E]">Input Tokens</div>
+                        <div className="mt-0.5 font-semibold text-[#DBDEE1]">
+                          {flashLiteUsage.inputTokens.toLocaleString()}
+                        </div>
+                      </div>
+                      <div className="rounded-md border border-hairline/70 bg-sidebar/60 px-2.5 py-1.5">
+                        <div className="text-[10px] text-[#80848E]">Output Tokens</div>
+                        <div className="mt-0.5 font-semibold text-[#DBDEE1]">
+                          {flashLiteUsage.outputTokens.toLocaleString()}
+                        </div>
+                      </div>
+                    </div>
+
+                    {flashLiteUsage.runs === 0 && (
+                      <p className="mt-2 text-[10px] text-[#6D717A]">
+                        Exact token counts log automatically on memory checkpoints, call end, and
+                        Consolidate Now.
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Right: Estimated Paid-Tier Value Split */}
+                  <div className="rounded-lg border border-hairline bg-canvas/60 p-3">
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-medium text-[#DBDEE1]">Paid-Tier Value Split</span>
+                      <span className="font-mono text-[10px] tabular-nums text-[#80848E]">
+                        Total {formatUsd(costEstimate.totalEstimatedCost)}
+                      </span>
+                    </div>
+
+                    <div className="mt-2 flex h-2 w-full overflow-hidden rounded-full bg-elevated-2">
+                      {costEstimate.totalEstimatedCost > 0 ? (
+                        <>
+                          {costEstimate.live1Cost > 0 && (
+                            <div
+                              className="h-full bg-[#23A55A] transition-all duration-300"
+                              style={{ width: `${Math.max(2, live1CostPct)}%` }}
+                            />
+                          )}
+                          {costEstimate.duplex1Cost > 0 && (
+                            <div
+                              className="h-full bg-[#5865F2] transition-all duration-300"
+                              style={{ width: `${Math.max(2, duplex1CostPct)}%` }}
+                            />
+                          )}
+                          {costEstimate.flashLiteCost > 0 && (
+                            <div
+                              className="h-full bg-[#06B6D4] transition-all duration-300"
+                              style={{ width: `${Math.max(2, flashLiteCostPct)}%` }}
+                            />
+                          )}
+                        </>
+                      ) : (
+                        <div className="h-full w-full bg-elevated-2" />
+                      )}
+                    </div>
+
+                    <div className="mt-2.5 space-y-1.5 text-[11px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="h-2 w-2 shrink-0 rounded-full bg-[#23A55A]" aria-hidden="true" />
+                          <span className="truncate font-medium text-[#F2F3F5]">Live 1</span>
+                          <span className="truncate text-[10px] text-[#6D717A]">
+                            audio + context + vision est.
+                          </span>
+                        </div>
+                        <span className="shrink-0 font-mono tabular-nums text-[#DBDEE1]">
+                          {formatUsd(costEstimate.live1Cost)}
+                          {costEstimate.totalEstimatedCost > 0 && (
+                            <span className="ml-1.5 text-[10px] text-[#80848E]">{live1CostPct}%</span>
+                          )}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="h-2 w-2 shrink-0 rounded-full bg-[#5865F2]" aria-hidden="true" />
+                          <span className="truncate font-medium text-[#F2F3F5]">Duplex 1</span>
+                          <span className="truncate text-[10px] text-[#6D717A]">
+                            $0.09/m audio · $0.105/m video
+                          </span>
+                        </div>
+                        <span className="shrink-0 font-mono tabular-nums text-[#DBDEE1]">
+                          {formatUsd(costEstimate.duplex1Cost)}
+                          {costEstimate.totalEstimatedCost > 0 && (
+                            <span className="ml-1.5 text-[10px] text-[#80848E]">
+                              {duplex1CostPct}%
+                            </span>
+                          )}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="h-2 w-2 shrink-0 rounded-full bg-[#06B6D4]" aria-hidden="true" />
+                          <span className="truncate font-medium text-[#F2F3F5]">Flash-Lite</span>
+                          <span className="truncate text-[10px] text-[#6D717A]">
+                            exact logged tokens
+                          </span>
+                        </div>
+                        <span className="shrink-0 font-mono tabular-nums text-[#67E8F9]">
+                          {formatUsd(costEstimate.flashLiteCost)}
+                          {costEstimate.totalEstimatedCost > 0 && (
+                            <span className="ml-1.5 text-[10px] text-[#80848E]">
+                              {flashLiteCostPct}%
+                            </span>
+                          )}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <p className="mt-2.5 text-[10px] leading-relaxed text-[#6D717A]">
+                  Reference Paid-Tier API value only — Vesper runs on your Free Tier key ($0).
+                  Flash-Lite uses exact logged tokens; Live 1 &amp; Duplex 1 estimate from tracked
+                  duration, turns, compression/caching baseline &amp; vision flags.
+                </p>
               </div>
 
               {/* Activity Trend Chart with Daily / Weekly / Monthly Rollup */}

@@ -1,4 +1,6 @@
 import { isDividerEntry, resolveCaptionTimestamp } from './captions.ts';
+import { estimatePaidApiCost, PAID_TIER_REFERENCE_RATES } from './costEstimator.ts';
+import type { FlashLiteUsageStats, PaidApiCostBreakdown } from './costEstimator.ts';
 import type { LocalMemoryStoreState } from './memoryStorage.ts';
 import type { PersonaAvatarIconId } from './personaAvatar.ts';
 import type { Persona, PersonaMode } from './personaStorage.ts';
@@ -136,6 +138,8 @@ export interface UserStatsResponse {
   modelBreakdown: ModelStatBreakdown[];
   deviceBreakdown: DeviceStatBreakdown[];
   visionStats: VisionTelemetrySummary;
+  flashLiteUsage: FlashLiteUsageStats;
+  costEstimate: PaidApiCostBreakdown;
   dailyActivity: DailyActivityPoint[];
   weeklyActivity: RollupActivityPoint[];
   monthlyActivity: RollupActivityPoint[];
@@ -919,6 +923,46 @@ export function computeClientFallbackStats(
 
   const dailyDays = timeframe === '7d' ? 7 : timeframe === '30d' ? 30 : 14;
 
+  const anchorDate = parseDateKeyAsUtcDate(anchorDateKey);
+  let earliestMs: number | null = null;
+  for (const key of activeDateKeys) {
+    const parsed = parseDateKeyAsUtcDate(key);
+    if (parsed && (earliestMs === null || parsed.getTime() < earliestMs)) {
+      earliestMs = parsed.getTime();
+    }
+  }
+  const observedSpanDays =
+    anchorDate && earliestMs !== null
+      ? Math.max(1, Math.floor((anchorDate.getTime() - earliestMs) / 86_400_000) + 1)
+      : 1;
+
+  const liveShareRatio =
+    totalDurationSeconds > 0
+      ? liveDurationSeconds / totalDurationSeconds
+      : totalCalls > 0
+        ? liveCalls / totalCalls
+        : 1;
+  const flashLiteUsage: FlashLiteUsageStats = {
+    model: PAID_TIER_REFERENCE_RATES.flashLite.model,
+    runs: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+  };
+  const costEstimate = estimatePaidApiCost({
+    timeframe,
+    observedSpanDays,
+    flashLiteInputTokens: 0,
+    flashLiteOutputTokens: 0,
+    live1DurationSeconds: liveDurationSeconds,
+    live1VisionDurationSeconds: 0,
+    live1UserTurns: Math.round(userMessages * liveShareRatio),
+    live1AiTurns: Math.round(aiMessages * liveShareRatio),
+    live1ImagesSent: Math.round(imagesSent * liveShareRatio),
+    duplex1AudioOnlySeconds: duplexDurationSeconds,
+    duplex1VisionSeconds: 0,
+  });
+
   return {
     source: 'local',
     timeframe,
@@ -951,6 +995,8 @@ export function computeClientFallbackStats(
       cameraCalls: 0,
       totalReconnects: 0,
     },
+    flashLiteUsage,
+    costEstimate,
     dailyActivity: buildDailyActivitySeries(dailyRows, dailyDays, now, anchorDateKey),
     weeklyActivity: buildWeeklyRollupSeries(rollupRows, 12, now, anchorDateKey),
     monthlyActivity: buildMonthlyRollupSeries(rollupRows, 12, now, anchorDateKey),

@@ -22,6 +22,7 @@ import type {
   CustomPersonaTemplateInput,
 } from './personaTemplateStorage';
 import type { StorageLike } from './settingsStorage';
+import type { FlashLiteUsageStats, PaidApiCostBreakdown } from './costEstimator';
 import type { StatsTimeframe, UserStatsResponse } from './statsHelpers';
 import type {
   UsageEngineType,
@@ -101,12 +102,17 @@ export interface AdminInstanceHealth {
     usageSessions: number;
     personaMemory: number;
     callSummaries: number;
+    tokenEvents?: number;
   };
   talkTimeSeconds: {
     today: number;
     last7Days: number;
     last30Days: number;
     allTime: number;
+  };
+  apiUsage?: {
+    flashLite: FlashLiteUsageStats;
+    costEstimate: PaidApiCostBreakdown;
   };
 }
 
@@ -552,6 +558,8 @@ export interface ConsolidateMemoryRequest {
   injectRecaps?: boolean;
   /** When true (mid-call checkpoint), updates persona/global memory without adding a duplicate call recap. */
   skipCallSummary?: boolean;
+  /** Optional trigger classification for exact token logging (`memory_auto` / `memory_checkpoint` / `memory_manual`). */
+  trigger?: 'auto' | 'checkpoint' | 'manual';
 }
 
 export interface ConsolidateMemoryResponse {
@@ -560,6 +568,11 @@ export interface ConsolidateMemoryResponse {
   globalMemoryUpdated: boolean;
   callSummary: CallSummaryEntry | null;
   model: string;
+  tokenUsage?: {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+  };
 }
 
 export async function consolidatePersonaMemory(
@@ -601,6 +614,7 @@ export async function consolidatePersonaMemory(
           : {}),
         ...(payload.injectRecaps !== undefined ? { injectRecaps: payload.injectRecaps } : {}),
         ...(payload.skipCallSummary === true ? { skipCallSummary: true } : {}),
+        ...(payload.trigger ? { trigger: payload.trigger } : {}),
       }),
     }
   );

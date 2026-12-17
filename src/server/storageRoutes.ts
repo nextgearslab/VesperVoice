@@ -20,6 +20,7 @@ import { getPool, isDbConfigured, isDbConnected } from './db.ts';
 import {
   buildMemoryConsolidationSystemInstruction,
   buildMemoryConsolidationUserPrompt,
+  extractGeminiUsageMetadata,
   MAX_CONSOLIDATION_TRANSCRIPT_LINES,
   MEMORY_CONSOLIDATION_MODEL,
   MEMORY_CONSOLIDATION_RESPONSE_SCHEMA,
@@ -27,6 +28,7 @@ import {
   sanitizeMemoryText,
   sanitizeTranscriptForConsolidation,
 } from './memoryEngine.ts';
+import { estimatePaidApiCost } from '../utils/costEstimator.ts';
 import type { CallSummaryEntry, MemoryItem } from '../utils/memoryHelpers.ts';
 import {
   MAX_GLOBAL_MEMORY_CHARS,
@@ -2011,6 +2013,17 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         }
 
         const consolidationNow = new Date();
+        const rawTrigger =
+          typeof body.trigger === 'string' ? body.trigger.trim().toLowerCase() : '';
+        const tokenOperation =
+          rawTrigger === 'checkpoint' || body.skipCallSummary === true
+            ? 'memory_checkpoint'
+            : rawTrigger === 'manual'
+              ? 'memory_manual'
+              : rawTrigger === 'auto'
+                ? 'memory_auto'
+                : 'memory_consolidate';
+
         const response = await client.models.generateContent({
           model: MEMORY_CONSOLIDATION_MODEL,
           contents: buildMemoryConsolidationUserPrompt({
@@ -2027,6 +2040,39 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             responseSchema: MEMORY_CONSOLIDATION_RESPONSE_SCHEMA,
           },
         });
+
+        const tokenUsage = extractGeminiUsageMetadata(response.usageMetadata);
+        if (
+          dbEnabled &&
+          userId &&
+          (tokenUsage.inputTokens > 0 ||
+            tokenUsage.outputTokens > 0 ||
+            tokenUsage.totalTokens > 0)
+        ) {
+          try {
+            const pool = getPool();
+            await pool.query(
+              `INSERT INTO ai_token_events (
+                 id, user_id, persona_id, model, operation,
+                 input_tokens, output_tokens, total_tokens, created_at
+               )
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())`,
+              [
+                crypto.randomUUID(),
+                userId,
+                personaId,
+                MEMORY_CONSOLIDATION_MODEL,
+                tokenOperation,
+                tokenUsage.inputTokens,
+                tokenUsage.outputTokens,
+                tokenUsage.totalTokens,
+              ]
+            );
+          } catch (tokenLogErr) {
+            const msg = tokenLogErr instanceof Error ? tokenLogErr.message : String(tokenLogErr);
+            console.warn('[Vesper TokenLog] Failed to persist ai_token_events row:', msg);
+          }
+        }
 
         const parsed = parseMemoryConsolidationPayload(
           response.text ?? '',
@@ -2143,6 +2189,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           globalMemoryUpdated: parsed.globalMemoryUpdated,
           callSummary: savedSummary,
           model: MEMORY_CONSOLIDATION_MODEL,
+          tokenUsage,
         });
       } catch (err) {
         const rawMessage = err instanceof Error ? err.message : 'Memory consolidation failed.';
@@ -2394,11 +2441,13 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const sessionRangeSql = buildTimeframePredicateSql('started_at', timeframe, '$2');
       const messageRangeSql = buildTimeframePredicateSql('created_at', timeframe, '$2');
       const summaryRangeSql = buildTimeframePredicateSql('created_at', timeframe, '$2');
+      const tokenRangeSql = buildTimeframePredicateSql('created_at', timeframe, '$2');
       const rangeParams = timeframe === 'all' ? [auth.userId] : [auth.userId, timeZone];
 
       const [
         usageTotalsRes,
         msgBreakdownRes,
+        tokenUsageRes,
         modelBreakdownRes,
         deviceBreakdownRes,
         dailyUsageRes,
@@ -2423,6 +2472,12 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           duplex_calls: string | number;
           live_duration: string | number;
           duplex_duration: string | number;
+          live_vision_duration: string | number;
+          duplex_audio_duration: string | number;
+          duplex_vision_duration: string | number;
+          live_user_turns: string | number;
+          live_ai_turns: string | number;
+          live_images_sent: string | number;
           session_images_sent: string | number;
           screen_watch_calls: string | number;
           camera_calls: string | number;
@@ -2436,6 +2491,12 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              COUNT(*) FILTER (WHERE engine = 'duplex1' OR mode = 'duplex')::int AS duplex_calls,
              COALESCE(SUM(CASE WHEN engine = 'live1' OR (engine IS NULL AND mode = 'live') THEN ${USAGE_EFFECTIVE_SECONDS_SQL} ELSE 0 END), 0)::int AS live_duration,
              COALESCE(SUM(CASE WHEN engine = 'duplex1' OR mode = 'duplex' THEN ${USAGE_EFFECTIVE_SECONDS_SQL} ELSE 0 END), 0)::int AS duplex_duration,
+             COALESCE(SUM(CASE WHEN (engine = 'live1' OR (engine IS NULL AND mode = 'live')) AND (screen_watch_used = true OR camera_used = true) THEN ${USAGE_EFFECTIVE_SECONDS_SQL} ELSE 0 END), 0)::int AS live_vision_duration,
+             COALESCE(SUM(CASE WHEN (engine = 'duplex1' OR mode = 'duplex') AND NOT (screen_watch_used = true OR camera_used = true) THEN ${USAGE_EFFECTIVE_SECONDS_SQL} ELSE 0 END), 0)::int AS duplex_audio_duration,
+             COALESCE(SUM(CASE WHEN (engine = 'duplex1' OR mode = 'duplex') AND (screen_watch_used = true OR camera_used = true) THEN ${USAGE_EFFECTIVE_SECONDS_SQL} ELSE 0 END), 0)::int AS duplex_vision_duration,
+             COALESCE(SUM(CASE WHEN engine = 'live1' OR (engine IS NULL AND mode = 'live') THEN GREATEST(user_turns, 0) ELSE 0 END), 0)::int AS live_user_turns,
+             COALESCE(SUM(CASE WHEN engine = 'live1' OR (engine IS NULL AND mode = 'live') THEN GREATEST(ai_turns, 0) ELSE 0 END), 0)::int AS live_ai_turns,
+             COALESCE(SUM(CASE WHEN engine = 'live1' OR (engine IS NULL AND mode = 'live') THEN GREATEST(images_sent, 0) ELSE 0 END), 0)::int AS live_images_sent,
              COALESCE(SUM(GREATEST(images_sent, 0)), 0)::int AS session_images_sent,
              COUNT(*) FILTER (WHERE screen_watch_used = true)::int AS screen_watch_calls,
              COUNT(*) FILTER (WHERE camera_used = true)::int AS camera_calls,
@@ -2459,6 +2520,21 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              COALESCE(SUM(CASE WHEN role = 'user' AND has_image = true THEN GREATEST(attachment_count, 1) ELSE 0 END), 0)::int AS msg_images_sent
            FROM messages
            WHERE user_id = $1 AND role IN ('user', 'model') ${messageRangeSql}`,
+          rangeParams
+        ),
+        pool.query<{
+          runs: string | number;
+          input_tokens: string | number;
+          output_tokens: string | number;
+          total_tokens: string | number;
+        }>(
+          `SELECT
+             COUNT(*)::int AS runs,
+             COALESCE(SUM(GREATEST(input_tokens, 0)), 0)::bigint AS input_tokens,
+             COALESCE(SUM(GREATEST(output_tokens, 0)), 0)::bigint AS output_tokens,
+             COALESCE(SUM(GREATEST(total_tokens, 0)), 0)::bigint AS total_tokens
+           FROM ai_token_events
+           WHERE user_id = $1 ${tokenRangeSql}`,
           rangeParams
         ),
         pool.query<{
@@ -2624,6 +2700,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              UNION
              SELECT TO_CHAR(created_at AT TIME ZONE $2, 'YYYY-MM-DD') AS date_key
              FROM call_summaries
+             WHERE user_id = $1
+             UNION
+             SELECT TO_CHAR(created_at AT TIME ZONE $2, 'YYYY-MM-DD') AS date_key
+             FROM ai_token_events
              WHERE user_id = $1
            ) all_days`,
           [auth.userId, timeZone]
@@ -2916,6 +2996,64 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const now = new Date();
       const anchorDateKey = toTimeZoneDateKey(now, timeZone);
 
+      const tokenRow = tokenUsageRes.rows[0];
+      const flashLiteRuns = Math.max(0, Number(tokenRow?.runs) || 0);
+      const flashLiteInputTokens = Math.max(0, Number(tokenRow?.input_tokens) || 0);
+      const flashLiteOutputTokens = Math.max(0, Number(tokenRow?.output_tokens) || 0);
+      const flashLiteTotalTokens = Math.max(
+        flashLiteInputTokens + flashLiteOutputTokens,
+        Number(tokenRow?.total_tokens) || 0
+      );
+
+      const activeDateKeys = activeDaysRes.rows
+        .map((r) => r.date_key)
+        .filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k));
+      let observedSpanDays = 1;
+      if (activeDateKeys.length > 0 && /^\d{4}-\d{2}-\d{2}$/.test(anchorDateKey)) {
+        const earliestKey = [...activeDateKeys].sort()[0];
+        const earliestMs = Date.parse(`${earliestKey}T00:00:00.000Z`);
+        const anchorMs = Date.parse(`${anchorDateKey}T00:00:00.000Z`);
+        if (Number.isFinite(earliestMs) && Number.isFinite(anchorMs)) {
+          observedSpanDays = Math.max(1, Math.floor((anchorMs - earliestMs) / 86_400_000) + 1);
+        }
+      }
+
+      const liveDurationShare =
+        totalDurationSeconds > 0
+          ? liveDurationSeconds / totalDurationSeconds
+          : totalCalls > 0
+            ? liveCalls / totalCalls
+            : 1;
+      const liveUserTurns = Math.max(
+        Math.max(0, Number(usageTotals?.live_user_turns) || 0),
+        Math.round(userMessages * liveDurationShare)
+      );
+      const liveAiTurns = Math.max(
+        Math.max(0, Number(usageTotals?.live_ai_turns) || 0),
+        Math.round(aiMessages * liveDurationShare)
+      );
+      const liveImagesSent = Math.max(
+        Math.max(0, Number(usageTotals?.live_images_sent) || 0),
+        Math.round(imagesSent * liveDurationShare)
+      );
+      const liveVisionDuration = Math.max(0, Number(usageTotals?.live_vision_duration) || 0);
+      const duplexAudioDuration = Math.max(0, Number(usageTotals?.duplex_audio_duration) || 0);
+      const duplexVisionDuration = Math.max(0, Number(usageTotals?.duplex_vision_duration) || 0);
+
+      const costEstimate = estimatePaidApiCost({
+        timeframe,
+        observedSpanDays,
+        flashLiteInputTokens,
+        flashLiteOutputTokens,
+        live1DurationSeconds: liveDurationSeconds,
+        live1VisionDurationSeconds: liveVisionDuration,
+        live1UserTurns: liveUserTurns,
+        live1AiTurns: liveAiTurns,
+        live1ImagesSent: liveImagesSent,
+        duplex1AudioOnlySeconds: duplexAudioDuration,
+        duplex1VisionSeconds: duplexVisionDuration,
+      });
+
       res.json({
         source: 'postgres',
         timeframe,
@@ -2924,11 +3062,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         averageCallSeconds,
         totalCalls,
         longestCallSeconds,
-        activeStreakDays: computeConsecutiveDayStreak(
-          activeDaysRes.rows.map((r) => r.date_key),
-          now,
-          anchorDateKey
-        ),
+        activeStreakDays: computeConsecutiveDayStreak(activeDateKeys, now, anchorDateKey),
         totalMessages,
         messageBreakdown: {
           total: totalMessages,
@@ -2952,6 +3086,14 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           cameraCalls,
           totalReconnects,
         },
+        flashLiteUsage: {
+          model: MEMORY_CONSOLIDATION_MODEL,
+          runs: flashLiteRuns,
+          inputTokens: flashLiteInputTokens,
+          outputTokens: flashLiteOutputTokens,
+          totalTokens: flashLiteTotalTokens,
+        },
+        costEstimate,
         dailyActivity: buildDailyActivitySeries(dailyInputs, dailyWindowDays, now, anchorDateKey),
         weeklyActivity: buildWeeklyRollupSeries(weeklyInputs, 12, now, anchorDateKey),
         monthlyActivity: buildMonthlyRollupSeries(monthlyInputs, 12, now, anchorDateKey),

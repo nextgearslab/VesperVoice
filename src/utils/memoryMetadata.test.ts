@@ -473,12 +473,39 @@ test('distiller prompt & schema include id, PINNED, mentions, age, and display t
   assert.ok(userPrompt.includes('[id:m_note2 | mentions:1 | age:today]'));
   assert.equal(formatMemoryItemAgeForPrompt('2026-12-03T18:00:00.000Z', now), '14d');
 
-  const meta1 = formatMemoryItemDisplayMeta(items[0], now);
+  const meta1 = formatMemoryItemDisplayMeta(items[0], now, 'America/New_York');
   assert.equal(meta1.shortDate, 'Dec 3');
+  assert.equal(meta1.shortTime, '1:00 PM');
+  assert.equal(meta1.compactLabel, 'Dec 3 · 1:00 PM');
   assert.equal(meta1.relativeAge, '2w ago');
   assert.ok(meta1.tooltip.includes('Reinforced ×3'));
+  assert.ok(meta1.tooltip.includes('1:00 PM'));
 
-  const meta2 = formatMemoryItemDisplayMeta(items[1], now);
+  const meta2 = formatMemoryItemDisplayMeta(
+    {
+      createdAt: '2026-12-17T22:17:00.000Z',
+      lastReinforcedAt: '2026-12-17T22:17:00.000Z',
+      mentions: 1,
+    },
+    '2026-12-17T22:25:00.000Z',
+    'America/New_York'
+  );
   assert.equal(meta2.shortDate, 'Dec 17');
+  assert.equal(meta2.shortTime, '5:17 PM');
+  assert.equal(meta2.compactLabel, 'Dec 17 · 5:17 PM');
   assert.equal(meta2.relativeAge, 'Today');
+
+  // Prior-year item includes year alongside inline local time
+  const metaPriorYear = formatMemoryItemDisplayMeta(
+    {
+      createdAt: '2025-12-03T18:05:00.000Z',
+      lastReinforcedAt: '2025-12-03T18:05:00.000Z',
+      mentions: 1,
+    },
+    now,
+    'America/New_York'
+  );
+  assert.equal(metaPriorYear.shortDate, 'Dec 3, 2025');
+  assert.equal(metaPriorYear.shortTime, '1:05 PM');
+  assert.equal(metaPriorYear.compactLabel, 'Dec 3, 2025 · 1:05 PM');
 });

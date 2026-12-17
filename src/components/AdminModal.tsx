@@ -4,17 +4,20 @@ import {
   Ban,
   Check,
   Clock,
+  Coins,
   Database,
   Link2,
   Loader2,
   Plus,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
   Ticket,
   Users,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { formatCompactTokens, formatUsd } from '../utils/costEstimator';
 import {
   formatByteSize,
   formatRelativeTimestamp,
@@ -496,6 +499,66 @@ export function AdminModal({
                     </div>
                   </div>
 
+                  {/* Server Flash-Lite Exact Tokens + Estimated Paid-API Value Saved */}
+                  {health.apiUsage && (
+                    <div
+                      data-testid="admin-api-value-strip"
+                      className="grid grid-cols-1 gap-2.5 sm:grid-cols-2"
+                    >
+                      <div className="rounded-lg border border-hairline bg-canvas/70 px-3 py-2.5">
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-[#80848E]">
+                          <span className="inline-flex items-center gap-1.5">
+                            <Sparkles className="h-3.5 w-3.5 text-[#06B6D4]" aria-hidden="true" />
+                            <span>Flash-Lite Memory API</span>
+                          </span>
+                          <span className="font-mono text-[10px] text-[#67E8F9]">exact</span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-baseline justify-between gap-2">
+                          <p className="font-mono text-base font-semibold tabular-nums text-[#F2F3F5]">
+                            {formatCompactTokens(health.apiUsage.flashLite.totalTokens)}
+                            <span className="ml-1 text-[11px] font-normal text-[#80848E]">tok</span>
+                          </p>
+                          <span className="font-mono text-[11px] tabular-nums text-[#B5BAC1]">
+                            {health.apiUsage.flashLite.runs.toLocaleString()}{' '}
+                            {health.apiUsage.flashLite.runs === 1 ? 'run' : 'runs'} ·{' '}
+                            <span className="text-[#67E8F9]">
+                              {formatUsd(health.apiUsage.costEstimate.flashLiteCost)}
+                            </span>
+                          </span>
+                        </div>
+                        <p className="mt-1 font-mono text-[10px] tabular-nums text-[#6D717A]">
+                          In {formatCompactTokens(health.apiUsage.flashLite.inputTokens)} · Out{' '}
+                          {formatCompactTokens(health.apiUsage.flashLite.outputTokens)}
+                        </p>
+                      </div>
+
+                      <div className="rounded-lg border border-hairline bg-canvas/70 px-3 py-2.5">
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-[#80848E]">
+                          <span className="inline-flex items-center gap-1.5">
+                            <Coins className="h-3.5 w-3.5 text-[#57F287]" aria-hidden="true" />
+                            <span>Est. Paid-API Value Saved</span>
+                          </span>
+                          <span className="rounded-full border border-[#23A55A]/40 bg-[#182B20] px-1.5 py-0.5 font-mono text-[9px] text-[#57F287]">
+                            Free Tier $0
+                          </span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-baseline justify-between gap-2">
+                          <p className="font-mono text-base font-semibold tabular-nums text-[#57F287]">
+                            {formatUsd(health.apiUsage.costEstimate.totalEstimatedCost)}
+                          </p>
+                          <span className="font-mono text-[10px] tabular-nums text-[#80848E]">
+                            ~{formatUsd(health.apiUsage.costEstimate.projectedMonthlyCost)}/mo pace
+                          </span>
+                        </div>
+                        <p className="mt-1 font-mono text-[10px] tabular-nums text-[#6D717A]">
+                          Live 1 {formatUsd(health.apiUsage.costEstimate.live1Cost)} · Duplex 1{' '}
+                          {formatUsd(health.apiUsage.costEstimate.duplex1Cost)} · Flash-Lite{' '}
+                          {formatUsd(health.apiUsage.costEstimate.flashLiteCost)}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Table Row Counts */}
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                     <span className="mr-1 text-[10px] font-semibold tracking-wide text-[#6D717A] uppercase">
@@ -508,6 +571,9 @@ export function AdminModal({
                       { label: 'Sessions', count: health.rowCounts.usageSessions },
                       { label: 'Memory', count: health.rowCounts.personaMemory },
                       { label: 'Recaps', count: health.rowCounts.callSummaries },
+                      ...(health.rowCounts.tokenEvents !== undefined
+                        ? [{ label: 'Tokens', count: health.rowCounts.tokenEvents }]
+                        : []),
                     ].map((rowStat) => (
                       <span
                         key={rowStat.label}

@@ -7,6 +7,8 @@ import {
 import type { RequestWithAuth } from './auth.ts';
 import { generateReadableInviteCode, normalizeInviteCode } from './cryptoUtils.ts';
 import { getPool } from './db.ts';
+import { MEMORY_CONSOLIDATION_MODEL } from './memoryEngine.ts';
+import { estimatePaidApiCost } from '../utils/costEstimator.ts';
 import {
   ACTIVE_CALL_HEARTBEAT_WINDOW_SECONDS,
   reconcileStaleUsageSessions,
@@ -51,6 +53,7 @@ interface StorageHealthRow {
   usage_sessions_count: string | number;
   persona_memory_count: string | number;
   call_summaries_count: string | number;
+  token_events_count: string | number;
 }
 
 interface ServerTalkTimeRow {
@@ -59,6 +62,22 @@ interface ServerTalkTimeRow {
   last_30d_seconds: string | number;
   all_time_seconds: string | number;
   active_calls_now: string | number;
+  live_duration_seconds: string | number;
+  live_vision_duration_seconds: string | number;
+  live_user_turns: string | number;
+  live_ai_turns: string | number;
+  live_images_sent: string | number;
+  duplex_audio_duration_seconds: string | number;
+  duplex_vision_duration_seconds: string | number;
+  first_session_at: Date | string | null;
+}
+
+interface ServerTokenEventsRow {
+  runs: string | number;
+  input_tokens: string | number;
+  output_tokens: string | number;
+  total_tokens: string | number;
+  first_event_at: Date | string | null;
 }
 
 function toIsoOrNull(value: Date | string | null | undefined): string | null {
@@ -104,7 +123,7 @@ export function createAdminRouter(): express.Router {
         reconcileStaleUsageSessions(pool, null).catch(() => {}),
       ]);
 
-      const [allowPublicRegistration, invitesRes, usersRes, storageRes, talkTimeRes] =
+      const [allowPublicRegistration, invitesRes, usersRes, storageRes, talkTimeRes, tokenEventsRes] =
         await Promise.all([
           getPublicRegistrationSetting(pool),
           pool.query<InviteRow>(
@@ -181,7 +200,8 @@ export function createAdminRouter(): express.Router {
                (SELECT COUNT(*)::int FROM messages) AS messages_count,
                (SELECT COUNT(*)::int FROM usage_sessions) AS usage_sessions_count,
                (SELECT COUNT(*)::int FROM persona_memory) AS persona_memory_count,
-               (SELECT COUNT(*)::int FROM call_summaries) AS call_summaries_count`
+               (SELECT COUNT(*)::int FROM call_summaries) AS call_summaries_count,
+               (SELECT COUNT(*)::int FROM ai_token_events) AS token_events_count`
           ),
           pool.query<ServerTalkTimeRow>(
             `SELECT
@@ -192,14 +212,86 @@ export function createAdminRouter(): express.Router {
                COUNT(*) FILTER (
                  WHERE ended_at IS NULL
                    AND COALESCE(last_seen_at, started_at) >= NOW() - INTERVAL '${ACTIVE_CALL_HEARTBEAT_WINDOW_SECONDS} seconds'
-               )::int AS active_calls_now
+               )::int AS active_calls_now,
+               COALESCE(SUM(CASE WHEN engine = 'live1' OR (engine IS NULL AND mode = 'live') THEN ${USAGE_EFFECTIVE_SECONDS_SQL} ELSE 0 END), 0)::int AS live_duration_seconds,
+               COALESCE(SUM(CASE WHEN (engine = 'live1' OR (engine IS NULL AND mode = 'live')) AND (screen_watch_used = true OR camera_used = true) THEN ${USAGE_EFFECTIVE_SECONDS_SQL} ELSE 0 END), 0)::int AS live_vision_duration_seconds,
+               COALESCE(SUM(CASE WHEN engine = 'live1' OR (engine IS NULL AND mode = 'live') THEN GREATEST(user_turns, 0) ELSE 0 END), 0)::int AS live_user_turns,
+               COALESCE(SUM(CASE WHEN engine = 'live1' OR (engine IS NULL AND mode = 'live') THEN GREATEST(ai_turns, 0) ELSE 0 END), 0)::int AS live_ai_turns,
+               COALESCE(SUM(CASE WHEN engine = 'live1' OR (engine IS NULL AND mode = 'live') THEN GREATEST(images_sent, 0) ELSE 0 END), 0)::int AS live_images_sent,
+               COALESCE(SUM(CASE WHEN (engine = 'duplex1' OR mode = 'duplex') AND NOT (screen_watch_used = true OR camera_used = true) THEN ${USAGE_EFFECTIVE_SECONDS_SQL} ELSE 0 END), 0)::int AS duplex_audio_duration_seconds,
+               COALESCE(SUM(CASE WHEN (engine = 'duplex1' OR mode = 'duplex') AND (screen_watch_used = true OR camera_used = true) THEN ${USAGE_EFFECTIVE_SECONDS_SQL} ELSE 0 END), 0)::int AS duplex_vision_duration_seconds,
+               MIN(started_at) AS first_session_at
              FROM usage_sessions`,
             [timeZone]
+          ),
+          pool.query<ServerTokenEventsRow>(
+            `SELECT
+               COUNT(*)::int AS runs,
+               COALESCE(SUM(GREATEST(input_tokens, 0)), 0)::bigint AS input_tokens,
+               COALESCE(SUM(GREATEST(output_tokens, 0)), 0)::bigint AS output_tokens,
+               COALESCE(SUM(GREATEST(total_tokens, 0)), 0)::bigint AS total_tokens,
+               MIN(created_at) AS first_event_at
+             FROM ai_token_events`
           ),
         ]);
 
       const storageRow = storageRes.rows[0];
       const talkRow = talkTimeRes.rows[0];
+      const tokenRow = tokenEventsRes.rows[0];
+
+      const serverUserMsgs = usersRes.rows.reduce(
+        (sum, r) => sum + Math.max(0, Number(r.user_messages) || 0),
+        0
+      );
+      const serverAiMsgs = usersRes.rows.reduce(
+        (sum, r) => sum + Math.max(0, Number(r.ai_messages) || 0),
+        0
+      );
+      const liveDurationSec = Math.max(0, Number(talkRow?.live_duration_seconds) || 0);
+      const duplexAudioSec = Math.max(0, Number(talkRow?.duplex_audio_duration_seconds) || 0);
+      const duplexVisionSec = Math.max(0, Number(talkRow?.duplex_vision_duration_seconds) || 0);
+      const totalServerDur = liveDurationSec + duplexAudioSec + duplexVisionSec;
+      const liveShare = totalServerDur > 0 ? liveDurationSec / totalServerDur : 1;
+
+      const flashLiteRuns = Math.max(0, Number(tokenRow?.runs) || 0);
+      const flashLiteInputTokens = Math.max(0, Number(tokenRow?.input_tokens) || 0);
+      const flashLiteOutputTokens = Math.max(0, Number(tokenRow?.output_tokens) || 0);
+      const flashLiteTotalTokens = Math.max(
+        flashLiteInputTokens + flashLiteOutputTokens,
+        Number(tokenRow?.total_tokens) || 0
+      );
+
+      const earliestTimestamps = [
+        toIsoOrNull(talkRow?.first_session_at),
+        toIsoOrNull(tokenRow?.first_event_at),
+      ]
+        .filter((iso): iso is string => Boolean(iso))
+        .map((iso) => Date.parse(iso))
+        .filter((ms) => Number.isFinite(ms));
+      const observedSpanDays =
+        earliestTimestamps.length > 0
+          ? Math.max(1, Math.floor((Date.now() - Math.min(...earliestTimestamps)) / 86_400_000) + 1)
+          : 1;
+
+      const serverCostEstimate = estimatePaidApiCost({
+        timeframe: 'all',
+        observedSpanDays,
+        flashLiteInputTokens,
+        flashLiteOutputTokens,
+        live1DurationSeconds: liveDurationSec,
+        live1VisionDurationSeconds: Math.max(0, Number(talkRow?.live_vision_duration_seconds) || 0),
+        live1UserTurns: Math.max(
+          Math.max(0, Number(talkRow?.live_user_turns) || 0),
+          Math.round(serverUserMsgs * liveShare)
+        ),
+        live1AiTurns: Math.max(
+          Math.max(0, Number(talkRow?.live_ai_turns) || 0),
+          Math.round(serverAiMsgs * liveShare)
+        ),
+        live1ImagesSent: Math.max(0, Number(talkRow?.live_images_sent) || 0),
+        duplex1AudioOnlySeconds: duplexAudioSec,
+        duplex1VisionSeconds: duplexVisionSec,
+      });
 
       res.json({
         allowPublicRegistration,
@@ -215,12 +307,23 @@ export function createAdminRouter(): express.Router {
             usageSessions: Math.max(0, Number(storageRow?.usage_sessions_count) || 0),
             personaMemory: Math.max(0, Number(storageRow?.persona_memory_count) || 0),
             callSummaries: Math.max(0, Number(storageRow?.call_summaries_count) || 0),
+            tokenEvents: Math.max(0, Number(storageRow?.token_events_count) || 0),
           },
           talkTimeSeconds: {
             today: Math.max(0, Number(talkRow?.today_seconds) || 0),
             last7Days: Math.max(0, Number(talkRow?.last_7d_seconds) || 0),
             last30Days: Math.max(0, Number(talkRow?.last_30d_seconds) || 0),
             allTime: Math.max(0, Number(talkRow?.all_time_seconds) || 0),
+          },
+          apiUsage: {
+            flashLite: {
+              model: MEMORY_CONSOLIDATION_MODEL,
+              runs: flashLiteRuns,
+              inputTokens: flashLiteInputTokens,
+              outputTokens: flashLiteOutputTokens,
+              totalTokens: flashLiteTotalTokens,
+            },
+            costEstimate: serverCostEstimate,
           },
         },
         users: usersRes.rows.map((row) => {

@@ -46,6 +46,38 @@ export type {
 
 export const MEMORY_CONSOLIDATION_MODEL = 'gemini-3.5-flash-lite';
 
+export interface GeminiTokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+}
+
+/**
+ * Safely extracts exact token counts from a Gemini GenerateContentResponse `usageMetadata`.
+ * Includes `thoughtsTokenCount` (if present) in billed `outputTokens`.
+ */
+export function extractGeminiUsageMetadata(raw: unknown): GeminiTokenUsage {
+  if (!raw || typeof raw !== 'object') {
+    return { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  }
+  const meta = raw as Record<string, unknown>;
+  const toNonNegInt = (val: unknown): number => {
+    const n = Number(val);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  };
+  const inputTokens = toNonNegInt(meta.promptTokenCount);
+  const candidatesTokens = toNonNegInt(meta.candidatesTokenCount);
+  const thoughtsTokens = toNonNegInt(meta.thoughtsTokenCount);
+  const outputTokens = candidatesTokens + thoughtsTokens;
+  const reportedTotal = toNonNegInt(meta.totalTokenCount);
+  const totalTokens = Math.max(reportedTotal, inputTokens + outputTokens);
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens,
+  };
+}
+
 export const MEMORY_CONSOLIDATION_RESPONSE_SCHEMA: Schema = {
   type: Type.OBJECT,
   properties: {

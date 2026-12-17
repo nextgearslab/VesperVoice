@@ -717,7 +717,7 @@ export function MemoryDrawer({
                                         <time
                                           dateTime={item.lastReinforcedAt || item.createdAt}
                                           title={meta.tooltip}
-                                          className="font-mono tabular-nums"
+                                          className="font-mono tabular-nums whitespace-nowrap"
                                         >
                                           {meta.compactLabel}
                                         </time>
