@@ -30,6 +30,11 @@ import {
   captureSingleScreenFrame,
   ScreenWatchController,
 } from '../utils/imageFrame';
+import type {
+  CameraFacingMode,
+  TransmittedVisionFrame,
+  VisionWatchSource,
+} from '../utils/imageFrame';
 import type { Persona } from '../utils/personaStorage';
 import {
   evaluateLastServerPacketState,
@@ -66,6 +71,14 @@ export interface UseDuplexVoiceCallResult {
   isPttHolding: boolean;
   isModelSpeaking: boolean;
   isWatchingScreen: boolean;
+  isWatchingCamera: boolean;
+  watchSource: VisionWatchSource | null;
+  watchStream: MediaStream | null;
+  watchTrackLabel: string;
+  cameraFacingMode: CameraFacingMode;
+  lastSentFrame: TransmittedVisionFrame | null;
+  inputAnalyser: AnalyserNode | null;
+  outputAnalyser: AnalyserNode | null;
   isWakeLockActive: boolean;
   userLevel: number;
   userClipping: boolean;
@@ -89,6 +102,9 @@ export interface UseDuplexVoiceCallResult {
   ) => boolean;
   snapScreen: () => Promise<boolean>;
   toggleWatchScreen: () => Promise<void>;
+  switchWatchScreen: () => Promise<void>;
+  toggleWatchCamera: () => Promise<void>;
+  flipWatchCamera: () => Promise<void>;
   stopScreenWatch: () => void;
   clearError: () => void;
   clearActivityEvents: () => void;
@@ -117,7 +133,13 @@ export function useDuplexVoiceCall({
   const [isMuted, setIsMuted] = useState(() => pushToTalkEnabled);
   const [isPttHolding, setIsPttHoldingState] = useState(false);
   const [isModelSpeaking, setIsModelSpeaking] = useState(false);
-  const [isWatchingScreen, setIsWatchingScreen] = useState(false);
+  const [watchSource, setWatchSource] = useState<VisionWatchSource | null>(null);
+  const [watchStream, setWatchStream] = useState<MediaStream | null>(null);
+  const [watchTrackLabel, setWatchTrackLabel] = useState('');
+  const [cameraFacingMode, setCameraFacingMode] = useState<CameraFacingMode>('user');
+  const [lastSentFrame, setLastSentFrame] = useState<TransmittedVisionFrame | null>(null);
+  const [inputAnalyser, setInputAnalyser] = useState<AnalyserNode | null>(null);
+  const [outputAnalyser, setOutputAnalyser] = useState<AnalyserNode | null>(null);
   const [isWakeLockActive, setIsWakeLockActive] = useState(false);
   const [userLevel, setUserLevel] = useState(0);
   const [userClipping, setUserClipping] = useState(false);
@@ -180,6 +202,8 @@ export function useDuplexVoiceCall({
   const localSpeechStopTimerRef = useRef<number | null>(null);
   const modelLevelRef = useRef(0);
   const screenFramesSentRef = useRef(0);
+  const frameSeqRef = useRef(0);
+  const cameraFacingModeRef = useRef<CameraFacingMode>('user');
 
   const logActivityEvent = useCallback(
     (kind: ActivityEventKind, message: string, detail?: string) => {
@@ -324,11 +348,18 @@ export function useDuplexVoiceCall({
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, [requestWakeLock]);
 
-  const stopScreenWatch = useCallback(() => {
-    screenWatchRef.current?.stop();
-    setIsWatchingScreen(false);
+  const clearWatchUiState = useCallback(() => {
+    setWatchSource(null);
+    setWatchStream(null);
+    setWatchTrackLabel('');
+    setLastSentFrame(null);
     screenFramesSentRef.current = 0;
   }, []);
+
+  const stopScreenWatch = useCallback(() => {
+    screenWatchRef.current?.stop();
+    clearWatchUiState();
+  }, [clearWatchUiState]);
 
   const stopTimers = useCallback(() => {
     if (durationTimerRef.current !== null) {
@@ -380,6 +411,8 @@ export function useDuplexVoiceCall({
         audioEngineRef.current.stop();
         audioEngineRef.current = null;
       }
+      setInputAnalyser(null);
+      setOutputAnalyser(null);
 
       if (playEndChime && wasActive) {
         logActivityEvent('connection', 'Duplex 1 call ended by user');
@@ -651,6 +684,9 @@ export function useDuplexVoiceCall({
       return;
     }
 
+    setInputAnalyser(engine.getInputAnalyser());
+    setOutputAnalyser(engine.getOutputAnalyser());
+
     void requestWakeLock();
 
     durationTimerRef.current = window.setInterval(() => {
@@ -807,53 +843,131 @@ export function useDuplexVoiceCall({
     }
   }, [logActivityEvent, pushNotice, sendImageFrame]);
 
+  const startVisionWatch = useCallback(
+    async (source: VisionWatchSource, facingMode: CameraFacingMode = cameraFacingModeRef.current): Promise<void> => {
+      if (!callActiveRef.current || statusRef.current !== 'connected') {
+        return;
+      }
+      if (!screenWatchRef.current) {
+        screenWatchRef.current = new ScreenWatchController();
+      }
+      const controller = screenWatchRef.current;
+      if (controller.isWatching()) {
+        controller.stop();
+        clearWatchUiState();
+      }
+
+      const isCamera = source === 'camera';
+      try {
+        screenFramesSentRef.current = 0;
+        await controller.start({
+          source,
+          facingMode,
+          intervalMs: DUPLEX_SCREEN_SHARE_INTERVAL_MS,
+          quality: DUPLEX_SCREEN_SHARE_JPEG_QUALITY,
+          onFrame: (frame, isFirstFrame) => {
+            screenFramesSentRef.current += 1;
+            const sent = sendImageFrame(
+              frame.base64,
+              isFirstFrame
+                ? {
+                    thumbnailDataUrl: frame.thumbnailDataUrl,
+                    captionLabel: isCamera ? 'Sharing Camera (1 FPS)' : 'Sharing Screen (1 FPS)',
+                    dimensionsLabel: `${frame.width}×${frame.height} JPEG · quality 0.7 · 1 FPS`,
+                  }
+                : {
+                    // Avoid flooding the 60-event Activity Log at 1 FPS; log every 15s heartbeat
+                    quietLog: screenFramesSentRef.current % 15 !== 0,
+                    captionLabel: isCamera
+                      ? `Camera streaming (${screenFramesSentRef.current} frames sent)`
+                      : `Screen share streaming (${screenFramesSentRef.current} frames sent)`,
+                    dimensionsLabel: `${frame.width}×${frame.height} JPEG · 1 FPS`,
+                  }
+            );
+            if (sent) {
+              frameSeqRef.current += 1;
+              setLastSentFrame({
+                dataUrl: frame.dataUrl,
+                width: frame.width,
+                height: frame.height,
+                byteSize: frame.byteSize,
+                sentAt: Date.now(),
+                seq: frameSeqRef.current,
+              });
+            }
+          },
+          onStopped: () => {
+            clearWatchUiState();
+            logActivityEvent('vision', isCamera ? 'Camera share (1 FPS) ended' : 'Screen share (1 FPS) ended');
+          },
+        });
+        setWatchSource(source);
+        setWatchStream(controller.getStream());
+        setWatchTrackLabel(controller.getTrackLabel());
+        if (isCamera) {
+          cameraFacingModeRef.current = controller.getFacingMode();
+          setCameraFacingMode(controller.getFacingMode());
+        }
+      } catch (err) {
+        clearWatchUiState();
+        if (!isCamera && isDisplayCaptureBlockedByPolicy(err)) {
+          logActivityEvent('warning', 'Screen share blocked by iframe Permissions Policy', SCREEN_SHARE_IFRAME_BLOCKED_MESSAGE);
+          pushNotice({
+            title: SCREEN_SHARE_IFRAME_BLOCKED_MESSAGE,
+            severity: 'warning',
+          });
+          return;
+        }
+        if (err instanceof DOMException && err.name === 'NotAllowedError') {
+          if (isCamera) {
+            pushNotice({
+              title: 'Camera permission denied',
+              detail: 'Allow camera access in your browser address bar and try again.',
+              severity: 'warning',
+            });
+          }
+          return;
+        }
+        const msg =
+          err instanceof Error
+            ? err.message
+            : isCamera
+              ? 'Could not start 1 FPS camera share.'
+              : 'Could not start 1 FPS screen share.';
+        setErrorMessage(msg);
+        logActivityEvent('error', isCamera ? 'Camera share (1 FPS) failed' : 'Screen share (1 FPS) failed', msg);
+        pushNotice({
+          title: isCamera ? 'Could not start Camera Share (1 FPS)' : 'Could not start Screen Share (1 FPS)',
+          detail: msg,
+          severity: 'error',
+        });
+      }
+    },
+    [clearWatchUiState, logActivityEvent, pushNotice, sendImageFrame]
+  );
+
   const toggleWatchScreen = useCallback(async (): Promise<void> => {
-    if (!screenWatchRef.current) {
-      screenWatchRef.current = new ScreenWatchController();
-    }
-    if (screenWatchRef.current.isWatching()) {
-      screenWatchRef.current.stop();
-      setIsWatchingScreen(false);
-      screenFramesSentRef.current = 0;
+    const controller = screenWatchRef.current;
+    if (controller?.isWatching() && controller.getSource() === 'screen') {
+      controller.stop();
+      clearWatchUiState();
       logActivityEvent('vision', 'Stopped Sharing Screen (1 FPS)');
       return;
     }
-    if (!callActiveRef.current || statusRef.current !== 'connected') {
+    await startVisionWatch('screen');
+  }, [clearWatchUiState, logActivityEvent, startVisionWatch]);
+
+  const switchWatchScreen = useCallback(async (): Promise<void> => {
+    const controller = screenWatchRef.current;
+    if (!controller || controller.getSource() !== 'screen' || !callActiveRef.current || statusRef.current !== 'connected') {
       return;
     }
     try {
-      screenFramesSentRef.current = 0;
-      await screenWatchRef.current.start({
-        intervalMs: DUPLEX_SCREEN_SHARE_INTERVAL_MS,
-        quality: DUPLEX_SCREEN_SHARE_JPEG_QUALITY,
-        onFrame: (frame, isFirstFrame) => {
-          screenFramesSentRef.current += 1;
-          sendImageFrame(
-            frame.base64,
-            isFirstFrame
-              ? {
-                  thumbnailDataUrl: frame.thumbnailDataUrl,
-                  captionLabel: 'Sharing Screen (1 FPS)',
-                  dimensionsLabel: `${frame.width}×${frame.height} JPEG · quality 0.7 · 1 FPS`,
-                }
-              : {
-                  // Avoid flooding the 60-event Activity Log at 1 FPS; log every 15s heartbeat
-                  quietLog: screenFramesSentRef.current % 15 !== 0,
-                  captionLabel: `Screen share streaming (${screenFramesSentRef.current} frames sent)`,
-                  dimensionsLabel: `${frame.width}×${frame.height} JPEG · 1 FPS`,
-                }
-          );
-        },
-        onStopped: () => {
-          setIsWatchingScreen(false);
-          screenFramesSentRef.current = 0;
-          logActivityEvent('vision', 'Screen share (1 FPS) ended');
-        },
-      });
-      setIsWatchingScreen(true);
+      await controller.switchScreen();
+      setWatchStream(controller.getStream());
+      setWatchTrackLabel(controller.getTrackLabel());
+      logActivityEvent('vision', 'Switched shared screen/window', controller.getTrackLabel() || undefined);
     } catch (err) {
-      setIsWatchingScreen(false);
-      screenFramesSentRef.current = 0;
       if (isDisplayCaptureBlockedByPolicy(err)) {
         logActivityEvent('warning', 'Screen share blocked by iframe Permissions Policy', SCREEN_SHARE_IFRAME_BLOCKED_MESSAGE);
         pushNotice({
@@ -865,16 +979,57 @@ export function useDuplexVoiceCall({
       if (err instanceof DOMException && err.name === 'NotAllowedError') {
         return;
       }
-      const msg = err instanceof Error ? err.message : 'Could not start 1 FPS screen share.';
-      setErrorMessage(msg);
-      logActivityEvent('error', 'Screen share (1 FPS) failed', msg);
+      const msg = err instanceof Error ? err.message : 'Could not switch shared screen.';
+      logActivityEvent('error', 'Switch screen failed', msg);
       pushNotice({
-        title: 'Could not start Screen Share (1 FPS)',
+        title: 'Could not switch screen',
         detail: msg,
         severity: 'error',
       });
     }
-  }, [logActivityEvent, pushNotice, sendImageFrame]);
+  }, [logActivityEvent, pushNotice]);
+
+  const toggleWatchCamera = useCallback(async (): Promise<void> => {
+    const controller = screenWatchRef.current;
+    if (controller?.isWatching() && controller.getSource() === 'camera') {
+      controller.stop();
+      clearWatchUiState();
+      logActivityEvent('vision', 'Stopped Camera Share (1 FPS)');
+      return;
+    }
+    await startVisionWatch('camera', cameraFacingModeRef.current);
+  }, [clearWatchUiState, logActivityEvent, startVisionWatch]);
+
+  const flipWatchCamera = useCallback(async (): Promise<void> => {
+    const controller = screenWatchRef.current;
+    if (!controller || controller.getSource() !== 'camera' || !callActiveRef.current || statusRef.current !== 'connected') {
+      return;
+    }
+    try {
+      const nextFacing = await controller.flipCamera();
+      cameraFacingModeRef.current = nextFacing;
+      setCameraFacingMode(nextFacing);
+      setWatchStream(controller.getStream());
+      setWatchTrackLabel(controller.getTrackLabel());
+      logActivityEvent(
+        'vision',
+        nextFacing === 'environment' ? 'Switched to rear camera' : 'Switched to front camera'
+      );
+    } catch (err) {
+      setWatchStream(controller.getStream());
+      setWatchTrackLabel(controller.getTrackLabel());
+      if (!controller.isWatching()) {
+        clearWatchUiState();
+      }
+      const msg = err instanceof Error ? err.message : 'Could not switch camera lens.';
+      logActivityEvent('warning', 'Camera flip unavailable', msg);
+      pushNotice({
+        title: 'Could not flip camera',
+        detail: 'Only one camera may be available on this device.',
+        severity: 'warning',
+      });
+    }
+  }, [clearWatchUiState, logActivityEvent, pushNotice]);
 
   const clearError = useCallback(() => {
     setErrorMessage(null);
@@ -896,7 +1051,15 @@ export function useDuplexVoiceCall({
     isMuted,
     isPttHolding,
     isModelSpeaking,
-    isWatchingScreen,
+    isWatchingScreen: watchSource === 'screen',
+    isWatchingCamera: watchSource === 'camera',
+    watchSource,
+    watchStream,
+    watchTrackLabel,
+    cameraFacingMode,
+    lastSentFrame,
+    inputAnalyser,
+    outputAnalyser,
     isWakeLockActive,
     userLevel,
     userClipping,
@@ -917,6 +1080,9 @@ export function useDuplexVoiceCall({
     sendImageFrame,
     snapScreen,
     toggleWatchScreen,
+    switchWatchScreen,
+    toggleWatchCamera,
+    flipWatchCamera,
     stopScreenWatch,
     clearError,
     clearActivityEvents,

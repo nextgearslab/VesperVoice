@@ -13,24 +13,32 @@ import {
   MonitorOff,
   Phone,
   PhoneOff,
+  PictureInPicture2,
   RefreshCw,
   Settings,
+  SwitchCamera,
+  Video,
+  VideoOff,
   Volume2,
   VolumeX,
   X,
   Zap,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { ActivityLogDrawer } from './components/ActivityLogDrawer';
 import { LiveCaptions } from './components/LiveCaptions';
+import { MiniCallOverlay } from './components/MiniCallOverlay';
 import { PersonaModal } from './components/PersonaModal';
 import { PersonaSidebar } from './components/PersonaSidebar';
 import { SettingsDrawer } from './components/SettingsDrawer';
 import { TelemetryStrip } from './components/TelemetryStrip';
+import { VisionPreviewStage } from './components/VisionPreviewStage';
 import { VoiceStage } from './components/VoiceStage';
 import { DEFAULT_LIVE_MODEL_ID } from './constants/defaultPrompt';
 import type { LiveModelId } from './constants/defaultPrompt';
 import type { GeminiLiveVoiceName } from './constants/personas';
+import { useDocumentPip } from './hooks/useDocumentPip';
 import { useDuplexVoiceCall } from './hooks/useDuplexVoiceCall';
 import { useLiveVoiceCall } from './hooks/useLiveVoiceCall';
 import type { CallNotice } from './hooks/useLiveVoiceCall';
@@ -219,6 +227,14 @@ export default function App() {
   const isPttHolding = isDuplexMode ? duplexCall.isPttHolding : liveCall.isPttHolding;
   const isModelSpeaking = isDuplexMode ? duplexCall.isModelSpeaking : liveCall.isModelSpeaking;
   const isWatchingScreen = isDuplexMode ? duplexCall.isWatchingScreen : liveCall.isWatchingScreen;
+  const isWatchingCamera = isDuplexMode ? duplexCall.isWatchingCamera : liveCall.isWatchingCamera;
+  const watchSource = isDuplexMode ? duplexCall.watchSource : liveCall.watchSource;
+  const watchStream = isDuplexMode ? duplexCall.watchStream : liveCall.watchStream;
+  const watchTrackLabel = isDuplexMode ? duplexCall.watchTrackLabel : liveCall.watchTrackLabel;
+  const cameraFacingMode = isDuplexMode ? duplexCall.cameraFacingMode : liveCall.cameraFacingMode;
+  const lastSentFrame = isDuplexMode ? duplexCall.lastSentFrame : liveCall.lastSentFrame;
+  const inputAnalyser = isDuplexMode ? duplexCall.inputAnalyser : liveCall.inputAnalyser;
+  const outputAnalyser = isDuplexMode ? duplexCall.outputAnalyser : liveCall.outputAnalyser;
   const isWakeLockActive = isDuplexMode ? duplexCall.isWakeLockActive : liveCall.isWakeLockActive;
   const hasResumptionHandle = isDuplexMode ? false : liveCall.hasResumptionHandle;
   const userLevel = isDuplexMode ? duplexCall.userLevel : liveCall.userLevel;
@@ -256,6 +272,15 @@ export default function App() {
   const sendImageFrame = isDuplexMode ? duplexCall.sendImageFrame : liveCall.sendImageFrame;
   const snapScreen = isDuplexMode ? duplexCall.snapScreen : liveCall.snapScreen;
   const toggleWatchScreen = isDuplexMode ? duplexCall.toggleWatchScreen : liveCall.toggleWatchScreen;
+  const switchWatchScreen = isDuplexMode ? duplexCall.switchWatchScreen : liveCall.switchWatchScreen;
+  const toggleWatchCamera = isDuplexMode ? duplexCall.toggleWatchCamera : liveCall.toggleWatchCamera;
+  const flipWatchCamera = isDuplexMode ? duplexCall.flipWatchCamera : liveCall.flipWatchCamera;
+  const stopScreenWatch = isDuplexMode ? duplexCall.stopScreenWatch : liveCall.stopScreenWatch;
+  const documentPip = useDocumentPip({
+    width: 340,
+    height: 210,
+    title: `${activePersona.name} · Vesper Voice`,
+  });
   const clearActivityEvents = isDuplexMode
     ? duplexCall.clearActivityEvents
     : liveCall.clearActivityEvents;
@@ -814,6 +839,32 @@ export default function App() {
               )}
             </div>
 
+            {/* Pop Out (Document Picture-in-Picture — feature-detected) */}
+            {documentPip.isSupported && (
+              <button
+                type="button"
+                onClick={() => void documentPip.togglePip()}
+                aria-pressed={documentPip.isOpen}
+                aria-label={documentPip.isOpen ? 'Close mini call overlay' : 'Pop out mini call overlay'}
+                title={
+                  documentPip.isOpen
+                    ? 'Close floating mini call overlay'
+                    : 'Pop out always-on-top mini call overlay'
+                }
+                className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 ${
+                  documentPip.isOpen
+                    ? 'border-[#5865F2]/60 bg-[#23263A] text-[#D8DCFF] hover:bg-[#2A2E46]'
+                    : 'border-[#2B2D31] bg-[#1E1F22] text-[#DBDEE1] hover:bg-[#2B2D31] hover:text-white'
+                }`}
+              >
+                <PictureInPicture2
+                  className={`h-4 w-4 ${documentPip.isOpen ? 'text-[#9BA6FA]' : 'text-[#949BA4]'}`}
+                  aria-hidden="true"
+                />
+                <span className="hidden xl:inline">{documentPip.isOpen ? 'Popped Out' : 'Pop Out'}</span>
+              </button>
+            )}
+
             {/* Activity Log (Pulse) Button */}
             <button
               type="button"
@@ -863,6 +914,8 @@ export default function App() {
             userLevel={userLevel}
             userClipping={userClipping}
             modelLevel={modelLevel}
+            inputAnalyser={inputAnalyser}
+            outputAnalyser={outputAnalyser}
             activeMicName={activeMicName}
             noMicSignalWarning={noMicSignalWarning}
             loadingMemoryLines={loadingMemoryLines}
@@ -887,7 +940,23 @@ export default function App() {
               pushToTalkEnabled={pushToTalkEnabled}
               isWakeLockActive={isWakeLockActive}
               isWatchingScreen={isWatchingScreen}
+              watchSource={watchSource}
               watchNextFrameSeconds={watchNextFrameSeconds}
+            />
+          )}
+
+          {watchSource !== null && (
+            <VisionPreviewStage
+              watchSource={watchSource}
+              watchStream={watchStream}
+              watchTrackLabel={watchTrackLabel}
+              cameraFacingMode={cameraFacingMode}
+              lastSentFrame={lastSentFrame}
+              voiceMode={voiceMode}
+              watchNextFrameSeconds={watchNextFrameSeconds}
+              onSwitchScreen={() => void switchWatchScreen()}
+              onFlipCamera={() => void flipWatchCamera()}
+              onStopSharing={stopScreenWatch}
             />
           )}
 
@@ -1024,6 +1093,52 @@ export default function App() {
               )}
             </button>
 
+            {/* Camera Share (with front/rear flip when active) */}
+            <button
+              type="button"
+              onClick={() => void toggleWatchCamera()}
+              disabled={!isWatchingCamera && status !== 'connected'}
+              aria-pressed={isWatchingCamera}
+              aria-label={isWatchingCamera ? 'Stop camera share' : 'Share camera'}
+              title={
+                isWatchingCamera
+                  ? `Sharing ${cameraFacingMode === 'environment' ? 'rear' : 'front'} camera — click to stop`
+                  : isDuplexMode
+                    ? 'Share camera at 1 FPS (768px JPEG)'
+                    : 'Share camera at 0.125 FPS (1 frame every 8s)'
+              }
+              className={`inline-flex h-11 items-center justify-center gap-2 rounded-xl border px-3 sm:px-3.5 text-sm font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 ${
+                isWatchingCamera
+                  ? 'border-[#23A55A]/70 bg-[#182B20] text-[#D2F7DE] hover:border-[#DA373C]/70 hover:bg-[#2E1A1C] hover:text-[#F8D0D2]'
+                  : 'border-[#2B2D31] bg-[#1E1F22] text-[#F2F3F5] hover:bg-[#2B2D31]'
+              }`}
+            >
+              {isWatchingCamera ? (
+                <>
+                  <span aria-hidden="true" className="h-2 w-2 rounded-full bg-[#23A55A]" />
+                  <VideoOff className="h-4 w-4" aria-hidden="true" />
+                  <span className="hidden md:inline">Stop Cam</span>
+                </>
+              ) : (
+                <>
+                  <Video className="h-4 w-4 text-[#B5BAC1]" aria-hidden="true" />
+                  <span className="hidden lg:inline">Camera</span>
+                </>
+              )}
+            </button>
+
+            {isWatchingCamera && (
+              <button
+                type="button"
+                onClick={() => void flipWatchCamera()}
+                aria-label="Flip front and rear camera"
+                title={`Flip camera (currently ${cameraFacingMode === 'environment' ? 'rear' : 'front'})`}
+                className="inline-flex h-11 w-11 items-center justify-center rounded-xl border border-[#2B2D31] bg-[#1E1F22] text-[#DBDEE1] transition-colors duration-150 hover:bg-[#2B2D31] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] shrink-0"
+              >
+                <SwitchCamera className="h-4 w-4" aria-hidden="true" />
+              </button>
+            )}
+
             {/* Manual Reconnect */}
             <button
               type="button"
@@ -1105,6 +1220,33 @@ export default function App() {
         onSave={handleSavePersonaModal}
         onNotifyToast={showToast}
       />
+
+      {documentPip.pipContainer &&
+        createPortal(
+          <MiniCallOverlay
+            persona={activePersona}
+            voiceMode={voiceMode}
+            status={status}
+            callPhase={callPhase}
+            isCallActive={isCallActive}
+            isMuted={isMuted}
+            pushToTalkEnabled={pushToTalkEnabled}
+            isPttHolding={isPttHolding}
+            isWatchingScreen={isWatchingScreen}
+            isSnappingScreen={isSnappingScreen}
+            userLevel={userLevel}
+            userClipping={userClipping}
+            modelLevel={modelLevel}
+            durationSeconds={durationSeconds}
+            onToggleMute={toggleMute}
+            onSetPttHolding={setPttHolding}
+            onToggleWatchScreen={() => void toggleWatchScreen()}
+            onSnapScreen={() => void handleSnapScreenClick()}
+            onToggleCall={handleCallToggle}
+            onReturnToTab={documentPip.returnToTab}
+          />,
+          documentPip.pipContainer
+        )}
 
       {/* Plain-English Dismissible Toast Stack (Errors, Warnings, & Confirmations) */}
       {toasts.length > 0 && (

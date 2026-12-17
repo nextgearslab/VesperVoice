@@ -3,6 +3,9 @@ export const VISION_JPEG_QUALITY = 0.75;
 export const THUMBNAIL_MAX_DIMENSION = 180;
 export const WATCH_SCREEN_INTERVAL_MS = 8000; // 0.125 FPS (1 frame every 8 seconds)
 
+export type VisionWatchSource = 'screen' | 'camera';
+export type CameraFacingMode = 'user' | 'environment';
+
 export interface ScaledDimensions {
   width: number;
   height: number;
@@ -10,9 +13,66 @@ export interface ScaledDimensions {
 
 export interface CapturedVisionFrame {
   base64: string;
+  dataUrl: string;
   thumbnailDataUrl: string;
   width: number;
   height: number;
+  byteSize: number;
+}
+
+export interface TransmittedVisionFrame {
+  dataUrl: string;
+  width: number;
+  height: number;
+  byteSize: number;
+  sentAt: number;
+  seq: number;
+}
+
+/**
+ * Estimates exact decoded byte size from a base64 string (or data URL).
+ */
+export function estimateBase64ByteSize(base64OrDataUrl: string): number {
+  if (!base64OrDataUrl) return 0;
+  const commaIdx = base64OrDataUrl.indexOf(',');
+  const raw = (commaIdx >= 0 ? base64OrDataUrl.slice(commaIdx + 1) : base64OrDataUrl).replace(
+    /\s+/g,
+    ''
+  );
+  if (!raw) return 0;
+  let padding = 0;
+  if (raw.endsWith('==')) {
+    padding = 2;
+  } else if (raw.endsWith('=')) {
+    padding = 1;
+  }
+  return Math.max(0, Math.floor((raw.length * 3) / 4) - padding);
+}
+
+/**
+ * Formats byte size into a compact KB readout (e.g. "42.5 KB", "118 KB").
+ */
+export function formatByteSizeKb(byteSize: number): string {
+  const safe = Number.isFinite(byteSize) && byteSize > 0 ? byteSize : 0;
+  const kb = safe / 1024;
+  if (kb >= 100) {
+    return `${Math.round(kb)} KB`;
+  }
+  return `${kb.toFixed(1)} KB`;
+}
+
+/**
+ * Builds MediaTrackConstraints for desktop/mobile camera sharing with front/rear facingMode.
+ */
+export function buildCameraTrackConstraints(
+  facingMode: CameraFacingMode = 'user'
+): MediaTrackConstraints {
+  return {
+    facingMode: { ideal: facingMode },
+    width: { ideal: 1280 },
+    height: { ideal: 720 },
+    frameRate: { ideal: 15, max: 30 },
+  };
 }
 
 /**
@@ -76,11 +136,14 @@ function encodeSourceToVisionFrame(
     quality
   );
   const thumb = drawScaledJpegDataUrl(source, srcWidth, srcHeight, THUMBNAIL_MAX_DIMENSION, 0.65);
+  const base64 = stripDataUrlPrefix(full.dataUrl);
   return {
-    base64: stripDataUrlPrefix(full.dataUrl),
+    base64,
+    dataUrl: full.dataUrl,
     thumbnailDataUrl: thumb.dataUrl,
     width: full.width,
     height: full.height,
+    byteSize: estimateBase64ByteSize(base64),
   };
 }
 
@@ -177,8 +240,15 @@ export async function captureSingleScreenFrame(options?: {
   }
 }
 
+interface WatchRuntimeOptions {
+  onFrame: (frame: CapturedVisionFrame, isFirstFrame: boolean) => void;
+  onStopped: () => void;
+  intervalMs: number;
+  quality: number;
+}
+
 /**
- * Configurable Screen Watch controller: defaults to 1 scaled 768px JPEG frame every 8s
+ * Configurable Screen/Camera Watch controller: defaults to 1 scaled 768px JPEG frame every 8s
  * (0.125 FPS for Live 1), or 1 FPS (1000ms, quality 0.7) when configured for Duplex 1.
  */
 export class ScreenWatchController {
@@ -186,33 +256,63 @@ export class ScreenWatchController {
   private video: HTMLVideoElement | null = null;
   private intervalId: number | null = null;
   private onStoppedCallback: (() => void) | null = null;
+  private source: VisionWatchSource | null = null;
+  private facingMode: CameraFacingMode = 'user';
+  private activeOptions: WatchRuntimeOptions | null = null;
 
-  async start(options: {
-    onFrame: (frame: CapturedVisionFrame, isFirstFrame: boolean) => void;
-    onStopped: () => void;
-    intervalMs?: number;
-    quality?: number;
-  }): Promise<void> {
-    this.stop();
+  private async acquireStream(
+    source: VisionWatchSource,
+    facingMode: CameraFacingMode
+  ): Promise<MediaStream> {
+    if (source === 'camera') {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error('Camera capture is not supported in this browser.');
+      }
+      return navigator.mediaDevices.getUserMedia({
+        video: buildCameraTrackConstraints(facingMode),
+        audio: false,
+      });
+    }
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
       throw new Error('Screen capture is not supported in this browser.');
     }
-
-    const intervalMs =
-      typeof options.intervalMs === 'number' && options.intervalMs >= 250
-        ? options.intervalMs
-        : WATCH_SCREEN_INTERVAL_MS;
-    const quality =
-      typeof options.quality === 'number' && options.quality > 0 && options.quality <= 1
-        ? options.quality
-        : VISION_JPEG_QUALITY;
-
-    const stream = await navigator.mediaDevices.getDisplayMedia({
+    return navigator.mediaDevices.getDisplayMedia({
       video: { frameRate: { ideal: 1, max: 5 } },
       audio: false,
     });
+  }
 
+  private clearActiveMediaOnly(): void {
+    if (this.intervalId !== null) {
+      window.clearInterval(this.intervalId);
+      this.intervalId = null;
+    }
+    if (this.video) {
+      try {
+        this.video.pause();
+        this.video.srcObject = null;
+      } catch {
+        // Ignore video teardown errors
+      }
+      this.video = null;
+    }
+    if (this.stream) {
+      for (const track of this.stream.getTracks()) {
+        track.onended = null;
+      }
+      stopStreamTracks(this.stream);
+      this.stream = null;
+    }
+  }
+
+  private async bindStreamAndCapture(
+    stream: MediaStream,
+    source: VisionWatchSource,
+    facingMode: CameraFacingMode,
+    runtime: WatchRuntimeOptions,
+    emitAsFirstFrame: boolean
+  ): Promise<void> {
     const video = document.createElement('video');
     video.muted = true;
     video.playsInline = true;
@@ -220,12 +320,17 @@ export class ScreenWatchController {
 
     this.stream = stream;
     this.video = video;
-    this.onStoppedCallback = options.onStopped;
+    this.source = source;
+    this.facingMode = facingMode;
+    this.onStoppedCallback = runtime.onStopped;
+    this.activeOptions = runtime;
 
     const videoTrack = stream.getVideoTracks()[0];
     if (videoTrack) {
       videoTrack.onended = () => {
-        this.stop();
+        if (this.stream === stream) {
+          this.stop();
+        }
       };
     }
 
@@ -236,9 +341,9 @@ export class ScreenWatchController {
         video,
         video.videoWidth,
         video.videoHeight,
-        quality
+        runtime.quality
       );
-      options.onFrame(firstFrame, true);
+      runtime.onFrame(firstFrame, emitAsFirstFrame);
     } catch (err) {
       this.stop();
       throw err;
@@ -253,36 +358,120 @@ export class ScreenWatchController {
           this.video,
           this.video.videoWidth,
           this.video.videoHeight,
-          quality
+          runtime.quality
         );
-        options.onFrame(frame, false);
+        runtime.onFrame(frame, false);
       } catch {
         // Ignore transient frame draw errors
       }
-    }, intervalMs);
+    }, runtime.intervalMs);
+  }
+
+  async start(options: {
+    onFrame: (frame: CapturedVisionFrame, isFirstFrame: boolean) => void;
+    onStopped: () => void;
+    intervalMs?: number;
+    quality?: number;
+    source?: VisionWatchSource;
+    facingMode?: CameraFacingMode;
+  }): Promise<void> {
+    this.stop();
+
+    const source: VisionWatchSource = options.source ?? 'screen';
+    const facingMode: CameraFacingMode = options.facingMode ?? this.facingMode;
+    const intervalMs =
+      typeof options.intervalMs === 'number' && options.intervalMs >= 250
+        ? options.intervalMs
+        : WATCH_SCREEN_INTERVAL_MS;
+    const quality =
+      typeof options.quality === 'number' && options.quality > 0 && options.quality <= 1
+        ? options.quality
+        : VISION_JPEG_QUALITY;
+
+    const stream = await this.acquireStream(source, facingMode);
+    await this.bindStreamAndCapture(
+      stream,
+      source,
+      facingMode,
+      {
+        onFrame: options.onFrame,
+        onStopped: options.onStopped,
+        intervalMs,
+        quality,
+      },
+      true
+    );
+  }
+
+  /**
+   * Acquires a new screen/window stream first; if the user cancels the picker,
+   * the existing screen share continues uninterrupted.
+   */
+  async switchScreen(): Promise<void> {
+    if (this.source !== 'screen' || !this.activeOptions) {
+      return;
+    }
+    const runtime = this.activeOptions;
+    const nextStream = await this.acquireStream('screen', this.facingMode);
+    this.clearActiveMediaOnly();
+    await this.bindStreamAndCapture(nextStream, 'screen', this.facingMode, runtime, false);
+  }
+
+  /**
+   * Flips between front ('user') and rear ('environment') camera.
+   * Stops the active camera track before opening the opposite lens to avoid mobile hardware locks.
+   */
+  async flipCamera(nextFacingMode?: CameraFacingMode): Promise<CameraFacingMode> {
+    if (this.source !== 'camera' || !this.activeOptions) {
+      return this.facingMode;
+    }
+    const prevFacing = this.facingMode;
+    const targetFacing: CameraFacingMode =
+      nextFacingMode ?? (prevFacing === 'user' ? 'environment' : 'user');
+    const runtime = this.activeOptions;
+
+    this.clearActiveMediaOnly();
+    try {
+      const nextStream = await this.acquireStream('camera', targetFacing);
+      await this.bindStreamAndCapture(nextStream, 'camera', targetFacing, runtime, false);
+      return targetFacing;
+    } catch (err) {
+      // Attempt to restore previous camera if flip failed (e.g. single-camera device)
+      try {
+        const fallbackStream = await this.acquireStream('camera', prevFacing);
+        await this.bindStreamAndCapture(fallbackStream, 'camera', prevFacing, runtime, false);
+      } catch {
+        this.stop();
+      }
+      throw err;
+    }
   }
 
   isWatching(): boolean {
     return this.stream !== null;
   }
 
+  getStream(): MediaStream | null {
+    return this.stream;
+  }
+
+  getSource(): VisionWatchSource | null {
+    return this.stream ? this.source : null;
+  }
+
+  getFacingMode(): CameraFacingMode {
+    return this.facingMode;
+  }
+
+  getTrackLabel(): string {
+    return this.stream?.getVideoTracks()[0]?.label?.trim() || '';
+  }
+
   stop(): void {
-    if (this.intervalId !== null) {
-      window.clearInterval(this.intervalId);
-      this.intervalId = null;
-    }
-    if (this.video) {
-      try {
-        this.video.pause();
-        this.video.srcObject = null;
-      } catch {
-        // Ignore video teardown errors
-      }
-      this.video = null;
-    }
     const hadStream = this.stream !== null;
-    stopStreamTracks(this.stream);
-    this.stream = null;
+    this.clearActiveMediaOnly();
+    this.source = null;
+    this.activeOptions = null;
 
     const cb = this.onStoppedCallback;
     this.onStoppedCallback = null;

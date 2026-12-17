@@ -7,10 +7,12 @@ import {
   Monitor,
   Radio,
   RefreshCw,
+  Video,
   Zap,
 } from 'lucide-react';
 import type { LiveModelId } from '../constants/defaultPrompt';
 import { DUPLEX_MODEL_ID } from '../duplex/duplexClient';
+import type { VisionWatchSource } from '../utils/imageFrame';
 import type { VoiceEngineMode } from '../utils/settingsStorage';
 import {
   formatContextGaugeLabel,
@@ -34,6 +36,7 @@ interface TelemetryStripProps {
   pushToTalkEnabled: boolean;
   isWakeLockActive: boolean;
   isWatchingScreen: boolean;
+  watchSource?: VisionWatchSource | null;
   watchNextFrameSeconds: number | null;
 }
 
@@ -52,6 +55,7 @@ export function TelemetryStrip({
   pushToTalkEnabled,
   isWakeLockActive,
   isWatchingScreen,
+  watchSource = null,
   watchNextFrameSeconds,
 }: TelemetryStripProps) {
   const isDuplex = voiceMode === 'duplex1';
@@ -267,6 +271,16 @@ export function TelemetryStrip({
           </span>
         )}
 
+        {isDuplex && watchSource === 'camera' && (
+          <span
+            data-testid="duplex-camera-share-badge"
+            className="inline-flex items-center gap-1 rounded bg-[#23A55A]/15 px-1.5 py-0.5 font-medium text-[#57F287] whitespace-nowrap"
+          >
+            <Video className="h-2.5 w-2.5" aria-hidden="true" />
+            <span>Sharing Camera (1 FPS)</span>
+          </span>
+        )}
+
         {!isDuplex && isWatchingScreen && watchNextFrameSeconds !== null && (
           <span
             data-testid="watch-countdown"
@@ -274,6 +288,16 @@ export function TelemetryStrip({
           >
             <Monitor className="h-2.5 w-2.5" aria-hidden="true" />
             <span>Next frame in {watchNextFrameSeconds}s</span>
+          </span>
+        )}
+
+        {!isDuplex && watchSource === 'camera' && watchNextFrameSeconds !== null && (
+          <span
+            data-testid="camera-watch-countdown"
+            className="inline-flex items-center gap-1 rounded bg-[#23A55A]/15 px-1.5 py-0.5 font-mono font-medium tabular-nums text-[#57F287] whitespace-nowrap"
+          >
+            <Video className="h-2.5 w-2.5" aria-hidden="true" />
+            <span>Camera · {watchNextFrameSeconds}s</span>
           </span>
         )}
       </div>

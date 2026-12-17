@@ -111,6 +111,14 @@ export class VoiceAudioEngine {
     }
   }
 
+  getInputAnalyser(): AnalyserNode | null {
+    return this.inputAnalyser;
+  }
+
+  getOutputAnalyser(): AnalyserNode | null {
+    return this.outputAnalyser;
+  }
+
   async start(deviceId?: string, options?: VoiceAudioStartOptions): Promise<{ micLabel: string }> {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       throw new Error(

@@ -6,6 +6,7 @@ import {
   MicOff,
   User,
 } from 'lucide-react';
+import { AudioVisualizerCanvas } from './AudioVisualizerCanvas';
 import type { CallPhase, CallStatus } from '../hooks/useLiveVoiceCall';
 import type { Persona } from '../utils/personaStorage';
 import {
@@ -25,6 +26,8 @@ interface VoiceStageProps {
   userLevel: number;
   userClipping: boolean;
   modelLevel: number;
+  inputAnalyser?: AnalyserNode | null;
+  outputAnalyser?: AnalyserNode | null;
   activeMicName: string;
   noMicSignalWarning: boolean;
   loadingMemoryLines: number;
@@ -39,9 +42,12 @@ export function VoiceStage({
   callPhase,
   isMuted,
   pushToTalkEnabled = false,
+  isModelSpeaking,
   userLevel,
   userClipping,
   modelLevel,
+  inputAnalyser = null,
+  outputAnalyser = null,
   activeMicName,
   noMicSignalWarning,
   loadingMemoryLines,
@@ -61,20 +67,17 @@ export function VoiceStage({
     isMuted || !isCallActive,
     userClipping
   );
-  const userMeterPercent =
-    isCallActive && !isMuted ? Math.min(100, Math.max(0, Math.round(userLevel * 100))) : 0;
-  const modelMeterPercent = isCallActive
-    ? Math.min(100, Math.max(0, Math.round(modelLevel * 100)))
-    : 0;
 
-  const micMeterFillClass =
+  const micVisualizerColor =
     micMeterZone === 'clipping'
-      ? 'bg-[#DA373C]'
+      ? '#DA373C'
       : micMeterZone === 'loud'
-        ? 'bg-[#F0B232]'
-        : micMeterZone === 'normal'
-          ? 'bg-[#23A55A]'
-          : 'bg-[#3F424A]';
+        ? '#F0B232'
+        : '#23A55A';
+
+  const modelVisualizerAwake =
+    isCallActive && (personaTalking || isModelSpeaking || modelLevel > MODEL_AUDIBLE_THRESHOLD);
+  const userVisualizerAwake = isCallActive && !isMuted && userLevel > 0.008;
 
   let personaStateLabel = 'Ready to join';
   let personaStatusTone = 'text-[#949BA4]';
@@ -233,19 +236,17 @@ export function VoiceStage({
             )}
           </div>
 
-          {/* Sleek mini AI playback level bar synced to output AnalyserNode */}
-          <div
-            aria-label="AI voice output level"
-            data-testid="model-audio-meter"
-            className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#26282D]"
-          >
-            <div
-              className={`h-full w-full origin-left rounded-full transition-transform duration-75 ${
-                personaTalking ? 'bg-[#23A55A]' : 'bg-[#353840]'
-              }`}
-              style={{ transform: `scaleX(${modelMeterPercent / 100})` }}
-            />
-          </div>
+          {/* 60fps Canvas mirrored waveform/bar visualizer synced to output AnalyserNode */}
+          <AudioVisualizerCanvas
+            analyser={outputAnalyser}
+            active={isCallActive}
+            isAwake={modelVisualizerAwake}
+            level={modelLevel}
+            color={persona.avatarColor}
+            ariaLabel="AI voice output visualizer"
+            testId="model-audio-meter"
+            className="mt-2 h-7 w-full sm:h-8"
+          />
         </div>
       </div>
 
@@ -330,18 +331,18 @@ export function VoiceStage({
             )}
           </div>
 
-          {/* Real-time Mic Loudness Meter Bar (green normal / yellow loud / red clipping / flat muted) */}
-          <div
-            aria-label="Microphone input loudness"
-            data-testid="user-mic-meter"
-            data-meter-zone={micMeterZone}
-            className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#26282D]"
-          >
-            <div
-              className={`h-full w-full origin-left rounded-full transition-transform duration-75 ${micMeterFillClass}`}
-              style={{ transform: `scaleX(${userMeterPercent / 100})` }}
-            />
-          </div>
+          {/* 60fps Canvas mirrored mic visualizer (green normal / yellow loud / red clipping / paused when idle/muted) */}
+          <AudioVisualizerCanvas
+            analyser={inputAnalyser}
+            active={isCallActive && !isMuted}
+            isAwake={userVisualizerAwake}
+            level={isMuted ? 0 : userLevel}
+            color={micVisualizerColor}
+            ariaLabel="Microphone input visualizer"
+            testId="user-mic-meter"
+            meterZone={micMeterZone}
+            className="mt-2 h-7 w-full sm:h-8"
+          />
         </div>
       </div>
     </section>

@@ -30,6 +30,11 @@ import {
   ScreenWatchController,
   WATCH_SCREEN_INTERVAL_MS,
 } from '../utils/imageFrame';
+import type {
+  CameraFacingMode,
+  TransmittedVisionFrame,
+  VisionWatchSource,
+} from '../utils/imageFrame';
 import type { Persona } from '../utils/personaStorage';
 import {
   detectTokenCompressionDrop,
@@ -139,6 +144,14 @@ export interface UseLiveVoiceCallResult {
   isPttHolding: boolean;
   isModelSpeaking: boolean;
   isWatchingScreen: boolean;
+  isWatchingCamera: boolean;
+  watchSource: VisionWatchSource | null;
+  watchStream: MediaStream | null;
+  watchTrackLabel: string;
+  cameraFacingMode: CameraFacingMode;
+  lastSentFrame: TransmittedVisionFrame | null;
+  inputAnalyser: AnalyserNode | null;
+  outputAnalyser: AnalyserNode | null;
   isWakeLockActive: boolean;
   hasResumptionHandle: boolean;
   userLevel: number;
@@ -171,6 +184,9 @@ export interface UseLiveVoiceCallResult {
   ) => boolean;
   snapScreen: () => Promise<boolean>;
   toggleWatchScreen: () => Promise<void>;
+  switchWatchScreen: () => Promise<void>;
+  toggleWatchCamera: () => Promise<void>;
+  flipWatchCamera: () => Promise<void>;
   stopScreenWatch: () => void;
   clearError: () => void;
   clearActivityEvents: () => void;
@@ -213,7 +229,13 @@ export function useLiveVoiceCall({
   const [isMuted, setIsMuted] = useState(() => pushToTalkEnabled);
   const [isPttHolding, setIsPttHoldingState] = useState(false);
   const [isModelSpeaking, setIsModelSpeaking] = useState(false);
-  const [isWatchingScreen, setIsWatchingScreen] = useState(false);
+  const [watchSource, setWatchSource] = useState<VisionWatchSource | null>(null);
+  const [watchStream, setWatchStream] = useState<MediaStream | null>(null);
+  const [watchTrackLabel, setWatchTrackLabel] = useState('');
+  const [cameraFacingMode, setCameraFacingMode] = useState<CameraFacingMode>('user');
+  const [lastSentFrame, setLastSentFrame] = useState<TransmittedVisionFrame | null>(null);
+  const [inputAnalyser, setInputAnalyser] = useState<AnalyserNode | null>(null);
+  const [outputAnalyser, setOutputAnalyser] = useState<AnalyserNode | null>(null);
   const [isWakeLockActive, setIsWakeLockActive] = useState(false);
   const [hasResumptionHandle, setHasResumptionHandle] = useState(
     Boolean(activePersona.resumptionHandle)
@@ -289,6 +311,8 @@ export function useLiveVoiceCall({
   const goAwayDeadlineRef = useRef<number | null>(null);
   const watchCountdownTimerRef = useRef<number | null>(null);
   const watchNextFrameAtRef = useRef<number | null>(null);
+  const frameSeqRef = useRef(0);
+  const cameraFacingModeRef = useRef<CameraFacingMode>('user');
   const noMicSignalTimerRef = useRef<number | null>(null);
   const hasSeenMicSignalRef = useRef(false);
   const hasActiveUserTurnTranscriptRef = useRef(false);
@@ -587,11 +611,18 @@ export function useLiveVoiceCall({
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, [requestWakeLock]);
 
-  const stopScreenWatch = useCallback(() => {
-    screenWatchRef.current?.stop();
-    setIsWatchingScreen(false);
+  const clearWatchUiState = useCallback(() => {
+    setWatchSource(null);
+    setWatchStream(null);
+    setWatchTrackLabel('');
+    setLastSentFrame(null);
     stopWatchCountdown();
   }, [stopWatchCountdown]);
+
+  const stopScreenWatch = useCallback(() => {
+    screenWatchRef.current?.stop();
+    clearWatchUiState();
+  }, [clearWatchUiState]);
 
   const stopTimers = useCallback(() => {
     if (wsReconnectTimerRef.current !== null) {
@@ -677,6 +708,8 @@ export function useLiveVoiceCall({
         audioEngineRef.current.stop();
         audioEngineRef.current = null;
       }
+      setInputAnalyser(null);
+      setOutputAnalyser(null);
 
       if (playEndChime && wasActive) {
         logActivityEvent('connection', 'Call ended by user');
@@ -1331,6 +1364,9 @@ export function useLiveVoiceCall({
       return;
     }
 
+    setInputAnalyser(engine.getInputAnalyser());
+    setOutputAnalyser(engine.getOutputAnalyser());
+
     void requestWakeLock();
 
     durationTimerRef.current = window.setInterval(() => {
@@ -1532,61 +1568,173 @@ export function useLiveVoiceCall({
     }
   }, [logActivityEvent, pushNotice, sendImageFrame]);
 
+  const startVisionWatch = useCallback(
+    async (source: VisionWatchSource, facingMode: CameraFacingMode = cameraFacingModeRef.current): Promise<void> => {
+      if (!callActiveRef.current || statusRef.current !== 'connected') {
+        return;
+      }
+      if (!screenWatchRef.current) {
+        screenWatchRef.current = new ScreenWatchController();
+      }
+      const controller = screenWatchRef.current;
+      // Stop any existing opposite source cleanly before starting the new one
+      if (controller.isWatching()) {
+        controller.stop();
+        clearWatchUiState();
+      }
+
+      const isCamera = source === 'camera';
+      try {
+        await controller.start({
+          source,
+          facingMode,
+          onFrame: (frame, isFirstFrame) => {
+            resetWatchCountdown();
+            const sent = sendImageFrame(
+              frame.base64,
+              isFirstFrame
+                ? {
+                    thumbnailDataUrl: frame.thumbnailDataUrl,
+                    captionLabel: isCamera
+                      ? 'Started sharing camera (1 frame / 8s)'
+                      : 'Started watching screen (1 frame / 8s)',
+                    dimensionsLabel: `${frame.width}×${frame.height} JPEG · 0.125 FPS`,
+                  }
+                : {
+                    captionLabel: isCamera ? 'Camera frame sent' : 'Watch Screen frame sent',
+                    dimensionsLabel: `${frame.width}×${frame.height} JPEG`,
+                  }
+            );
+            if (sent) {
+              frameSeqRef.current += 1;
+              setLastSentFrame({
+                dataUrl: frame.dataUrl,
+                width: frame.width,
+                height: frame.height,
+                byteSize: frame.byteSize,
+                sentAt: Date.now(),
+                seq: frameSeqRef.current,
+              });
+            }
+          },
+          onStopped: () => {
+            clearWatchUiState();
+            logActivityEvent('vision', isCamera ? 'Camera share ended' : 'Screen Watch ended');
+          },
+        });
+        setWatchSource(source);
+        setWatchStream(controller.getStream());
+        setWatchTrackLabel(controller.getTrackLabel());
+        if (isCamera) {
+          cameraFacingModeRef.current = controller.getFacingMode();
+          setCameraFacingMode(controller.getFacingMode());
+        }
+      } catch (err) {
+        clearWatchUiState();
+        if (err instanceof DOMException && err.name === 'NotAllowedError') {
+          if (isCamera) {
+            pushNotice({
+              title: 'Camera permission denied',
+              detail: 'Allow camera access in your browser address bar and try again.',
+              severity: 'warning',
+            });
+          }
+          return;
+        }
+        const msg =
+          err instanceof Error
+            ? err.message
+            : isCamera
+              ? 'Could not start camera share.'
+              : 'Could not start screen watch.';
+        setErrorMessage(msg);
+        logActivityEvent('error', isCamera ? 'Camera share failed' : 'Screen Watch failed', msg);
+        pushNotice({
+          title: isCamera ? 'Could not start Camera Share' : 'Could not start Watch Screen',
+          detail: msg,
+          severity: 'error',
+        });
+      }
+    },
+    [clearWatchUiState, logActivityEvent, pushNotice, resetWatchCountdown, sendImageFrame]
+  );
+
   const toggleWatchScreen = useCallback(async (): Promise<void> => {
-    if (!screenWatchRef.current) {
-      screenWatchRef.current = new ScreenWatchController();
-    }
-    if (screenWatchRef.current.isWatching()) {
-      screenWatchRef.current.stop();
-      setIsWatchingScreen(false);
-      stopWatchCountdown();
+    const controller = screenWatchRef.current;
+    if (controller?.isWatching() && controller.getSource() === 'screen') {
+      controller.stop();
+      clearWatchUiState();
       logActivityEvent('vision', 'Stopped Watch Screen (Low-FPS)');
       return;
     }
-    if (!callActiveRef.current || statusRef.current !== 'connected') {
+    await startVisionWatch('screen');
+  }, [clearWatchUiState, logActivityEvent, startVisionWatch]);
+
+  const switchWatchScreen = useCallback(async (): Promise<void> => {
+    const controller = screenWatchRef.current;
+    if (!controller || controller.getSource() !== 'screen' || !callActiveRef.current || statusRef.current !== 'connected') {
       return;
     }
     try {
-      await screenWatchRef.current.start({
-        onFrame: (frame, isFirstFrame) => {
-          resetWatchCountdown();
-          sendImageFrame(
-            frame.base64,
-            isFirstFrame
-              ? {
-                  thumbnailDataUrl: frame.thumbnailDataUrl,
-                  captionLabel: 'Started watching screen (1 frame / 8s)',
-                  dimensionsLabel: `${frame.width}×${frame.height} JPEG · 0.125 FPS`,
-                }
-              : {
-                  captionLabel: 'Watch Screen frame sent',
-                  dimensionsLabel: `${frame.width}×${frame.height} JPEG`,
-                }
-          );
-        },
-        onStopped: () => {
-          setIsWatchingScreen(false);
-          stopWatchCountdown();
-          logActivityEvent('vision', 'Screen Watch ended');
-        },
-      });
-      setIsWatchingScreen(true);
+      await controller.switchScreen();
+      setWatchStream(controller.getStream());
+      setWatchTrackLabel(controller.getTrackLabel());
+      logActivityEvent('vision', 'Switched shared screen/window', controller.getTrackLabel() || undefined);
     } catch (err) {
-      setIsWatchingScreen(false);
-      stopWatchCountdown();
       if (err instanceof DOMException && err.name === 'NotAllowedError') {
         return;
       }
-      const msg = err instanceof Error ? err.message : 'Could not start screen watch.';
-      setErrorMessage(msg);
-      logActivityEvent('error', 'Screen Watch failed', msg);
+      const msg = err instanceof Error ? err.message : 'Could not switch shared screen.';
+      logActivityEvent('error', 'Switch screen failed', msg);
       pushNotice({
-        title: 'Could not start Watch Screen',
+        title: 'Could not switch screen',
         detail: msg,
         severity: 'error',
       });
     }
-  }, [logActivityEvent, pushNotice, resetWatchCountdown, sendImageFrame, stopWatchCountdown]);
+  }, [logActivityEvent, pushNotice]);
+
+  const toggleWatchCamera = useCallback(async (): Promise<void> => {
+    const controller = screenWatchRef.current;
+    if (controller?.isWatching() && controller.getSource() === 'camera') {
+      controller.stop();
+      clearWatchUiState();
+      logActivityEvent('vision', 'Stopped Camera Share');
+      return;
+    }
+    await startVisionWatch('camera', cameraFacingModeRef.current);
+  }, [clearWatchUiState, logActivityEvent, startVisionWatch]);
+
+  const flipWatchCamera = useCallback(async (): Promise<void> => {
+    const controller = screenWatchRef.current;
+    if (!controller || controller.getSource() !== 'camera' || !callActiveRef.current || statusRef.current !== 'connected') {
+      return;
+    }
+    try {
+      const nextFacing = await controller.flipCamera();
+      cameraFacingModeRef.current = nextFacing;
+      setCameraFacingMode(nextFacing);
+      setWatchStream(controller.getStream());
+      setWatchTrackLabel(controller.getTrackLabel());
+      logActivityEvent(
+        'vision',
+        nextFacing === 'environment' ? 'Switched to rear camera' : 'Switched to front camera'
+      );
+    } catch (err) {
+      setWatchStream(controller.getStream());
+      setWatchTrackLabel(controller.getTrackLabel());
+      if (!controller.isWatching()) {
+        clearWatchUiState();
+      }
+      const msg = err instanceof Error ? err.message : 'Could not switch camera lens.';
+      logActivityEvent('warning', 'Camera flip unavailable', msg);
+      pushNotice({
+        title: 'Could not flip camera',
+        detail: 'Only one camera may be available on this device.',
+        severity: 'warning',
+      });
+    }
+  }, [clearWatchUiState, logActivityEvent, pushNotice]);
 
   const clearError = useCallback(() => {
     setErrorMessage(null);
@@ -1646,7 +1794,15 @@ export function useLiveVoiceCall({
     isMuted,
     isPttHolding,
     isModelSpeaking,
-    isWatchingScreen,
+    isWatchingScreen: watchSource === 'screen',
+    isWatchingCamera: watchSource === 'camera',
+    watchSource,
+    watchStream,
+    watchTrackLabel,
+    cameraFacingMode,
+    lastSentFrame,
+    inputAnalyser,
+    outputAnalyser,
     isWakeLockActive,
     hasResumptionHandle,
     userLevel,
@@ -1676,6 +1832,9 @@ export function useLiveVoiceCall({
     sendImageFrame,
     snapScreen,
     toggleWatchScreen,
+    switchWatchScreen,
+    toggleWatchCamera,
+    flipWatchCamera,
     stopScreenWatch,
     clearError,
     clearActivityEvents,
