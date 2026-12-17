@@ -1,0 +1,10 @@
+{
+  "name": "Vesper Voice  - + DUPLEX Addition",
+  "description": "Minimal dark-mode Discord-style live voice call app powered by Gemini Live API with seamless infinite session resumption and live captions.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

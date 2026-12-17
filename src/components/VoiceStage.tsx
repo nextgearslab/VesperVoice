@@ -1,0 +1,349 @@
+import {
+  AlertTriangle,
+  Globe,
+  Loader2,
+  Mic,
+  MicOff,
+  User,
+} from 'lucide-react';
+import type { CallPhase, CallStatus } from '../hooks/useLiveVoiceCall';
+import type { Persona } from '../utils/personaStorage';
+import {
+  classifyMicMeterZone,
+  formatLatencyMs,
+  MIC_SPEECH_THRESHOLD,
+  MODEL_AUDIBLE_THRESHOLD,
+} from '../utils/telemetry';
+
+interface VoiceStageProps {
+  persona: Persona;
+  status: CallStatus;
+  callPhase: CallPhase;
+  isMuted: boolean;
+  pushToTalkEnabled?: boolean;
+  isModelSpeaking: boolean;
+  userLevel: number;
+  userClipping: boolean;
+  modelLevel: number;
+  activeMicName: string;
+  noMicSignalWarning: boolean;
+  loadingMemoryLines: number;
+  thinkingElapsedSec: number;
+  waitingOnGoogleSec: number | null;
+  lastResponseLatencyMs: number | null;
+}
+
+export function VoiceStage({
+  persona,
+  status,
+  callPhase,
+  isMuted,
+  pushToTalkEnabled = false,
+  userLevel,
+  userClipping,
+  modelLevel,
+  activeMicName,
+  noMicSignalWarning,
+  loadingMemoryLines,
+  thinkingElapsedSec,
+  waitingOnGoogleSec,
+  lastResponseLatencyMs,
+}: VoiceStageProps) {
+  const isCallActive = status !== 'idle';
+  // Always-live local mic indicator regardless of AI speaking/stalled state
+  const userTalking = isCallActive && !isMuted && userLevel >= MIC_SPEECH_THRESHOLD;
+  // Strictly real-time audio-driven speaking ring & bar (never freezes solid green when silent)
+  const personaTalking = isCallActive && modelLevel > MODEL_AUDIBLE_THRESHOLD;
+  const personaInitial = (persona.name.trim()[0] || '?').toUpperCase();
+
+  const micMeterZone = classifyMicMeterZone(
+    isCallActive ? userLevel : 0,
+    isMuted || !isCallActive,
+    userClipping
+  );
+  const userMeterPercent =
+    isCallActive && !isMuted ? Math.min(100, Math.max(0, Math.round(userLevel * 100))) : 0;
+  const modelMeterPercent = isCallActive
+    ? Math.min(100, Math.max(0, Math.round(modelLevel * 100)))
+    : 0;
+
+  const micMeterFillClass =
+    micMeterZone === 'clipping'
+      ? 'bg-[#DA373C]'
+      : micMeterZone === 'loud'
+        ? 'bg-[#F0B232]'
+        : micMeterZone === 'normal'
+          ? 'bg-[#23A55A]'
+          : 'bg-[#3F424A]';
+
+  let personaStateLabel = 'Ready to join';
+  let personaStatusTone = 'text-[#949BA4]';
+  let showSpinner = false;
+  let showSearchIcon = false;
+
+  switch (callPhase) {
+    case 'idle':
+      personaStateLabel = 'Ready to join';
+      personaStatusTone = 'text-[#949BA4]';
+      break;
+    case 'connecting':
+      personaStateLabel = 'Connecting...';
+      personaStatusTone = 'text-[#B5BAC1]';
+      showSpinner = true;
+      break;
+    case 'loading_memory':
+      personaStateLabel =
+        loadingMemoryLines > 0
+          ? `Loading memory (${loadingMemoryLines} ${loadingMemoryLines === 1 ? 'line' : 'lines'})...`
+          : 'Loading memory...';
+      personaStatusTone = 'text-[#9BA6FA]';
+      showSpinner = true;
+      break;
+    case 'listening':
+      personaStateLabel = 'Listening';
+      personaStatusTone = 'text-[#949BA4]';
+      break;
+    case 'thinking':
+      personaStateLabel = `Thinking (${thinkingElapsedSec.toFixed(1)}s)...`;
+      personaStatusTone = 'text-[#9BA6FA]';
+      showSpinner = true;
+      break;
+    case 'waiting_on_google':
+      personaStateLabel = `Waiting on Google... (${waitingOnGoogleSec ?? 1}s)`;
+      personaStatusTone = 'text-[#F0B232]';
+      showSpinner = true;
+      break;
+    case 'searching':
+      personaStateLabel = 'Searching web...';
+      personaStatusTone = 'text-[#7DD3FC]';
+      showSearchIcon = true;
+      break;
+    case 'speaking':
+      personaStateLabel = 'Speaking';
+      personaStatusTone = 'text-[#23A55A]';
+      break;
+    case 'rolling_over':
+      personaStateLabel = 'Rolling over...';
+      personaStatusTone = 'text-[#F0B232]';
+      showSpinner = true;
+      break;
+    case 'reconnecting':
+      personaStateLabel = 'Reconnecting...';
+      personaStatusTone = 'text-[#F0B232]';
+      showSpinner = true;
+      break;
+  }
+
+  const userStateLabel = !isCallActive
+    ? pushToTalkEnabled
+      ? 'Push-to-Talk ready'
+      : isMuted
+        ? 'Mic muted'
+        : 'Mic ready'
+    : isMuted
+      ? pushToTalkEnabled
+        ? 'Hold Space to talk'
+        : 'Muted'
+      : userClipping
+        ? 'Clipping'
+        : userTalking
+          ? 'Speaking'
+          : 'Connected';
+
+  const formattedLatency = formatLatencyMs(lastResponseLatencyMs);
+  const personaRingOpacity = personaTalking ? Math.min(1, 0.55 + modelLevel * 0.45) : 0;
+  const userRingOpacity = userTalking ? Math.min(1, 0.55 + userLevel * 0.45) : 0;
+
+  return (
+    <section
+      aria-label="Voice channel participants"
+      className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4"
+    >
+      {/* Active AI Persona Card */}
+      <div
+        data-testid="participant-persona"
+        data-call-phase={callPhase}
+        className={`relative flex items-center gap-4 rounded-2xl border bg-[#1A1B1E] px-5 py-3.5 transition-colors duration-150 ${
+          personaTalking
+            ? 'border-[#23A55A]/80'
+            : callPhase === 'waiting_on_google' || callPhase === 'rolling_over' || callPhase === 'reconnecting'
+              ? 'border-[#F0B232]/55'
+              : callPhase === 'thinking' || callPhase === 'searching' || callPhase === 'loading_memory'
+                ? 'border-[#5865F2]/50'
+                : 'border-[#26282D]'
+        }`}
+      >
+        <div className="relative flex h-14 w-14 shrink-0 items-center justify-center">
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute -inset-1 rounded-full border-2 border-[#23A55A] transition-opacity duration-100"
+            style={{
+              opacity: personaRingOpacity,
+              boxShadow: personaTalking
+                ? `0 0 ${10 + Math.round(modelLevel * 12)}px rgba(35, 165, 90, 0.55)`
+                : 'none',
+            }}
+          />
+          <div
+            className="flex h-14 w-14 items-center justify-center rounded-full text-lg font-semibold tracking-tight text-white"
+            style={{ backgroundColor: persona.avatarColor }}
+          >
+            {personaInitial}
+          </div>
+        </div>
+
+        <div className="min-w-0 flex-1">
+          <div className="flex items-baseline justify-between gap-2">
+            <h2 className="truncate text-base font-semibold text-[#F2F3F5]">
+              {persona.name}
+            </h2>
+            <span className="shrink-0 text-xs text-[#80848E]">{persona.voiceName}</span>
+          </div>
+
+          <div className="mt-0.5 flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-1.5">
+              {showSpinner && (
+                <Loader2
+                  className={`h-3.5 w-3.5 shrink-0 animate-spin ${personaStatusTone}`}
+                  aria-hidden="true"
+                />
+              )}
+              {showSearchIcon && (
+                <Globe
+                  className="h-3.5 w-3.5 shrink-0 animate-pulse text-[#7DD3FC]"
+                  aria-hidden="true"
+                />
+              )}
+              <p
+                data-testid="persona-phase-label"
+                className={`truncate text-sm font-medium tabular-nums transition-colors duration-150 ${personaStatusTone}`}
+              >
+                {personaStateLabel}
+              </p>
+            </div>
+
+            {isCallActive && formattedLatency && (
+              <span
+                data-testid="persona-latency"
+                title="Last response latency (Time-to-First-Audio)"
+                className="shrink-0 font-mono text-[11px] tabular-nums text-[#80848E]"
+              >
+                {formattedLatency}
+              </span>
+            )}
+          </div>
+
+          {/* Sleek mini AI playback level bar synced to output AnalyserNode */}
+          <div
+            aria-label="AI voice output level"
+            data-testid="model-audio-meter"
+            className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#26282D]"
+          >
+            <div
+              className={`h-full w-full origin-left rounded-full transition-transform duration-75 ${
+                personaTalking ? 'bg-[#23A55A]' : 'bg-[#353840]'
+              }`}
+              style={{ transform: `scaleX(${modelMeterPercent / 100})` }}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* User Participant Card */}
+      <div
+        data-testid="participant-user"
+        className={`relative flex items-center gap-4 rounded-2xl border bg-[#1A1B1E] px-5 py-3.5 transition-colors duration-150 ${
+          userClipping
+            ? 'border-[#DA373C]/80'
+            : userTalking
+              ? 'border-[#23A55A]/80'
+              : noMicSignalWarning
+                ? 'border-[#F0B232]/50'
+                : 'border-[#26282D]'
+        }`}
+      >
+        <div className="relative flex h-14 w-14 shrink-0 items-center justify-center">
+          <div
+            aria-hidden="true"
+            className={`pointer-events-none absolute -inset-1 rounded-full border-2 transition-opacity duration-100 ${
+              userClipping ? 'border-[#DA373C]' : 'border-[#23A55A]'
+            }`}
+            style={{
+              opacity: userRingOpacity,
+              boxShadow: userTalking
+                ? userClipping
+                  ? '0 0 14px rgba(218, 55, 60, 0.55)'
+                  : `0 0 ${10 + Math.round(userLevel * 12)}px rgba(35, 165, 90, 0.55)`
+                : 'none',
+            }}
+          />
+          <div className="flex h-14 w-14 items-center justify-center rounded-full bg-[#2B2D31] text-[#DBDEE1]">
+            <User className="h-6 w-6" aria-hidden="true" />
+          </div>
+          {isMuted && (
+            <span
+              aria-hidden="true"
+              className="absolute -right-0.5 -bottom-0.5 flex h-6 w-6 items-center justify-center rounded-full border-2 border-[#1A1B1E] bg-[#DA373C] text-white"
+            >
+              <MicOff className="h-3 w-3" />
+            </span>
+          )}
+        </div>
+
+        <div className="min-w-0 flex-1">
+          <div className="flex items-baseline justify-between gap-2">
+            <h2 className="truncate text-base font-semibold text-[#F2F3F5]">You</h2>
+            <span
+              data-testid="active-mic-name"
+              title={`Active microphone: ${activeMicName}`}
+              className="inline-flex max-w-[160px] shrink-0 items-center gap-1 truncate text-xs text-[#80848E]"
+            >
+              <Mic className="h-3 w-3 shrink-0 text-[#6D717A]" aria-hidden="true" />
+              <span className="truncate">{activeMicName}</span>
+            </span>
+          </div>
+
+          <div className="mt-0.5 flex items-center justify-between gap-2">
+            <p
+              className={`truncate text-sm font-medium transition-colors duration-150 ${
+                isMuted
+                  ? 'text-[#F2797D]'
+                  : userClipping
+                    ? 'text-[#F2797D]'
+                    : userTalking
+                      ? 'text-[#23A55A]'
+                      : 'text-[#949BA4]'
+              }`}
+            >
+              {userStateLabel}
+            </p>
+
+            {noMicSignalWarning && isCallActive && !isMuted && (
+              <span
+                data-testid="no-mic-signal-hint"
+                title="Microphone is unmuted but has stayed at 0.0 signal for 5+ seconds"
+                className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-[#F0B232]"
+              >
+                <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span>No mic signal</span>
+              </span>
+            )}
+          </div>
+
+          {/* Real-time Mic Loudness Meter Bar (green normal / yellow loud / red clipping / flat muted) */}
+          <div
+            aria-label="Microphone input loudness"
+            data-testid="user-mic-meter"
+            data-meter-zone={micMeterZone}
+            className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#26282D]"
+          >
+            <div
+              className={`h-full w-full origin-left rounded-full transition-transform duration-75 ${micMeterFillClass}`}
+              style={{ transform: `scaleX(${userMeterPercent / 100})` }}
+            />
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}

@@ -1,0 +1,339 @@
+export const COMPRESSION_TRIGGER_LIMIT = 14000;
+export const COMPRESSION_AMBER_THRESHOLD = 12000;
+export const MIC_SPEECH_THRESHOLD = 0.08;
+export const MIC_LOUD_THRESHOLD = 0.72;
+export const MIC_CLIPPING_THRESHOLD = 0.95;
+export const MODEL_AUDIBLE_THRESHOLD = 0.015;
+export const WAITING_MID_TURN_SILENCE_MS = 600;
+export const WAITING_AFTER_SPEECH_MS = 1500;
+export const SERVER_PACKET_DIM_SEC = 3;
+export const SERVER_PACKET_AMBER_SEC = 8;
+
+export type MicMeterZone = 'idle' | 'normal' | 'loud' | 'clipping';
+
+export interface WaitingOnGoogleInput {
+  nowMs: number;
+  isConnected: boolean;
+  isModelAudible: boolean;
+  modelTurnOpen: boolean;
+  lastModelAudibleAtMs: number | null;
+  modelTurnOpenedAtMs: number | null;
+  pendingReplySinceMs: number | null;
+}
+
+export interface WaitingOnGoogleState {
+  isWaiting: boolean;
+  waitSeconds: number;
+  reason: 'mid_turn_silence' | 'awaiting_reply' | null;
+}
+
+export interface LastServerPacketState {
+  secondsAgo: number | null;
+  tone: 'dim' | 'normal' | 'amber';
+}
+
+export interface PlainEnglishError {
+  title: string;
+  detail: string;
+  severity: 'error' | 'warning';
+  action?: 'settings' | 'reconnect';
+}
+
+/**
+ * Formats a token count compactly (e.g. 9200 -> "9.2k", 14000 -> "14k", 840 -> "840").
+ */
+export function formatCompactTokenCount(tokens: number): string {
+  const safe = Math.max(0, Math.round(tokens));
+  if (safe < 1000) {
+    return String(safe);
+  }
+  const thousands = safe / 1000;
+  const rounded = Math.round(thousands * 10) / 10;
+  return Number.isInteger(rounded) ? `${rounded}k` : `${rounded.toFixed(1)}k`;
+}
+
+/**
+ * Builds the subtle live telemetry label (e.g., "~9.2k / 14k" or "9.2k / 14k").
+ */
+export function formatTokenTelemetryLabel(
+  totalTokens: number | null,
+  triggerLimit = COMPRESSION_TRIGGER_LIMIT
+): string | null {
+  if (totalTokens === null || !Number.isFinite(totalTokens) || totalTokens <= 0) {
+    return null;
+  }
+  return `~${formatCompactTokenCount(totalTokens)} / ${formatCompactTokenCount(triggerLimit)}`;
+}
+
+/**
+ * Formats the progress-bar gauge label (e.g. "9.1k / 14k" or "0 / 14k").
+ */
+export function formatContextGaugeLabel(
+  totalTokens: number | null,
+  triggerLimit = COMPRESSION_TRIGGER_LIMIT
+): string {
+  const safe =
+    totalTokens !== null && Number.isFinite(totalTokens) && totalTokens > 0 ? totalTokens : 0;
+  return `${formatCompactTokenCount(safe)} / ${formatCompactTokenCount(triggerLimit)}`;
+}
+
+/**
+ * Returns clamped 0..100 percentage of context tokens against the 14k compression trigger.
+ */
+export function getContextUsagePercent(
+  totalTokens: number | null,
+  triggerLimit = COMPRESSION_TRIGGER_LIMIT
+): number {
+  if (totalTokens === null || !Number.isFinite(totalTokens) || totalTokens <= 0 || triggerLimit <= 0) {
+    return 0;
+  }
+  return Math.max(0, Math.min(100, Math.round((totalTokens / triggerLimit) * 100)));
+}
+
+/**
+ * Returns true when context usage crosses the amber threshold (above 12k tokens).
+ */
+export function isContextNearCompression(
+  totalTokens: number | null,
+  amberThreshold = COMPRESSION_AMBER_THRESHOLD
+): boolean {
+  return (
+    totalTokens !== null &&
+    Number.isFinite(totalTokens) &&
+    totalTokens > amberThreshold
+  );
+}
+
+/**
+ * Detects a meaningful sliding-window token drop caused by contextWindowCompression
+ * (requires prior tokens >= 2000 and a drop of at least 1000 tokens).
+ */
+export function detectTokenCompressionDrop(
+  previousTokens: number | null,
+  nextTokens: number
+): boolean {
+  if (previousTokens === null || !Number.isFinite(previousTokens) || !Number.isFinite(nextTokens)) {
+    return false;
+  }
+  return previousTokens >= 2000 && nextTokens > 0 && previousTokens - nextTokens >= 1000;
+}
+
+/**
+ * Formats Time-to-First-Audio latency compactly (e.g. "410ms", "1.4s").
+ */
+export function formatLatencyMs(ms: number | null): string | null {
+  if (ms === null || !Number.isFinite(ms) || ms < 0) {
+    return null;
+  }
+  const rounded = Math.round(ms);
+  if (rounded < 1000) {
+    return `${rounded}ms`;
+  }
+  return `${(rounded / 1000).toFixed(1)}s`;
+}
+
+/**
+ * Classifies mic loudness into Discord-style meter color zones:
+ * muted/silent -> idle, normal speech -> green, loud -> yellow, clipping -> red.
+ */
+export function classifyMicMeterZone(
+  level: number,
+  isMuted: boolean,
+  isClipping = false
+): MicMeterZone {
+  if (isMuted || !Number.isFinite(level) || level <= 0.01) {
+    return 'idle';
+  }
+  if (isClipping || level >= MIC_CLIPPING_THRESHOLD) {
+    return 'clipping';
+  }
+  if (level >= MIC_LOUD_THRESHOLD) {
+    return 'loud';
+  }
+  return 'normal';
+}
+
+/**
+ * Evaluates whether the AI Persona should transition from Speaking/Thinking/Listening
+ * into "Waiting on Google... (Xs)" so the UI never freezes on a fake solid green bar:
+ * 1. Audio playback went silent / finished for >600ms while turnComplete still hasn't arrived.
+ * 2. User finished speaking (or sent input) and no model audio arrived for >1.5s.
+ */
+export function evaluateWaitingOnGoogleState(
+  input: WaitingOnGoogleInput
+): WaitingOnGoogleState {
+  if (!input.isConnected || input.isModelAudible) {
+    return { isWaiting: false, waitSeconds: 0, reason: null };
+  }
+
+  if (input.modelTurnOpen) {
+    const silenceStart = input.lastModelAudibleAtMs ?? input.modelTurnOpenedAtMs;
+    if (silenceStart !== null) {
+      const silentMs = Math.max(0, input.nowMs - silenceStart);
+      if (silentMs > WAITING_MID_TURN_SILENCE_MS) {
+        return {
+          isWaiting: true,
+          waitSeconds: Math.max(1, Math.floor(silentMs / 1000)),
+          reason: 'mid_turn_silence',
+        };
+      }
+    }
+  }
+
+  if (input.pendingReplySinceMs !== null) {
+    const waitingMs = Math.max(0, input.nowMs - input.pendingReplySinceMs);
+    if (waitingMs > WAITING_AFTER_SPEECH_MS) {
+      return {
+        isWaiting: true,
+        waitSeconds: Math.max(1, Math.floor(waitingMs / 1000)),
+        reason: 'awaiting_reply',
+      };
+    }
+  }
+
+  return { isWaiting: false, waitSeconds: 0, reason: null };
+}
+
+/**
+ * Computes the live "Last server packet: Xs ago" telemetry readout and color tone:
+ * - dim under 3s
+ * - amber if >8s with no packets during an open turn
+ * - neutral otherwise
+ */
+export function evaluateLastServerPacketState(
+  lastPacketAtMs: number | null,
+  nowMs: number,
+  isTurnOpen: boolean
+): LastServerPacketState {
+  if (lastPacketAtMs === null || !Number.isFinite(lastPacketAtMs)) {
+    return { secondsAgo: null, tone: 'dim' };
+  }
+  const secondsAgo = Math.max(0, Math.floor((nowMs - lastPacketAtMs) / 1000));
+  if (secondsAgo > SERVER_PACKET_AMBER_SEC && isTurnOpen) {
+    return { secondsAgo, tone: 'amber' };
+  }
+  if (secondsAgo < SERVER_PACKET_DIM_SEC) {
+    return { secondsAgo, tone: 'dim' };
+  }
+  return { secondsAgo, tone: 'normal' };
+}
+
+/**
+ * Converts raw WebSocket close codes, Gemini Live API errors, and browser mic errors
+ * into clear, plain-English toast messages with suggested next actions.
+ */
+export function formatPlainEnglishError(
+  rawMessage: string,
+  options?: { code?: number; willReconnect?: boolean }
+): PlainEnglishError {
+  const msg = (rawMessage || '').trim();
+  const lower = msg.toLowerCase();
+  const code = options?.code;
+  const willReconnect = Boolean(options?.willReconnect);
+
+  // Rate limit / quota exhaustion (429)
+  if (
+    lower.includes('429') ||
+    lower.includes('quota') ||
+    lower.includes('rate limit') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('too many requests')
+  ) {
+    return {
+      title: 'Rate limit hit (429) — wait ~30s and click Reconnect',
+      detail: 'Your Gemini API key hit its per-minute quota. Wait briefly or switch keys in Settings.',
+      severity: 'error',
+      action: 'settings',
+    };
+  }
+
+  // Mic permission or hardware errors
+  if (
+    lower.includes('permission was denied') ||
+    lower.includes('permission denied') ||
+    lower.includes('notallowederror')
+  ) {
+    return {
+      title: 'Mic permission denied',
+      detail: 'Allow microphone access in your browser address bar, then click Start Call again.',
+      severity: 'error',
+    };
+  }
+
+  if (lower.includes('no microphone detected') || lower.includes('notfounderror')) {
+    return {
+      title: 'No microphone found',
+      detail: 'Plug in a microphone or pick another input device in Settings > Audio Check.',
+      severity: 'error',
+      action: 'settings',
+    };
+  }
+
+  if (lower.includes('in use by another app') || lower.includes('notreadableerror')) {
+    return {
+      title: 'Microphone busy',
+      detail: 'Another app is holding your mic exclusively. Close it or pick another mic in Settings.',
+      severity: 'error',
+      action: 'settings',
+    };
+  }
+
+  // Missing or invalid API key / auth rejection (1008)
+  if (
+    lower.includes('no gemini api key') ||
+    lower.includes('api key not valid') ||
+    lower.includes('invalid api key') ||
+    lower.includes('authentication') ||
+    lower.includes('unauthenticated') ||
+    code === 1008
+  ) {
+    const codeTag = code ? ` (code ${code})` : '';
+    return {
+      title: `API key rejected${codeTag} — check your key in Settings`,
+      detail: msg || 'Open Settings to enter a valid Gemini API key.',
+      severity: 'error',
+      action: 'settings',
+    };
+  }
+
+  // Upstream server drop (code 1011) or abnormal close (code 1006)
+  if (code === 1011 || lower.includes('1011')) {
+    return {
+      title: willReconnect
+        ? 'Connection dropped (code 1011) — auto-reconnecting with memory'
+        : 'Connection dropped (code 1011) — click Reconnect to resume',
+      detail: msg && msg !== '1011' ? msg : 'Gemini Live closed the stream unexpectedly.',
+      severity: willReconnect ? 'warning' : 'error',
+      action: willReconnect ? undefined : 'reconnect',
+    };
+  }
+
+  if (code === 1006 || lower.includes('1006')) {
+    return {
+      title: willReconnect
+        ? 'Network hiccup (code 1006) — auto-reconnecting with memory'
+        : 'Network connection lost (code 1006)',
+      detail: 'Your WebSocket dropped unexpectedly. Memory is preserved.',
+      severity: willReconnect ? 'warning' : 'error',
+      action: willReconnect ? undefined : 'reconnect',
+    };
+  }
+
+  if (typeof code === 'number' && code !== 1000) {
+    return {
+      title: willReconnect
+        ? `Connection closed (code ${code}) — auto-reconnecting with memory`
+        : `Connection closed (code ${code})`,
+      detail: msg || 'The live voice session closed unexpectedly.',
+      severity: willReconnect ? 'warning' : 'error',
+      action: willReconnect ? undefined : 'reconnect',
+    };
+  }
+
+  return {
+    title: msg || 'Voice connection error',
+    detail: 'Try clicking Reconnect or checking your API key in Settings.',
+    severity: 'error',
+    action: 'reconnect',
+  };
+}

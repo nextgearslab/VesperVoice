@@ -1,0 +1,445 @@
+export type CaptionSpeaker = 'user' | 'model' | 'system';
+
+export interface CaptionEntry {
+  id: string;
+  speaker: CaptionSpeaker;
+  text: string;
+  timestamp: number;
+  isFinal: boolean;
+  interrupted?: boolean;
+  grounded?: boolean;
+  imageThumbnail?: string;
+  kind?: 'message' | 'divider';
+}
+
+export interface SpokenCaptionLine {
+  speaker: 'user' | 'model';
+  text: string;
+}
+
+let captionCounter = 0;
+
+function createCaptionId(speaker: CaptionSpeaker, now: number): string {
+  captionCounter += 1;
+  return `${speaker}-${now}-${captionCounter}`;
+}
+
+export function isDividerEntry(entry: CaptionEntry): boolean {
+  return entry.kind === 'divider' || entry.speaker === 'system';
+}
+
+/**
+ * Extracts only spoken user/model caption lines (excluding UI call dividers),
+ * capped to the latest `maxLines` entries for Gemini Live memory seeding.
+ */
+export function extractSpokenCaptions(
+  entries: CaptionEntry[],
+  maxLines = 30
+): SpokenCaptionLine[] {
+  return entries
+    .filter(
+      (entry): entry is CaptionEntry & { speaker: 'user' | 'model' } =>
+        !isDividerEntry(entry) &&
+        (entry.speaker === 'user' || entry.speaker === 'model') &&
+        entry.text.trim().length > 0
+    )
+    .map((entry) => ({
+      speaker: entry.speaker,
+      text: entry.text.trim(),
+    }))
+    .slice(-maxLines);
+}
+
+/**
+ * Inserts a subtle call-resume divider when starting a new call with existing chat history.
+ * Avoids duplicating consecutive dividers if no spoken lines occurred since the last divider.
+ */
+export function appendCallMemoryDivider(
+  entries: CaptionEntry[],
+  now = Date.now(),
+  label = 'New call started (memory loaded)'
+): CaptionEntry[] {
+  const spokenCount = extractSpokenCaptions(entries, 1).length;
+  if (spokenCount === 0) {
+    return entries;
+  }
+
+  // Finalize any previously open message cleanly before the divider
+  const finalized = entries.map((entry) => (entry.isFinal ? entry : { ...entry, isFinal: true }));
+  const last = finalized[finalized.length - 1];
+  if (last && isDividerEntry(last)) {
+    return [
+      ...finalized.slice(0, -1),
+      {
+        ...last,
+        text: label,
+        timestamp: now,
+      },
+    ];
+  }
+
+  return [
+    ...finalized,
+    {
+      id: createCaptionId('system', now),
+      speaker: 'system',
+      text: label,
+      timestamp: now,
+      isFinal: true,
+      kind: 'divider',
+    },
+  ];
+}
+
+/**
+ * Appends an incremental transcription delta from Gemini Live to the rolling
+ * live captions feed, merging contiguous deltas from the same active speaker turn.
+ */
+export function appendCaptionDelta(
+  entries: CaptionEntry[],
+  speaker: 'user' | 'model',
+  deltaText: string,
+  isFinal = false,
+  now = Date.now()
+): CaptionEntry[] {
+  if (!deltaText) {
+    if (isFinal && entries.length > 0) {
+      const last = entries[entries.length - 1];
+      if (!isDividerEntry(last) && last.speaker === speaker && !last.isFinal) {
+        return [...entries.slice(0, -1), { ...last, isFinal: true }];
+      }
+    }
+    return entries;
+  }
+
+  const last = entries[entries.length - 1];
+
+  // If the other speaker was still open, close their turn cleanly before opening ours
+  const normalizedEntries =
+    last && !isDividerEntry(last) && last.speaker !== speaker && !last.isFinal
+      ? [...entries.slice(0, -1), { ...last, isFinal: true }]
+      : entries;
+
+  const latest = normalizedEntries[normalizedEntries.length - 1];
+  if (latest && !isDividerEntry(latest) && latest.speaker === speaker && !latest.isFinal) {
+    const updated: CaptionEntry = {
+      ...latest,
+      text: `${latest.text}${deltaText}`,
+      isFinal,
+    };
+    return [...normalizedEntries.slice(0, -1), updated];
+  }
+
+  const trimmedStart = deltaText.replace(/^\s+/, '');
+  if (!trimmedStart) {
+    return normalizedEntries;
+  }
+
+  const nextEntry: CaptionEntry = {
+    id: createCaptionId(speaker, now),
+    speaker,
+    text: trimmedStart,
+    timestamp: now,
+    isFinal,
+    kind: 'message',
+  };
+
+  // Cap in-memory transcript history to keep infinite multi-hour calls lightweight
+  const MAX_CAPTIONS = 300;
+  const combined = [...normalizedEntries, nextEntry];
+  return combined.length > MAX_CAPTIONS ? combined.slice(combined.length - MAX_CAPTIONS) : combined;
+}
+
+/**
+ * Updates an interim user transcript line in place (replaces active non-final user entry).
+ */
+export function setInterimUserCaption(
+  entries: CaptionEntry[],
+  interimText: string,
+  now = Date.now()
+): CaptionEntry[] {
+  const cleaned = interimText.trim();
+  if (!cleaned) return entries;
+
+  const last = entries[entries.length - 1];
+  if (last && !isDividerEntry(last) && last.speaker === 'user' && !last.isFinal) {
+    return [...entries.slice(0, -1), { ...last, text: cleaned }];
+  }
+
+  const normalized =
+    last && !last.isFinal ? [...entries.slice(0, -1), { ...last, isFinal: true }] : entries;
+
+  return [
+    ...normalized,
+    {
+      id: createCaptionId('user', now),
+      speaker: 'user',
+      text: cleaned,
+      timestamp: now,
+      isFinal: false,
+      kind: 'message',
+    },
+  ];
+}
+
+/**
+ * Marks the latest open model caption turn as finished (optionally flagged as interrupted).
+ */
+export function finalizeModelCaption(
+  entries: CaptionEntry[],
+  interrupted = false
+): CaptionEntry[] {
+  if (entries.length === 0) return entries;
+  const lastIndex = entries.length - 1;
+  const last = entries[lastIndex];
+  if (isDividerEntry(last) || last.speaker !== 'model') {
+    return entries;
+  }
+  if (last.isFinal && !interrupted) {
+    return entries;
+  }
+  return [
+    ...entries.slice(0, lastIndex),
+    {
+      ...last,
+      isFinal: true,
+      interrupted: interrupted || last.interrupted,
+    },
+  ];
+}
+
+/**
+ * Flags the latest model caption entry as web-search grounded (shows subtle "Searched web" pill).
+ */
+export function markLatestModelCaptionGrounded(entries: CaptionEntry[]): CaptionEntry[] {
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    if (isDividerEntry(entry)) break;
+    if (entry.speaker === 'model') {
+      if (entry.grounded) return entries;
+      return [
+        ...entries.slice(0, i),
+        { ...entry, grounded: true },
+        ...entries.slice(i + 1),
+      ];
+    }
+    if (entry.speaker === 'user') break;
+  }
+  return entries;
+}
+
+/**
+ * Appends a finalized user text message sent via the hybrid text input bar.
+ */
+export function appendUserTextCaption(
+  entries: CaptionEntry[],
+  text: string,
+  now = Date.now()
+): CaptionEntry[] {
+  const cleaned = text.trim();
+  if (!cleaned) return entries;
+  const finalized = entries.map((e) => (e.isFinal ? e : { ...e, isFinal: true }));
+  const combined: CaptionEntry[] = [
+    ...finalized,
+    {
+      id: createCaptionId('user', now),
+      speaker: 'user',
+      text: cleaned,
+      timestamp: now,
+      isFinal: true,
+      kind: 'message',
+    },
+  ];
+  return combined.length > 300 ? combined.slice(combined.length - 300) : combined;
+}
+
+/**
+ * Appends a finalized user visual share entry with a tiny thumbnail in Live Captions.
+ */
+export function appendUserImageCaption(
+  entries: CaptionEntry[],
+  thumbnailDataUrl: string,
+  label = 'Shared a screen snapshot',
+  now = Date.now()
+): CaptionEntry[] {
+  const finalized = entries.map((e) => (e.isFinal ? e : { ...e, isFinal: true }));
+  const combined: CaptionEntry[] = [
+    ...finalized,
+    {
+      id: createCaptionId('user', now),
+      speaker: 'user',
+      text: label,
+      timestamp: now,
+      isFinal: true,
+      imageThumbnail: thumbnailDataUrl,
+      kind: 'message',
+    },
+  ];
+  return combined.length > 300 ? combined.slice(combined.length - 300) : combined;
+}
+
+/**
+ * Creates a new caption entry tracked by an explicit `captionId` (used by Duplex 1 `transcript_id`
+ * streams so user and model turns never merge into one bubble even during full-duplex overlap).
+ */
+export function startTrackedCaption(
+  entries: CaptionEntry[],
+  captionId: string,
+  speaker: 'user' | 'model',
+  now = Date.now()
+): CaptionEntry[] {
+  if (!captionId) return entries;
+  if (entries.some((entry) => entry.id === captionId)) {
+    return entries;
+  }
+  const nextEntry: CaptionEntry = {
+    id: captionId,
+    speaker,
+    text: '',
+    timestamp: now,
+    isFinal: false,
+    kind: 'message',
+  };
+  const MAX_CAPTIONS = 300;
+  const combined = [...entries, nextEntry];
+  return combined.length > MAX_CAPTIONS ? combined.slice(combined.length - MAX_CAPTIONS) : combined;
+}
+
+/**
+ * Appends incremental text strictly to the caption entry matching `captionId`.
+ * If `captionId` is not yet present (e.g., if `append` arrived without `start`), creates it.
+ */
+export function appendTrackedCaption(
+  entries: CaptionEntry[],
+  captionId: string,
+  speaker: 'user' | 'model',
+  deltaText: string,
+  isFinal = false,
+  now = Date.now()
+): CaptionEntry[] {
+  if (!captionId) {
+    return appendCaptionDelta(entries, speaker, deltaText, isFinal, now);
+  }
+
+  const index = entries.findIndex((entry) => entry.id === captionId);
+  if (index >= 0) {
+    const existing = entries[index];
+    const nextText = existing.text.length === 0 ? deltaText.replace(/^\s+/, '') : `${existing.text}${deltaText}`;
+    if (!deltaText && !isFinal) {
+      return entries;
+    }
+    const updated: CaptionEntry = {
+      ...existing,
+      text: nextText,
+      isFinal: isFinal || existing.isFinal,
+    };
+    return [...entries.slice(0, index), updated, ...entries.slice(index + 1)];
+  }
+
+  const trimmedStart = deltaText.replace(/^\s+/, '');
+  if (!trimmedStart) {
+    return entries;
+  }
+  const nextEntry: CaptionEntry = {
+    id: captionId,
+    speaker,
+    text: trimmedStart,
+    timestamp: now,
+    isFinal,
+    kind: 'message',
+  };
+  const MAX_CAPTIONS = 300;
+  const combined = [...entries, nextEntry];
+  return combined.length > MAX_CAPTIONS ? combined.slice(combined.length - MAX_CAPTIONS) : combined;
+}
+
+/**
+ * Finalizes the caption entry matching `captionId` (removing its blinking cursor).
+ * If the entry never received any non-whitespace text, removes it cleanly so no ghost row remains.
+ */
+export function finalizeTrackedCaption(
+  entries: CaptionEntry[],
+  captionId: string,
+  interrupted = false
+): CaptionEntry[] {
+  if (!captionId) return entries;
+  const index = entries.findIndex((entry) => entry.id === captionId);
+  if (index < 0) return entries;
+
+  const existing = entries[index];
+  if (existing.text.trim().length === 0 && !existing.imageThumbnail) {
+    return [...entries.slice(0, index), ...entries.slice(index + 1)];
+  }
+  if (existing.isFinal && (!interrupted || existing.interrupted)) {
+    return entries;
+  }
+  const updated: CaptionEntry = {
+    ...existing,
+    isFinal: true,
+    interrupted: interrupted || existing.interrupted,
+  };
+  return [...entries.slice(0, index), updated, ...entries.slice(index + 1)];
+}
+
+/**
+ * Finalizes all open non-final captions (removing any empty placeholders) on call teardown.
+ */
+export function finalizeAllOpenCaptions(
+  entries: CaptionEntry[],
+  interruptedModel = false
+): CaptionEntry[] {
+  let changed = false;
+  const result: CaptionEntry[] = [];
+  for (const entry of entries) {
+    if (!entry.isFinal) {
+      changed = true;
+      if (entry.text.trim().length === 0 && !entry.imageThumbnail) {
+        continue;
+      }
+      result.push({
+        ...entry,
+        isFinal: true,
+        interrupted:
+          interruptedModel && entry.speaker === 'model' ? true : entry.interrupted,
+      });
+    } else {
+      result.push(entry);
+    }
+  }
+  return changed ? result : entries;
+}
+
+/**
+ * Deletes a single caption entry by ID so misheard transcripts do not pollute future memory seeding.
+ */
+export function deleteCaptionById(entries: CaptionEntry[], entryId: string): CaptionEntry[] {
+  if (!entryId) return entries;
+  const next = entries.filter((entry) => entry.id !== entryId);
+  return next.length === entries.length ? entries : next;
+}
+
+/**
+ * Formats elapsed call seconds as MM:SS (or H:MM:SS for calls over an hour).
+ */
+export function formatCallDuration(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const hours = Math.floor(safe / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
+  const seconds = safe % 60;
+  const mm = String(minutes).padStart(2, '0');
+  const ss = String(seconds).padStart(2, '0');
+  if (hours > 0) {
+    return `${hours}:${mm}:${ss}`;
+  }
+  return `${mm}:${ss}`;
+}
+
+/**
+ * Formats a caption timestamp as compact 24-hour HH:MM time.
+ */
+export function formatCaptionTime(timestamp: number): string {
+  const date = new Date(timestamp);
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}

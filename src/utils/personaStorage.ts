@@ -1,0 +1,365 @@
+import { DEFAULT_SYSTEM_INSTRUCTIONS } from '../constants/defaultPrompt.ts';
+import {
+  AVATAR_COLOR_OPTIONS,
+  isValidVoiceName,
+  STARTER_PERSONA_TEMPLATES,
+} from '../constants/personas.ts';
+import type { GeminiLiveVoiceName } from '../constants/personas.ts';
+import type { CaptionEntry } from './captions.ts';
+import { SETTINGS_STORAGE_KEY } from './settingsStorage.ts';
+import type { StorageLike } from './settingsStorage.ts';
+
+export const PERSONAS_STORAGE_KEY = 'vesper_personas_state_v1';
+
+export type PersonaMode = 'live' | 'duplex';
+
+export function normalizePersonaMode(value: unknown): PersonaMode {
+  return value === 'duplex' ? 'duplex' : 'live';
+}
+
+export interface Persona {
+  id: string;
+  name: string;
+  avatarColor: string;
+  voiceName: GeminiLiveVoiceName;
+  mode: PersonaMode;
+  systemInstruction: string;
+  captions: CaptionEntry[];
+  resumptionHandle: string | null;
+}
+
+export interface PersonaStoreState {
+  personas: Persona[];
+  activePersonaId: string;
+}
+
+export interface PersonaDraftInput {
+  name: string;
+  avatarColor: string;
+  voiceName: GeminiLiveVoiceName;
+  mode?: PersonaMode;
+  systemInstruction: string;
+}
+
+function getTargetStorage(storage?: StorageLike | null): StorageLike | null {
+  if (storage !== undefined) return storage;
+  return typeof window !== 'undefined' ? window.localStorage : null;
+}
+
+export function createStarterPersonas(migratedAoedePrompt?: string | null): Persona[] {
+  return STARTER_PERSONA_TEMPLATES.map((template) => ({
+    id: template.id,
+    name: template.name,
+    avatarColor: template.avatarColor,
+    voiceName: template.voiceName,
+    mode: 'live',
+    systemInstruction:
+      template.id === 'persona-aoede' &&
+      typeof migratedAoedePrompt === 'string' &&
+      migratedAoedePrompt.trim().length > 0
+        ? migratedAoedePrompt
+        : template.systemInstruction,
+    captions: [],
+    resumptionHandle: null,
+  }));
+}
+
+function sanitizeCaptions(raw: unknown): CaptionEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const valid: CaptionEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const candidate = item as Partial<CaptionEntry>;
+    if (
+      typeof candidate.id !== 'string' ||
+      typeof candidate.text !== 'string' ||
+      typeof candidate.timestamp !== 'number'
+    ) {
+      continue;
+    }
+    if (
+      candidate.speaker !== 'user' &&
+      candidate.speaker !== 'model' &&
+      candidate.speaker !== 'system'
+    ) {
+      continue;
+    }
+    valid.push({
+      id: candidate.id,
+      speaker: candidate.speaker,
+      text: candidate.text,
+      timestamp: candidate.timestamp,
+      // Persisted messages from prior sessions are always finalized
+      isFinal: true,
+      interrupted: Boolean(candidate.interrupted),
+      ...(candidate.grounded ? { grounded: true } : {}),
+      ...(typeof candidate.imageThumbnail === 'string' &&
+      candidate.imageThumbnail.startsWith('data:image/') &&
+      candidate.imageThumbnail.length < 60_000
+        ? { imageThumbnail: candidate.imageThumbnail }
+        : {}),
+      kind: candidate.kind === 'divider' || candidate.speaker === 'system' ? 'divider' : 'message',
+    });
+  }
+  return valid.slice(-300);
+}
+
+function sanitizePersona(raw: unknown, index: number): Persona | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = raw as Partial<Persona>;
+  const id =
+    typeof candidate.id === 'string' && candidate.id.trim().length > 0
+      ? candidate.id.trim()
+      : `persona-${index + 1}`;
+  const name =
+    typeof candidate.name === 'string' && candidate.name.trim().length > 0
+      ? candidate.name.trim()
+      : `Persona ${index + 1}`;
+  const avatarColor =
+    typeof candidate.avatarColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(candidate.avatarColor)
+      ? candidate.avatarColor
+      : AVATAR_COLOR_OPTIONS[index % AVATAR_COLOR_OPTIONS.length].hex;
+  const voiceName: GeminiLiveVoiceName = isValidVoiceName(candidate.voiceName)
+    ? candidate.voiceName
+    : 'Aoede';
+  const systemInstruction =
+    typeof candidate.systemInstruction === 'string' && candidate.systemInstruction.trim().length > 0
+      ? candidate.systemInstruction
+      : DEFAULT_SYSTEM_INSTRUCTIONS;
+
+  return {
+    id,
+    name,
+    avatarColor,
+    voiceName,
+    mode: normalizePersonaMode(candidate.mode),
+    systemInstruction,
+    captions: sanitizeCaptions(candidate.captions),
+    resumptionHandle:
+      typeof candidate.resumptionHandle === 'string' && candidate.resumptionHandle.trim().length > 0
+        ? candidate.resumptionHandle.trim()
+        : null,
+  };
+}
+
+export function loadPersonaStore(storage?: StorageLike | null): PersonaStoreState {
+  const target = getTargetStorage(storage);
+
+  // Check if user had customized Aoede's prompt in legacy settings storage
+  let legacyPrompt: string | null = null;
+  if (target) {
+    try {
+      const rawLegacy = target.getItem(SETTINGS_STORAGE_KEY);
+      if (rawLegacy) {
+        const parsedLegacy = JSON.parse(rawLegacy) as { systemInstruction?: string };
+        if (
+          typeof parsedLegacy.systemInstruction === 'string' &&
+          parsedLegacy.systemInstruction.trim().length > 0
+        ) {
+          legacyPrompt = parsedLegacy.systemInstruction;
+        }
+      }
+    } catch {
+      // Ignore corrupt legacy storage
+    }
+  }
+
+  const starterState = (): PersonaStoreState => {
+    const personas = createStarterPersonas(legacyPrompt);
+    return {
+      personas,
+      activePersonaId: personas[0].id,
+    };
+  };
+
+  if (!target) {
+    return starterState();
+  }
+
+  try {
+    const raw = target.getItem(PERSONAS_STORAGE_KEY);
+    if (!raw) {
+      return starterState();
+    }
+    const parsed = JSON.parse(raw) as Partial<PersonaStoreState>;
+    const sanitized = Array.isArray(parsed.personas)
+      ? parsed.personas
+          .map((item, idx) => sanitizePersona(item, idx))
+          .filter((item): item is Persona => item !== null)
+      : [];
+
+    if (sanitized.length === 0) {
+      return starterState();
+    }
+
+    const activeValid = sanitized.some((p) => p.id === parsed.activePersonaId);
+    return {
+      personas: sanitized,
+      activePersonaId: activeValid ? parsed.activePersonaId! : sanitized[0].id,
+    };
+  } catch {
+    return starterState();
+  }
+}
+
+export function savePersonaStore(
+  state: PersonaStoreState,
+  storage?: StorageLike | null
+): PersonaStoreState {
+  const target = getTargetStorage(storage);
+  if (target) {
+    try {
+      target.setItem(PERSONAS_STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      // Ignore storage quota or private browsing errors
+    }
+  }
+  return state;
+}
+
+let personaIdSeq = 0;
+
+function generatePersonaId(name: string): string {
+  personaIdSeq += 1;
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 20);
+  return `persona-${slug || 'custom'}-${Date.now()}-${personaIdSeq}`;
+}
+
+export function createPersonaInStore(
+  state: PersonaStoreState,
+  input: PersonaDraftInput
+): PersonaStoreState {
+  const trimmedName = input.name.trim() || 'New Persona';
+  const nextPersona: Persona = {
+    id: generatePersonaId(trimmedName),
+    name: trimmedName,
+    avatarColor: /^#[0-9a-fA-F]{6}$/.test(input.avatarColor)
+      ? input.avatarColor
+      : AVATAR_COLOR_OPTIONS[0].hex,
+    voiceName: isValidVoiceName(input.voiceName) ? input.voiceName : 'Aoede',
+    mode: normalizePersonaMode(input.mode),
+    systemInstruction:
+      input.systemInstruction.trim().length > 0
+        ? input.systemInstruction
+        : DEFAULT_SYSTEM_INSTRUCTIONS,
+    captions: [],
+    resumptionHandle: null,
+  };
+
+  return {
+    personas: [...state.personas, nextPersona],
+    activePersonaId: nextPersona.id,
+  };
+}
+
+export function updatePersonaInStore(
+  state: PersonaStoreState,
+  id: string,
+  patch: Partial<Omit<Persona, 'id'>>
+): PersonaStoreState {
+  return {
+    ...state,
+    personas: state.personas.map((persona) => {
+      if (persona.id !== id) return persona;
+      return {
+        ...persona,
+        name:
+          typeof patch.name === 'string' && patch.name.trim().length > 0
+            ? patch.name.trim()
+            : persona.name,
+        avatarColor:
+          typeof patch.avatarColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(patch.avatarColor)
+            ? patch.avatarColor
+            : persona.avatarColor,
+        voiceName:
+          patch.voiceName !== undefined && isValidVoiceName(patch.voiceName)
+            ? patch.voiceName
+            : persona.voiceName,
+        mode:
+          patch.mode !== undefined
+            ? normalizePersonaMode(patch.mode)
+            : persona.mode,
+        systemInstruction:
+          typeof patch.systemInstruction === 'string' && patch.systemInstruction.trim().length > 0
+            ? patch.systemInstruction
+            : persona.systemInstruction,
+        captions: patch.captions !== undefined ? patch.captions : persona.captions,
+        resumptionHandle:
+          patch.resumptionHandle !== undefined
+            ? patch.resumptionHandle
+            : persona.resumptionHandle,
+      };
+    }),
+  };
+}
+
+export function duplicatePersonaInStore(
+  state: PersonaStoreState,
+  id: string
+): PersonaStoreState {
+  const source = state.personas.find((p) => p.id === id);
+  if (!source) return state;
+
+  const copyName = `${source.name} Copy`;
+  const cloned: Persona = {
+    id: generatePersonaId(copyName),
+    name: copyName,
+    avatarColor: source.avatarColor,
+    voiceName: source.voiceName,
+    mode: source.mode,
+    systemInstruction: source.systemInstruction,
+    captions: [],
+    resumptionHandle: null,
+  };
+
+  const sourceIdx = state.personas.findIndex((p) => p.id === id);
+  const nextList = [
+    ...state.personas.slice(0, sourceIdx + 1),
+    cloned,
+    ...state.personas.slice(sourceIdx + 1),
+  ];
+
+  return {
+    personas: nextList,
+    activePersonaId: cloned.id,
+  };
+}
+
+export function deletePersonaInStore(
+  state: PersonaStoreState,
+  id: string
+): PersonaStoreState {
+  // Always keep at least one persona available
+  if (state.personas.length <= 1) {
+    return state;
+  }
+  const filtered = state.personas.filter((p) => p.id !== id);
+  if (filtered.length === state.personas.length) {
+    return state;
+  }
+  const nextActive =
+    state.activePersonaId === id ? filtered[0].id : state.activePersonaId;
+
+  return {
+    personas: filtered,
+    activePersonaId: nextActive,
+  };
+}
+
+export function clearPersonaChatInStore(
+  state: PersonaStoreState,
+  id: string
+): PersonaStoreState {
+  return updatePersonaInStore(state, id, {
+    captions: [],
+    resumptionHandle: null,
+  });
+}
+
+export function getActivePersona(state: PersonaStoreState): Persona {
+  return state.personas.find((p) => p.id === state.activePersonaId) ?? state.personas[0];
+}

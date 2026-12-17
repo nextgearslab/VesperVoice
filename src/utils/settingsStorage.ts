@@ -1,0 +1,156 @@
+import {
+  DEFAULT_LIVE_MODEL_ID,
+  DEFAULT_SYSTEM_INSTRUCTIONS,
+  normalizeLiveModelId,
+} from '../constants/defaultPrompt.ts';
+import type { LiveModelId } from '../constants/defaultPrompt.ts';
+
+export const SETTINGS_STORAGE_KEY = 'vesper_voice_settings_v1';
+
+export type VoiceEngineMode = 'live1' | 'duplex1';
+
+export const DEFAULT_VOICE_MODE: VoiceEngineMode = 'live1';
+
+export function normalizeVoiceMode(value: unknown): VoiceEngineMode {
+  return value === 'duplex1' ? 'duplex1' : 'live1';
+}
+
+export interface VoiceSettings {
+  customApiKey: string;
+  systemInstruction: string;
+  liveModel?: LiveModelId;
+  voiceMode?: VoiceEngineMode;
+  micDeviceId?: string;
+  googleSearchEnabled?: boolean;
+  pushToTalkEnabled?: boolean;
+  callChimesEnabled?: boolean;
+  aiVolume?: number;
+}
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+function clampVolume(value: unknown, fallback = 1): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.max(0, Math.min(1, Math.round(value * 100) / 100));
+}
+
+export function getDefaultVoiceSettings(): VoiceSettings {
+  return {
+    customApiKey: '',
+    systemInstruction: DEFAULT_SYSTEM_INSTRUCTIONS,
+    liveModel: DEFAULT_LIVE_MODEL_ID,
+    voiceMode: DEFAULT_VOICE_MODE,
+    micDeviceId: '',
+    googleSearchEnabled: false,
+    pushToTalkEnabled: false,
+    callChimesEnabled: true,
+    aiVolume: 1,
+  };
+}
+
+export function loadVoiceSettings(storage?: StorageLike | null): VoiceSettings {
+  const fallback = getDefaultVoiceSettings();
+  const target =
+    storage !== undefined
+      ? storage
+      : typeof window !== 'undefined'
+        ? window.localStorage
+        : null;
+
+  if (!target) {
+    return fallback;
+  }
+
+  try {
+    const raw = target.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) {
+      return fallback;
+    }
+    const parsed = JSON.parse(raw) as Partial<VoiceSettings>;
+    return {
+      customApiKey: typeof parsed.customApiKey === 'string' ? parsed.customApiKey : '',
+      systemInstruction:
+        typeof parsed.systemInstruction === 'string' && parsed.systemInstruction.trim().length > 0
+          ? parsed.systemInstruction
+          : DEFAULT_SYSTEM_INSTRUCTIONS,
+      liveModel: normalizeLiveModelId(parsed.liveModel),
+      voiceMode: normalizeVoiceMode(parsed.voiceMode),
+      micDeviceId: typeof parsed.micDeviceId === 'string' ? parsed.micDeviceId.trim() : '',
+      googleSearchEnabled:
+        typeof parsed.googleSearchEnabled === 'boolean' ? parsed.googleSearchEnabled : false,
+      pushToTalkEnabled:
+        typeof parsed.pushToTalkEnabled === 'boolean' ? parsed.pushToTalkEnabled : false,
+      callChimesEnabled:
+        typeof parsed.callChimesEnabled === 'boolean' ? parsed.callChimesEnabled : true,
+      aiVolume: clampVolume(parsed.aiVolume, 1),
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveVoiceSettings(
+  settings: VoiceSettings,
+  storage?: StorageLike | null
+): VoiceSettings {
+  const target =
+    storage !== undefined
+      ? storage
+      : typeof window !== 'undefined'
+        ? window.localStorage
+        : null;
+
+  // Preserve unspecified optional fields from existing storage so partial saves don't reset prefs
+  const existing = loadVoiceSettings(target);
+
+  const normalized: VoiceSettings = {
+    customApiKey: settings.customApiKey.trim(),
+    systemInstruction:
+      settings.systemInstruction.trim().length > 0
+        ? settings.systemInstruction
+        : DEFAULT_SYSTEM_INSTRUCTIONS,
+    liveModel:
+      settings.liveModel !== undefined
+        ? normalizeLiveModelId(settings.liveModel)
+        : normalizeLiveModelId(existing.liveModel),
+    voiceMode:
+      settings.voiceMode !== undefined
+        ? normalizeVoiceMode(settings.voiceMode)
+        : normalizeVoiceMode(existing.voiceMode),
+    micDeviceId:
+      settings.micDeviceId !== undefined
+        ? settings.micDeviceId.trim()
+        : (existing.micDeviceId ?? ''),
+    googleSearchEnabled:
+      settings.googleSearchEnabled !== undefined
+        ? Boolean(settings.googleSearchEnabled)
+        : (existing.googleSearchEnabled ?? false),
+    pushToTalkEnabled:
+      settings.pushToTalkEnabled !== undefined
+        ? Boolean(settings.pushToTalkEnabled)
+        : (existing.pushToTalkEnabled ?? false),
+    callChimesEnabled:
+      settings.callChimesEnabled !== undefined
+        ? Boolean(settings.callChimesEnabled)
+        : (existing.callChimesEnabled ?? true),
+    aiVolume:
+      settings.aiVolume !== undefined
+        ? clampVolume(settings.aiVolume, 1)
+        : clampVolume(existing.aiVolume, 1),
+  };
+
+  if (target) {
+    try {
+      target.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(normalized));
+    } catch {
+      // Ignore storage quota or private browsing errors
+    }
+  }
+
+  return normalized;
+}

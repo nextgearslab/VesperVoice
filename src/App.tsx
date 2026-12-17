@@ -1,0 +1,1195 @@
+import {
+  Activity,
+  AlertCircle,
+  AlertTriangle,
+  Camera,
+  CheckCircle2,
+  Globe,
+  Loader2,
+  Menu,
+  Mic,
+  MicOff,
+  Monitor,
+  MonitorOff,
+  Phone,
+  PhoneOff,
+  RefreshCw,
+  Settings,
+  Volume2,
+  VolumeX,
+  X,
+  Zap,
+} from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ActivityLogDrawer } from './components/ActivityLogDrawer';
+import { LiveCaptions } from './components/LiveCaptions';
+import { PersonaModal } from './components/PersonaModal';
+import { PersonaSidebar } from './components/PersonaSidebar';
+import { SettingsDrawer } from './components/SettingsDrawer';
+import { TelemetryStrip } from './components/TelemetryStrip';
+import { VoiceStage } from './components/VoiceStage';
+import { DEFAULT_LIVE_MODEL_ID } from './constants/defaultPrompt';
+import type { LiveModelId } from './constants/defaultPrompt';
+import type { GeminiLiveVoiceName } from './constants/personas';
+import { useDuplexVoiceCall } from './hooks/useDuplexVoiceCall';
+import { useLiveVoiceCall } from './hooks/useLiveVoiceCall';
+import type { CallNotice } from './hooks/useLiveVoiceCall';
+import { formatImportToastMessage } from './utils/backupTransfer';
+import type { MergeImportResult } from './utils/backupTransfer';
+import { deleteCaptionById, formatCallDuration } from './utils/captions';
+import type { CaptionEntry } from './utils/captions';
+import { imageBlobToVisionFrame } from './utils/imageFrame';
+import {
+  clearPersonaChatInStore,
+  createPersonaInStore,
+  deletePersonaInStore,
+  duplicatePersonaInStore,
+  getActivePersona,
+  loadPersonaStore,
+  savePersonaStore,
+  updatePersonaInStore,
+} from './utils/personaStorage';
+import type { Persona, PersonaDraftInput, PersonaStoreState } from './utils/personaStorage';
+import {
+  loadVoiceSettings,
+  saveVoiceSettings,
+} from './utils/settingsStorage';
+import type { VoiceEngineMode } from './utils/settingsStorage';
+
+interface ToastBanner extends CallNotice {
+  id: string;
+}
+
+function isTypingTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el) return false;
+  return (
+    el.tagName === 'INPUT' ||
+    el.tagName === 'TEXTAREA' ||
+    el.tagName === 'SELECT' ||
+    el.isContentEditable
+  );
+}
+
+export default function App() {
+  const initialSettings = loadVoiceSettings();
+  const [customApiKey, setCustomApiKey] = useState<string>(initialSettings.customApiKey);
+  const [liveModel, setLiveModel] = useState<LiveModelId>(
+    initialSettings.liveModel ?? DEFAULT_LIVE_MODEL_ID
+  );
+  const [micDeviceId, setMicDeviceId] = useState<string>(initialSettings.micDeviceId ?? '');
+  const [googleSearchEnabled, setGoogleSearchEnabled] = useState<boolean>(
+    initialSettings.googleSearchEnabled ?? false
+  );
+  const [pushToTalkEnabled, setPushToTalkEnabled] = useState<boolean>(
+    initialSettings.pushToTalkEnabled ?? false
+  );
+  const [callChimesEnabled, setCallChimesEnabled] = useState<boolean>(
+    initialSettings.callChimesEnabled ?? true
+  );
+  const [aiVolume, setAiVolume] = useState<number>(initialSettings.aiVolume ?? 1);
+  const lastNonZeroVolumeRef = useRef<number>(
+    (initialSettings.aiVolume ?? 1) > 0 ? (initialSettings.aiVolume ?? 1) : 0.8
+  );
+
+  const [personaStore, setPersonaStore] = useState<PersonaStoreState>(() => loadPersonaStore());
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [activityLogOpen, setActivityLogOpen] = useState(false);
+  const [hasUnreadAlert, setHasUnreadAlert] = useState(false);
+  const [mobilePersonasOpen, setMobilePersonasOpen] = useState(false);
+  const [isSnappingScreen, setIsSnappingScreen] = useState(false);
+  const [personaModalState, setPersonaModalState] = useState<{
+    open: boolean;
+    editing: Persona | null;
+  }>({ open: false, editing: null });
+  const [toasts, setToasts] = useState<ToastBanner[]>([]);
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
+  const activityLogOpenRef = useRef(activityLogOpen);
+  activityLogOpenRef.current = activityLogOpen;
+
+  const dismissToast = useCallback((id: string) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const pushToast = useCallback(
+    (notice: CallNotice) => {
+      const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const banner: ToastBanner = { ...notice, id };
+      setToasts((prev) => {
+        // Deduplicate identical active titles so reconnect retries don't spam the stack
+        const filtered = prev.filter((t) => t.title !== notice.title);
+        return [...filtered.slice(-2), banner];
+      });
+      if ((notice.severity === 'error' || notice.severity === 'warning') && !activityLogOpenRef.current) {
+        setHasUnreadAlert(true);
+      }
+      const durationMs = notice.severity === 'error' ? 10_000 : notice.severity === 'warning' ? 6500 : 4500;
+      const timer = window.setTimeout(() => {
+        toastTimersRef.current.delete(id);
+        setToasts((prev) => prev.filter((item) => item.id !== id));
+      }, durationMs);
+      toastTimersRef.current.set(id, timer);
+    },
+    []
+  );
+
+  const showToast = useCallback(
+    (message: string) => {
+      pushToast({ title: message, severity: 'success' });
+    },
+    [pushToast]
+  );
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) {
+        window.clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
+
+  const activePersona = getActivePersona(personaStore);
+
+  // Persist persona store (including per-persona captions & handles) to localStorage
+  useEffect(() => {
+    savePersonaStore(personaStore);
+  }, [personaStore]);
+
+  const handleUpdatePersonaCaptions = useCallback(
+    (personaId: string, updater: (prev: CaptionEntry[]) => CaptionEntry[]) => {
+      setPersonaStore((prev) => {
+        const target = prev.personas.find((p) => p.id === personaId);
+        if (!target) return prev;
+        const nextCaptions = updater(target.captions);
+        if (nextCaptions === target.captions) return prev;
+        return updatePersonaInStore(prev, personaId, { captions: nextCaptions });
+      });
+    },
+    []
+  );
+
+  const handleUpdatePersonaHandle = useCallback(
+    (personaId: string, handle: string | null) => {
+      setPersonaStore((prev) =>
+        updatePersonaInStore(prev, personaId, { resumptionHandle: handle })
+      );
+    },
+    []
+  );
+
+  const liveCall = useLiveVoiceCall({
+    activePersona,
+    customApiKey,
+    liveModel,
+    micDeviceId,
+    googleSearchEnabled,
+    pushToTalkEnabled,
+    callChimesEnabled,
+    aiVolume,
+    onUpdatePersonaCaptions: handleUpdatePersonaCaptions,
+    onUpdatePersonaHandle: handleUpdatePersonaHandle,
+    onNotice: pushToast,
+  });
+
+  const duplexCall = useDuplexVoiceCall({
+    activePersona,
+    customApiKey,
+    micDeviceId,
+    pushToTalkEnabled,
+    callChimesEnabled,
+    aiVolume,
+    onUpdatePersonaCaptions: handleUpdatePersonaCaptions,
+    onNotice: pushToast,
+  });
+
+  const isDuplexMode = activePersona.mode === 'duplex';
+  const voiceMode: VoiceEngineMode = isDuplexMode ? 'duplex1' : 'live1';
+  const status = isDuplexMode ? duplexCall.status : liveCall.status;
+  const callPhase = isDuplexMode ? duplexCall.callPhase : liveCall.callPhase;
+  const activeLiveModel = liveCall.activeLiveModel;
+  const isCallActive = liveCall.isCallActive || duplexCall.isCallActive;
+  const isMuted = isDuplexMode ? duplexCall.isMuted : liveCall.isMuted;
+  const isPttHolding = isDuplexMode ? duplexCall.isPttHolding : liveCall.isPttHolding;
+  const isModelSpeaking = isDuplexMode ? duplexCall.isModelSpeaking : liveCall.isModelSpeaking;
+  const isWatchingScreen = isDuplexMode ? duplexCall.isWatchingScreen : liveCall.isWatchingScreen;
+  const isWakeLockActive = isDuplexMode ? duplexCall.isWakeLockActive : liveCall.isWakeLockActive;
+  const hasResumptionHandle = isDuplexMode ? false : liveCall.hasResumptionHandle;
+  const userLevel = isDuplexMode ? duplexCall.userLevel : liveCall.userLevel;
+  const userClipping = isDuplexMode ? duplexCall.userClipping : liveCall.userClipping;
+  const modelLevel = isDuplexMode ? duplexCall.modelLevel : liveCall.modelLevel;
+  const activeMicName = isDuplexMode ? duplexCall.activeMicName : liveCall.activeMicName;
+  const noMicSignalWarning = isDuplexMode ? duplexCall.noMicSignalWarning : liveCall.noMicSignalWarning;
+  const durationSeconds = isDuplexMode ? duplexCall.durationSeconds : liveCall.durationSeconds;
+  const loadingMemoryLines = isDuplexMode ? 0 : liveCall.loadingMemoryLines;
+  const thinkingElapsedSec = isDuplexMode ? 0 : liveCall.thinkingElapsedSec;
+  const waitingOnGoogleSec = isDuplexMode ? null : liveCall.waitingOnGoogleSec;
+  const lastResponseLatencyMs = isDuplexMode
+    ? duplexCall.lastResponseLatencyMs
+    : liveCall.lastResponseLatencyMs;
+  const lastServerPacketAgoSec = isDuplexMode
+    ? duplexCall.lastServerPacketAgoSec
+    : liveCall.lastServerPacketAgoSec;
+  const lastServerPacketTone = isDuplexMode
+    ? duplexCall.lastServerPacketTone
+    : liveCall.lastServerPacketTone;
+  const tokenCount = isDuplexMode ? null : liveCall.tokenCount;
+  const recentlyCompressed = isDuplexMode ? false : liveCall.recentlyCompressed;
+  const goAwaySecondsLeft = isDuplexMode ? null : liveCall.goAwaySecondsLeft;
+  const watchNextFrameSeconds = isDuplexMode ? null : liveCall.watchNextFrameSeconds;
+  const activityEvents = isDuplexMode ? duplexCall.activityEvents : liveCall.activityEvents;
+  const startCall = isDuplexMode ? duplexCall.startCall : liveCall.startCall;
+  const endCall = isDuplexMode ? duplexCall.endCall : liveCall.endCall;
+  const reconnectCall = isDuplexMode ? duplexCall.reconnectCall : liveCall.reconnectCall;
+  const toggleMute = isDuplexMode ? duplexCall.toggleMute : liveCall.toggleMute;
+  const setPttHolding = isDuplexMode ? duplexCall.setPttHolding : liveCall.setPttHolding;
+  const sendTextMessage = useCallback(
+    (text: string) => (isDuplexMode ? false : liveCall.sendTextMessage(text)),
+    [isDuplexMode, liveCall]
+  );
+  const sendImageFrame = isDuplexMode ? duplexCall.sendImageFrame : liveCall.sendImageFrame;
+  const snapScreen = isDuplexMode ? duplexCall.snapScreen : liveCall.snapScreen;
+  const toggleWatchScreen = isDuplexMode ? duplexCall.toggleWatchScreen : liveCall.toggleWatchScreen;
+  const clearActivityEvents = isDuplexMode
+    ? duplexCall.clearActivityEvents
+    : liveCall.clearActivityEvents;
+  const syncLiveSystemInstruction = useCallback(
+    (instruction: string) => {
+      if (!isDuplexMode) {
+        liveCall.syncLiveSystemInstruction(instruction);
+      }
+    },
+    [isDuplexMode, liveCall]
+  );
+
+  const persistPrefs = useCallback(
+    (patch: {
+      customApiKey?: string;
+      systemInstruction?: string;
+      liveModel?: LiveModelId;
+      micDeviceId?: string;
+      googleSearchEnabled?: boolean;
+      pushToTalkEnabled?: boolean;
+      callChimesEnabled?: boolean;
+      aiVolume?: number;
+    }) => {
+      return saveVoiceSettings({
+        customApiKey: patch.customApiKey ?? customApiKey,
+        systemInstruction: patch.systemInstruction ?? activePersona.systemInstruction,
+        liveModel: patch.liveModel ?? liveModel,
+        micDeviceId: patch.micDeviceId ?? micDeviceId,
+        googleSearchEnabled: patch.googleSearchEnabled ?? googleSearchEnabled,
+        pushToTalkEnabled: patch.pushToTalkEnabled ?? pushToTalkEnabled,
+        callChimesEnabled: patch.callChimesEnabled ?? callChimesEnabled,
+        aiVolume: patch.aiVolume ?? aiVolume,
+      });
+    },
+    [
+      activePersona.systemInstruction,
+      aiVolume,
+      callChimesEnabled,
+      customApiKey,
+      googleSearchEnabled,
+      liveModel,
+      micDeviceId,
+      pushToTalkEnabled,
+    ]
+  );
+
+  const handleSelectPersona = useCallback(
+    (id: string) => {
+      if (id === personaStore.activePersonaId) return;
+      if (isCallActive) {
+        endCall();
+      }
+      setPersonaStore((prev) => ({
+        ...prev,
+        activePersonaId: id,
+      }));
+    },
+    [endCall, isCallActive, personaStore.activePersonaId]
+  );
+
+  const handleSavePersonaModal = useCallback(
+    (draft: PersonaDraftInput, editingId: string | null) => {
+      if (editingId) {
+        const isEditingActive = editingId === activePersona.id;
+        const modeChanged =
+          isEditingActive && draft.mode !== undefined && draft.mode !== activePersona.mode;
+        const instructionChanged =
+          isEditingActive && draft.systemInstruction !== activePersona.systemInstruction;
+        if (isCallActive && modeChanged) {
+          endCall();
+        }
+        setPersonaStore((prev) => updatePersonaInStore(prev, editingId, draft));
+        if (isCallActive && !modeChanged && instructionChanged) {
+          syncLiveSystemInstruction(draft.systemInstruction);
+        }
+      } else {
+        if (isCallActive) {
+          endCall();
+        }
+        setPersonaStore((prev) => createPersonaInStore(prev, draft));
+      }
+    },
+    [
+      activePersona.id,
+      activePersona.mode,
+      activePersona.systemInstruction,
+      endCall,
+      isCallActive,
+      syncLiveSystemInstruction,
+    ]
+  );
+
+  const handleDuplicatePersona = useCallback(
+    (id: string) => {
+      if (isCallActive) {
+        endCall();
+      }
+      setPersonaStore((prev) => duplicatePersonaInStore(prev, id));
+    },
+    [endCall, isCallActive]
+  );
+
+  const handleDeletePersona = useCallback(
+    (id: string) => {
+      if (id === activePersona.id && isCallActive) {
+        endCall();
+      }
+      setPersonaStore((prev) => deletePersonaInStore(prev, id));
+    },
+    [activePersona.id, endCall, isCallActive]
+  );
+
+  const handleNewChat = useCallback(() => {
+    if (isCallActive) {
+      endCall();
+    }
+    setPersonaStore((prev) => clearPersonaChatInStore(prev, activePersona.id));
+  }, [activePersona.id, endCall, isCallActive]);
+
+  const handleDeleteCaption = useCallback(
+    (captionId: string) => {
+      handleUpdatePersonaCaptions(activePersona.id, (prev) =>
+        deleteCaptionById(prev, captionId)
+      );
+    },
+    [activePersona.id, handleUpdatePersonaCaptions]
+  );
+
+  const handleChangeLiveModel = useCallback(
+    (nextModel: LiveModelId) => {
+      const saved = persistPrefs({ liveModel: nextModel });
+      setLiveModel(saved.liveModel ?? DEFAULT_LIVE_MODEL_ID);
+    },
+    [persistPrefs]
+  );
+
+  const handleChangeMicDeviceId = useCallback(
+    (nextDeviceId: string) => {
+      const saved = persistPrefs({ micDeviceId: nextDeviceId });
+      setMicDeviceId(saved.micDeviceId ?? '');
+    },
+    [persistPrefs]
+  );
+
+  const handleChangeCallPreferences = useCallback(
+    (patch: {
+      googleSearchEnabled?: boolean;
+      pushToTalkEnabled?: boolean;
+      callChimesEnabled?: boolean;
+    }) => {
+      const saved = persistPrefs(patch);
+      setGoogleSearchEnabled(saved.googleSearchEnabled ?? false);
+      setPushToTalkEnabled(saved.pushToTalkEnabled ?? false);
+      setCallChimesEnabled(saved.callChimesEnabled ?? true);
+    },
+    [persistPrefs]
+  );
+
+  const handleChangeAiVolume = useCallback(
+    (nextVol: number) => {
+      const clamped = Math.max(0, Math.min(1, Math.round(nextVol * 100) / 100));
+      if (clamped > 0) {
+        lastNonZeroVolumeRef.current = clamped;
+      }
+      setAiVolume(clamped);
+      persistPrefs({ aiVolume: clamped });
+    },
+    [persistPrefs]
+  );
+
+  const handleToggleAiVolumeMute = useCallback(() => {
+    if (aiVolume > 0) {
+      handleChangeAiVolume(0);
+    } else {
+      handleChangeAiVolume(lastNonZeroVolumeRef.current || 0.8);
+    }
+  }, [aiVolume, handleChangeAiVolume]);
+
+  const handleImportBackup = useCallback(
+    (result: MergeImportResult) => {
+      if (
+        isCallActive &&
+        (result.importedPersonaIds.includes(activePersona.id) ||
+          result.nextState.activePersonaId !== activePersona.id)
+      ) {
+        endCall();
+      }
+      setPersonaStore(result.nextState);
+      showToast(formatImportToastMessage(result));
+    },
+    [activePersona.id, endCall, isCallActive, showToast]
+  );
+
+  const handleSaveSettings = useCallback(
+    (payload: {
+      customApiKey: string;
+      liveModel: LiveModelId;
+      micDeviceId: string;
+      voiceName: GeminiLiveVoiceName;
+      systemInstruction: string;
+    }) => {
+      const saved = persistPrefs({
+        customApiKey: payload.customApiKey,
+        liveModel: payload.liveModel,
+        systemInstruction: payload.systemInstruction,
+        micDeviceId: payload.micDeviceId,
+      });
+      setCustomApiKey(saved.customApiKey);
+      setLiveModel(saved.liveModel ?? DEFAULT_LIVE_MODEL_ID);
+      setMicDeviceId(saved.micDeviceId ?? '');
+
+      const instructionChanged = saved.systemInstruction !== activePersona.systemInstruction;
+      setPersonaStore((prev) =>
+        updatePersonaInStore(prev, activePersona.id, {
+          voiceName: payload.voiceName,
+          systemInstruction: saved.systemInstruction,
+        })
+      );
+
+      if (isCallActive && instructionChanged) {
+        syncLiveSystemInstruction(saved.systemInstruction);
+      }
+    },
+    [
+      activePersona.id,
+      activePersona.systemInstruction,
+      isCallActive,
+      persistPrefs,
+      syncLiveSystemInstruction,
+    ]
+  );
+
+  const handleImageBlobSend = useCallback(
+    async (blob: Blob, label: string) => {
+      if (status !== 'connected') return;
+      try {
+        const frame = await imageBlobToVisionFrame(blob);
+        const sent = sendImageFrame(frame.base64, {
+          thumbnailDataUrl: frame.thumbnailDataUrl,
+          captionLabel: label,
+          dimensionsLabel: `${frame.width}×${frame.height} JPEG`,
+        });
+        if (sent) {
+          showToast(`Sent image (${frame.width}×${frame.height} JPEG)`);
+        }
+      } catch (err) {
+        pushToast({
+          title: 'Could not process image',
+          detail: err instanceof Error ? err.message : 'Try a PNG, JPEG, or WebP image.',
+          severity: 'error',
+        });
+      }
+    },
+    [pushToast, sendImageFrame, showToast, status]
+  );
+
+  const handleSnapScreenClick = useCallback(async () => {
+    if (isSnappingScreen || status !== 'connected') return;
+    setIsSnappingScreen(true);
+    try {
+      const ok = await snapScreen();
+      if (ok) {
+        showToast('Sent 1 screen frame (768px JPEG) — screen share stopped.');
+      }
+    } finally {
+      setIsSnappingScreen(false);
+    }
+  }, [isSnappingScreen, showToast, snapScreen, status]);
+
+  // Global Ctrl+V image paste anywhere while on an active connected call
+  useEffect(() => {
+    const handlePaste = (event: ClipboardEvent) => {
+      if (status !== 'connected' || settingsOpen || activityLogOpen || personaModalState.open) {
+        return;
+      }
+      const items = event.clipboardData?.items;
+      if (!items) return;
+      for (const item of Array.from(items)) {
+        if (item.type.startsWith('image/')) {
+          const blob = item.getAsFile();
+          if (blob) {
+            event.preventDefault();
+            void handleImageBlobSend(blob, 'Pasted an image');
+            return;
+          }
+        }
+      }
+    };
+    window.addEventListener('paste', handlePaste);
+    return () => window.removeEventListener('paste', handlePaste);
+  }, [activityLogOpen, handleImageBlobSend, personaModalState.open, settingsOpen, status]);
+
+  // Global keyboard shortcuts: M to toggle mute, Space for Push-to-Talk
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (settingsOpen || activityLogOpen || personaModalState.open) return;
+      if (isTypingTarget(event.target)) return;
+
+      // Push-to-Talk: Hold Space to talk (ignore button focus so Space doesn't double-click)
+      if (pushToTalkEnabled && isCallActive && event.code === 'Space') {
+        const target = event.target as HTMLElement | null;
+        if (target?.tagName === 'BUTTON') return;
+        event.preventDefault();
+        if (!event.repeat) {
+          setPttHolding(true);
+        }
+        return;
+      }
+
+      if (
+        !pushToTalkEnabled &&
+        event.key.toLowerCase() === 'm' &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey
+      ) {
+        event.preventDefault();
+        toggleMute();
+      }
+    };
+
+    const handleKeyUp = (event: KeyboardEvent) => {
+      if (pushToTalkEnabled && event.code === 'Space') {
+        setPttHolding(false);
+      }
+    };
+
+    const handleWindowBlur = () => {
+      if (pushToTalkEnabled) {
+        setPttHolding(false);
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', handleWindowBlur);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', handleWindowBlur);
+    };
+  }, [
+    activityLogOpen,
+    isCallActive,
+    personaModalState.open,
+    pushToTalkEnabled,
+    setPttHolding,
+    settingsOpen,
+    toggleMute,
+  ]);
+
+  const handleCallToggle = () => {
+    if (isCallActive) {
+      endCall();
+    } else {
+      void startCall();
+    }
+  };
+
+  const hasCustomApiKey = customApiKey.trim().length > 0;
+
+  return (
+    <div
+      data-call-status={status}
+      data-call-phase={callPhase}
+      data-voice-mode={voiceMode}
+      className="flex h-dvh overflow-hidden bg-[#111214] text-[#F2F3F5]"
+    >
+      <PersonaSidebar
+        personas={personaStore.personas}
+        activePersonaId={activePersona.id}
+        isCallActive={isCallActive}
+        mobileOpen={mobilePersonasOpen}
+        onCloseMobile={() => setMobilePersonasOpen(false)}
+        onSelectPersona={handleSelectPersona}
+        onCreatePersona={() => setPersonaModalState({ open: true, editing: null })}
+        onEditPersona={(persona) => setPersonaModalState({ open: true, editing: persona })}
+        onDuplicatePersona={handleDuplicatePersona}
+        onDeletePersona={handleDeletePersona}
+      />
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* Top Bar */}
+        <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[#232428] bg-[#141518] px-3 sm:gap-3 sm:px-6">
+          <div className="flex min-w-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setMobilePersonasOpen(true)}
+              aria-label="Open personas menu"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#2B2D31] bg-[#1E1F22] text-[#DBDEE1] transition-colors hover:bg-[#2B2D31] lg:hidden"
+            >
+              <Menu className="h-4 w-4" aria-hidden="true" />
+            </button>
+
+            <Volume2 className="hidden h-5 w-5 shrink-0 text-[#80848E] sm:block" aria-hidden="true" />
+            <h1 className="truncate text-base font-semibold tracking-tight text-[#F2F3F5] whitespace-nowrap">
+              {activePersona.name}
+            </h1>
+            <span aria-hidden="true" className="hidden text-[#4E5058] sm:inline">
+              ·
+            </span>
+            <span className="hidden text-sm text-[#949BA4] sm:inline whitespace-nowrap">
+              {activePersona.voiceName}
+            </span>
+            {customApiKey.trim().length > 0 && (
+              <>
+                <span aria-hidden="true" className="hidden text-[#4E5058] xl:inline">
+                  ·
+                </span>
+                <span className="hidden text-xs text-[#80848E] xl:inline whitespace-nowrap">
+                  Custom API key
+                </span>
+              </>
+            )}
+          </div>
+
+          {/* Right controls: Read-Only Persona Mode Badge + AI Volume Slider + Live Telemetry Pill + Settings */}
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
+            {/* Read-only Mode Badge driven by active persona */}
+            <div
+              data-testid="active-mode-badge"
+              title={
+                isDuplexMode
+                  ? 'This persona uses Duplex 1 (Full-Duplex voice + 1 FPS screen share). Edit persona to change.'
+                  : 'This persona uses Live 1 (voice, hybrid text, memory & search). Edit persona to change.'
+              }
+              className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2.5 text-xs font-medium whitespace-nowrap ${
+                isDuplexMode
+                  ? 'border-[#5865F2]/45 bg-[#5865F2]/15 text-[#C5CCFF]'
+                  : 'border-[#2B2D31] bg-[#1E1F22] text-[#B5BAC1]'
+              }`}
+            >
+              {isDuplexMode && <Zap className="h-3 w-3 shrink-0 text-[#9BA6FA]" aria-hidden="true" />}
+              <span>{isDuplexMode ? 'Duplex 1' : 'Live 1'}</span>
+            </div>
+
+            {/* Compact AI Volume Slider */}
+            <div
+              className="hidden items-center gap-1.5 rounded-lg border border-[#26282D] bg-[#1A1B1E] px-2 py-1 md:flex"
+              title={`AI Volume: ${Math.round(aiVolume * 100)}%`}
+            >
+              <button
+                type="button"
+                onClick={handleToggleAiVolumeMute}
+                aria-label={aiVolume === 0 ? 'Unmute AI audio' : 'Mute AI audio'}
+                className="flex h-6 w-6 items-center justify-center rounded text-[#949BA4] transition-colors hover:text-[#F2F3F5]"
+              >
+                {aiVolume === 0 ? (
+                  <VolumeX className="h-3.5 w-3.5 text-[#F2797D]" aria-hidden="true" />
+                ) : (
+                  <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                value={Math.round(aiVolume * 100)}
+                onChange={(e) => handleChangeAiVolume(Number(e.target.value) / 100)}
+                aria-label="AI voice volume"
+                className="h-1 w-16 cursor-pointer accent-[#5865F2]"
+              />
+            </div>
+
+            {/* Live Connection Status & Phase Readout */}
+            <div
+              data-testid="connection-status"
+              aria-live="polite"
+              className="flex items-center gap-1.5 text-xs font-medium whitespace-nowrap"
+            >
+              {callPhase === 'connecting' && (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#949BA4]" aria-hidden="true" />
+                  <span className="text-[#B5BAC1]">Connecting...</span>
+                </>
+              )}
+
+              {callPhase === 'loading_memory' && (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#9BA6FA]" aria-hidden="true" />
+                  <span className="text-[#9BA6FA]">
+                    {loadingMemoryLines > 0
+                      ? `Loading memory (${loadingMemoryLines} lines)...`
+                      : 'Loading memory...'}
+                  </span>
+                </>
+              )}
+
+              {callPhase === 'rolling_over' && (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#F0B232]" aria-hidden="true" />
+                  <span className="text-[#F0B232]">Rolling over...</span>
+                  <span aria-hidden="true" className="text-[#4E5058]">
+                    ·
+                  </span>
+                  <span className="font-mono tabular-nums text-[#949BA4]">
+                    {formatCallDuration(durationSeconds)}
+                  </span>
+                </>
+              )}
+
+              {callPhase === 'reconnecting' && (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#F0B232]" aria-hidden="true" />
+                  <span className="text-[#F0B232]">Reconnecting...</span>
+                  <span aria-hidden="true" className="text-[#4E5058]">
+                    ·
+                  </span>
+                  <span className="font-mono tabular-nums text-[#949BA4]">
+                    {formatCallDuration(durationSeconds)}
+                  </span>
+                </>
+              )}
+
+              {status === 'connected' && callPhase !== 'loading_memory' && (
+                <>
+                  {callPhase === 'searching' ? (
+                    <>
+                      <Globe className="h-3.5 w-3.5 animate-pulse text-[#7DD3FC]" aria-hidden="true" />
+                      <span className="text-[#7DD3FC]">Searching web...</span>
+                    </>
+                  ) : callPhase === 'waiting_on_google' ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#F0B232]" aria-hidden="true" />
+                      <span className="tabular-nums text-[#F0B232]">
+                        Waiting on Google... ({waitingOnGoogleSec ?? 1}s)
+                      </span>
+                    </>
+                  ) : callPhase === 'thinking' ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#9BA6FA]" aria-hidden="true" />
+                      <span className="tabular-nums text-[#9BA6FA]">
+                        Thinking ({thinkingElapsedSec.toFixed(1)}s)...
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span aria-hidden="true" className="h-2 w-2 rounded-full bg-[#23A55A]" />
+                      <span className="text-[#23A55A]">
+                        {callPhase === 'speaking' ? 'Speaking' : 'Connected'}
+                      </span>
+                    </>
+                  )}
+                  <span aria-hidden="true" className="text-[#4E5058]">
+                    ·
+                  </span>
+                  <span className="font-mono tabular-nums text-[#949BA4]">
+                    {formatCallDuration(durationSeconds)}
+                  </span>
+                </>
+              )}
+
+              {callPhase === 'idle' && (
+                <span className="hidden text-[#80848E] sm:inline">Standby</span>
+              )}
+            </div>
+
+            {/* Activity Log (Pulse) Button */}
+            <button
+              type="button"
+              onClick={() => {
+                setActivityLogOpen((open) => !open);
+                setHasUnreadAlert(false);
+              }}
+              aria-label="Open Activity Log"
+              aria-expanded={activityLogOpen}
+              title="Live Activity Log (last 60 session events)"
+              className="relative inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#2B2D31] bg-[#1E1F22] px-2.5 text-sm font-medium text-[#DBDEE1] transition-colors hover:bg-[#2B2D31] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
+            >
+              <Activity
+                className={`h-4 w-4 ${hasUnreadAlert ? 'text-[#F0B232]' : 'text-[#949BA4]'}`}
+                aria-hidden="true"
+              />
+              <span className="hidden xl:inline">Activity</span>
+              {hasUnreadAlert && (
+                <span
+                  aria-hidden="true"
+                  className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-[#F0B232]"
+                />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              aria-label="Open Settings"
+              className="inline-flex h-9 items-center gap-2 rounded-lg border border-[#2B2D31] bg-[#1E1F22] px-2.5 sm:px-3 text-sm font-medium text-[#DBDEE1] transition-colors hover:bg-[#2B2D31] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
+            >
+              <Settings className="h-4 w-4 text-[#949BA4]" aria-hidden="true" />
+              <span className="hidden sm:inline">Settings</span>
+            </button>
+          </div>
+        </header>
+
+        {/* Main Content Workspace */}
+        <main className="mx-auto flex min-h-0 w-full max-w-4xl flex-1 flex-col gap-3 px-4 py-4 sm:gap-3.5 sm:px-6 sm:py-5">
+          <VoiceStage
+            persona={activePersona}
+            status={status}
+            callPhase={callPhase}
+            isMuted={isMuted}
+            pushToTalkEnabled={pushToTalkEnabled}
+            isModelSpeaking={isModelSpeaking}
+            userLevel={userLevel}
+            userClipping={userClipping}
+            modelLevel={modelLevel}
+            activeMicName={activeMicName}
+            noMicSignalWarning={noMicSignalWarning}
+            loadingMemoryLines={loadingMemoryLines}
+            thinkingElapsedSec={thinkingElapsedSec}
+            waitingOnGoogleSec={waitingOnGoogleSec}
+            lastResponseLatencyMs={lastResponseLatencyMs}
+          />
+
+          {isCallActive && (
+            <TelemetryStrip
+              voiceMode={voiceMode}
+              liveModel={activeLiveModel}
+              tokenCount={tokenCount}
+              recentlyCompressed={recentlyCompressed}
+              hasResumptionHandle={hasResumptionHandle}
+              goAwaySecondsLeft={goAwaySecondsLeft}
+              lastResponseLatencyMs={lastResponseLatencyMs}
+              lastServerPacketAgoSec={lastServerPacketAgoSec}
+              lastServerPacketTone={lastServerPacketTone}
+              hasCustomApiKey={hasCustomApiKey}
+              googleSearchEnabled={googleSearchEnabled}
+              pushToTalkEnabled={pushToTalkEnabled}
+              isWakeLockActive={isWakeLockActive}
+              isWatchingScreen={isWatchingScreen}
+              watchNextFrameSeconds={watchNextFrameSeconds}
+            />
+          )}
+
+          <LiveCaptions
+            personaName={activePersona.name}
+            captions={activePersona.captions}
+            status={status}
+            voiceMode={voiceMode}
+            onNewChat={handleNewChat}
+            onDeleteCaption={handleDeleteCaption}
+            onSendText={sendTextMessage}
+            onUploadImage={(file) => void handleImageBlobSend(file, 'Shared an image')}
+          />
+        </main>
+
+        {/* Bottom Call Control Dock */}
+        <footer className="shrink-0 border-t border-[#232428] bg-[#141518] px-3 py-3 sm:px-6 sm:py-3.5">
+          <div className="mx-auto flex max-w-4xl items-center justify-center gap-1.5 sm:gap-2.5">
+            {/* Mute / Push-to-Talk Control */}
+            <button
+              type="button"
+              onClick={pushToTalkEnabled ? undefined : toggleMute}
+              onPointerDown={pushToTalkEnabled ? () => setPttHolding(true) : undefined}
+              onPointerUp={pushToTalkEnabled ? () => setPttHolding(false) : undefined}
+              onPointerLeave={pushToTalkEnabled ? () => setPttHolding(false) : undefined}
+              aria-pressed={pushToTalkEnabled ? isPttHolding : isMuted}
+              aria-label={
+                pushToTalkEnabled
+                  ? isPttHolding
+                    ? 'Push-to-Talk active'
+                    : 'Hold Space or press to talk'
+                  : isMuted
+                    ? 'Unmute microphone'
+                    : 'Mute microphone'
+              }
+              title={
+                pushToTalkEnabled
+                  ? 'Push-to-Talk: Hold Space (or press & hold button)'
+                  : 'Toggle mute (M)'
+              }
+              className={`inline-flex h-11 items-center justify-center gap-2 rounded-xl border px-3 sm:px-3.5 text-sm font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 ${
+                pushToTalkEnabled
+                  ? isPttHolding
+                    ? 'border-[#23A55A]/70 bg-[#1B3324] text-[#B8F5CC]'
+                    : 'border-[#5865F2]/50 bg-[#1E1F2A] text-[#DBDEE1] hover:bg-[#262836]'
+                  : isMuted
+                    ? 'border-[#DA373C]/60 bg-[#2E1A1C] text-[#F8D0D2] hover:bg-[#3A2023]'
+                    : 'border-[#2B2D31] bg-[#1E1F22] text-[#F2F3F5] hover:bg-[#2B2D31]'
+              }`}
+            >
+              {isMuted ? (
+                <MicOff
+                  className={`h-4 w-4 ${pushToTalkEnabled ? 'text-[#9BA6FA]' : 'text-[#F2797D]'}`}
+                  aria-hidden="true"
+                />
+              ) : (
+                <Mic
+                  className={`h-4 w-4 ${isPttHolding ? 'text-[#23A55A]' : 'text-[#B5BAC1]'}`}
+                  aria-hidden="true"
+                />
+              )}
+              <span className="hidden sm:inline">
+                {pushToTalkEnabled
+                  ? isPttHolding
+                    ? 'Talking'
+                    : 'Hold Space'
+                  : isMuted
+                    ? 'Unmute'
+                    : 'Mute'}
+              </span>
+            </button>
+
+            {/* Low-Token Snap Screen (1 single 768px JPEG frame, stops immediately) */}
+            <button
+              type="button"
+              onClick={() => void handleSnapScreenClick()}
+              disabled={status !== 'connected' || isSnappingScreen}
+              aria-label="Snap Screen"
+              title="Send 1 screen snapshot (768px JPEG) and immediately stop screen share"
+              className="inline-flex h-11 items-center justify-center gap-2 rounded-xl border border-[#2B2D31] bg-[#1E1F22] px-3 sm:px-3.5 text-sm font-medium text-[#F2F3F5] transition-colors duration-150 hover:bg-[#2B2D31] disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
+            >
+              <Camera className="h-4 w-4 text-[#B5BAC1]" aria-hidden="true" />
+              <span className="hidden md:inline">Snap Screen</span>
+            </button>
+
+            {/* Watch Screen (Live 1: 0.125 FPS / 8s · Duplex 1: 1 FPS live JPEG stream) */}
+            <button
+              type="button"
+              onClick={() => void toggleWatchScreen()}
+              disabled={!isWatchingScreen && status !== 'connected'}
+              aria-pressed={isWatchingScreen}
+              aria-label={
+                isWatchingScreen
+                  ? isDuplexMode
+                    ? 'Stop Sharing Screen (1 FPS)'
+                    : 'Stop watching screen'
+                  : isDuplexMode
+                    ? 'Share Screen (1 FPS)'
+                    : 'Watch Screen (Low-FPS)'
+              }
+              title={
+                isDuplexMode
+                  ? isWatchingScreen
+                    ? 'Sharing Screen (1 FPS) — click to stop'
+                    : 'Share Screen at 1 FPS (768px JPEG, quality 0.7)'
+                  : isWatchingScreen
+                    ? 'Watching screen (1 frame / 8s) — click to stop'
+                    : 'Watch Screen at 0.125 FPS (1 frame every 8s to save tokens)'
+              }
+              className={`inline-flex h-11 items-center justify-center gap-2 rounded-xl border px-3 sm:px-3.5 text-sm font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 ${
+                isWatchingScreen
+                  ? 'border-[#23A55A]/70 bg-[#182B20] text-[#D2F7DE] hover:border-[#DA373C]/70 hover:bg-[#2E1A1C] hover:text-[#F8D0D2]'
+                  : 'border-[#2B2D31] bg-[#1E1F22] text-[#F2F3F5] hover:bg-[#2B2D31]'
+              }`}
+            >
+              {isWatchingScreen ? (
+                <>
+                  <span
+                    aria-hidden="true"
+                    className="h-2 w-2 rounded-full bg-[#23A55A]"
+                  />
+                  <MonitorOff className="h-4 w-4" aria-hidden="true" />
+                  <span className="hidden md:inline">
+                    {isDuplexMode ? 'Sharing Screen (1 FPS)' : 'Stop Watch'}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Monitor className="h-4 w-4 text-[#B5BAC1]" aria-hidden="true" />
+                  <span className="hidden lg:inline">
+                    {isDuplexMode ? 'Watch (1 FPS)' : 'Watch'}
+                  </span>
+                </>
+              )}
+            </button>
+
+            {/* Manual Reconnect */}
+            <button
+              type="button"
+              onClick={reconnectCall}
+              disabled={!isCallActive || status === 'reconnecting' || status === 'rolling_over'}
+              aria-label="Reconnect voice session"
+              title="Reconnect session cleanly without losing conversation memory"
+              className="inline-flex h-11 items-center justify-center gap-2 rounded-xl border border-[#2B2D31] bg-[#1E1F22] px-3 sm:px-3.5 text-sm font-medium text-[#F2F3F5] transition-colors duration-150 hover:bg-[#2B2D31] disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
+            >
+              <RefreshCw
+                className={`h-4 w-4 text-[#B5BAC1] ${
+                  status === 'reconnecting' || status === 'rolling_over'
+                    ? 'animate-spin text-[#F0B232]'
+                    : ''
+                }`}
+                aria-hidden="true"
+              />
+              <span className="hidden sm:inline">Reconnect</span>
+            </button>
+
+            {/* Primary Start / End Call */}
+            <button
+              type="button"
+              onClick={handleCallToggle}
+              className={`inline-flex h-11 min-w-[116px] sm:min-w-[144px] items-center justify-center gap-2 rounded-xl px-4 sm:px-5 text-sm font-semibold text-white transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap shrink-0 ${
+                isCallActive
+                  ? 'bg-[#DA373C] hover:bg-[#C12F34]'
+                  : 'bg-[#23A55A] hover:bg-[#1E8E4C]'
+              }`}
+            >
+              {isCallActive ? (
+                <>
+                  <PhoneOff className="h-4 w-4" aria-hidden="true" />
+                  <span>End Call</span>
+                </>
+              ) : (
+                <>
+                  <Phone className="h-4 w-4" aria-hidden="true" />
+                  <span>Start Call</span>
+                </>
+              )}
+            </button>
+          </div>
+        </footer>
+      </div>
+
+      <SettingsDrawer
+        isOpen={settingsOpen}
+        customApiKey={customApiKey}
+        liveModel={liveModel}
+        micDeviceId={micDeviceId}
+        googleSearchEnabled={googleSearchEnabled}
+        pushToTalkEnabled={pushToTalkEnabled}
+        callChimesEnabled={callChimesEnabled}
+        personaStore={personaStore}
+        activePersona={activePersona}
+        isCallActive={isCallActive}
+        onClose={() => setSettingsOpen(false)}
+        onChangeLiveModel={handleChangeLiveModel}
+        onChangeMicDeviceId={handleChangeMicDeviceId}
+        onChangeCallPreferences={handleChangeCallPreferences}
+        onImportBackup={handleImportBackup}
+        onNotifyToast={showToast}
+        onSave={handleSaveSettings}
+      />
+
+      <ActivityLogDrawer
+        isOpen={activityLogOpen}
+        events={activityEvents}
+        onClose={() => setActivityLogOpen(false)}
+        onClear={clearActivityEvents}
+      />
+
+      <PersonaModal
+        isOpen={personaModalState.open}
+        editingPersona={personaModalState.editing}
+        customApiKey={customApiKey}
+        onClose={() => setPersonaModalState({ open: false, editing: null })}
+        onSave={handleSavePersonaModal}
+        onNotifyToast={showToast}
+      />
+
+      {/* Plain-English Dismissible Toast Stack (Errors, Warnings, & Confirmations) */}
+      {toasts.length > 0 && (
+        <div
+          aria-live="polite"
+          className="fixed right-4 bottom-20 z-[60] flex max-w-sm flex-col gap-2 sm:right-6"
+        >
+          {toasts.map((toast) => {
+            const isError = toast.severity === 'error';
+            const isWarning = toast.severity === 'warning';
+            return (
+              <div
+                key={toast.id}
+                role={isError ? 'alert' : 'status'}
+                data-testid={isError ? 'error-toast' : isWarning ? 'warning-toast' : 'backup-toast'}
+                className={`flex items-start gap-2.5 rounded-xl border px-3.5 py-3 text-xs shadow-2xl ${
+                  isError
+                    ? 'border-[#DA373C]/55 bg-[#2A1719] text-[#F8D0D2]'
+                    : isWarning
+                      ? 'border-[#F0B232]/50 bg-[#272013] text-[#FCE4B3]'
+                      : 'border-[#23A55A]/45 bg-[#18231D] text-[#D9F5E3]'
+                }`}
+              >
+                {isError ? (
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#F2797D]" aria-hidden="true" />
+                ) : isWarning ? (
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#F0B232]" aria-hidden="true" />
+                ) : (
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#23A55A]" aria-hidden="true" />
+                )}
+
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p className="font-medium leading-snug">{toast.title}</p>
+                  {toast.detail && (
+                    <p
+                      className={`leading-snug ${
+                        isError
+                          ? 'text-[#EAB3B6]'
+                          : isWarning
+                            ? 'text-[#DEC48C]'
+                            : 'text-[#A8DFBE]'
+                      }`}
+                    >
+                      {toast.detail}
+                    </p>
+                  )}
+                  {toast.action === 'settings' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        dismissToast(toast.id);
+                        setSettingsOpen(true);
+                      }}
+                      className="text-[11px] font-semibold text-white underline underline-offset-2 hover:text-[#DBDEE1]"
+                    >
+                      Open Settings
+                    </button>
+                  )}
+                  {toast.action === 'reconnect' && isCallActive && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        dismissToast(toast.id);
+                        reconnectCall();
+                      }}
+                      className="text-[11px] font-semibold text-white underline underline-offset-2 hover:text-[#DBDEE1]"
+                    >
+                      Reconnect now
+                    </button>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => dismissToast(toast.id)}
+                  aria-label="Dismiss notification"
+                  className="rounded p-0.5 opacity-75 transition-opacity hover:opacity-100"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
