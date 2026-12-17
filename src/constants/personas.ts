@@ -21,11 +21,15 @@ export type GeminiLiveVoiceName = (typeof GEMINI_LIVE_VOICES)[number]['id'];
 
 export const AVATAR_COLOR_OPTIONS = [
   { hex: '#5865F2', label: 'Blurple' },
-  { hex: '#E11D48', label: 'Crimson' },
-  { hex: '#0D9488', label: 'Teal' },
-  { hex: '#23A55A', label: 'Emerald' },
-  { hex: '#D97706', label: 'Amber' },
+  { hex: '#6366F1', label: 'Indigo' },
   { hex: '#8B5CF6', label: 'Violet' },
+  { hex: '#EC4899', label: 'Rose' },
+  { hex: '#E11D48', label: 'Crimson' },
+  { hex: '#F97316', label: 'Coral' },
+  { hex: '#D97706', label: 'Amber' },
+  { hex: '#23A55A', label: 'Emerald' },
+  { hex: '#0D9488', label: 'Teal' },
+  { hex: '#06B6D4', label: 'Cyan' },
   { hex: '#2563EB', label: 'Cobalt' },
   { hex: '#475569', label: 'Slate' },
 ] as const;

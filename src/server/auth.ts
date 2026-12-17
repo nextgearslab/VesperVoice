@@ -9,14 +9,17 @@ import {
   hashPassword,
   hashSessionToken,
   isRegistrationEnvAllowed,
+  normalizeInviteCode,
   parseCookieHeader,
   resolveSessionSecret,
   validateCredentials,
+  validateInviteCodeRecord,
   verifyPassword,
 } from './cryptoUtils.ts';
 import { getPool, isDbConfigured, isDbConnected } from './db.ts';
 
 export const SESSION_COOKIE_NAME = 'vesper_session';
+export const ALLOW_PUBLIC_REGISTRATION_CONFIG_KEY = 'allow_public_registration';
 const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
 const SESSION_TTL_MS = SESSION_TTL_SECONDS * 1000;
 const SESSION_ROLLING_THRESHOLD_MS = 15 * 24 * 60 * 60 * 1000; // Roll cookie when < 15 days left
@@ -210,6 +213,50 @@ export async function requireAuth(
 }
 
 /**
+ * Reads live public registration policy from Postgres `app_config`, falling back to ALLOW_REGISTRATION env.
+ */
+export async function getPublicRegistrationSetting(queryable?: {
+  query: <T = Record<string, unknown>>(text: string, values?: unknown[]) => Promise<{ rows: T[] }>;
+}): Promise<boolean> {
+  if (!isDbConnected()) {
+    return isRegistrationEnvAllowed(process.env.ALLOW_REGISTRATION);
+  }
+  try {
+    const db = queryable ?? getPool();
+    const result = await db.query<{ value: string }>(
+      'SELECT value FROM app_config WHERE key = $1 LIMIT 1',
+      [ALLOW_PUBLIC_REGISTRATION_CONFIG_KEY]
+    );
+    const row = result.rows[0];
+    if (row && typeof row.value === 'string') {
+      return isRegistrationEnvAllowed(row.value);
+    }
+  } catch {
+    // Fallback to env if app_config lookup fails
+  }
+  return isRegistrationEnvAllowed(process.env.ALLOW_REGISTRATION);
+}
+
+/**
+ * Express middleware that requires an authenticated admin user (returns 403 for non-admins).
+ */
+export function requireAdmin(req: RequestWithAuth, res: Response, next: NextFunction): void {
+  if (!isDbConfigured() || !isDbConnected()) {
+    res.status(503).json({ error: 'Admin tools require a connected PostgreSQL database.' });
+    return;
+  }
+  if (!req.authUser) {
+    res.status(401).json({ error: 'Authentication required. Please sign in.' });
+    return;
+  }
+  if (req.authUser.role !== 'admin') {
+    res.status(403).json({ error: 'Admin access required.' });
+    return;
+  }
+  next();
+}
+
+/**
  * Verifies WebSocket upgrade requests (/ws/live, /ws/duplex) via the HTTP-only session cookie
  * and pre-fetches the user's decrypted DB customApiKey as an optional fallback.
  */
@@ -288,14 +335,16 @@ export function createAuthRouter(): express.Router {
 
     try {
       const pool = getPool();
-      const [resolved, countRes] = await Promise.all([
+      const [resolved, countRes, allowPublicRegistration] = await Promise.all([
         resolveSessionFromCookieHeader(req.headers.cookie),
         pool.query<{ count: string }>('SELECT COUNT(*)::text AS count FROM users'),
+        getPublicRegistrationSetting(pool),
       ]);
       const existingCount = Number(countRes.rows[0]?.count ?? 0);
       const policy = evaluateRegistrationPolicy({
         existingUserCount: existingCount,
         allowRegistrationEnv: process.env.ALLOW_REGISTRATION,
+        allowPublicRegistrationOverride: allowPublicRegistration,
       });
 
       if (resolved?.rolled) {
@@ -306,6 +355,7 @@ export function createAuthRouter(): express.Router {
         authEnabled: true,
         user: resolved?.user ?? null,
         allowRegistration: policy.allowed,
+        allowPublicRegistration,
         hasUsers: existingCount > 0,
       });
     } catch {
@@ -339,9 +389,58 @@ export function createAuthRouter(): express.Router {
 
       const countRes = await client.query<{ count: string }>('SELECT COUNT(*)::text AS count FROM users');
       const existingUserCount = Number(countRes.rows[0]?.count ?? 0);
+      const allowPublicRegistration = await getPublicRegistrationSetting(client);
+
+      let inviteCodeValid = false;
+      let inviteCodeError: string | null = null;
+      let inviteCodeToConsume: string | null = null;
+
+      if (existingUserCount > 0 && !allowPublicRegistration) {
+        const normalizedCode = normalizeInviteCode(body.inviteCode);
+        if (!normalizedCode) {
+          inviteCodeError = 'Registration is invite-only. Enter a valid invite code.';
+        } else {
+          const inviteRes = await client.query<{
+            code: string;
+            max_uses: number;
+            uses_count: number;
+            expires_at: Date | string | null;
+            revoked: boolean;
+          }>(
+            `SELECT code, max_uses, uses_count, expires_at, revoked
+             FROM invite_codes
+             WHERE UPPER(code) = $1
+             LIMIT 1
+             FOR UPDATE`,
+            [normalizedCode]
+          );
+          const inviteRow = inviteRes.rows[0];
+          const inviteCheck = validateInviteCodeRecord(
+            inviteRow
+              ? {
+                  code: inviteRow.code,
+                  maxUses: inviteRow.max_uses,
+                  usesCount: inviteRow.uses_count,
+                  expiresAt: inviteRow.expires_at,
+                  revoked: Boolean(inviteRow.revoked),
+                }
+              : null
+          );
+          if (inviteCheck.ok && inviteRow) {
+            inviteCodeValid = true;
+            inviteCodeToConsume = inviteRow.code;
+          } else if (!inviteCheck.ok) {
+            inviteCodeError = inviteCheck.error;
+          }
+        }
+      }
+
       const policy = evaluateRegistrationPolicy({
         existingUserCount,
         allowRegistrationEnv: process.env.ALLOW_REGISTRATION,
+        allowPublicRegistrationOverride: allowPublicRegistration,
+        inviteCodeValid,
+        inviteCodeError,
       });
 
       if (!policy.allowed) {
@@ -358,6 +457,20 @@ export function createAuthRouter(): express.Router {
         await client.query('ROLLBACK');
         res.status(409).json({ error: 'That username is already taken.' });
         return;
+      }
+
+      if (inviteCodeToConsume) {
+        const consumeRes = await client.query(
+          `UPDATE invite_codes
+           SET uses_count = uses_count + 1
+           WHERE code = $1 AND revoked = false AND uses_count < max_uses`,
+          [inviteCodeToConsume]
+        );
+        if (consumeRes.rowCount !== 1) {
+          await client.query('ROLLBACK');
+          res.status(403).json({ error: 'This invite code is no longer available.' });
+          return;
+        }
       }
 
       const userId = crypto.randomUUID();
@@ -387,7 +500,7 @@ export function createAuthRouter(): express.Router {
           username: validation.username,
           role: policy.role,
         },
-        allowRegistration: isRegistrationEnvAllowed(process.env.ALLOW_REGISTRATION),
+        allowRegistration: allowPublicRegistration,
       });
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});

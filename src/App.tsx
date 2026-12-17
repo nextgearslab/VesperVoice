@@ -29,6 +29,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ActivityLogDrawer } from './components/ActivityLogDrawer';
+import { AdminModal } from './components/AdminModal';
 import { AuthScreen } from './components/AuthScreen';
 import { LiveCaptions } from './components/LiveCaptions';
 import { MemoryDrawer } from './components/MemoryDrawer';
@@ -36,12 +37,13 @@ import { MiniCallOverlay } from './components/MiniCallOverlay';
 import { PersonaModal } from './components/PersonaModal';
 import { PersonaSidebar } from './components/PersonaSidebar';
 import { SettingsDrawer } from './components/SettingsDrawer';
+import { StatsModal } from './components/StatsModal';
 import { TelemetryStrip } from './components/TelemetryStrip';
 import { VisionPreviewStage } from './components/VisionPreviewStage';
 import { VoiceStage } from './components/VoiceStage';
 import { DEFAULT_LIVE_MODEL_ID } from './constants/defaultPrompt';
 import type { LiveModelId } from './constants/defaultPrompt';
-import type { GeminiLiveVoiceName } from './constants/personas';
+import { hexToRgba } from './utils/visualizerMath';
 import { useDocumentPip } from './hooks/useDocumentPip';
 import { useDuplexVoiceCall } from './hooks/useDuplexVoiceCall';
 import { useLiveVoiceCall } from './hooks/useLiveVoiceCall';
@@ -139,6 +141,9 @@ export default function App() {
   const [callChimesEnabled, setCallChimesEnabled] = useState<boolean>(
     initialSettings.callChimesEnabled ?? true
   );
+  const [alwaysShowTelemetry, setAlwaysShowTelemetry] = useState<boolean>(
+    initialSettings.alwaysShowTelemetry ?? false
+  );
   const [aiVolume, setAiVolume] = useState<number>(initialSettings.aiVolume ?? 1);
   const lastNonZeroVolumeRef = useRef<number>(
     (initialSettings.aiVolume ?? 1) > 0 ? (initialSettings.aiVolume ?? 1) : 0.8
@@ -171,6 +176,8 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [activityLogOpen, setActivityLogOpen] = useState(false);
   const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
+  const [statsOpen, setStatsOpen] = useState(false);
+  const [adminOpen, setAdminOpen] = useState(false);
   const [memoryStore, setMemoryStore] = useState<LocalMemoryStoreState>(() =>
     loadLocalMemoryStore()
   );
@@ -319,6 +326,7 @@ export default function App() {
         setGoogleSearchEnabled(s.googleSearchEnabled);
         setPushToTalkEnabled(s.pushToTalkEnabled);
         setCallChimesEnabled(s.callChimesEnabled);
+        setAlwaysShowTelemetry(Boolean(s.alwaysShowTelemetry));
         setAiVolume(s.aiVolume);
         if (s.aiVolume > 0) {
           lastNonZeroVolumeRef.current = s.aiVolume;
@@ -901,6 +909,8 @@ export default function App() {
     setAuthUser(null);
     setDbHydrated(false);
     setMemoryDrawerOpen(false);
+    setStatsOpen(false);
+    setAdminOpen(false);
     setMemoryStore({ global: { content: '', updatedAt: null }, byPersona: {} });
     setHasSavedServerApiKey(false);
     setSavedApiKeyPreview(null);
@@ -989,6 +999,7 @@ export default function App() {
       googleSearchEnabled?: boolean;
       pushToTalkEnabled?: boolean;
       callChimesEnabled?: boolean;
+      alwaysShowTelemetry?: boolean;
       aiVolume?: number;
     }) => {
       const saved = saveVoiceSettings({
@@ -999,6 +1010,7 @@ export default function App() {
         googleSearchEnabled: patch.googleSearchEnabled ?? googleSearchEnabled,
         pushToTalkEnabled: patch.pushToTalkEnabled ?? pushToTalkEnabled,
         callChimesEnabled: patch.callChimesEnabled ?? callChimesEnabled,
+        alwaysShowTelemetry: patch.alwaysShowTelemetry ?? alwaysShowTelemetry,
         aiVolume: patch.aiVolume ?? aiVolume,
       });
 
@@ -1008,6 +1020,7 @@ export default function App() {
           patch.googleSearchEnabled !== undefined ||
           patch.pushToTalkEnabled !== undefined ||
           patch.callChimesEnabled !== undefined ||
+          patch.alwaysShowTelemetry !== undefined ||
           patch.aiVolume !== undefined ||
           (patch.customApiKey !== undefined && patch.customApiKey.trim().length > 0);
         if (hasSyncedField) {
@@ -1017,6 +1030,7 @@ export default function App() {
               googleSearchEnabled: saved.googleSearchEnabled,
               pushToTalkEnabled: saved.pushToTalkEnabled,
               callChimesEnabled: saved.callChimesEnabled,
+              alwaysShowTelemetry: saved.alwaysShowTelemetry,
               aiVolume: saved.aiVolume,
             },
             ...(patch.customApiKey && patch.customApiKey.trim().length > 0
@@ -1039,6 +1053,7 @@ export default function App() {
     [
       activePersona.systemInstruction,
       aiVolume,
+      alwaysShowTelemetry,
       authEnabled,
       authUser,
       callChimesEnabled,
@@ -1227,11 +1242,13 @@ export default function App() {
       googleSearchEnabled?: boolean;
       pushToTalkEnabled?: boolean;
       callChimesEnabled?: boolean;
+      alwaysShowTelemetry?: boolean;
     }) => {
       const saved = persistPrefs(patch);
       setGoogleSearchEnabled(saved.googleSearchEnabled ?? false);
       setPushToTalkEnabled(saved.pushToTalkEnabled ?? false);
       setCallChimesEnabled(saved.callChimesEnabled ?? true);
+      setAlwaysShowTelemetry(saved.alwaysShowTelemetry ?? false);
     },
     [persistPrefs]
   );
@@ -1285,57 +1302,17 @@ export default function App() {
       customApiKey: string;
       liveModel: LiveModelId;
       micDeviceId: string;
-      voiceName: GeminiLiveVoiceName;
-      systemInstruction: string;
     }) => {
       const saved = persistPrefs({
         customApiKey: payload.customApiKey,
         liveModel: payload.liveModel,
-        systemInstruction: payload.systemInstruction,
         micDeviceId: payload.micDeviceId,
       });
       setCustomApiKey(saved.customApiKey);
       setLiveModel(saved.liveModel ?? DEFAULT_LIVE_MODEL_ID);
       setMicDeviceId(saved.micDeviceId ?? '');
-
-      const instructionChanged = saved.systemInstruction !== activePersona.systemInstruction;
-      setPersonaStore((prev) =>
-        updatePersonaInStore(prev, activePersona.id, {
-          voiceName: payload.voiceName,
-          systemInstruction: saved.systemInstruction,
-        })
-      );
-
-      if (authEnabled && authUser && dbHydrated) {
-        void updateDbPersona(activePersona.id, {
-          voiceName: payload.voiceName,
-          systemInstruction: saved.systemInstruction,
-        }).catch(() => {});
-      }
-
-      if (isCallActive && instructionChanged) {
-        const latestBundle = getPersonaMemoryBundle(memoryStoreRef.current, activePersona.id);
-        syncLiveSystemInstruction(
-          composeSystemInstructionWithMemory({
-            baseInstruction: saved.systemInstruction,
-            globalMemory: memoryStoreRef.current.global.content,
-            personaMemory: latestBundle.memory.content,
-            useGlobalMemory: latestBundle.memory.useGlobalMemory,
-            recentSummaries: latestBundle.summaries,
-          })
-        );
-      }
     },
-    [
-      activePersona.id,
-      activePersona.systemInstruction,
-      authEnabled,
-      authUser,
-      dbHydrated,
-      isCallActive,
-      persistPrefs,
-      syncLiveSystemInstruction,
-    ]
+    [persistPrefs]
   );
 
   const handleImageBlobSend = useCallback(
@@ -1383,6 +1360,8 @@ export default function App() {
         settingsOpen ||
         activityLogOpen ||
         memoryDrawerOpen ||
+        statsOpen ||
+        adminOpen ||
         personaModalState.open
       ) {
         return;
@@ -1402,12 +1381,12 @@ export default function App() {
     };
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
-  }, [activityLogOpen, handleImageBlobSend, memoryDrawerOpen, personaModalState.open, settingsOpen, status]);
+  }, [activityLogOpen, adminOpen, handleImageBlobSend, memoryDrawerOpen, personaModalState.open, settingsOpen, statsOpen, status]);
 
   // Global keyboard shortcuts: M to toggle mute, Space for Push-to-Talk
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (settingsOpen || activityLogOpen || memoryDrawerOpen || personaModalState.open) return;
+      if (settingsOpen || activityLogOpen || memoryDrawerOpen || statsOpen || adminOpen || personaModalState.open) return;
       if (isTypingTarget(event.target)) return;
 
       // Push-to-Talk: Hold Space to talk (ignore button focus so Space doesn't double-click)
@@ -1455,12 +1434,14 @@ export default function App() {
     };
   }, [
     activityLogOpen,
+    adminOpen,
     isCallActive,
     memoryDrawerOpen,
     personaModalState.open,
     pushToTalkEnabled,
     setPttHolding,
     settingsOpen,
+    statsOpen,
     toggleMute,
   ]);
 
@@ -1517,6 +1498,10 @@ export default function App() {
         mobileOpen={mobilePersonasOpen}
         authUser={authEnabled ? authUser : null}
         onLogout={authEnabled ? () => void handleLogout() : undefined}
+        onOpenStats={() => setStatsOpen(true)}
+        onOpenAdmin={
+          authEnabled && authUser?.role === 'admin' ? () => setAdminOpen(true) : undefined
+        }
         onCloseMobile={() => setMobilePersonasOpen(false)}
         onSelectPersona={handleSelectPersona}
         onCreatePersona={() => setPersonaModalState({ open: true, editing: null })}
@@ -1526,9 +1511,19 @@ export default function App() {
         onTogglePinPersona={handleTogglePinPersona}
       />
 
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
+        {/* Subtle Ambient Room Theme Glow driven by Active Persona Accent Color */}
+        <div
+          aria-hidden="true"
+          data-testid="ambient-room-glow"
+          className="pointer-events-none absolute inset-x-0 top-0 h-[360px] transition-all duration-500"
+          style={{
+            background: `radial-gradient(ellipse 75% 65% at 50% -12%, ${hexToRgba(activePersona.avatarColor, 0.16)}, transparent 72%)`,
+          }}
+        />
+
         {/* Top Bar */}
-        <header className="safe-area-top flex min-h-14 shrink-0 items-center justify-between gap-1.5 border-b border-[#232428] bg-[#141518] px-2.5 sm:gap-3 sm:px-6">
+        <header className="safe-area-top relative z-10 flex min-h-14 shrink-0 items-center justify-between gap-1.5 border-b border-[#232428] bg-[#141518]/85 px-2.5 backdrop-blur-md sm:gap-3 sm:px-6">
           <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
             <button
               type="button"
@@ -1808,7 +1803,7 @@ export default function App() {
         </header>
 
         {/* Main Content Workspace */}
-        <main className="mx-auto flex min-h-0 w-full max-w-4xl flex-1 flex-col gap-3 px-4 py-4 sm:gap-3.5 sm:px-6 sm:py-5">
+        <main className="relative z-10 mx-auto flex min-h-0 w-full max-w-4xl flex-1 flex-col gap-3 px-4 py-4 sm:gap-3.5 sm:px-6 sm:py-5">
           {/* 1-Click Legacy LocalStorage Migration Banner */}
           {legacyImportBanner && (
             <div
@@ -1902,6 +1897,7 @@ export default function App() {
               isWatchingScreen={isWatchingScreen}
               watchSource={watchSource}
               watchNextFrameSeconds={watchNextFrameSeconds}
+              alwaysShowTelemetry={alwaysShowTelemetry}
             />
           )}
 
@@ -1921,10 +1917,11 @@ export default function App() {
           )}
 
           <LiveCaptions
-            personaName={activePersona.name}
+            persona={activePersona}
             captions={activePersona.captions}
             status={status}
             voiceMode={voiceMode}
+            onStartCall={() => void startCall()}
             onNewChat={handleNewChat}
             onDeleteCaption={handleDeleteCaption}
             onSendText={sendTextMessage}
@@ -2153,6 +2150,7 @@ export default function App() {
         googleSearchEnabled={googleSearchEnabled}
         pushToTalkEnabled={pushToTalkEnabled}
         callChimesEnabled={callChimesEnabled}
+        alwaysShowTelemetry={alwaysShowTelemetry}
         personaStore={personaStore}
         activePersona={activePersona}
         isCallActive={isCallActive}
@@ -2163,6 +2161,9 @@ export default function App() {
         onClearSavedServerApiKey={
           authEnabled && authUser ? () => void handleClearSavedServerApiKey() : undefined
         }
+        onEditActivePersona={() =>
+          setPersonaModalState({ open: true, editing: activePersona })
+        }
         onClose={() => setSettingsOpen(false)}
         onChangeLiveModel={handleChangeLiveModel}
         onChangeMicDeviceId={handleChangeMicDeviceId}
@@ -2171,6 +2172,23 @@ export default function App() {
         onNotifyToast={showToast}
         onSave={handleSaveSettings}
       />
+
+      <StatsModal
+        isOpen={statsOpen}
+        isSyncedMode={Boolean(authEnabled && authUser && dbHydrated)}
+        personas={personaStore.personas}
+        memoryStore={memoryStore}
+        onClose={() => setStatsOpen(false)}
+      />
+
+      {authEnabled && authUser?.role === 'admin' && (
+        <AdminModal
+          isOpen={adminOpen}
+          onClose={() => setAdminOpen(false)}
+          onConfigChanged={(nextAllowed) => setAllowRegistration(nextAllowed)}
+          onNotifyToast={showToast}
+        />
+      )}
 
       <ActivityLogDrawer
         isOpen={activityLogOpen}

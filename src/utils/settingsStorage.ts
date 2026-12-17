@@ -24,6 +24,7 @@ export interface VoiceSettings {
   googleSearchEnabled?: boolean;
   pushToTalkEnabled?: boolean;
   callChimesEnabled?: boolean;
+  alwaysShowTelemetry?: boolean;
   aiVolume?: number;
 }
 
@@ -49,6 +50,7 @@ export function getDefaultVoiceSettings(): VoiceSettings {
     googleSearchEnabled: false,
     pushToTalkEnabled: false,
     callChimesEnabled: true,
+    alwaysShowTelemetry: false,
     aiVolume: 1,
   };
 }
@@ -87,6 +89,8 @@ export function loadVoiceSettings(storage?: StorageLike | null): VoiceSettings {
         typeof parsed.pushToTalkEnabled === 'boolean' ? parsed.pushToTalkEnabled : false,
       callChimesEnabled:
         typeof parsed.callChimesEnabled === 'boolean' ? parsed.callChimesEnabled : true,
+      alwaysShowTelemetry:
+        typeof parsed.alwaysShowTelemetry === 'boolean' ? parsed.alwaysShowTelemetry : false,
       aiVolume: clampVolume(parsed.aiVolume, 1),
     };
   } catch {
@@ -138,6 +142,10 @@ export function saveVoiceSettings(
       settings.callChimesEnabled !== undefined
         ? Boolean(settings.callChimesEnabled)
         : (existing.callChimesEnabled ?? true),
+    alwaysShowTelemetry:
+      settings.alwaysShowTelemetry !== undefined
+        ? Boolean(settings.alwaysShowTelemetry)
+        : (existing.alwaysShowTelemetry ?? false),
     aiVolume:
       settings.aiVolume !== undefined
         ? clampVolume(settings.aiVolume, 1)

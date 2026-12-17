@@ -1,4 +1,4 @@
-import { AlertCircle, Loader2, Lock, ShieldCheck, UserPlus, Volume2 } from 'lucide-react';
+import { AlertCircle, Loader2, Lock, ShieldCheck, Ticket, UserPlus, Volume2 } from 'lucide-react';
 import { useState } from 'react';
 import { loginAccount, registerAccount } from '../utils/syncClient';
 import type { AuthUser } from '../utils/syncClient';
@@ -9,19 +9,48 @@ interface AuthScreenProps {
   onAuthenticated: (user: AuthUser) => void;
 }
 
+function readInitialInviteCodeFromUrl(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const raw = params.get('invite');
+    return raw ? raw.trim().toUpperCase().slice(0, 40) : '';
+  } catch {
+    return '';
+  }
+}
+
+function clearInviteParamFromUrl(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const url = new URL(window.location.href);
+    if (url.searchParams.has('invite')) {
+      url.searchParams.delete('invite');
+      window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+    }
+  } catch {
+    // Ignore history API errors
+  }
+}
+
 export function AuthScreen({
   allowRegistration,
   hasUsers,
   onAuthenticated,
 }: AuthScreenProps) {
   const isFirstRunSetup = !hasUsers;
-  const canRegister = isFirstRunSetup || allowRegistration;
-  const [mode, setMode] = useState<'login' | 'register'>(isFirstRunSetup ? 'register' : 'login');
+  const initialInvite = readInitialInviteCodeFromUrl();
+  const [mode, setMode] = useState<'login' | 'register'>(
+    isFirstRunSetup || initialInvite.length > 0 ? 'register' : 'login'
+  );
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [inviteCode, setInviteCode] = useState(initialInvite);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const needsInviteCode = mode === 'register' && !isFirstRunSetup && !allowRegistration;
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -47,15 +76,25 @@ export function AuthScreen({
         setError('Passwords do not match.');
         return;
       }
+      if (needsInviteCode && inviteCode.trim().length === 0) {
+        setError('Enter your invite code to join the beta.');
+        return;
+      }
     }
 
     setSubmitting(true);
     try {
       if (mode === 'register') {
-        const res = await registerAccount(trimmedUser, password);
+        const res = await registerAccount(
+          trimmedUser,
+          password,
+          needsInviteCode ? inviteCode.trim() : undefined
+        );
+        clearInviteParamFromUrl();
         onAuthenticated(res.user);
       } else {
         const res = await loginAccount(trimmedUser, password);
+        clearInviteParamFromUrl();
         onAuthenticated(res.user);
       }
     } catch (err) {
@@ -69,11 +108,15 @@ export function AuthScreen({
     <div
       data-testid="auth-screen"
       className="flex min-h-dvh items-center justify-center bg-[#111214] px-4 py-8 text-[#F2F3F5]"
+      style={{
+        backgroundImage:
+          'radial-gradient(ellipse 60% 45% at 50% 0%, rgba(88, 101, 242, 0.14), transparent 70%)',
+      }}
     >
-      <div className="w-full max-w-md rounded-2xl border border-[#26282D] bg-[#1A1B1E] p-6 shadow-2xl sm:p-7">
+      <div className="w-full max-w-md rounded-2xl border border-[#2A2C33] bg-[#1A1B1E] p-6 shadow-2xl sm:p-7">
         {/* Brand Header */}
         <div className="flex flex-col items-center text-center">
-          <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-[#5865F2]/40 bg-[#5865F2]/15 text-[#9BA6FA]">
+          <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-[#5865F2]/40 bg-[#5865F2]/15 text-[#9BA6FA] shadow-[0_0_24px_rgba(88,101,242,0.22)]">
             <Volume2 className="h-6 w-6" aria-hidden="true" />
           </div>
           <h1 className="mt-3.5 text-xl font-semibold tracking-tight text-[#F2F3F5]">
@@ -83,13 +126,15 @@ export function AuthScreen({
             {isFirstRunSetup
               ? 'Create the first account to initialize this server as Administrator.'
               : mode === 'register'
-                ? 'Create an account to sync personas, chat history, and settings across devices.'
+                ? needsInviteCode
+                  ? 'Invite-only beta — redeem your invite code to create an account.'
+                  : 'Create an account to sync personas, chat history, and settings across devices.'
                 : 'Sign in to access your synced personas, voice history, and settings.'}
           </p>
         </div>
 
-        {/* Mode Switcher */}
-        {canRegister && !isFirstRunSetup && (
+        {/* Mode Switcher (always accessible so invited friends can redeem codes) */}
+        {!isFirstRunSetup && (
           <div
             role="tablist"
             aria-label="Authentication mode"
@@ -137,7 +182,40 @@ export function AuthScreen({
           </div>
         )}
 
+        {needsInviteCode && (
+          <div className="mt-4 flex items-center gap-2 rounded-xl border border-[#5865F2]/35 bg-[#5865F2]/10 px-3 py-2 text-xs text-[#C5CCFF]">
+            <Ticket className="h-4 w-4 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+            <span>
+              {initialInvite
+                ? 'Invite code pre-filled from your invite link.'
+                : 'Public signup is closed — enter a beta invite code below.'}
+            </span>
+          </div>
+        )}
+
         <form onSubmit={(e) => void handleSubmit(e)} className="mt-5 space-y-4">
+          {needsInviteCode && (
+            <div className="space-y-1.5">
+              <label
+                htmlFor="auth-invite-code"
+                className="block text-xs font-medium text-[#DBDEE1]"
+              >
+                Invite Code
+              </label>
+              <input
+                id="auth-invite-code"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                value={inviteCode}
+                onChange={(e) => setInviteCode(e.target.value.toUpperCase())}
+                placeholder="VSP-XXXX-XXXX"
+                maxLength={40}
+                className="w-full rounded-xl border border-[#5865F2]/45 bg-[#111214] px-3.5 py-2.5 font-mono text-sm tracking-wider text-[#F2F3F5] uppercase placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
+              />
+            </div>
+          )}
+
           <div className="space-y-1.5">
             <label htmlFor="auth-username" className="block text-xs font-medium text-[#DBDEE1]">
               Username
@@ -146,7 +224,7 @@ export function AuthScreen({
               id="auth-username"
               type="text"
               autoComplete="username"
-              autoFocus
+              autoFocus={!needsInviteCode || Boolean(initialInvite)}
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               placeholder="e.g. alex"
@@ -227,12 +305,6 @@ export function AuthScreen({
             </span>
           </button>
         </form>
-
-        {!canRegister && (
-          <p className="mt-4 text-center text-[11px] text-[#6D717A]">
-            New signups are disabled by the server administrator.
-          </p>
-        )}
       </div>
     </div>
   );

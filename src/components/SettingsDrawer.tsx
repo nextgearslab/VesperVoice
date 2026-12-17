@@ -5,8 +5,8 @@ import {
   FileDown,
   Headphones,
   Mic,
+  Pencil,
   RefreshCw,
-  RotateCcw,
   Square,
   Upload,
   Volume2,
@@ -16,11 +16,6 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AudioCheckEngine } from '../audio/audioCheckEngine';
 import { LIVE_MODEL_OPTIONS } from '../constants/defaultPrompt';
 import type { LiveModelId } from '../constants/defaultPrompt';
-import {
-  GEMINI_LIVE_VOICES,
-  getDefaultPromptForPersonaId,
-} from '../constants/personas';
-import type { GeminiLiveVoiceName } from '../constants/personas';
 import { normalizeAudioInputDevices } from '../utils/audioDevices';
 import type { AudioInputOption } from '../utils/audioDevices';
 import {
@@ -33,6 +28,7 @@ import {
 } from '../utils/backupTransfer';
 import type { MergeImportResult } from '../utils/backupTransfer';
 import type { Persona, PersonaStoreState } from '../utils/personaStorage';
+import { PersonaAvatar } from './PersonaAvatar';
 
 interface SettingsDrawerProps {
   isOpen: boolean;
@@ -42,6 +38,7 @@ interface SettingsDrawerProps {
   googleSearchEnabled: boolean;
   pushToTalkEnabled: boolean;
   callChimesEnabled: boolean;
+  alwaysShowTelemetry: boolean;
   personaStore: PersonaStoreState;
   activePersona: Persona;
   isCallActive: boolean;
@@ -50,6 +47,7 @@ interface SettingsDrawerProps {
   savedApiKeyPreview?: string | null;
   buildStamp?: { buildSha: string; buildTime: string; dbConnected?: boolean };
   onClearSavedServerApiKey?: () => void;
+  onEditActivePersona: () => void;
   onClose: () => void;
   onChangeLiveModel: (model: LiveModelId) => void;
   onChangeMicDeviceId: (deviceId: string) => void;
@@ -57,6 +55,7 @@ interface SettingsDrawerProps {
     googleSearchEnabled?: boolean;
     pushToTalkEnabled?: boolean;
     callChimesEnabled?: boolean;
+    alwaysShowTelemetry?: boolean;
   }) => void;
   onImportBackup: (result: MergeImportResult) => void;
   onNotifyToast: (message: string) => void;
@@ -64,8 +63,6 @@ interface SettingsDrawerProps {
     customApiKey: string;
     liveModel: LiveModelId;
     micDeviceId: string;
-    voiceName: GeminiLiveVoiceName;
-    systemInstruction: string;
   }) => void;
 }
 
@@ -77,6 +74,7 @@ export function SettingsDrawer({
   googleSearchEnabled,
   pushToTalkEnabled,
   callChimesEnabled,
+  alwaysShowTelemetry,
   personaStore,
   activePersona,
   isCallActive,
@@ -85,6 +83,7 @@ export function SettingsDrawer({
   savedApiKeyPreview = null,
   buildStamp,
   onClearSavedServerApiKey,
+  onEditActivePersona,
   onClose,
   onChangeLiveModel,
   onChangeMicDeviceId,
@@ -96,8 +95,6 @@ export function SettingsDrawer({
   const [draftApiKey, setDraftApiKey] = useState(customApiKey);
   const [draftLiveModel, setDraftLiveModel] = useState<LiveModelId>(liveModel);
   const [draftMicDeviceId, setDraftMicDeviceId] = useState(micDeviceId);
-  const [draftVoice, setDraftVoice] = useState<GeminiLiveVoiceName>(activePersona.voiceName);
-  const [draftInstructions, setDraftInstructions] = useState(activePersona.systemInstruction);
   const [showApiKey, setShowApiKey] = useState(false);
 
   // Audio Check state
@@ -150,8 +147,6 @@ export function SettingsDrawer({
       setDraftApiKey(customApiKey);
       setDraftLiveModel(liveModel);
       setDraftMicDeviceId(micDeviceId);
-      setDraftVoice(activePersona.voiceName);
-      setDraftInstructions(activePersona.systemInstruction);
       setShowApiKey(false);
       setAudioCheckError(null);
       setImportError(null);
@@ -163,7 +158,7 @@ export function SettingsDrawer({
       // Automatically stop mic test / loopback / speaker tone when Settings closes
       stopAudioCheck();
     }
-  }, [isOpen, customApiKey, liveModel, micDeviceId, activePersona, refreshDevices, stopAudioCheck]);
+  }, [isOpen, customApiKey, liveModel, micDeviceId, refreshDevices, stopAudioCheck]);
 
   // Automatically stop Audio Check whenever a voice call starts
   useEffect(() => {
@@ -205,8 +200,6 @@ export function SettingsDrawer({
 
   if (!isOpen) return null;
 
-  const defaultPrompt = getDefaultPromptForPersonaId(activePersona.id);
-  const isDefaultPrompt = draftInstructions.trim() === defaultPrompt.trim();
   const hasCustomKey = draftApiKey.trim().length > 0;
 
   const startMicTestForDevice = async (targetDeviceId: string, loopback: boolean) => {
@@ -294,15 +287,8 @@ export function SettingsDrawer({
       customApiKey: draftApiKey.trim(),
       liveModel: draftLiveModel,
       micDeviceId: draftMicDeviceId,
-      voiceName: draftVoice,
-      systemInstruction:
-        draftInstructions.trim().length > 0 ? draftInstructions : defaultPrompt,
     });
     onClose();
-  };
-
-  const handleResetPrompt = () => {
-    setDraftInstructions(defaultPrompt);
   };
 
   const handleExportAll = () => {
@@ -630,6 +616,36 @@ export function SettingsDrawer({
                   />
                 </button>
               </div>
+
+              <div className="flex items-center justify-between gap-3 py-3">
+                <div className="min-w-0">
+                  <div className="text-sm font-medium text-[#F2F3F5]">
+                    Always show Pro Telemetry
+                  </div>
+                  <p className="text-xs text-[#80848E]">
+                    Keep full context tokens, packet age, and engine badges expanded during calls
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={alwaysShowTelemetry}
+                  aria-label="Toggle Always show Pro Telemetry"
+                  data-testid="toggle-always-telemetry"
+                  onClick={() =>
+                    onChangeCallPreferences({ alwaysShowTelemetry: !alwaysShowTelemetry })
+                  }
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
+                    alwaysShowTelemetry ? 'bg-[#5865F2]' : 'bg-[#2B2D31]'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 rounded-full bg-white transition-transform ${
+                      alwaysShowTelemetry ? 'translate-x-6' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
             </section>
 
             {/* Compact Audio Check Section */}
@@ -828,63 +844,42 @@ export function SettingsDrawer({
               )}
             </section>
 
-            {/* Active Persona Voice */}
-            <div className="space-y-2 border-t border-[#26282D] pt-5">
-              <div className="flex items-baseline justify-between gap-2">
-                <label
-                  htmlFor="settings-persona-voice"
-                  className="text-sm font-medium text-[#F2F3F5]"
-                >
-                  Voice for {activePersona.name}
-                </label>
+            {/* Active Persona Shortcut Card (Customization lives in Persona Profile Modal) */}
+            <section
+              aria-label="Active Persona"
+              data-testid="settings-active-persona-card"
+              className="flex items-center justify-between gap-3 rounded-xl border border-[#2B2D31] bg-[#141518] p-3.5"
+            >
+              <div className="flex min-w-0 items-center gap-3">
+                <PersonaAvatar
+                  name={activePersona.name}
+                  avatarColor={activePersona.avatarColor}
+                  avatarIcon={activePersona.avatarIcon}
+                  avatarImageUrl={activePersona.avatarImageUrl}
+                  size="sm"
+                />
+                <div className="min-w-0">
+                  <div className="truncate text-sm font-semibold text-[#F2F3F5]">
+                    {activePersona.name}
+                  </div>
+                  <p className="truncate text-xs text-[#80848E]">
+                    {activePersona.voiceName} · {activePersona.mode === 'duplex' ? 'Duplex 1' : 'Live 1'} · Avatar &amp; Prompt
+                  </p>
+                </div>
               </div>
-              <select
-                id="settings-persona-voice"
-                value={draftVoice}
-                onChange={(e) => setDraftVoice(e.target.value as GeminiLiveVoiceName)}
-                className="w-full rounded-lg border border-[#2B2D31] bg-[#111214] px-3 py-2.5 text-sm text-[#F2F3F5] transition-colors focus:border-[#5865F2] focus:outline-none"
+              <button
+                type="button"
+                onClick={() => {
+                  stopAudioCheck();
+                  onClose();
+                  onEditActivePersona();
+                }}
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[#2B2D31] bg-[#1E1F22] px-3 text-xs font-medium text-[#DBDEE1] transition-colors hover:bg-[#2B2D31] hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
               >
-                {GEMINI_LIVE_VOICES.map((voice) => (
-                  <option key={voice.id} value={voice.id} className="bg-[#1A1B1E] text-[#F2F3F5]">
-                    {voice.label} — {voice.note}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {/* Active Persona System Instructions */}
-            <div className="flex flex-1 flex-col space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <label
-                  htmlFor="system-instructions"
-                  className="text-sm font-medium text-[#F2F3F5]"
-                >
-                  System Instructions ({activePersona.name})
-                </label>
-                <button
-                  type="button"
-                  onClick={handleResetPrompt}
-                  disabled={isDefaultPrompt}
-                  className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-[#949BA4] transition-colors hover:bg-[#2B2D31] hover:text-[#F2F3F5] disabled:pointer-events-none disabled:opacity-40 whitespace-nowrap shrink-0"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                  Reset to Default
-                </button>
-              </div>
-
-              <textarea
-                id="system-instructions"
-                value={draftInstructions}
-                onChange={(e) => setDraftInstructions(e.target.value)}
-                rows={11}
-                className="h-60 w-full resize-y rounded-lg border border-[#2B2D31] bg-[#111214] px-3.5 py-3 text-sm leading-6 text-[#DBDEE1] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
-              />
-
-              <p className="text-xs leading-relaxed text-[#80848E]">
-                Controls {activePersona.name}&apos;s persona and conversational pacing on the call.
-                {isCallActive ? ' Saving pushes updated instructions to your active session.' : ''}
-              </p>
-            </div>
+                <Pencil className="h-3.5 w-3.5 text-[#949BA4]" aria-hidden="true" />
+                <span>Edit Persona</span>
+              </button>
+            </section>
 
             {/* Compact Deploy / Build Stamp Badge */}
             <div

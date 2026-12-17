@@ -158,6 +158,29 @@ CREATE TABLE IF NOT EXISTS call_summaries (
 
 CREATE INDEX IF NOT EXISTS idx_call_summaries_user_persona_created
   ON call_summaries(user_id, persona_id, created_at DESC);
+
+ALTER TABLE personas ADD COLUMN IF NOT EXISTS avatar_icon TEXT NULL;
+ALTER TABLE personas ADD COLUMN IF NOT EXISTS avatar_image_url TEXT NULL;
+
+CREATE TABLE IF NOT EXISTS invite_codes (
+  code TEXT PRIMARY KEY,
+  created_by UUID NULL REFERENCES users(id) ON DELETE SET NULL,
+  label TEXT NOT NULL DEFAULT '',
+  max_uses INTEGER NOT NULL DEFAULT 1,
+  uses_count INTEGER NOT NULL DEFAULT 0,
+  expires_at TIMESTAMPTZ NULL,
+  revoked BOOLEAN NOT NULL DEFAULT false,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_invite_codes_created_at
+  ON invite_codes(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS app_config (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 `;
 
 export async function initDatabase(): Promise<{ configured: boolean; connected: boolean }> {

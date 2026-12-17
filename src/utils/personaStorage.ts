@@ -7,6 +7,8 @@ import {
 import type { GeminiLiveVoiceName } from '../constants/personas.ts';
 import type { CaptionEntry } from './captions.ts';
 import { isDividerEntry, resolveCaptionTimestamp } from './captions.ts';
+import { sanitizeAvatarIcon, sanitizeAvatarImageUrl } from './personaAvatar.ts';
+import type { PersonaAvatarIconId } from './personaAvatar.ts';
 import { SETTINGS_STORAGE_KEY } from './settingsStorage.ts';
 import type { StorageLike } from './settingsStorage.ts';
 
@@ -22,6 +24,8 @@ export interface Persona {
   id: string;
   name: string;
   avatarColor: string;
+  avatarIcon?: PersonaAvatarIconId | null;
+  avatarImageUrl?: string | null;
   voiceName: GeminiLiveVoiceName;
   mode: PersonaMode;
   systemInstruction: string;
@@ -41,6 +45,8 @@ export interface PersonaStoreState {
 export interface PersonaDraftInput {
   name: string;
   avatarColor: string;
+  avatarIcon?: PersonaAvatarIconId | null;
+  avatarImageUrl?: string | null;
   voiceName: GeminiLiveVoiceName;
   mode?: PersonaMode;
   systemInstruction: string;
@@ -161,10 +167,15 @@ function sanitizePersona(raw: unknown, index: number): Persona | null {
       ? candidate.updatedAt
       : null;
 
+  const avatarIcon = sanitizeAvatarIcon(candidate.avatarIcon);
+  const avatarImageUrl = sanitizeAvatarImageUrl(candidate.avatarImageUrl);
+
   return {
     id,
     name,
     avatarColor,
+    ...(avatarIcon ? { avatarIcon } : {}),
+    ...(avatarImageUrl ? { avatarImageUrl } : {}),
     voiceName,
     mode: normalizePersonaMode(candidate.mode),
     systemInstruction,
@@ -274,12 +285,16 @@ export function createPersonaInStore(
   input: PersonaDraftInput
 ): PersonaStoreState {
   const trimmedName = input.name.trim() || 'New Persona';
+  const avatarIcon = sanitizeAvatarIcon(input.avatarIcon);
+  const avatarImageUrl = sanitizeAvatarImageUrl(input.avatarImageUrl);
   const nextPersona: Persona = {
     id: generatePersonaId(trimmedName),
     name: trimmedName,
     avatarColor: /^#[0-9a-fA-F]{6}$/.test(input.avatarColor)
       ? input.avatarColor
       : AVATAR_COLOR_OPTIONS[0].hex,
+    ...(avatarIcon ? { avatarIcon } : {}),
+    ...(avatarImageUrl ? { avatarImageUrl } : {}),
     voiceName: isValidVoiceName(input.voiceName) ? input.voiceName : 'Aoede',
     mode: normalizePersonaMode(input.mode),
     systemInstruction:
@@ -318,8 +333,16 @@ export function updatePersonaInStore(
         patch.updatedAt !== undefined ? patch.updatedAt : persona.updatedAt;
       const nextSortOrder =
         patch.sortOrder !== undefined ? patch.sortOrder : persona.sortOrder;
+      const nextAvatarIcon =
+        patch.avatarIcon !== undefined
+          ? sanitizeAvatarIcon(patch.avatarIcon)
+          : (persona.avatarIcon ?? null);
+      const nextAvatarImageUrl =
+        patch.avatarImageUrl !== undefined
+          ? sanitizeAvatarImageUrl(patch.avatarImageUrl)
+          : (persona.avatarImageUrl ?? null);
 
-      return {
+      const updated: Persona = {
         ...persona,
         name:
           typeof patch.name === 'string' && patch.name.trim().length > 0
@@ -351,6 +374,17 @@ export function updatePersonaInStore(
         ...(nextUpdatedAt !== undefined ? { updatedAt: nextUpdatedAt } : {}),
         ...(nextSortOrder !== undefined ? { sortOrder: nextSortOrder } : {}),
       };
+      if (nextAvatarIcon) {
+        updated.avatarIcon = nextAvatarIcon;
+      } else {
+        delete updated.avatarIcon;
+      }
+      if (nextAvatarImageUrl) {
+        updated.avatarImageUrl = nextAvatarImageUrl;
+      } else {
+        delete updated.avatarImageUrl;
+      }
+      return updated;
     }),
   };
 }
@@ -367,6 +401,8 @@ export function duplicatePersonaInStore(
     id: generatePersonaId(copyName),
     name: copyName,
     avatarColor: source.avatarColor,
+    ...(source.avatarIcon ? { avatarIcon: source.avatarIcon } : {}),
+    ...(source.avatarImageUrl ? { avatarImageUrl: source.avatarImageUrl } : {}),
     voiceName: source.voiceName,
     mode: source.mode,
     systemInstruction: source.systemInstruction,

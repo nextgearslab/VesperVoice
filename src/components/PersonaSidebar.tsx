@@ -1,4 +1,16 @@
-import { Copy, LogOut, Pencil, Pin, PinOff, Plus, Search, ShieldCheck, Trash2, X } from 'lucide-react';
+import {
+  BarChart3,
+  Copy,
+  LogOut,
+  Pencil,
+  Pin,
+  PinOff,
+  Plus,
+  Search,
+  ShieldCheck,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { extractSpokenCaptions } from '../utils/captions';
 import {
@@ -9,6 +21,8 @@ import {
 } from '../utils/personaSorting';
 import type { Persona } from '../utils/personaStorage';
 import type { AuthUser } from '../utils/syncClient';
+import { hexToRgba } from '../utils/visualizerMath';
+import { PersonaAvatar } from './PersonaAvatar';
 
 interface PersonaSidebarProps {
   personas: Persona[];
@@ -17,6 +31,8 @@ interface PersonaSidebarProps {
   mobileOpen: boolean;
   authUser?: AuthUser | null;
   onLogout?: () => void;
+  onOpenStats?: () => void;
+  onOpenAdmin?: () => void;
   onCloseMobile: () => void;
   onSelectPersona: (id: string) => void;
   onCreatePersona: () => void;
@@ -33,6 +49,8 @@ export function PersonaSidebar({
   mobileOpen,
   authUser = null,
   onLogout,
+  onOpenStats,
+  onOpenAdmin,
   onCloseMobile,
   onSelectPersona,
   onCreatePersona,
@@ -131,18 +149,25 @@ export function PersonaSidebar({
           const spokenCount = extractSpokenCaptions(persona.captions, 300).length;
           const lastActiveMs = resolvePersonaLastActiveMs(persona);
           const relativeTime = formatRelativeLastActive(lastActiveMs, nowMs);
-          const initial = (persona.name.trim()[0] || '?').toUpperCase();
           const confirmingDelete = confirmDeleteId === persona.id;
 
           return (
             <div
               key={persona.id}
               data-testid={`persona-item-${persona.id}`}
-              className={`group rounded-xl transition-colors ${
+              className={`group rounded-xl border transition-colors ${
                 isActive
-                  ? 'bg-[#232428] text-[#F2F3F5]'
-                  : 'text-[#B5BAC1] hover:bg-[#1B1C20] hover:text-[#F2F3F5]'
+                  ? 'border-white/10 bg-[#232428] text-[#F2F3F5]'
+                  : 'border-transparent text-[#B5BAC1] hover:bg-[#1B1C20] hover:text-[#F2F3F5]'
               }`}
+              style={
+                isActive
+                  ? {
+                      backgroundImage: `linear-gradient(90deg, ${hexToRgba(persona.avatarColor, 0.14)}, transparent 65%)`,
+                      borderColor: hexToRgba(persona.avatarColor, 0.28),
+                    }
+                  : undefined
+              }
             >
               <div className="flex items-center gap-1 px-2 py-2">
                 <button
@@ -157,12 +182,14 @@ export function PersonaSidebar({
                   className="flex min-w-0 flex-1 items-center gap-2.5 rounded-lg text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
                 >
                   <div className="relative flex h-9 w-9 shrink-0 items-center justify-center">
-                    <div
-                      className="flex h-9 w-9 items-center justify-center rounded-full text-sm font-semibold text-white"
-                      style={{ backgroundColor: persona.avatarColor }}
-                    >
-                      {initial}
-                    </div>
+                    <PersonaAvatar
+                      name={persona.name}
+                      avatarColor={persona.avatarColor}
+                      avatarIcon={persona.avatarIcon}
+                      avatarImageUrl={persona.avatarImageUrl}
+                      size="sm"
+                      showRing={isActive}
+                    />
                     {isLive && (
                       <span
                         aria-hidden="true"
@@ -304,42 +331,72 @@ export function PersonaSidebar({
         })}
       </nav>
 
-      {authUser && onLogout && (
-        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-[#232428] bg-[#111214]/75 px-3 py-2.5">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-t border-[#232428] bg-[#111214]/85 px-3 py-2.5">
+        {authUser ? (
           <div className="flex min-w-0 items-center gap-2">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#2B2D31] text-xs font-semibold text-[#F2F3F5]">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/10 bg-[#26282E] text-xs font-semibold text-[#F2F3F5]">
               {(authUser.username[0] || '?').toUpperCase()}
             </div>
             <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1">
                 <span className="truncate text-xs font-semibold text-[#F2F3F5]">
                   {authUser.username}
                 </span>
-                {authUser.role === 'admin' && (
-                  <span
-                    title="Server Administrator"
-                    className="inline-flex shrink-0 items-center gap-0.5 rounded bg-[#5865F2]/20 px-1.5 py-0.5 text-[10px] font-medium text-[#C5CCFF]"
-                  >
-                    <ShieldCheck className="h-2.5 w-2.5" aria-hidden="true" />
-                    <span>Admin</span>
-                  </span>
-                )}
               </div>
               <p className="text-[10px] text-[#57F287]">Synced</p>
             </div>
           </div>
+        ) : (
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="h-2 w-2 shrink-0 rounded-full bg-[#4E5058]" aria-hidden="true" />
+            <span className="truncate text-xs font-medium text-[#80848E]">Local Mode</span>
+          </div>
+        )}
 
-          <button
-            type="button"
-            onClick={onLogout}
-            aria-label="Sign out"
-            title="Sign out"
-            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#949BA4] transition-colors hover:bg-[#232428] hover:text-[#F8D0D2] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-          >
-            <LogOut className="h-4 w-4" aria-hidden="true" />
-          </button>
+        <div className="flex shrink-0 items-center gap-1">
+          {onOpenStats && (
+            <button
+              type="button"
+              onClick={() => {
+                onCloseMobile();
+                onOpenStats();
+              }}
+              data-testid="sidebar-stats-button"
+              aria-label="Open Stats & Insights"
+              title="Stats & Insights"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#949BA4] transition-colors hover:bg-[#232428] hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+            >
+              <BarChart3 className="h-4 w-4" aria-hidden="true" />
+            </button>
+          )}
+          {authUser?.role === 'admin' && onOpenAdmin && (
+            <button
+              type="button"
+              onClick={() => {
+                onCloseMobile();
+                onOpenAdmin();
+              }}
+              data-testid="sidebar-admin-button"
+              aria-label="Open Admin Panel"
+              title="Admin & Invite Beta Panel"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#9BA6FA] transition-colors hover:bg-[#5865F2]/20 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+            >
+              <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+            </button>
+          )}
+          {authUser && onLogout && (
+            <button
+              type="button"
+              onClick={onLogout}
+              aria-label="Sign out"
+              title="Sign out"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#949BA4] transition-colors hover:bg-[#232428] hover:text-[#F8D0D2] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+            >
+              <LogOut className="h-4 w-4" aria-hidden="true" />
+            </button>
+          )}
         </div>
-      )}
+      </div>
     </div>
   );
 

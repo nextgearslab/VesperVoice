@@ -7,6 +7,7 @@ import {
   User,
 } from 'lucide-react';
 import { AudioVisualizerCanvas } from './AudioVisualizerCanvas';
+import { PersonaAvatar } from './PersonaAvatar';
 import type { CallPhase, CallStatus } from '../hooks/useLiveVoiceCall';
 import type { Persona } from '../utils/personaStorage';
 import {
@@ -15,6 +16,7 @@ import {
   MIC_SPEECH_THRESHOLD,
   MODEL_AUDIBLE_THRESHOLD,
 } from '../utils/telemetry';
+import { hexToRgba } from '../utils/visualizerMath';
 
 interface VoiceStageProps {
   persona: Persona;
@@ -60,7 +62,6 @@ export function VoiceStage({
   const userTalking = isCallActive && !isMuted && userLevel >= MIC_SPEECH_THRESHOLD;
   // Strictly real-time audio-driven speaking ring & bar (never freezes solid green when silent)
   const personaTalking = isCallActive && modelLevel > MODEL_AUDIBLE_THRESHOLD;
-  const personaInitial = (persona.name.trim()[0] || '?').toUpperCase();
 
   const micMeterZone = classifyMicMeterZone(
     isCallActive ? userLevel : 0,
@@ -166,15 +167,18 @@ export function VoiceStage({
       <div
         data-testid="participant-persona"
         data-call-phase={callPhase}
-        className={`relative flex items-center gap-4 rounded-2xl border bg-[#1A1B1E] px-5 py-3.5 transition-colors duration-150 ${
+        className={`relative flex items-center gap-4 overflow-hidden rounded-2xl border bg-[#1A1B1E]/95 px-4 py-3.5 shadow-[0_6px_24px_rgba(0,0,0,0.22)] transition-[border-color,box-shadow] duration-200 sm:px-5 ${
           personaTalking
             ? 'border-[#23A55A]/80'
             : callPhase === 'waiting_on_google' || callPhase === 'rolling_over' || callPhase === 'reconnecting'
               ? 'border-[#F0B232]/55'
               : callPhase === 'thinking' || callPhase === 'searching' || callPhase === 'loading_memory'
                 ? 'border-[#5865F2]/50'
-                : 'border-[#26282D]'
+                : 'border-[#282A30]'
         }`}
+        style={{
+          backgroundImage: `radial-gradient(ellipse 65% 120% at 8% 0%, ${hexToRgba(persona.avatarColor, 0.14)}, transparent 68%)`,
+        }}
       >
         <div className="relative flex h-14 w-14 shrink-0 items-center justify-center">
           <div
@@ -187,12 +191,13 @@ export function VoiceStage({
                 : 'none',
             }}
           />
-          <div
-            className="flex h-14 w-14 items-center justify-center rounded-full text-lg font-semibold tracking-tight text-white"
-            style={{ backgroundColor: persona.avatarColor }}
-          >
-            {personaInitial}
-          </div>
+          <PersonaAvatar
+            name={persona.name}
+            avatarColor={persona.avatarColor}
+            avatarIcon={persona.avatarIcon}
+            avatarImageUrl={persona.avatarImageUrl}
+            size="lg"
+          />
         </div>
 
         <div className="min-w-0 flex-1">
@@ -253,7 +258,7 @@ export function VoiceStage({
       {/* User Participant Card */}
       <div
         data-testid="participant-user"
-        className={`relative flex items-center gap-4 rounded-2xl border bg-[#1A1B1E] px-5 py-3.5 transition-colors duration-150 ${
+        className={`relative flex items-center gap-4 rounded-2xl border bg-[#1A1B1E]/95 px-4 py-3.5 shadow-[0_6px_24px_rgba(0,0,0,0.22)] transition-[border-color,box-shadow] duration-200 sm:px-5 ${
           userClipping
             ? 'border-[#DA373C]/80'
             : userTalking

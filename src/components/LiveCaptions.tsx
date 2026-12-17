@@ -5,11 +5,13 @@ import {
   Globe,
   ImagePlus,
   Mic,
+  Phone,
   Search,
   SendHorizontal,
   SquarePen,
   Trash2,
   X,
+  Zap,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { CallStatus } from '../hooks/useLiveVoiceCall';
@@ -22,13 +24,17 @@ import {
   splitTextByHighlightQuery,
 } from '../utils/captions';
 import type { CaptionEntry } from '../utils/captions';
+import type { Persona } from '../utils/personaStorage';
 import type { VoiceEngineMode } from '../utils/settingsStorage';
+import { hexToRgba } from '../utils/visualizerMath';
+import { PersonaAvatar } from './PersonaAvatar';
 
 interface LiveCaptionsProps {
-  personaName: string;
+  persona: Persona;
   captions: CaptionEntry[];
   status: CallStatus;
   voiceMode?: VoiceEngineMode;
+  onStartCall?: () => void;
   onNewChat: () => void;
   onDeleteCaption: (captionId: string) => void;
   onSendText: (text: string) => boolean;
@@ -36,15 +42,17 @@ interface LiveCaptionsProps {
 }
 
 export function LiveCaptions({
-  personaName,
+  persona,
   captions,
   status,
   voiceMode = 'live1',
+  onStartCall,
   onNewChat,
   onDeleteCaption,
   onSendText,
   onUploadImage,
 }: LiveCaptionsProps) {
+  const personaName = persona.name;
   const isDuplex = voiceMode === 'duplex1';
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const bottomAnchorRef = useRef<HTMLDivElement | null>(null);
@@ -176,7 +184,7 @@ export function LiveCaptions({
   return (
     <section
       aria-label="Live captions"
-      className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-[#26282D] bg-[#16171A]"
+      className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-[#282A30] bg-[#16171A]/95 shadow-[0_8px_28px_rgba(0,0,0,0.22)]"
     >
       <div className="flex min-h-[44px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#232428] px-4 py-2 sm:px-5 sm:py-2.5">
         <div className="flex min-w-0 items-center gap-2 text-xs font-medium text-[#949BA4]">
@@ -288,16 +296,71 @@ export function LiveCaptions({
         className="relative min-h-0 flex-1 overflow-y-auto px-5 py-4"
       >
         {captions.length === 0 ? (
-          <div className="flex h-full min-h-[160px] flex-col items-center justify-center text-center">
-            <p className="max-w-sm text-sm leading-relaxed text-[#80848E]">
-              {status === 'idle'
-                ? `Start a voice call to hang out with ${personaName}. Live scrolling captions will appear here.`
-                : status === 'connecting'
-                  ? 'Connecting to voice channel...'
-                  : isDuplex
-                    ? 'Channel is live. Start speaking or share your screen (1 FPS).'
-                    : 'Channel is live. Start speaking, type below, or paste an image.'}
-            </p>
+          <div className="flex min-h-full items-center justify-center py-3 sm:py-4">
+            <div
+              data-testid="persona-welcome-card"
+              className="relative flex w-full max-w-md flex-col items-center overflow-hidden rounded-2xl border border-[#282A30] bg-[#1A1B1E]/90 px-5 py-5 text-center shadow-lg sm:px-6 sm:py-7"
+              style={{
+                backgroundImage: `radial-gradient(ellipse 80% 70% at 50% 0%, ${hexToRgba(persona.avatarColor, 0.2)}, transparent 72%)`,
+              }}
+            >
+              <div className="relative">
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute -inset-3 rounded-full blur-xl"
+                  style={{ backgroundColor: hexToRgba(persona.avatarColor, 0.24) }}
+                />
+                <PersonaAvatar
+                  name={persona.name}
+                  avatarColor={persona.avatarColor}
+                  avatarIcon={persona.avatarIcon}
+                  avatarImageUrl={persona.avatarImageUrl}
+                  size="xl"
+                />
+              </div>
+
+              <h2 className="mt-4 text-lg font-semibold tracking-tight text-[#F2F3F5]">
+                {personaName}
+              </h2>
+
+              <div className="mt-1.5 flex flex-wrap items-center justify-center gap-1.5 text-[11px]">
+                <span className="rounded-full border border-[#2E3038] bg-[#141518] px-2.5 py-0.5 font-medium text-[#B5BAC1]">
+                  {persona.voiceName} voice
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-medium ${
+                    isDuplex
+                      ? 'border-[#5865F2]/45 bg-[#5865F2]/15 text-[#C5CCFF]'
+                      : 'border-[#2E3038] bg-[#141518] text-[#949BA4]'
+                  }`}
+                >
+                  {isDuplex && <Zap className="h-2.5 w-2.5 text-[#9BA6FA]" aria-hidden="true" />}
+                  <span>{isDuplex ? 'Duplex 1' : 'Live 1'}</span>
+                </span>
+              </div>
+
+              <p className="mt-3 max-w-xs text-xs leading-relaxed text-[#949BA4] sm:text-sm">
+                {status === 'idle'
+                  ? `Hop on a call to hang out with ${personaName}. Live scrolling captions and memory will build here.`
+                  : status === 'connecting'
+                    ? 'Connecting to voice channel...'
+                    : isDuplex
+                      ? 'Channel is live. Start speaking or share your screen at 1 FPS.'
+                      : 'Channel is live. Start speaking, type below, or paste an image.'}
+              </p>
+
+              {status === 'idle' && onStartCall && (
+                <button
+                  type="button"
+                  onClick={onStartCall}
+                  data-testid="welcome-start-call-button"
+                  className="mt-5 inline-flex h-10 items-center justify-center gap-2 rounded-xl bg-[#23A55A] px-5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-[#1E8E4C] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap"
+                >
+                  <Phone className="h-4 w-4" aria-hidden="true" />
+                  <span>Start Voice Call</span>
+                </button>
+              )}
+            </div>
           </div>
         ) : timelineItems.length === 0 ? (
           <div className="flex h-full min-h-[140px] flex-col items-center justify-center gap-2 text-center">
@@ -374,7 +437,17 @@ export function LiveCaptions({
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {isModel && (
+                          <PersonaAvatar
+                            name={persona.name}
+                            avatarColor={persona.avatarColor}
+                            avatarIcon={persona.avatarIcon}
+                            avatarImageUrl={persona.avatarImageUrl}
+                            size="xs"
+                            showRing={false}
+                          />
+                        )}
                         <span
                           className={`text-sm font-semibold ${
                             isModel ? 'text-[#9BA6FA]' : 'text-[#F2F3F5]'

@@ -18,6 +18,7 @@ import {
   MIC_SPEECH_THRESHOLD,
   MODEL_AUDIBLE_THRESHOLD,
 } from '../utils/telemetry';
+import { PersonaAvatar } from './PersonaAvatar';
 
 interface MiniCallOverlayProps {
   persona: Persona;
@@ -101,7 +102,6 @@ export function MiniCallOverlay({
   onReturnToTab,
 }: MiniCallOverlayProps) {
   const isDuplex = voiceMode === 'duplex1';
-  const personaInitial = (persona.name.trim()[0] || '?').toUpperCase();
   const personaTalking = isCallActive && modelLevel > MODEL_AUDIBLE_THRESHOLD;
   const userTalking = isCallActive && !isMuted && userLevel >= MIC_SPEECH_THRESHOLD;
 
@@ -142,12 +142,13 @@ export function MiniCallOverlay({
               className="pointer-events-none absolute -inset-0.5 rounded-full border-2 border-[#23A55A] transition-opacity duration-100"
               style={{ opacity: personaTalking ? 1 : 0 }}
             />
-            <div
-              className="flex h-9 w-9 items-center justify-center rounded-full text-sm font-semibold text-white"
-              style={{ backgroundColor: persona.avatarColor }}
-            >
-              {personaInitial}
-            </div>
+            <PersonaAvatar
+              name={persona.name}
+              avatarColor={persona.avatarColor}
+              avatarIcon={persona.avatarIcon}
+              avatarImageUrl={persona.avatarImageUrl}
+              size="sm"
+            />
           </div>
 
           <div className="min-w-0">

@@ -10,6 +10,9 @@ const DEV_FALLBACK_SESSION_SECRET = 'vesper-dev-insecure-session-secret-do-not-u
 export interface RegistrationPolicyInput {
   existingUserCount: number;
   allowRegistrationEnv?: string | null;
+  allowPublicRegistrationOverride?: boolean | null;
+  inviteCodeValid?: boolean;
+  inviteCodeError?: string | null;
 }
 
 export interface RegistrationPolicyResult {
@@ -17,6 +20,18 @@ export interface RegistrationPolicyResult {
   role: 'admin' | 'user';
   reason?: string;
 }
+
+export interface InviteCodeCheckRecord {
+  code: string;
+  maxUses: number;
+  usesCount: number;
+  expiresAt?: Date | string | null;
+  revoked: boolean;
+}
+
+export type InviteCodeValidationResult =
+  | { ok: true }
+  | { ok: false; error: string };
 
 export type CredentialValidationResult =
   | { ok: true; username: string; normalizedUsername: string }
@@ -231,10 +246,63 @@ export function isRegistrationEnvAllowed(rawEnv?: string | null): boolean {
   return !['false', '0', 'no', 'off'].includes(normalized);
 }
 
+const INVITE_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+/**
+ * Generates a crisp, unambiguous, cryptographically random invite code (e.g. "VSP-7K9M-2QX4").
+ */
+export function generateReadableInviteCode(): string {
+  const bytes = crypto.randomBytes(8);
+  let raw = '';
+  for (let i = 0; i < 8; i += 1) {
+    raw += INVITE_CODE_ALPHABET[bytes[i] % INVITE_CODE_ALPHABET.length];
+  }
+  return `VSP-${raw.slice(0, 4)}-${raw.slice(4, 8)}`;
+}
+
+/**
+ * Normalizes a user-supplied invite code (trimmed & uppercased).
+ */
+export function normalizeInviteCode(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().toUpperCase().slice(0, 40);
+}
+
+/**
+ * Validates an invite code database record (existence, revocation, expiry, remaining uses).
+ */
+export function validateInviteCodeRecord(
+  record: InviteCodeCheckRecord | null | undefined,
+  nowMs: number = Date.now()
+): InviteCodeValidationResult {
+  if (!record) {
+    return { ok: false, error: 'Invalid invite code. Check the code and try again.' };
+  }
+  if (record.revoked) {
+    return { ok: false, error: 'This invite code has been revoked.' };
+  }
+  if (record.expiresAt !== undefined && record.expiresAt !== null) {
+    const expMs =
+      record.expiresAt instanceof Date
+        ? record.expiresAt.getTime()
+        : Date.parse(String(record.expiresAt));
+    if (Number.isFinite(expMs) && expMs <= nowMs) {
+      return { ok: false, error: 'This invite code has expired.' };
+    }
+  }
+  const maxUses = Math.max(0, Math.floor(Number(record.maxUses) || 0));
+  const usesCount = Math.max(0, Math.floor(Number(record.usesCount) || 0));
+  if (maxUses <= 0 || usesCount >= maxUses) {
+    return { ok: false, error: 'This invite code has reached its usage limit.' };
+  }
+  return { ok: true };
+}
+
 /**
  * Evaluates registration gating and role assignment:
- * - First-ever user always succeeds and receives role = 'admin' (even if ALLOW_REGISTRATION=false).
- * - Subsequent users are allowed as role = 'user' only when ALLOW_REGISTRATION is not disabled.
+ * - First-ever user always succeeds and receives role = 'admin' (even if registration is closed).
+ * - Public registration status checks DB app_config override first, falling back to ALLOW_REGISTRATION env.
+ * - When public registration is closed, a valid invite code allows signup with role = 'user'.
  */
 export function evaluateRegistrationPolicy(
   input: RegistrationPolicyInput
@@ -243,14 +311,25 @@ export function evaluateRegistrationPolicy(
   if (count === 0) {
     return { allowed: true, role: 'admin' };
   }
-  if (!isRegistrationEnvAllowed(input.allowRegistrationEnv)) {
-    return {
-      allowed: false,
-      role: 'user',
-      reason: 'New account registration is disabled on this server.',
-    };
+  const publicOpen =
+    typeof input.allowPublicRegistrationOverride === 'boolean'
+      ? input.allowPublicRegistrationOverride
+      : isRegistrationEnvAllowed(input.allowRegistrationEnv);
+
+  if (publicOpen) {
+    return { allowed: true, role: 'user' };
   }
-  return { allowed: true, role: 'user' };
+  if (input.inviteCodeValid === true) {
+    return { allowed: true, role: 'user' };
+  }
+  return {
+    allowed: false,
+    role: 'user',
+    reason:
+      typeof input.inviteCodeError === 'string' && input.inviteCodeError.trim().length > 0
+        ? input.inviteCodeError.trim()
+        : 'New account registration is invite-only on this server.',
+  };
 }
 
 /**

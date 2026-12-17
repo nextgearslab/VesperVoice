@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  ImagePlus,
   Layers,
   Loader2,
   Play,
@@ -10,6 +11,8 @@ import {
   RotateCcw,
   Sparkles,
   Square,
+  Trash2,
+  Type,
   X,
   Zap,
 } from 'lucide-react';
@@ -24,12 +27,20 @@ import {
 import type { GeminiLiveVoiceName } from '../constants/personas';
 import { PERSONA_LIBRARY_TEMPLATES } from '../constants/personaTemplates';
 import type { PersonaLibraryTemplate } from '../constants/personaTemplates';
+import {
+  estimateDataUrlDecodedBytes,
+  PERSONA_AVATAR_ICONS,
+  resizeAvatarImageFile,
+} from '../utils/personaAvatar';
+import type { PersonaAvatarIconId } from '../utils/personaAvatar';
 import type { Persona, PersonaDraftInput, PersonaMode } from '../utils/personaStorage';
+import { hexToRgba } from '../utils/visualizerMath';
 import {
   createPlayableAudioBlob,
   getCachedVoicePreview,
   setCachedVoicePreview,
 } from '../utils/voicePreviewCache';
+import { PERSONA_ICON_COMPONENTS, PersonaAvatar } from './PersonaAvatar';
 
 interface PersonaModalProps {
   isOpen: boolean;
@@ -41,6 +52,7 @@ interface PersonaModalProps {
 }
 
 type ModalTab = 'custom' | 'templates';
+type AvatarPickerMode = 'letter' | 'icon' | 'image';
 
 interface GeneratePersonaResponse {
   persona?: {
@@ -63,6 +75,12 @@ export function PersonaModal({
   const [activeTab, setActiveTab] = useState<ModalTab>('custom');
   const [name, setName] = useState('');
   const [avatarColor, setAvatarColor] = useState<string>(AVATAR_COLOR_OPTIONS[0].hex);
+  const [avatarMode, setAvatarMode] = useState<AvatarPickerMode>('letter');
+  const [avatarIcon, setAvatarIcon] = useState<PersonaAvatarIconId>('sparkles');
+  const [avatarImageUrl, setAvatarImageUrl] = useState<string | null>(null);
+  const [avatarUploadError, setAvatarUploadError] = useState<string | null>(null);
+  const [isProcessingAvatar, setIsProcessingAvatar] = useState(false);
+
   const [voiceName, setVoiceName] = useState<GeminiLiveVoiceName>('Aoede');
   const [mode, setMode] = useState<PersonaMode>('live');
   const [systemInstruction, setSystemInstruction] = useState(DEFAULT_SYSTEM_INSTRUCTIONS);
@@ -78,6 +96,7 @@ export function PersonaModal({
   const [previewError, setPreviewError] = useState<string | null>(null);
 
   const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const avatarFileInputRef = useRef<HTMLInputElement | null>(null);
   const backdropMouseDownRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
   const previewAbortRef = useRef<AbortController | null>(null);
@@ -121,18 +140,36 @@ export function PersonaModal({
     setGenerateError(null);
     setGenerateSuccess(null);
     setPreviewError(null);
+    setAvatarUploadError(null);
+    setIsProcessingAvatar(false);
     setExpandedTemplateId(null);
     stopVoicePreview();
 
     if (editingPersona) {
       setName(editingPersona.name);
       setAvatarColor(editingPersona.avatarColor);
+      if (editingPersona.avatarImageUrl) {
+        setAvatarMode('image');
+        setAvatarImageUrl(editingPersona.avatarImageUrl);
+        setAvatarIcon(editingPersona.avatarIcon ?? 'sparkles');
+      } else if (editingPersona.avatarIcon) {
+        setAvatarMode('icon');
+        setAvatarIcon(editingPersona.avatarIcon);
+        setAvatarImageUrl(null);
+      } else {
+        setAvatarMode('letter');
+        setAvatarIcon('sparkles');
+        setAvatarImageUrl(null);
+      }
       setVoiceName(editingPersona.voiceName);
       setMode(editingPersona.mode ?? 'live');
       setSystemInstruction(editingPersona.systemInstruction);
     } else {
       setName('');
-      setAvatarColor(AVATAR_COLOR_OPTIONS[5].hex);
+      setAvatarColor(AVATAR_COLOR_OPTIONS[2].hex);
+      setAvatarMode('letter');
+      setAvatarIcon('sparkles');
+      setAvatarImageUrl(null);
       setVoiceName('Aoede');
       setMode('live');
       setSystemInstruction(DEFAULT_SYSTEM_INSTRUCTIONS);
@@ -160,7 +197,33 @@ export function PersonaModal({
     ? getDefaultPromptForPersonaId(editingPersona.id)
     : DEFAULT_SYSTEM_INSTRUCTIONS;
   const isDefaultPrompt = systemInstruction.trim() === defaultPrompt.trim();
-  const previewInitial = (name.trim()[0] || '?').toUpperCase();
+
+  const effectivePreviewIcon = avatarMode === 'icon' ? avatarIcon : null;
+  const effectivePreviewImage = avatarMode === 'image' ? avatarImageUrl : null;
+  const previewName = name.trim() || (editingPersona ? editingPersona.name : 'New Persona');
+  const uploadedKb = avatarImageUrl
+    ? Math.max(1, Math.round(estimateDataUrlDecodedBytes(avatarImageUrl) / 1024))
+    : null;
+
+  const handleAvatarFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+
+    setAvatarUploadError(null);
+    setIsProcessingAvatar(true);
+    try {
+      const dataUrl = await resizeAvatarImageFile(file);
+      setAvatarImageUrl(dataUrl);
+      setAvatarMode('image');
+    } catch (err) {
+      setAvatarUploadError(
+        err instanceof Error ? err.message : 'Could not process image. Try PNG, JPEG, or WebP.'
+      );
+    } finally {
+      setIsProcessingAvatar(false);
+    }
+  };
 
   const handleGenerateWithAi = async () => {
     const description = aiPrompt.trim();
@@ -311,6 +374,8 @@ export function PersonaModal({
       {
         name: template.defaultName,
         avatarColor: template.avatarColor,
+        avatarIcon: null,
+        avatarImageUrl: null,
         voiceName: template.voiceName,
         mode,
         systemInstruction: template.systemInstruction,
@@ -327,6 +392,8 @@ export function PersonaModal({
   const handleLoadTemplateIntoEditor = (template: PersonaLibraryTemplate) => {
     setName(template.defaultName);
     setAvatarColor(template.avatarColor);
+    setAvatarMode('letter');
+    setAvatarImageUrl(null);
     setVoiceName(template.voiceName);
     setSystemInstruction(template.systemInstruction);
     setGenerateError(null);
@@ -346,6 +413,8 @@ export function PersonaModal({
       {
         name: trimmedName,
         avatarColor,
+        avatarIcon: avatarMode === 'icon' ? avatarIcon : null,
+        avatarImageUrl: avatarMode === 'image' && avatarImageUrl ? avatarImageUrl : null,
         voiceName,
         mode,
         systemInstruction:
@@ -359,7 +428,7 @@ export function PersonaModal({
   return (
     <div
       data-testid="persona-modal-backdrop"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-3 backdrop-blur-[3px] sm:p-4"
       onMouseDown={(e) => {
         backdropMouseDownRef.current = e.target === e.currentTarget;
       }}
@@ -376,27 +445,55 @@ export function PersonaModal({
         aria-modal="true"
         aria-labelledby="persona-modal-title"
         data-testid="persona-modal"
-        className="flex max-h-[90vh] w-[92vw] max-w-[820px] flex-col rounded-2xl border border-[#26282D] bg-[#1A1B1E] text-[#F2F3F5] shadow-2xl"
+        className="flex max-h-[92vh] w-full max-w-[820px] flex-col overflow-hidden rounded-2xl border border-[#2A2C33] bg-[#1A1B1E] text-[#F2F3F5] shadow-2xl"
       >
-        {/* Header */}
-        <div className="flex items-center justify-between gap-3 border-b border-[#26282D] px-5 py-4 sm:px-6">
-          <div className="flex min-w-0 items-center gap-3">
-            <div
-              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-base font-semibold text-white"
-              style={{ backgroundColor: avatarColor }}
-            >
-              {previewInitial}
-            </div>
+        {/* Sleek Live Profile Card Header with Ambient Accent Glow */}
+        <div
+          className="relative flex items-center justify-between gap-3 border-b border-[#26282D] px-5 py-4 transition-[background] duration-300 sm:px-6"
+          style={{
+            background: `radial-gradient(ellipse 65% 130% at 10% 0%, ${hexToRgba(avatarColor, 0.26)}, transparent 72%), linear-gradient(180deg, rgba(255,255,255,0.02), transparent)`,
+          }}
+        >
+          <div className="flex min-w-0 items-center gap-3.5">
+            <PersonaAvatar
+              name={previewName}
+              avatarColor={avatarColor}
+              avatarIcon={effectivePreviewIcon}
+              avatarImageUrl={effectivePreviewImage}
+              size="lg"
+            />
             <div className="min-w-0">
-              <h2
-                id="persona-modal-title"
-                className="truncate text-base font-semibold text-[#F2F3F5]"
-              >
-                {editingPersona ? `Edit ${editingPersona.name}` : 'Create Persona'}
-              </h2>
-              <p className="truncate text-xs text-[#949BA4]">
-                {voiceName} voice · {mode === 'duplex' ? 'Duplex 1' : 'Live 1'}
-              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2
+                  id="persona-modal-title"
+                  className="truncate text-base font-semibold tracking-tight text-[#F2F3F5] sm:text-lg"
+                >
+                  {previewName}
+                </h2>
+                <span
+                  className="inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold tracking-wide"
+                  style={{
+                    borderColor: hexToRgba(avatarColor, 0.45),
+                    backgroundColor: hexToRgba(avatarColor, 0.14),
+                    color: '#E6E8FF',
+                  }}
+                >
+                  {editingPersona ? 'Profile' : 'New'}
+                </span>
+              </div>
+              <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-[#949BA4]">
+                <span>{voiceName} voice</span>
+                <span aria-hidden="true">·</span>
+                <span className={mode === 'duplex' ? 'font-medium text-[#B4BDFF]' : ''}>
+                  {mode === 'duplex' ? 'Duplex 1' : 'Live 1'}
+                </span>
+                <span aria-hidden="true" className="hidden sm:inline">
+                  ·
+                </span>
+                <span className="hidden text-[#80848E] sm:inline">
+                  Room glow preview active
+                </span>
+              </div>
             </div>
           </div>
 
@@ -404,7 +501,7 @@ export function PersonaModal({
             type="button"
             onClick={onClose}
             aria-label="Close persona editor"
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[#949BA4] transition-colors hover:bg-[#2B2D31] hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[#949BA4] transition-colors hover:bg-white/10 hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
           >
             <X className="h-5 w-5" aria-hidden="true" />
           </button>
@@ -520,12 +617,12 @@ export function PersonaModal({
                     >
                       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                         <div className="flex min-w-0 items-start gap-3">
-                          <div
-                            className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-sm font-semibold text-white"
-                            style={{ backgroundColor: template.avatarColor }}
-                          >
-                            {template.defaultName[0].toUpperCase()}
-                          </div>
+                          <PersonaAvatar
+                            name={template.defaultName}
+                            avatarColor={template.avatarColor}
+                            size="sm"
+                            className="mt-0.5"
+                          />
                           <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                               <h3 className="text-sm font-semibold text-[#F2F3F5]">
@@ -608,10 +705,10 @@ export function PersonaModal({
             </div>
           </div>
         ) : (
-          /* Custom / Edit Persona Form with compact "✨ Generate with AI" bar */
+          /* Custom / Edit Persona Profile Form */
           <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
-            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-4">
-              {/* Compact "✨ Generate with AI" Bar */}
+            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 sm:px-6">
+              {/* Compact "Generate with AI" Bar */}
               <div
                 data-testid="ai-persona-generator"
                 className="rounded-xl border border-[#2C2F3E] bg-[#14151B] p-3"
@@ -678,6 +775,7 @@ export function PersonaModal({
                 )}
               </div>
 
+              {/* Name & Voice Row */}
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="space-y-1.5">
                   <label htmlFor="persona-name" className="text-sm font-medium text-[#F2F3F5]">
@@ -762,35 +860,231 @@ export function PersonaModal({
                 </div>
               </div>
 
-              <div className="space-y-2">
-                <span className="block text-sm font-medium text-[#F2F3F5]">Avatar Color</span>
-                <div
-                  role="radiogroup"
-                  aria-label="Avatar color"
-                  className="flex flex-wrap items-center gap-2.5"
-                >
-                  {AVATAR_COLOR_OPTIONS.map((option) => {
-                    const selected = avatarColor.toLowerCase() === option.hex.toLowerCase();
-                    return (
-                      <button
-                        key={option.hex}
-                        type="button"
-                        role="radio"
-                        aria-checked={selected}
-                        aria-label={option.label}
-                        onClick={() => setAvatarColor(option.hex)}
-                        className={`h-8 w-8 rounded-full transition-transform focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white ${
-                          selected
-                            ? 'scale-110 ring-2 ring-white ring-offset-2 ring-offset-[#1A1B1E]'
-                            : 'hover:scale-105'
-                        }`}
-                        style={{ backgroundColor: option.hex }}
-                      />
-                    );
-                  })}
+              {/* Avatar Style & Accent Room Theme Card */}
+              <div className="space-y-4 rounded-xl border border-[#26282D] bg-[#141518] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="block text-sm font-medium text-[#F2F3F5]">
+                      Avatar &amp; Room Theme
+                    </span>
+                    <p className="text-[11px] text-[#80848E]">
+                      Choose a letter, crisp icon, or uploaded photo — accent color tints the room glow.
+                    </p>
+                  </div>
+
+                  {/* 3-Mode Avatar Picker */}
+                  <div
+                    role="tablist"
+                    aria-label="Avatar style"
+                    data-testid="avatar-mode-tabs"
+                    className="inline-flex items-center gap-0.5 rounded-lg border border-[#2B2D31] bg-[#111214] p-0.5"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={avatarMode === 'letter'}
+                      onClick={() => {
+                        setAvatarMode('letter');
+                        setAvatarUploadError(null);
+                      }}
+                      className={`inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                        avatarMode === 'letter'
+                          ? 'bg-[#2B2D31] text-[#F2F3F5]'
+                          : 'text-[#80848E] hover:text-[#DBDEE1]'
+                      }`}
+                    >
+                      <Type className="h-3 w-3" aria-hidden="true" />
+                      <span>Letter</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={avatarMode === 'icon'}
+                      onClick={() => {
+                        setAvatarMode('icon');
+                        setAvatarUploadError(null);
+                      }}
+                      className={`inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                        avatarMode === 'icon'
+                          ? 'bg-[#2B2D31] text-[#F2F3F5]'
+                          : 'text-[#80848E] hover:text-[#DBDEE1]'
+                      }`}
+                    >
+                      <Sparkles className="h-3 w-3" aria-hidden="true" />
+                      <span>Icon</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={avatarMode === 'image'}
+                      onClick={() => {
+                        setAvatarMode('image');
+                        setAvatarUploadError(null);
+                      }}
+                      className={`inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                        avatarMode === 'image'
+                          ? 'bg-[#2B2D31] text-[#F2F3F5]'
+                          : 'text-[#80848E] hover:text-[#DBDEE1]'
+                      }`}
+                    >
+                      <ImagePlus className="h-3 w-3" aria-hidden="true" />
+                      <span>Upload</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Curated Icon Grid */}
+                {avatarMode === 'icon' && (
+                  <div
+                    role="radiogroup"
+                    aria-label="Persona avatar icon"
+                    data-testid="avatar-icon-grid"
+                    className="grid grid-cols-6 gap-2 sm:grid-cols-9"
+                  >
+                    {PERSONA_AVATAR_ICONS.map((item) => {
+                      const IconComp = PERSONA_ICON_COMPONENTS[item.id];
+                      const selected = avatarIcon === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          aria-label={item.label}
+                          title={item.label}
+                          onClick={() => setAvatarIcon(item.id)}
+                          className={`flex h-9 w-full items-center justify-center rounded-lg border transition-all focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
+                            selected
+                              ? 'border-white/75 text-white shadow-sm'
+                              : 'border-[#26282D] bg-[#1A1B1E] text-[#949BA4] hover:border-[#3A3D45] hover:text-[#F2F3F5]'
+                          }`}
+                          style={
+                            selected
+                              ? {
+                                  backgroundColor: hexToRgba(avatarColor, 0.28),
+                                  borderColor: avatarColor,
+                                }
+                              : undefined
+                          }
+                        >
+                          <IconComp className="h-4 w-4" aria-hidden="true" />
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Upload Image Panel */}
+                {avatarMode === 'image' && (
+                  <div className="space-y-2">
+                    <input
+                      ref={avatarFileInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={(e) => void handleAvatarFileChange(e)}
+                      aria-label="Upload persona avatar image"
+                      className="sr-only"
+                    />
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-[#343740] bg-[#111214] p-3">
+                      <div className="flex min-w-0 items-center gap-3">
+                        <PersonaAvatar
+                          name={previewName}
+                          avatarColor={avatarColor}
+                          avatarImageUrl={avatarImageUrl}
+                          size="md"
+                        />
+                        <div className="min-w-0">
+                          <p className="truncate text-xs font-medium text-[#F2F3F5]">
+                            {avatarImageUrl
+                              ? `Custom image ready (${uploadedKb ?? 1} KB · 256×256)`
+                              : 'Upload a square or portrait photo'}
+                          </p>
+                          <p className="text-[11px] text-[#80848E]">
+                            Auto center-cropped &amp; compressed under 60 KB for instant sync.
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => avatarFileInputRef.current?.click()}
+                          disabled={isProcessingAvatar}
+                          data-testid="avatar-upload-button"
+                          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#5865F2]/50 bg-[#5865F2]/15 px-3 text-xs font-medium text-[#D8DCFF] transition-colors hover:bg-[#5865F2]/25 hover:text-white disabled:opacity-50 whitespace-nowrap"
+                        >
+                          {isProcessingAvatar ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <ImagePlus className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
+                          <span>{avatarImageUrl ? 'Replace' : 'Choose Image'}</span>
+                        </button>
+                        {avatarImageUrl && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAvatarImageUrl(null);
+                              setAvatarUploadError(null);
+                            }}
+                            aria-label="Remove uploaded avatar image"
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#2B2D31] bg-[#1A1B1E] text-[#949BA4] transition-colors hover:bg-[#2E1A1C] hover:text-[#F2797D]"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {avatarUploadError && (
+                      <p role="alert" className="flex items-start gap-1.5 text-xs text-[#F2797D]">
+                        <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>{avatarUploadError}</span>
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {/* Curated Accent Color Swatches */}
+                <div className="space-y-2 border-t border-[#232428] pt-3">
+                  <span className="block text-xs font-medium text-[#B5BAC1]">
+                    Accent &amp; Room Glow Color
+                  </span>
+                  <div
+                    role="radiogroup"
+                    aria-label="Avatar color"
+                    className="flex flex-wrap items-center gap-2.5"
+                  >
+                    {AVATAR_COLOR_OPTIONS.map((option) => {
+                      const selected = avatarColor.toLowerCase() === option.hex.toLowerCase();
+                      return (
+                        <button
+                          key={option.hex}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          aria-label={option.label}
+                          title={option.label}
+                          onClick={() => setAvatarColor(option.hex)}
+                          className={`flex h-7 w-7 items-center justify-center rounded-full transition-transform focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white ${
+                            selected
+                              ? 'scale-110 ring-2 ring-white ring-offset-2 ring-offset-[#141518]'
+                              : 'hover:scale-105'
+                          }`}
+                          style={{
+                            backgroundColor: option.hex,
+                            boxShadow: selected
+                              ? `0 0 12px ${hexToRgba(option.hex, 0.55)}`
+                              : undefined,
+                          }}
+                        >
+                          {selected && <Check className="h-3.5 w-3.5 text-white" aria-hidden="true" />}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
 
+              {/* System Instructions */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <label
@@ -813,13 +1107,13 @@ export function PersonaModal({
                   id="persona-instructions"
                   value={systemInstruction}
                   onChange={(e) => setSystemInstruction(e.target.value)}
-                  rows={14}
-                  className="min-h-[300px] h-[38vh] w-full resize-y rounded-lg border border-[#2B2D31] bg-[#111214] px-4 py-3.5 text-[14px] leading-relaxed text-[#DBDEE1] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
+                  rows={12}
+                  className="min-h-[240px] h-[32vh] w-full resize-y rounded-lg border border-[#2B2D31] bg-[#111214] px-4 py-3 text-[14px] leading-relaxed text-[#DBDEE1] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
                 />
               </div>
             </div>
 
-            <div className="flex items-center justify-end gap-3 border-t border-[#26282D] px-6 py-4">
+            <div className="flex items-center justify-end gap-3 border-t border-[#26282D] bg-[#16171A] px-5 py-3.5 sm:px-6">
               <button
                 type="button"
                 onClick={onClose}

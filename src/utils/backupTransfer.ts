@@ -3,6 +3,8 @@ import { AVATAR_COLOR_OPTIONS, isValidVoiceName } from '../constants/personas.ts
 import type { GeminiLiveVoiceName } from '../constants/personas.ts';
 import { extractSpokenCaptions } from './captions.ts';
 import type { CaptionEntry } from './captions.ts';
+import { sanitizeAvatarIcon, sanitizeAvatarImageUrl } from './personaAvatar.ts';
+import type { PersonaAvatarIconId } from './personaAvatar.ts';
 import { normalizePersonaMode } from './personaStorage.ts';
 import type { Persona, PersonaMode, PersonaStoreState } from './personaStorage.ts';
 
@@ -14,6 +16,8 @@ export interface ExportedPersona {
   id: string;
   name: string;
   avatarColor: string;
+  avatarIcon?: PersonaAvatarIconId | null;
+  avatarImageUrl?: string | null;
   voiceName: GeminiLiveVoiceName;
   mode?: PersonaMode;
   pinned?: boolean;
@@ -69,10 +73,14 @@ export interface MergeImportResult {
  * Security: NEVER includes customApiKey or ephemeral sessionResumption handles.
  */
 export function serializePersonaForExport(persona: Persona): ExportedPersona {
+  const avatarIcon = sanitizeAvatarIcon(persona.avatarIcon);
+  const avatarImageUrl = sanitizeAvatarImageUrl(persona.avatarImageUrl);
   return {
     id: persona.id,
     name: persona.name,
     avatarColor: persona.avatarColor,
+    ...(avatarIcon ? { avatarIcon } : {}),
+    ...(avatarImageUrl ? { avatarImageUrl } : {}),
     voiceName: persona.voiceName,
     mode: normalizePersonaMode(persona.mode),
     ...(persona.pinned === true ? { pinned: true } : {}),
@@ -234,10 +242,15 @@ function sanitizeImportedPersona(raw: unknown, index: number): Persona | null {
       ? candidate.systemInstruction
       : DEFAULT_SYSTEM_INSTRUCTIONS;
 
+  const avatarIcon = sanitizeAvatarIcon(candidate.avatarIcon);
+  const avatarImageUrl = sanitizeAvatarImageUrl(candidate.avatarImageUrl);
+
   return {
     id,
     name: name.slice(0, 60),
     avatarColor,
+    ...(avatarIcon ? { avatarIcon } : {}),
+    ...(avatarImageUrl ? { avatarImageUrl } : {}),
     voiceName,
     mode: normalizePersonaMode(candidate.mode),
     ...(candidate.pinned === true ? { pinned: true } : {}),

@@ -29,6 +29,13 @@ import {
 } from './memoryEngine.ts';
 import type { CallSummaryEntry } from '../utils/memoryHelpers.ts';
 import { MAX_GLOBAL_MEMORY_CHARS, MAX_PERSONA_MEMORY_CHARS } from '../utils/memoryHelpers.ts';
+import { sanitizeAvatarIcon, sanitizeAvatarImageUrl } from '../utils/personaAvatar.ts';
+import {
+  build14DayActivitySeries,
+  computeConsecutiveDayStreak,
+  sortPersonaBreakdown,
+} from '../utils/statsHelpers.ts';
+import type { DailyActivityInput, PersonaStatBreakdown } from '../utils/statsHelpers.ts';
 
 export type TextClientResolver = (customApiKey?: string | null) => {
   client: GoogleGenAI | null;
@@ -43,6 +50,8 @@ interface PersonaRow {
   id: string;
   name: string;
   avatar_color: string;
+  avatar_icon: string | null;
+  avatar_image_url: string | null;
   voice_name: string;
   mode: string;
   system_instruction: string;
@@ -108,6 +117,8 @@ function sanitizePersonaInput(raw: unknown, fallbackIndex = 0) {
     typeof obj.avatarColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(obj.avatarColor)
       ? obj.avatarColor
       : AVATAR_COLOR_OPTIONS[fallbackIndex % AVATAR_COLOR_OPTIONS.length].hex;
+  const avatarIcon = sanitizeAvatarIcon(obj.avatarIcon);
+  const avatarImageUrl = sanitizeAvatarImageUrl(obj.avatarImageUrl);
   const voiceName = isValidVoiceName(obj.voiceName) ? obj.voiceName : 'Aoede';
   const mode = obj.mode === 'duplex' ? 'duplex' : 'live';
   const systemInstruction =
@@ -124,6 +135,8 @@ function sanitizePersonaInput(raw: unknown, fallbackIndex = 0) {
     id,
     name,
     avatarColor,
+    avatarIcon,
+    avatarImageUrl,
     voiceName,
     mode,
     systemInstruction,
@@ -232,6 +245,9 @@ function sanitizeSyncedSettingsPatch(raw: unknown): Record<string, unknown> {
   if (typeof obj.callChimesEnabled === 'boolean') {
     patch.callChimesEnabled = obj.callChimesEnabled;
   }
+  if (typeof obj.alwaysShowTelemetry === 'boolean') {
+    patch.alwaysShowTelemetry = obj.alwaysShowTelemetry;
+  }
   if (typeof obj.aiVolume === 'number' && Number.isFinite(obj.aiVolume)) {
     patch.aiVolume = Math.max(0, Math.min(1, Math.round(obj.aiVolume * 100) / 100));
   }
@@ -270,7 +286,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     try {
       const pool = getPool();
       const personasRes = await pool.query<PersonaRow>(
-        `SELECT id, name, avatar_color, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
+        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
          FROM personas
          WHERE user_id = $1
          ORDER BY pinned DESC, last_message_at DESC NULLS LAST, updated_at DESC, sort_order ASC, created_at ASC`,
@@ -306,10 +322,14 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const personas = personasRes.rows.map((p) => {
         const lastMsgDate = p.last_message_at ? new Date(p.last_message_at) : null;
         const updatedDate = new Date(p.updated_at);
+        const avatarIcon = sanitizeAvatarIcon(p.avatar_icon);
+        const avatarImageUrl = sanitizeAvatarImageUrl(p.avatar_image_url);
         return {
           id: p.id,
           name: p.name,
           avatarColor: p.avatar_color,
+          ...(avatarIcon ? { avatarIcon } : {}),
+          ...(avatarImageUrl ? { avatarImageUrl } : {}),
           voiceName: isValidVoiceName(p.voice_name) ? p.voice_name : 'Aoede',
           mode: p.mode === 'duplex' ? 'duplex' : 'live',
           systemInstruction: p.system_instruction,
@@ -344,11 +364,13 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     try {
       const pool = getPool();
       await pool.query(
-        `INSERT INTO personas (id, user_id, name, avatar_color, voice_name, mode, system_instruction, sort_order, pinned)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, voice_name, mode, system_instruction, sort_order, pinned)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
          ON CONFLICT (user_id, id) DO UPDATE SET
            name = EXCLUDED.name,
            avatar_color = EXCLUDED.avatar_color,
+           avatar_icon = EXCLUDED.avatar_icon,
+           avatar_image_url = EXCLUDED.avatar_image_url,
            voice_name = EXCLUDED.voice_name,
            mode = EXCLUDED.mode,
            system_instruction = EXCLUDED.system_instruction,
@@ -360,6 +382,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           auth.userId,
           clean.name,
           clean.avatarColor,
+          clean.avatarIcon,
+          clean.avatarImageUrl,
           clean.voiceName,
           clean.mode,
           clean.systemInstruction,
@@ -396,7 +420,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     try {
       const pool = getPool();
       const existingRes = await pool.query<PersonaRow>(
-        `SELECT id, name, avatar_color, voice_name, mode, system_instruction, sort_order, pinned
+        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, voice_name, mode, system_instruction, sort_order, pinned
          FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1`,
         [auth.userId, personaId]
       );
@@ -408,13 +432,15 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           return;
         }
         await pool.query(
-          `INSERT INTO personas (id, user_id, name, avatar_color, voice_name, mode, system_instruction, sort_order, pinned)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+          `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, voice_name, mode, system_instruction, sort_order, pinned)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
           [
             created.id,
             auth.userId,
             created.name,
             created.avatarColor,
+            created.avatarIcon,
+            created.avatarImageUrl,
             created.voiceName,
             created.mode,
             created.systemInstruction,
@@ -434,6 +460,12 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         typeof body.avatarColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(body.avatarColor)
           ? body.avatarColor
           : existing.avatar_color;
+      const nextAvatarIcon =
+        'avatarIcon' in body ? sanitizeAvatarIcon(body.avatarIcon) : sanitizeAvatarIcon(existing.avatar_icon);
+      const nextAvatarImageUrl =
+        'avatarImageUrl' in body
+          ? sanitizeAvatarImageUrl(body.avatarImageUrl)
+          : sanitizeAvatarImageUrl(existing.avatar_image_url);
       const nextVoice =
         body.voiceName !== undefined && isValidVoiceName(body.voiceName)
           ? body.voiceName
@@ -454,6 +486,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const hasContentChange =
         nextName !== existing.name ||
         nextColor !== existing.avatar_color ||
+        nextAvatarIcon !== sanitizeAvatarIcon(existing.avatar_icon) ||
+        nextAvatarImageUrl !== sanitizeAvatarImageUrl(existing.avatar_image_url) ||
         nextVoice !== existing.voice_name ||
         nextMode !== existing.mode ||
         nextInstruction !== existing.system_instruction ||
@@ -462,8 +496,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       await pool.query(
         hasContentChange
           ? `UPDATE personas
-             SET name = $3, avatar_color = $4, voice_name = $5, mode = $6,
-                 system_instruction = $7, sort_order = $8, pinned = $9, updated_at = NOW()
+             SET name = $3, avatar_color = $4, avatar_icon = $5, avatar_image_url = $6,
+                 voice_name = $7, mode = $8, system_instruction = $9, sort_order = $10,
+                 pinned = $11, updated_at = NOW()
              WHERE user_id = $1 AND id = $2`
           : `UPDATE personas
              SET pinned = $3
@@ -474,6 +509,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
               personaId,
               nextName,
               nextColor,
+              nextAvatarIcon,
+              nextAvatarImageUrl,
               nextVoice,
               nextMode,
               nextInstruction,
@@ -720,6 +757,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             typeof rawSettings.callChimesEnabled === 'boolean'
               ? rawSettings.callChimesEnabled
               : true,
+          alwaysShowTelemetry:
+            typeof rawSettings.alwaysShowTelemetry === 'boolean'
+              ? rawSettings.alwaysShowTelemetry
+              : false,
           aiVolume:
             typeof rawSettings.aiVolume === 'number' && Number.isFinite(rawSettings.aiVolume)
               ? Math.max(0, Math.min(1, rawSettings.aiVolume))
@@ -823,11 +864,13 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         if (!cleanPersona) continue;
 
         await client.query(
-          `INSERT INTO personas (id, user_id, name, avatar_color, voice_name, mode, system_instruction, sort_order, pinned)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+          `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, voice_name, mode, system_instruction, sort_order, pinned)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
            ON CONFLICT (user_id, id) DO UPDATE SET
              name = EXCLUDED.name,
              avatar_color = EXCLUDED.avatar_color,
+             avatar_icon = COALESCE(EXCLUDED.avatar_icon, personas.avatar_icon),
+             avatar_image_url = COALESCE(EXCLUDED.avatar_image_url, personas.avatar_image_url),
              voice_name = EXCLUDED.voice_name,
              mode = EXCLUDED.mode,
              system_instruction = EXCLUDED.system_instruction,
@@ -839,6 +882,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             auth.userId,
             cleanPersona.name,
             cleanPersona.avatarColor,
+            cleanPersona.avatarIcon,
+            cleanPersona.avatarImageUrl,
             cleanPersona.voiceName,
             cleanPersona.mode,
             cleanPersona.systemInstruction,
@@ -1493,6 +1538,231 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       res.json({ sessions: result.rows });
     } catch {
       res.status(500).json({ error: 'Failed to load usage sessions.' });
+    }
+  });
+
+  // ---- Stats & Insights Aggregation ----
+
+  router.get('/stats', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    try {
+      const pool = getPool();
+      const [
+        usageTotalsRes,
+        msgTotalRes,
+        dailyUsageRes,
+        dailyMessagesRes,
+        activeDaysRes,
+        personasRes,
+        usageByPersonaRes,
+        messagesByPersonaRes,
+        summariesFallbackRes,
+      ] = await Promise.all([
+        pool.query<{
+          total_duration: string | number;
+          total_calls: string | number;
+          longest_call: string | number;
+          live_calls: string | number;
+          duplex_calls: string | number;
+          live_duration: string | number;
+          duplex_duration: string | number;
+        }>(
+          `SELECT
+             COALESCE(SUM(GREATEST(duration_seconds, 0)), 0)::int AS total_duration,
+             COUNT(*)::int AS total_calls,
+             COALESCE(MAX(GREATEST(duration_seconds, 0)), 0)::int AS longest_call,
+             COUNT(*) FILTER (WHERE mode = 'live')::int AS live_calls,
+             COUNT(*) FILTER (WHERE mode = 'duplex')::int AS duplex_calls,
+             COALESCE(SUM(CASE WHEN mode = 'live' THEN GREATEST(duration_seconds, 0) ELSE 0 END), 0)::int AS live_duration,
+             COALESCE(SUM(CASE WHEN mode = 'duplex' THEN GREATEST(duration_seconds, 0) ELSE 0 END), 0)::int AS duplex_duration
+           FROM usage_sessions
+           WHERE user_id = $1`,
+          [auth.userId]
+        ),
+        pool.query<{ total_messages: string | number }>(
+          `SELECT COUNT(*)::int AS total_messages
+           FROM messages
+           WHERE user_id = $1 AND role IN ('user', 'model')`,
+          [auth.userId]
+        ),
+        pool.query<{
+          date_key: string;
+          duration_seconds: string | number;
+          calls: string | number;
+        }>(
+          `SELECT
+             TO_CHAR(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date_key,
+             COALESCE(SUM(GREATEST(duration_seconds, 0)), 0)::int AS duration_seconds,
+             COUNT(*)::int AS calls
+           FROM usage_sessions
+           WHERE user_id = $1 AND started_at >= (NOW() - INTERVAL '15 days')
+           GROUP BY 1`,
+          [auth.userId]
+        ),
+        pool.query<{
+          date_key: string;
+          messages: string | number;
+        }>(
+          `SELECT
+             TO_CHAR(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date_key,
+             COUNT(*)::int AS messages
+           FROM messages
+           WHERE user_id = $1 AND role IN ('user', 'model') AND created_at >= (NOW() - INTERVAL '15 days')
+           GROUP BY 1`,
+          [auth.userId]
+        ),
+        pool.query<{ date_key: string }>(
+          `SELECT DISTINCT date_key FROM (
+             SELECT TO_CHAR(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date_key
+             FROM usage_sessions
+             WHERE user_id = $1
+             UNION
+             SELECT TO_CHAR(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date_key
+             FROM messages
+             WHERE user_id = $1 AND role IN ('user', 'model')
+             UNION
+             SELECT TO_CHAR(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date_key
+             FROM call_summaries
+             WHERE user_id = $1
+           ) all_days`,
+          [auth.userId]
+        ),
+        pool.query<{
+          id: string;
+          name: string;
+          avatar_color: string;
+          avatar_icon: string | null;
+          avatar_image_url: string | null;
+          mode: string;
+        }>(
+          `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, mode
+           FROM personas
+           WHERE user_id = $1`,
+          [auth.userId]
+        ),
+        pool.query<{
+          persona_id: string;
+          total_duration: string | number;
+          call_count: string | number;
+        }>(
+          `SELECT
+             persona_id,
+             COALESCE(SUM(GREATEST(duration_seconds, 0)), 0)::int AS total_duration,
+             COUNT(*)::int AS call_count
+           FROM usage_sessions
+           WHERE user_id = $1
+           GROUP BY persona_id`,
+          [auth.userId]
+        ),
+        pool.query<{
+          persona_id: string;
+          message_count: string | number;
+        }>(
+          `SELECT persona_id, COUNT(*)::int AS message_count
+           FROM messages
+           WHERE user_id = $1 AND role IN ('user', 'model')
+           GROUP BY persona_id`,
+          [auth.userId]
+        ),
+        pool.query<{
+          persona_id: string;
+          total_duration: string | number;
+          call_count: string | number;
+        }>(
+          `SELECT
+             persona_id,
+             COALESCE(SUM(GREATEST(duration_seconds, 0)), 0)::int AS total_duration,
+             COUNT(*)::int AS call_count
+           FROM call_summaries
+           WHERE user_id = $1
+           GROUP BY persona_id`,
+          [auth.userId]
+        ),
+      ]);
+
+      const usageTotals = usageTotalsRes.rows[0];
+      const totalCalls = Math.max(0, Number(usageTotals?.total_calls) || 0);
+      const totalDurationSeconds = Math.max(0, Number(usageTotals?.total_duration) || 0);
+      const longestCallSeconds = Math.max(0, Number(usageTotals?.longest_call) || 0);
+      const liveCalls = Math.max(0, Number(usageTotals?.live_calls) || 0);
+      const duplexCalls = Math.max(0, Number(usageTotals?.duplex_calls) || 0);
+      const liveDurationSeconds = Math.max(0, Number(usageTotals?.live_duration) || 0);
+      const duplexDurationSeconds = Math.max(0, Number(usageTotals?.duplex_duration) || 0);
+      const totalMessages = Math.max(0, Number(msgTotalRes.rows[0]?.total_messages) || 0);
+
+      const dailyInputs: DailyActivityInput[] = [
+        ...dailyUsageRes.rows.map((r) => ({
+          dateKey: r.date_key,
+          durationSeconds: Math.max(0, Number(r.duration_seconds) || 0),
+          calls: Math.max(0, Number(r.calls) || 0),
+        })),
+        ...dailyMessagesRes.rows.map((r) => ({
+          dateKey: r.date_key,
+          messages: Math.max(0, Number(r.messages) || 0),
+        })),
+      ];
+
+      const usageMap = new Map<string, { duration: number; calls: number }>();
+      for (const row of usageByPersonaRes.rows) {
+        usageMap.set(row.persona_id, {
+          duration: Math.max(0, Number(row.total_duration) || 0),
+          calls: Math.max(0, Number(row.call_count) || 0),
+        });
+      }
+      const summaryMap = new Map<string, { duration: number; calls: number }>();
+      for (const row of summariesFallbackRes.rows) {
+        summaryMap.set(row.persona_id, {
+          duration: Math.max(0, Number(row.total_duration) || 0),
+          calls: Math.max(0, Number(row.call_count) || 0),
+        });
+      }
+      const msgMap = new Map<string, number>();
+      for (const row of messagesByPersonaRes.rows) {
+        msgMap.set(row.persona_id, Math.max(0, Number(row.message_count) || 0));
+      }
+
+      const personaBreakdown: PersonaStatBreakdown[] = personasRes.rows.map((p) => {
+        const u = usageMap.get(p.id);
+        const s = summaryMap.get(p.id);
+        const duration = u && u.duration > 0 ? u.duration : (s?.duration ?? 0);
+        const calls = u && u.calls > 0 ? u.calls : (s?.calls ?? 0);
+        return {
+          personaId: p.id,
+          name: p.name,
+          avatarColor: p.avatar_color,
+          avatarIcon: sanitizeAvatarIcon(p.avatar_icon),
+          avatarImageUrl: sanitizeAvatarImageUrl(p.avatar_image_url),
+          mode: p.mode === 'duplex' ? 'duplex' : 'live',
+          totalDurationSeconds: duration,
+          callCount: calls,
+          messageCount: msgMap.get(p.id) ?? 0,
+        };
+      });
+
+      const now = new Date();
+      res.json({
+        source: 'postgres',
+        totalDurationSeconds,
+        totalCalls,
+        longestCallSeconds,
+        activeStreakDays: computeConsecutiveDayStreak(
+          activeDaysRes.rows.map((r) => r.date_key),
+          now
+        ),
+        totalMessages,
+        modeBreakdown: {
+          liveCalls,
+          duplexCalls,
+          liveDurationSeconds,
+          duplexDurationSeconds,
+        },
+        dailyActivity: build14DayActivitySeries(dailyInputs, now),
+        personaBreakdown: sortPersonaBreakdown(personaBreakdown),
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to load usage stats.' });
     }
   });
 

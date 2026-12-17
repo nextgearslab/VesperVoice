@@ -33,9 +33,11 @@ import {
   authenticateWsUpgrade,
   createAuthRouter,
   getUserDecryptedApiKey,
+  requireAdmin,
   requireAuth,
 } from './src/server/auth.ts';
 import type { RequestWithAuth } from './src/server/auth.ts';
+import { createAdminRouter } from './src/server/adminRoutes.ts';
 import { getBuildInfo } from './src/server/buildInfo.ts';
 import { initDatabase, isDbConfigured, isDbConnected } from './src/server/db.ts';
 import { createStorageRouter } from './src/server/storageRoutes.ts';
@@ -1091,7 +1093,10 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // Protected Postgres persistence & sync endpoints (/api/personas*, /api/memory*, /api/settings, /api/import, /api/usage*)
+  // Admin-only control panel routes (requireAuth + requireAdmin -> 403 for non-admins)
+  app.use('/api/admin', requireAuth, requireAdmin, createAdminRouter());
+
+  // Protected Postgres persistence & sync endpoints (/api/personas*, /api/memory*, /api/settings, /api/import, /api/usage*, /api/stats)
   app.use('/api', requireAuth, createStorageRouter({ getTextClient }));
 
   if (!IS_PRODUCTION) {

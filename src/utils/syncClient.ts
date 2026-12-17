@@ -8,6 +8,7 @@ import type {
   PersonaMemoryBundle,
   PersonaMemoryState,
 } from './memoryHelpers';
+import type { PersonaAvatarIconId } from './personaAvatar';
 import {
   createStarterPersonas,
   loadPersonaStore,
@@ -15,6 +16,7 @@ import {
 } from './personaStorage';
 import type { Persona, PersonaMode } from './personaStorage';
 import type { StorageLike } from './settingsStorage';
+import type { UserStatsResponse } from './statsHelpers';
 
 export interface AuthUser {
   id: string;
@@ -26,6 +28,7 @@ export interface AuthMeResponse {
   authEnabled: boolean;
   user: AuthUser | null;
   allowRegistration: boolean;
+  allowPublicRegistration?: boolean;
   hasUsers: boolean;
 }
 
@@ -43,8 +46,37 @@ export interface SyncedUserSettings {
   googleSearchEnabled: boolean;
   pushToTalkEnabled: boolean;
   callChimesEnabled: boolean;
+  alwaysShowTelemetry?: boolean;
   aiVolume: number;
   activePersonaId: string | null;
+}
+
+export interface AdminInviteCode {
+  code: string;
+  label: string;
+  maxUses: number;
+  usesCount: number;
+  expiresAt: string | null;
+  revoked: boolean;
+  createdAt: string;
+  createdByUsername: string | null;
+}
+
+export interface AdminUserSummary {
+  id: string;
+  username: string;
+  role: 'admin' | 'user';
+  createdAt: string;
+  totalCalls: number;
+  liveSeconds: number;
+  duplexSeconds: number;
+  messageCount: number;
+}
+
+export interface AdminOverviewResponse {
+  allowPublicRegistration: boolean;
+  inviteCodes: AdminInviteCode[];
+  users: AdminUserSummary[];
 }
 
 export interface SyncedSettingsResponse {
@@ -98,11 +130,16 @@ export async function loginAccount(username: string, password: string): Promise<
 
 export async function registerAccount(
   username: string,
-  password: string
+  password: string,
+  inviteCode?: string
 ): Promise<{ user: AuthUser; allowRegistration: boolean }> {
   return apiJson<{ user: AuthUser; allowRegistration: boolean }>('/api/auth/register', {
     method: 'POST',
-    body: JSON.stringify({ username, password }),
+    body: JSON.stringify({
+      username,
+      password,
+      ...(inviteCode && inviteCode.trim().length > 0 ? { inviteCode: inviteCode.trim() } : {}),
+    }),
   });
 }
 
@@ -126,6 +163,8 @@ export async function createDbPersona(persona: Persona, sortOrder = 0): Promise<
       id: persona.id,
       name: persona.name,
       avatarColor: persona.avatarColor,
+      avatarIcon: persona.avatarIcon ?? null,
+      avatarImageUrl: persona.avatarImageUrl ?? null,
       voiceName: persona.voiceName,
       mode: persona.mode,
       systemInstruction: persona.systemInstruction,
@@ -140,6 +179,8 @@ export async function updateDbPersona(
   patch: Partial<{
     name: string;
     avatarColor: string;
+    avatarIcon: PersonaAvatarIconId | null;
+    avatarImageUrl: string | null;
     voiceName: string;
     mode: PersonaMode;
     systemInstruction: string;
@@ -237,6 +278,45 @@ export async function endDbUsageSession(
     method: 'POST',
     body: JSON.stringify({ durationSeconds }),
   });
+}
+
+// ---- Stats & Admin API ----
+
+export async function fetchDbStats(): Promise<UserStatsResponse> {
+  return apiJson<UserStatsResponse>('/api/stats', { method: 'GET' });
+}
+
+export async function fetchAdminOverview(): Promise<AdminOverviewResponse> {
+  return apiJson<AdminOverviewResponse>('/api/admin/overview', { method: 'GET' });
+}
+
+export async function updateAdminConfig(
+  allowPublicRegistration: boolean
+): Promise<{ ok: boolean; allowPublicRegistration: boolean }> {
+  return apiJson<{ ok: boolean; allowPublicRegistration: boolean }>('/api/admin/config', {
+    method: 'PUT',
+    body: JSON.stringify({ allowPublicRegistration }),
+  });
+}
+
+export async function createAdminInvite(payload: {
+  label?: string;
+  maxUses?: number;
+  expiresInDays?: number | null;
+}): Promise<{ invite: AdminInviteCode }> {
+  return apiJson<{ invite: AdminInviteCode }>('/api/admin/invites', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function revokeAdminInvite(
+  code: string
+): Promise<{ ok: boolean; code: string; revoked: boolean }> {
+  return apiJson<{ ok: boolean; code: string; revoked: boolean }>(
+    `/api/admin/invites/${encodeURIComponent(code)}`,
+    { method: 'DELETE' }
+  );
 }
 
 // ---- Living 3-Layer Memory API ----
@@ -408,6 +488,8 @@ export function detectLegacyLocalData(storage?: StorageLike | null): LegacyLocal
       starter.voiceName !== persona.voiceName ||
       starter.mode !== persona.mode ||
       starter.avatarColor !== persona.avatarColor ||
+      Boolean(persona.avatarIcon) ||
+      Boolean(persona.avatarImageUrl) ||
       starter.systemInstruction !== persona.systemInstruction
     ) {
       hasCustomPersonaOrEdit = true;
