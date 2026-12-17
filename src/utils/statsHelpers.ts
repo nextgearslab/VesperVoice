@@ -2,12 +2,23 @@ import { isDividerEntry, resolveCaptionTimestamp } from './captions.ts';
 import type { LocalMemoryStoreState } from './memoryStorage.ts';
 import type { PersonaAvatarIconId } from './personaAvatar.ts';
 import type { Persona, PersonaMode } from './personaStorage.ts';
+import {
+  formatDeviceTypeLabel,
+  formatModelDisplayName,
+  normalizeDeviceType,
+} from './usageTracking.ts';
+import type { UsageDeviceType, UsageEngineType } from './usageTracking.ts';
+
+export type StatsTimeframe = 'today' | '7d' | '30d' | 'all';
+export type StatsRollupGranularity = 'daily' | 'weekly' | 'monthly';
 
 export interface DailyActivityInput {
-  dateKey: string; // YYYY-MM-DD (UTC)
+  dateKey: string; // YYYY-MM-DD
   durationSeconds?: number;
   calls?: number;
   messages?: number;
+  userMessages?: number;
+  aiMessages?: number;
 }
 
 export interface DailyActivityPoint {
@@ -16,6 +27,76 @@ export interface DailyActivityPoint {
   durationSeconds: number;
   calls: number;
   messages: number;
+  userMessages: number;
+  aiMessages: number;
+}
+
+export interface RollupActivityInput {
+  bucketKey: string; // YYYY-MM-DD (week Monday) or YYYY-MM (month)
+  durationSeconds?: number;
+  calls?: number;
+  messages?: number;
+  userMessages?: number;
+  aiMessages?: number;
+}
+
+export interface RollupActivityPoint {
+  bucketKey: string;
+  label: string;
+  durationSeconds: number;
+  calls: number;
+  messages: number;
+  userMessages: number;
+  aiMessages: number;
+}
+
+export interface HourlyActivityInput {
+  hour: number; // 0..23
+  durationSeconds?: number;
+  calls?: number;
+  messages?: number;
+}
+
+export interface HourlyActivityPoint {
+  hour: number;
+  label: string;
+  shortLabel: string;
+  durationSeconds: number;
+  calls: number;
+  messages: number;
+}
+
+export interface MessageStatBreakdown {
+  total: number;
+  userMessages: number;
+  aiMessages: number;
+  voiceMessages: number;
+  typedMessages: number;
+  imagesSent: number;
+}
+
+export interface ModelStatBreakdown {
+  model: string;
+  displayName: string;
+  engine: UsageEngineType;
+  calls: number;
+  durationSeconds: number;
+  sharePct: number;
+}
+
+export interface DeviceStatBreakdown {
+  deviceType: UsageDeviceType;
+  label: string;
+  calls: number;
+  durationSeconds: number;
+  sharePct: number;
+}
+
+export interface VisionTelemetrySummary {
+  imagesSent: number;
+  screenWatchCalls: number;
+  cameraCalls: number;
+  totalReconnects: number;
 }
 
 export interface PersonaStatBreakdown {
@@ -28,22 +109,37 @@ export interface PersonaStatBreakdown {
   totalDurationSeconds: number;
   callCount: number;
   messageCount: number;
+  userMessages: number;
+  aiMessages: number;
+  imagesSent: number;
+  sharePct: number;
+  isDeleted?: boolean;
 }
 
 export interface UserStatsResponse {
   source: 'postgres' | 'local';
+  timeframe: StatsTimeframe;
+  timeZone: string;
   totalDurationSeconds: number;
+  averageCallSeconds: number;
   totalCalls: number;
   longestCallSeconds: number;
   activeStreakDays: number;
   totalMessages: number;
+  messageBreakdown: MessageStatBreakdown;
   modeBreakdown: {
     liveCalls: number;
     duplexCalls: number;
     liveDurationSeconds: number;
     duplexDurationSeconds: number;
   };
+  modelBreakdown: ModelStatBreakdown[];
+  deviceBreakdown: DeviceStatBreakdown[];
+  visionStats: VisionTelemetrySummary;
   dailyActivity: DailyActivityPoint[];
+  weeklyActivity: RollupActivityPoint[];
+  monthlyActivity: RollupActivityPoint[];
+  hourlyActivity: HourlyActivityPoint[];
   personaBreakdown: PersonaStatBreakdown[];
 }
 
@@ -63,6 +159,24 @@ const MONTH_SHORT_NAMES = [
 ] as const;
 
 const DATE_KEY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const MONTH_KEY_PATTERN = /^\d{4}-\d{2}$/;
+
+export function normalizeStatsTimeframe(raw: unknown): StatsTimeframe {
+  if (typeof raw === 'string') {
+    const lower = raw.trim().toLowerCase();
+    if (lower === 'today' || lower === '7d' || lower === '30d' || lower === 'all') {
+      return lower;
+    }
+  }
+  return 'all';
+}
+
+export function computePercentageShare(part: number, total: number): number {
+  if (!Number.isFinite(part) || !Number.isFinite(total) || total <= 0 || part <= 0) {
+    return 0;
+  }
+  return Math.max(0, Math.min(100, Math.round((part / total) * 100)));
+}
 
 /**
  * Formats a duration in seconds into a crisp human-readable string (e.g. "0m", "45s", "18m", "4h 18m").
@@ -85,6 +199,71 @@ export function formatTalkDuration(totalSeconds: number): string {
 }
 
 /**
+ * Formats a byte size (e.g. `pg_database_size`) into compact human-readable units.
+ */
+export function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return '0 B';
+  }
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'] as const;
+  let value = bytes;
+  let unitIdx = 0;
+  while (value >= 1024 && unitIdx < units.length - 1) {
+    value /= 1024;
+    unitIdx += 1;
+  }
+  if (unitIdx === 0) {
+    return `${Math.round(value)} B`;
+  }
+  const decimals = value >= 100 ? 0 : value >= 10 ? 1 : 2;
+  return `${value.toFixed(decimals)} ${units[unitIdx]}`;
+}
+
+/**
+ * Formats an ISO timestamp as compact relative recency ("Just now", "4m ago", "2h ago", "Yesterday", "Dec 15").
+ */
+export function formatRelativeTimestamp(
+  iso: string | null | undefined,
+  nowMs: number = Date.now()
+): string {
+  if (!iso) return '—';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '—';
+
+  const diffSec = Math.floor((nowMs - ms) / 1000);
+  if (diffSec < 60) return 'Just now';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86_400) return `${Math.floor(diffSec / 3600)}h ago`;
+
+  const target = new Date(ms);
+  const nowDate = new Date(nowMs);
+  const startOfTarget = new Date(target.getFullYear(), target.getMonth(), target.getDate());
+  const startOfToday = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate());
+  const diffDays = Math.round((startOfToday.getTime() - startOfTarget.getTime()) / 86_400_000);
+  if (diffDays === 1) return 'Yesterday';
+
+  const month = MONTH_SHORT_NAMES[target.getMonth()] ?? '';
+  if (target.getFullYear() === nowDate.getFullYear()) {
+    return `${month} ${target.getDate()}`;
+  }
+  return `${month} ${target.getDate()}, ${target.getFullYear()}`;
+}
+
+/**
+ * Returns true if an active session heartbeat timestamp is within `windowMs` (default 60s).
+ */
+export function isHeartbeatActive(
+  lastSeenIso: string | null | undefined,
+  nowMs: number = Date.now(),
+  windowMs = 60_000
+): boolean {
+  if (!lastSeenIso) return false;
+  const ms = Date.parse(lastSeenIso);
+  if (!Number.isFinite(ms)) return false;
+  return nowMs - ms <= windowMs && nowMs - ms >= -60_000;
+}
+
+/**
  * Returns the UTC calendar date key "YYYY-MM-DD" for a Date or epoch ms.
  */
 export function toUtcDateKey(input: Date | number): string {
@@ -98,8 +277,77 @@ export function toUtcDateKey(input: Date | number): string {
   return `${yyyy}-${mm}-${dd}`;
 }
 
+/**
+ * Returns a calendar date key "YYYY-MM-DD" in the requested IANA timezone (falling back safely to UTC).
+ */
+export function toTimeZoneDateKey(input: Date | number, timeZone?: string): string {
+  const d = input instanceof Date ? input : new Date(input);
+  if (!Number.isFinite(d.getTime())) {
+    return '';
+  }
+  if (!timeZone || timeZone.toUpperCase() === 'UTC') {
+    return toUtcDateKey(d);
+  }
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(d);
+    const yyyy = parts.find((p) => p.type === 'year')?.value;
+    const mm = parts.find((p) => p.type === 'month')?.value;
+    const dd = parts.find((p) => p.type === 'day')?.value;
+    if (yyyy && mm && dd) {
+      return `${yyyy}-${mm}-${dd}`;
+    }
+  } catch {
+    // Fallback to UTC when timezone identifier is unavailable
+  }
+  return toUtcDateKey(d);
+}
+
+export function getHourInTimeZone(input: Date | number, timeZone?: string): number {
+  const d = input instanceof Date ? input : new Date(input);
+  if (!Number.isFinite(d.getTime())) {
+    return 0;
+  }
+  if (!timeZone || timeZone.toUpperCase() === 'UTC') {
+    return d.getUTCHours();
+  }
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      hour: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(d);
+    const hh = Number(parts.find((p) => p.type === 'hour')?.value);
+    if (Number.isFinite(hh) && hh >= 0 && hh <= 23) {
+      return hh;
+    }
+  } catch {
+    // Fallback below
+  }
+  return d.getUTCHours();
+}
+
+function parseDateKeyAsUtcDate(dateKey: string): Date | null {
+  if (!DATE_KEY_PATTERN.test(dateKey)) return null;
+  const year = Number(dateKey.slice(0, 4));
+  const month = Number(dateKey.slice(5, 7)) - 1;
+  const day = Number(dateKey.slice(8, 10));
+  const date = new Date(Date.UTC(year, month, day));
+  return Number.isFinite(date.getTime()) ? date : null;
+}
+
 function addUtcDays(date: Date, deltaDays: number): Date {
   return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + deltaDays));
+}
+
+function startOfIsoWeekUtc(date: Date): Date {
+  const day = date.getUTCDay(); // 0 = Sun, 1 = Mon, ... 6 = Sat
+  const diffToMonday = day === 0 ? -6 : 1 - day;
+  return addUtcDays(date, diffToMonday);
 }
 
 function formatDateKeyShortLabel(dateKey: string): string {
@@ -110,13 +358,42 @@ function formatDateKeyShortLabel(dateKey: string): string {
   return `${month} ${dayNum}`;
 }
 
+function formatMonthKeyLabel(monthKey: string, includeYear: boolean): string {
+  if (!MONTH_KEY_PATTERN.test(monthKey)) return monthKey;
+  const year = monthKey.slice(2, 4);
+  const monthIdx = Number(monthKey.slice(5, 7)) - 1;
+  const month = MONTH_SHORT_NAMES[monthIdx] ?? monthKey;
+  return includeYear ? `${month} '${year}` : month;
+}
+
+export function formatHourShortLabel(hour: number): string {
+  const h = ((Math.floor(hour) % 24) + 24) % 24;
+  if (h === 0) return '12a';
+  if (h < 12) return `${h}a`;
+  if (h === 12) return '12p';
+  return `${h - 12}p`;
+}
+
+export function formatHourRangeLabel(hour: number): string {
+  const h = ((Math.floor(hour) % 24) + 24) % 24;
+  const next = (h + 1) % 24;
+  const fmt = (val: number) => {
+    if (val === 0) return '12 AM';
+    if (val < 12) return `${val} AM`;
+    if (val === 12) return '12 PM';
+    return `${val - 12} PM`;
+  };
+  return `${fmt(h)} – ${fmt(next)}`;
+}
+
 /**
  * Computes consecutive active days ending today (or yesterday if no activity yet today),
- * using UTC YYYY-MM-DD date keys so client & server calculations match deterministically.
+ * using YYYY-MM-DD date keys (UTC by default, or anchored to `anchorDateKey` in user's local timezone).
  */
 export function computeConsecutiveDayStreak(
   activityDateKeys: Iterable<string>,
-  now: Date = new Date()
+  now: Date = new Date(),
+  anchorDateKey?: string
 ): number {
   const validDays = new Set<string>();
   for (const rawKey of activityDateKeys) {
@@ -128,7 +405,9 @@ export function computeConsecutiveDayStreak(
     return 0;
   }
 
-  const todayDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const todayDate =
+    (anchorDateKey ? parseDateKeyAsUtcDate(anchorDateKey) : null) ??
+    new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
   const todayKey = toUtcDateKey(todayDate);
   const yesterdayDate = addUtcDays(todayDate, -1);
   const yesterdayKey = toUtcDateKey(yesterdayDate);
@@ -151,30 +430,49 @@ export function computeConsecutiveDayStreak(
 }
 
 /**
- * Builds an exact 14-day UTC activity series [now - 13d .. now], zero-filling quiet days
+ * Builds an exact N-day activity series [anchor - (days-1) .. anchor], zero-filling quiet days
  * and merging multiple rows per day cleanly.
  */
-export function build14DayActivitySeries(
+export function buildDailyActivitySeries(
   rows: readonly DailyActivityInput[],
-  now: Date = new Date()
+  days = 14,
+  now: Date = new Date(),
+  anchorDateKey?: string
 ): DailyActivityPoint[] {
-  const totalsByDay = new Map<string, { durationSeconds: number; calls: number; messages: number }>();
+  const clampedDays = Math.max(1, Math.min(90, Math.floor(days)));
+  const totalsByDay = new Map<
+    string,
+    { durationSeconds: number; calls: number; messages: number; userMessages: number; aiMessages: number }
+  >();
 
   for (const row of rows) {
     const key = typeof row.dateKey === 'string' ? row.dateKey.trim() : '';
     if (!DATE_KEY_PATTERN.test(key)) continue;
-    const prev = totalsByDay.get(key) ?? { durationSeconds: 0, calls: 0, messages: 0 };
+    const prev = totalsByDay.get(key) ?? {
+      durationSeconds: 0,
+      calls: 0,
+      messages: 0,
+      userMessages: 0,
+      aiMessages: 0,
+    };
+    const userMsgs = Math.max(0, Math.round(Number(row.userMessages) || 0));
+    const aiMsgs = Math.max(0, Math.round(Number(row.aiMessages) || 0));
+    const explicitMsgs = Math.max(0, Math.round(Number(row.messages) || 0));
     prev.durationSeconds += Math.max(0, Math.round(Number(row.durationSeconds) || 0));
     prev.calls += Math.max(0, Math.round(Number(row.calls) || 0));
-    prev.messages += Math.max(0, Math.round(Number(row.messages) || 0));
+    prev.userMessages += userMsgs;
+    prev.aiMessages += aiMsgs;
+    prev.messages += explicitMsgs > 0 ? explicitMsgs : userMsgs + aiMsgs;
     totalsByDay.set(key, prev);
   }
 
-  const todayUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const todayAnchor =
+    (anchorDateKey ? parseDateKeyAsUtcDate(anchorDateKey) : null) ??
+    new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
   const series: DailyActivityPoint[] = [];
 
-  for (let offset = -13; offset <= 0; offset += 1) {
-    const dayDate = addUtcDays(todayUtc, offset);
+  for (let offset = -(clampedDays - 1); offset <= 0; offset += 1) {
+    const dayDate = addUtcDays(todayAnchor, offset);
     const dateKey = toUtcDateKey(dayDate);
     const bucket = totalsByDay.get(dateKey);
     series.push({
@@ -183,10 +481,196 @@ export function build14DayActivitySeries(
       durationSeconds: bucket?.durationSeconds ?? 0,
       calls: bucket?.calls ?? 0,
       messages: bucket?.messages ?? 0,
+      userMessages: bucket?.userMessages ?? 0,
+      aiMessages: bucket?.aiMessages ?? 0,
     });
   }
 
   return series;
+}
+
+/**
+ * Builds an exact 14-day UTC activity series [now - 13d .. now], zero-filling quiet days
+ * and merging multiple rows per day cleanly.
+ */
+export function build14DayActivitySeries(
+  rows: readonly DailyActivityInput[],
+  now: Date = new Date()
+): DailyActivityPoint[] {
+  return buildDailyActivitySeries(rows, 14, now);
+}
+
+/**
+ * Builds a zero-filled ISO-week (Monday-start) rollup series for the last `weeks` weeks.
+ */
+export function buildWeeklyRollupSeries(
+  rows: readonly RollupActivityInput[],
+  weeks = 12,
+  now: Date = new Date(),
+  anchorDateKey?: string
+): RollupActivityPoint[] {
+  const clampedWeeks = Math.max(1, Math.min(52, Math.floor(weeks)));
+  const totalsByWeek = new Map<
+    string,
+    { durationSeconds: number; calls: number; messages: number; userMessages: number; aiMessages: number }
+  >();
+
+  for (const row of rows) {
+    const parsed = typeof row.bucketKey === 'string' ? parseDateKeyAsUtcDate(row.bucketKey.trim()) : null;
+    if (!parsed) continue;
+    const weekKey = toUtcDateKey(startOfIsoWeekUtc(parsed));
+    const prev = totalsByWeek.get(weekKey) ?? {
+      durationSeconds: 0,
+      calls: 0,
+      messages: 0,
+      userMessages: 0,
+      aiMessages: 0,
+    };
+    const userMsgs = Math.max(0, Math.round(Number(row.userMessages) || 0));
+    const aiMsgs = Math.max(0, Math.round(Number(row.aiMessages) || 0));
+    const explicitMsgs = Math.max(0, Math.round(Number(row.messages) || 0));
+    prev.durationSeconds += Math.max(0, Math.round(Number(row.durationSeconds) || 0));
+    prev.calls += Math.max(0, Math.round(Number(row.calls) || 0));
+    prev.userMessages += userMsgs;
+    prev.aiMessages += aiMsgs;
+    prev.messages += explicitMsgs > 0 ? explicitMsgs : userMsgs + aiMsgs;
+    totalsByWeek.set(weekKey, prev);
+  }
+
+  const todayAnchor =
+    (anchorDateKey ? parseDateKeyAsUtcDate(anchorDateKey) : null) ??
+    new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const currentWeekStart = startOfIsoWeekUtc(todayAnchor);
+  const series: RollupActivityPoint[] = [];
+
+  for (let offset = -(clampedWeeks - 1); offset <= 0; offset += 1) {
+    const weekStart = addUtcDays(currentWeekStart, offset * 7);
+    const bucketKey = toUtcDateKey(weekStart);
+    const bucket = totalsByWeek.get(bucketKey);
+    series.push({
+      bucketKey,
+      label: `Wk ${formatDateKeyShortLabel(bucketKey)}`,
+      durationSeconds: bucket?.durationSeconds ?? 0,
+      calls: bucket?.calls ?? 0,
+      messages: bucket?.messages ?? 0,
+      userMessages: bucket?.userMessages ?? 0,
+      aiMessages: bucket?.aiMessages ?? 0,
+    });
+  }
+
+  return series;
+}
+
+/**
+ * Builds a zero-filled monthly rollup series (`YYYY-MM`) for the last `months` months.
+ */
+export function buildMonthlyRollupSeries(
+  rows: readonly RollupActivityInput[],
+  months = 12,
+  now: Date = new Date(),
+  anchorDateKey?: string
+): RollupActivityPoint[] {
+  const clampedMonths = Math.max(1, Math.min(24, Math.floor(months)));
+  const totalsByMonth = new Map<
+    string,
+    { durationSeconds: number; calls: number; messages: number; userMessages: number; aiMessages: number }
+  >();
+
+  for (const row of rows) {
+    const rawKey = typeof row.bucketKey === 'string' ? row.bucketKey.trim() : '';
+    const monthKey = MONTH_KEY_PATTERN.test(rawKey)
+      ? rawKey
+      : DATE_KEY_PATTERN.test(rawKey)
+        ? rawKey.slice(0, 7)
+        : '';
+    if (!monthKey) continue;
+    const prev = totalsByMonth.get(monthKey) ?? {
+      durationSeconds: 0,
+      calls: 0,
+      messages: 0,
+      userMessages: 0,
+      aiMessages: 0,
+    };
+    const userMsgs = Math.max(0, Math.round(Number(row.userMessages) || 0));
+    const aiMsgs = Math.max(0, Math.round(Number(row.aiMessages) || 0));
+    const explicitMsgs = Math.max(0, Math.round(Number(row.messages) || 0));
+    prev.durationSeconds += Math.max(0, Math.round(Number(row.durationSeconds) || 0));
+    prev.calls += Math.max(0, Math.round(Number(row.calls) || 0));
+    prev.userMessages += userMsgs;
+    prev.aiMessages += aiMsgs;
+    prev.messages += explicitMsgs > 0 ? explicitMsgs : userMsgs + aiMsgs;
+    totalsByMonth.set(monthKey, prev);
+  }
+
+  const anchor =
+    (anchorDateKey ? parseDateKeyAsUtcDate(anchorDateKey) : null) ??
+    new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const anchorYear = anchor.getUTCFullYear();
+  const anchorMonth = anchor.getUTCMonth();
+
+  const keys: string[] = [];
+  for (let offset = -(clampedMonths - 1); offset <= 0; offset += 1) {
+    const monthDate = new Date(Date.UTC(anchorYear, anchorMonth + offset, 1));
+    const yyyy = monthDate.getUTCFullYear();
+    const mm = String(monthDate.getUTCMonth() + 1).padStart(2, '0');
+    keys.push(`${yyyy}-${mm}`);
+  }
+  const spansMultipleYears = keys.length > 1 && keys[0].slice(0, 4) !== keys[keys.length - 1].slice(0, 4);
+
+  return keys.map((bucketKey) => {
+    const bucket = totalsByMonth.get(bucketKey);
+    return {
+      bucketKey,
+      label: formatMonthKeyLabel(bucketKey, spansMultipleYears),
+      durationSeconds: bucket?.durationSeconds ?? 0,
+      calls: bucket?.calls ?? 0,
+      messages: bucket?.messages ?? 0,
+      userMessages: bucket?.userMessages ?? 0,
+      aiMessages: bucket?.aiMessages ?? 0,
+    };
+  });
+}
+
+/**
+ * Builds an exact 24-bucket hourly activity series (`0..23`) for peak-hour visualization.
+ */
+export function build24HourActivitySeries(
+  rows: readonly HourlyActivityInput[]
+): HourlyActivityPoint[] {
+  const buckets = Array.from({ length: 24 }, (_, hour) => ({
+    hour,
+    label: formatHourRangeLabel(hour),
+    shortLabel: formatHourShortLabel(hour),
+    durationSeconds: 0,
+    calls: 0,
+    messages: 0,
+  }));
+
+  for (const row of rows) {
+    const h = Math.floor(Number(row.hour));
+    if (!Number.isFinite(h) || h < 0 || h > 23) continue;
+    buckets[h].durationSeconds += Math.max(0, Math.round(Number(row.durationSeconds) || 0));
+    buckets[h].calls += Math.max(0, Math.round(Number(row.calls) || 0));
+    buckets[h].messages += Math.max(0, Math.round(Number(row.messages) || 0));
+  }
+
+  return buckets;
+}
+
+export function findPeakActivityHour(
+  hourly: readonly HourlyActivityPoint[],
+  metric: 'duration' | 'messages' = 'duration'
+): HourlyActivityPoint | null {
+  let peak: HourlyActivityPoint | null = null;
+  for (const point of hourly) {
+    const val = metric === 'duration' ? point.durationSeconds : point.messages;
+    if (val <= 0) continue;
+    const peakVal = peak ? (metric === 'duration' ? peak.durationSeconds : peak.messages) : 0;
+    if (!peak || val > peakVal) {
+      peak = point;
+    }
+  }
+  return peak;
 }
 
 /**
@@ -209,19 +693,46 @@ export function sortPersonaBreakdown(
   });
 }
 
+function isDateKeyWithinTimeframe(
+  dateKey: string,
+  timeframe: StatsTimeframe,
+  anchorDateKey: string
+): boolean {
+  if (timeframe === 'all') return true;
+  if (!DATE_KEY_PATTERN.test(dateKey) || !DATE_KEY_PATTERN.test(anchorDateKey)) return false;
+  if (timeframe === 'today') return dateKey === anchorDateKey;
+  const anchorDate = parseDateKeyAsUtcDate(anchorDateKey);
+  const targetDate = parseDateKeyAsUtcDate(dateKey);
+  if (!anchorDate || !targetDate) return false;
+  const diffDays = Math.floor((anchorDate.getTime() - targetDate.getTime()) / 86_400_000);
+  if (timeframe === '7d') return diffDays >= 0 && diffDays < 7;
+  if (timeframe === '30d') return diffDays >= 0 && diffDays < 30;
+  return true;
+}
+
 /**
  * Client-side fallback stats aggregator when Postgres is disabled (local-only mode).
- * Computes totals, 14-day chart, streak, and per-persona breakdown from saved captions & call summaries.
+ * Computes totals, timeframes, daily/weekly/monthly rollups, 24h peak hours, streak,
+ * You/AI & voice/typed splits, and per-persona breakdown from saved captions & call summaries.
  */
 export function computeClientFallbackStats(
   personas: readonly Persona[],
   memoryStore: LocalMemoryStoreState,
-  now: Date = new Date()
+  now: Date = new Date(),
+  options: { timeframe?: StatsTimeframe; timeZone?: string } = {}
 ): UserStatsResponse {
+  const timeframe = normalizeStatsTimeframe(options.timeframe);
+  const timeZone = options.timeZone?.trim() || 'UTC';
+  const anchorDateKey = toTimeZoneDateKey(now, timeZone) || toUtcDateKey(now);
+
   let totalDurationSeconds = 0;
   let totalCalls = 0;
   let longestCallSeconds = 0;
-  let totalMessages = 0;
+  let userMessages = 0;
+  let aiMessages = 0;
+  let voiceMessages = 0;
+  let typedMessages = 0;
+  let imagesSent = 0;
   let liveCalls = 0;
   let duplexCalls = 0;
   let liveDurationSeconds = 0;
@@ -229,9 +740,12 @@ export function computeClientFallbackStats(
 
   const activeDateKeys = new Set<string>();
   const dailyRows: DailyActivityInput[] = [];
+  const rollupRows: RollupActivityInput[] = [];
+  const hourlyRows: HourlyActivityInput[] = [];
   const breakdown: PersonaStatBreakdown[] = [];
 
   for (const persona of personas) {
+    // Strictly count only real user/model messages (never system/divider rows)
     const spoken = persona.captions.filter(
       (entry) =>
         !isDividerEntry(entry) &&
@@ -242,9 +756,24 @@ export function computeClientFallbackStats(
 
     let personaDuration = 0;
     let personaCalls = 0;
+    let personaUserMessages = 0;
+    let personaAiMessages = 0;
+    let personaImagesSent = 0;
 
     for (const summary of summaries) {
       const dur = Math.max(0, Math.round(summary.durationSeconds || 0));
+      const ms = Date.parse(summary.createdAt);
+      const key = Number.isFinite(ms) ? toTimeZoneDateKey(ms, timeZone) : '';
+      if (key) {
+        activeDateKeys.add(key);
+        dailyRows.push({ dateKey: key, durationSeconds: dur, calls: 1 });
+        rollupRows.push({ bucketKey: key, durationSeconds: dur, calls: 1 });
+      }
+
+      if (key && !isDateKeyWithinTimeframe(key, timeframe, anchorDateKey)) {
+        continue;
+      }
+
       personaDuration += dur;
       personaCalls += 1;
       totalDurationSeconds += dur;
@@ -259,25 +788,60 @@ export function computeClientFallbackStats(
         liveCalls += 1;
         liveDurationSeconds += dur;
       }
-
-      const ms = Date.parse(summary.createdAt);
       if (Number.isFinite(ms)) {
-        const key = toUtcDateKey(ms);
-        if (key) {
-          activeDateKeys.add(key);
-          dailyRows.push({ dateKey: key, durationSeconds: dur, calls: 1 });
-        }
+        hourlyRows.push({
+          hour: getHourInTimeZone(ms, timeZone),
+          durationSeconds: dur,
+          calls: 1,
+        });
       }
     }
 
     for (const cap of spoken) {
-      totalMessages += 1;
       const ts = resolveCaptionTimestamp(cap);
-      const key = toUtcDateKey(ts);
+      const key = toTimeZoneDateKey(ts, timeZone);
+      const isUser = cap.speaker === 'user';
       if (key) {
         activeDateKeys.add(key);
-        dailyRows.push({ dateKey: key, messages: 1 });
+        dailyRows.push({
+          dateKey: key,
+          messages: 1,
+          userMessages: isUser ? 1 : 0,
+          aiMessages: isUser ? 0 : 1,
+        });
+        rollupRows.push({
+          bucketKey: key,
+          messages: 1,
+          userMessages: isUser ? 1 : 0,
+          aiMessages: isUser ? 0 : 1,
+        });
       }
+
+      if (key && !isDateKeyWithinTimeframe(key, timeframe, anchorDateKey)) {
+        continue;
+      }
+
+      if (isUser) {
+        userMessages += 1;
+        personaUserMessages += 1;
+        if (cap.inputMode === 'text') {
+          typedMessages += 1;
+        } else if (cap.inputMode === 'voice') {
+          voiceMessages += 1;
+        }
+        if (cap.imageThumbnail) {
+          imagesSent += 1;
+          personaImagesSent += 1;
+        }
+      } else {
+        aiMessages += 1;
+        personaAiMessages += 1;
+      }
+
+      hourlyRows.push({
+        hour: getHourInTimeZone(ts, timeZone),
+        messages: 1,
+      });
     }
 
     breakdown.push({
@@ -289,24 +853,108 @@ export function computeClientFallbackStats(
       mode: persona.mode,
       totalDurationSeconds: personaDuration,
       callCount: personaCalls,
-      messageCount: spoken.length,
+      messageCount: personaUserMessages + personaAiMessages,
+      userMessages: personaUserMessages,
+      aiMessages: personaAiMessages,
+      imagesSent: personaImagesSent,
+      sharePct: 0,
     });
   }
 
+  const totalMessages = userMessages + aiMessages;
+  const averageCallSeconds = totalCalls > 0 ? Math.round(totalDurationSeconds / totalCalls) : 0;
+
+  const shareDenominator = totalDurationSeconds > 0 ? totalDurationSeconds : totalMessages;
+  const enrichedBreakdown = sortPersonaBreakdown(
+    breakdown.map((item) => ({
+      ...item,
+      sharePct: computePercentageShare(
+        totalDurationSeconds > 0 ? item.totalDurationSeconds : item.messageCount,
+        shareDenominator
+      ),
+    }))
+  );
+
+  const modelBreakdown: ModelStatBreakdown[] = [];
+  if (liveCalls > 0 || liveDurationSeconds > 0) {
+    modelBreakdown.push({
+      model: 'gemini-live-1',
+      displayName: formatModelDisplayName('gemini-live-1', 'live1'),
+      engine: 'live1',
+      calls: liveCalls,
+      durationSeconds: liveDurationSeconds,
+      sharePct: computePercentageShare(
+        totalDurationSeconds > 0 ? liveDurationSeconds : liveCalls,
+        totalDurationSeconds > 0 ? totalDurationSeconds : totalCalls
+      ),
+    });
+  }
+  if (duplexCalls > 0 || duplexDurationSeconds > 0) {
+    modelBreakdown.push({
+      model: 'gemini-live-duplex-1',
+      displayName: formatModelDisplayName('gemini-live-duplex-1', 'duplex1'),
+      engine: 'duplex1',
+      calls: duplexCalls,
+      durationSeconds: duplexDurationSeconds,
+      sharePct: computePercentageShare(
+        totalDurationSeconds > 0 ? duplexDurationSeconds : duplexCalls,
+        totalDurationSeconds > 0 ? totalDurationSeconds : totalCalls
+      ),
+    });
+  }
+
+  const localDeviceType = normalizeDeviceType('desktop');
+  const deviceBreakdown: DeviceStatBreakdown[] =
+    totalCalls > 0
+      ? [
+          {
+            deviceType: localDeviceType,
+            label: formatDeviceTypeLabel(localDeviceType),
+            calls: totalCalls,
+            durationSeconds: totalDurationSeconds,
+            sharePct: 100,
+          },
+        ]
+      : [];
+
+  const dailyDays = timeframe === '7d' ? 7 : timeframe === '30d' ? 30 : 14;
+
   return {
     source: 'local',
+    timeframe,
+    timeZone,
     totalDurationSeconds,
+    averageCallSeconds,
     totalCalls,
     longestCallSeconds,
-    activeStreakDays: computeConsecutiveDayStreak(activeDateKeys, now),
+    activeStreakDays: computeConsecutiveDayStreak(activeDateKeys, now, anchorDateKey),
     totalMessages,
+    messageBreakdown: {
+      total: totalMessages,
+      userMessages,
+      aiMessages,
+      voiceMessages,
+      typedMessages,
+      imagesSent,
+    },
     modeBreakdown: {
       liveCalls,
       duplexCalls,
       liveDurationSeconds,
       duplexDurationSeconds,
     },
-    dailyActivity: build14DayActivitySeries(dailyRows, now),
-    personaBreakdown: sortPersonaBreakdown(breakdown),
+    modelBreakdown,
+    deviceBreakdown,
+    visionStats: {
+      imagesSent,
+      screenWatchCalls: 0,
+      cameraCalls: 0,
+      totalReconnects: 0,
+    },
+    dailyActivity: buildDailyActivitySeries(dailyRows, dailyDays, now, anchorDateKey),
+    weeklyActivity: buildWeeklyRollupSeries(rollupRows, 12, now, anchorDateKey),
+    monthlyActivity: buildMonthlyRollupSeries(rollupRows, 12, now, anchorDateKey),
+    hourlyActivity: build24HourActivitySeries(hourlyRows),
+    personaBreakdown: enrichedBreakdown,
   };
 }

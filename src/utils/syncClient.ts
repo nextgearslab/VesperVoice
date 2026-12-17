@@ -21,7 +21,12 @@ import type {
   CustomPersonaTemplateInput,
 } from './personaTemplateStorage';
 import type { StorageLike } from './settingsStorage';
-import type { UserStatsResponse } from './statsHelpers';
+import type { StatsTimeframe, UserStatsResponse } from './statsHelpers';
+import type {
+  UsageEngineType,
+  UsageSessionStartPayload,
+  UsageSessionTelemetryCounters,
+} from './usageTracking';
 
 export interface AuthUser {
   id: string;
@@ -72,15 +77,42 @@ export interface AdminUserSummary {
   username: string;
   role: 'admin' | 'user';
   createdAt: string;
+  lastLoginAt: string | null;
+  lastActiveAt: string | null;
+  inCall: boolean;
+  activeEngine: UsageEngineType | null;
   totalCalls: number;
   liveSeconds: number;
   duplexSeconds: number;
+  userMessages: number;
+  aiMessages: number;
   messageCount: number;
+}
+
+export interface AdminInstanceHealth {
+  timeZone: string;
+  databaseSizeBytes: number;
+  activeCallsNow: number;
+  rowCounts: {
+    users: number;
+    personas: number;
+    messages: number;
+    usageSessions: number;
+    personaMemory: number;
+    callSummaries: number;
+  };
+  talkTimeSeconds: {
+    today: number;
+    last7Days: number;
+    last30Days: number;
+    allTime: number;
+  };
 }
 
 export interface AdminOverviewResponse {
   allowPublicRegistration: boolean;
   inviteCodes: AdminInviteCode[];
+  instanceHealth?: AdminInstanceHealth;
   users: AdminUserSummary[];
 }
 
@@ -262,6 +294,7 @@ export async function deleteDbCustomTemplate(id: string): Promise<void> {
 }
 
 export async function saveDbMessage(personaId: string, entry: CaptionEntry): Promise<void> {
+  const hasImage = Boolean(entry.imageThumbnail);
   await apiJson(`/api/personas/${encodeURIComponent(personaId)}/messages`, {
     method: 'POST',
     body: JSON.stringify({
@@ -269,6 +302,9 @@ export async function saveDbMessage(personaId: string, entry: CaptionEntry): Pro
       role: entry.speaker,
       text: entry.text,
       imageDataUrl: entry.imageThumbnail ?? null,
+      inputMode: entry.inputMode ?? null,
+      hasImage,
+      attachmentCount: hasImage ? 1 : 0,
       createdAt: entry.createdAt ?? new Date(entry.timestamp).toISOString(),
       timestamp: entry.timestamp,
       kind: entry.kind ?? (entry.speaker === 'system' ? 'divider' : 'message'),
@@ -351,50 +387,75 @@ export async function bulkImportToDb(payload: {
 }
 
 export async function startDbUsageSession(
-  personaId: string,
-  mode: PersonaMode
+  payload: UsageSessionStartPayload
 ): Promise<{ id: string }> {
   return apiJson<{ id: string }>('/api/usage/start', {
     method: 'POST',
-    body: JSON.stringify({ personaId, mode }),
+    body: JSON.stringify(payload),
   });
 }
 
 export async function endDbUsageSession(
   sessionId: string,
   durationSeconds: number,
+  counters?: UsageSessionTelemetryCounters,
   options: { keepalive?: boolean } = {}
 ): Promise<void> {
   await apiJson(`/api/usage/${encodeURIComponent(sessionId)}/end`, {
     method: 'POST',
-    body: JSON.stringify({ durationSeconds }),
+    body: JSON.stringify({
+      durationSeconds,
+      ...(counters ?? {}),
+    }),
     ...(options.keepalive ? { keepalive: true } : {}),
   });
 }
 
 /**
  * Lightweight periodic heartbeat (~20s) for an active call. The server computes elapsed
- * seconds from `started_at`, so Talk Time stays accurate even if the tab dies mid-call.
+ * seconds from `started_at`, and updates monotonic telemetry counters so Talk Time & turn
+ * counts stay accurate even if the tab dies mid-call.
  */
 export async function heartbeatDbUsageSession(
   sessionId: string,
+  counters?: UsageSessionTelemetryCounters,
   options: { keepalive?: boolean } = {}
 ): Promise<void> {
   await apiJson(`/api/usage/${encodeURIComponent(sessionId)}/heartbeat`, {
     method: 'POST',
-    body: '{}',
+    body: JSON.stringify(counters ?? {}),
     ...(options.keepalive ? { keepalive: true } : {}),
   });
 }
 
 // ---- Stats & Admin API ----
 
-export async function fetchDbStats(): Promise<UserStatsResponse> {
-  return apiJson<UserStatsResponse>('/api/stats', { method: 'GET' });
+export async function fetchDbStats(
+  options: { range?: StatsTimeframe; timeZone?: string } = {}
+): Promise<UserStatsResponse> {
+  const params = new URLSearchParams();
+  if (options.range) {
+    params.set('range', options.range);
+  }
+  if (options.timeZone?.trim()) {
+    params.set('tz', options.timeZone.trim());
+  }
+  const qs = params.toString();
+  return apiJson<UserStatsResponse>(qs ? `/api/stats?${qs}` : '/api/stats', { method: 'GET' });
 }
 
-export async function fetchAdminOverview(): Promise<AdminOverviewResponse> {
-  return apiJson<AdminOverviewResponse>('/api/admin/overview', { method: 'GET' });
+export async function fetchAdminOverview(
+  options: { timeZone?: string } = {}
+): Promise<AdminOverviewResponse> {
+  const params = new URLSearchParams();
+  if (options.timeZone?.trim()) {
+    params.set('tz', options.timeZone.trim());
+  }
+  const qs = params.toString();
+  return apiJson<AdminOverviewResponse>(
+    qs ? `/api/admin/overview?${qs}` : '/api/admin/overview',
+    { method: 'GET' }
+  );
 }
 
 export async function updateAdminConfig(

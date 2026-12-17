@@ -6,8 +6,49 @@ export const MAX_USAGE_SESSION_SECONDS = 43_200;
 /** A session with no heartbeat for this long is considered abandoned (tab closed / crashed). */
 export const STALE_USAGE_SESSION_SECONDS = 90;
 
+/** A session with a heartbeat within this window is shown as actively in-call in Admin telemetry. */
+export const ACTIVE_CALL_HEARTBEAT_WINDOW_SECONDS = 60;
+
 /** Legacy (pre-heartbeat) rows are estimated from message timestamps, capped at 6h. */
 export const LEGACY_ESTIMATE_MAX_SECONDS = 21_600;
+
+const verifiedTimeZoneCache = new Map<string, boolean>();
+const TIMEZONE_NAME_PATTERN = /^[A-Za-z0-9_+\-/]{1,64}$/;
+
+/**
+ * Validates an IANA timezone name against PostgreSQL `pg_timezone_names` (cached in-memory)
+ * so user-supplied `?tz=` params safely drive local `Today` / `Peak Hours` / rollup SQL queries.
+ */
+export async function resolveSafePostgresTimeZone(
+  pool: pg.Pool,
+  rawTimeZone: unknown
+): Promise<string> {
+  if (typeof rawTimeZone !== 'string') return 'UTC';
+  const candidate = rawTimeZone.trim();
+  if (!candidate || candidate.toUpperCase() === 'UTC' || !TIMEZONE_NAME_PATTERN.test(candidate)) {
+    return 'UTC';
+  }
+
+  const cached = verifiedTimeZoneCache.get(candidate);
+  if (cached !== undefined) {
+    return cached ? candidate : 'UTC';
+  }
+
+  try {
+    const res = await pool.query<{ name: string }>(
+      `SELECT name FROM pg_timezone_names WHERE name = $1 LIMIT 1`,
+      [candidate]
+    );
+    const isValid = res.rows.length > 0;
+    if (verifiedTimeZoneCache.size > 200) {
+      verifiedTimeZoneCache.clear();
+    }
+    verifiedTimeZoneCache.set(candidate, isValid);
+    return isValid ? candidate : 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
 
 /**
  * Server-authoritative elapsed seconds for an open usage session, computed from `started_at`.

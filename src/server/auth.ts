@@ -24,6 +24,44 @@ const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
 const SESSION_TTL_MS = SESSION_TTL_SECONDS * 1000;
 const SESSION_ROLLING_THRESHOLD_MS = 15 * 24 * 60 * 60 * 1000; // Roll cookie when < 15 days left
 const REGISTER_LOCK_KEY = 74202601;
+const LAST_ACTIVE_THROTTLE_MS = 60_000;
+const lastActiveWriteCache = new Map<string, number>();
+
+/**
+ * Throttled fire-and-forget update for `users.last_active_at` (at most once per 60s per user)
+ * so auth checks, WS upgrades, and call heartbeats keep presence accurate without write spam.
+ */
+export function touchUserLastActive(userId: string | null | undefined): void {
+  if (!userId || !isDbConnected()) return;
+  const now = Date.now();
+  const prev = lastActiveWriteCache.get(userId) ?? 0;
+  if (now - prev < LAST_ACTIVE_THROTTLE_MS) {
+    return;
+  }
+  if (lastActiveWriteCache.size > 500) {
+    for (const [key, ts] of lastActiveWriteCache) {
+      if (now - ts >= LAST_ACTIVE_THROTTLE_MS) {
+        lastActiveWriteCache.delete(key);
+      }
+    }
+  }
+  lastActiveWriteCache.set(userId, now);
+
+  try {
+    const pool = getPool();
+    void pool
+      .query(
+        `UPDATE users
+         SET last_active_at = NOW()
+         WHERE id = $1
+           AND (last_active_at IS NULL OR last_active_at < NOW() - INTERVAL '60 seconds')`,
+        [userId]
+      )
+      .catch(() => {});
+  } catch {
+    // Ignore transient DB errors for passive telemetry touch
+  }
+}
 
 export interface AuthenticatedUser {
   id: string;
@@ -203,6 +241,7 @@ export async function requireAuth(
       return;
     }
     req.authUser = resolved.user;
+    touchUserLastActive(resolved.user.id);
     if (resolved.rolled) {
       setSessionCookie(req, res, resolved.rawToken);
     }
@@ -288,6 +327,7 @@ export async function authenticateWsUpgrade(
       };
     }
     const fallbackCustomApiKey = await getUserDecryptedApiKey(resolved.user.id);
+    touchUserLastActive(resolved.user.id);
     return {
       ok: true,
       user: resolved.user,
@@ -347,6 +387,9 @@ export function createAuthRouter(): express.Router {
         allowPublicRegistrationOverride: allowPublicRegistration,
       });
 
+      if (resolved?.user) {
+        touchUserLastActive(resolved.user.id);
+      }
       if (resolved?.rolled) {
         setSessionCookie(req, res, resolved.rawToken);
       }
@@ -477,8 +520,8 @@ export function createAuthRouter(): express.Router {
       const passwordHash = await hashPassword(String(body.password));
 
       await client.query(
-        `INSERT INTO users (id, username, password_hash, role)
-         VALUES ($1, $2, $3, $4)`,
+        `INSERT INTO users (id, username, password_hash, role, last_login_at, last_active_at)
+         VALUES ($1, $2, $3, $4, NOW(), NOW())`,
         [userId, validation.username, passwordHash, policy.role]
       );
 
@@ -557,6 +600,12 @@ export function createAuthRouter(): express.Router {
       }
 
       const rawToken = await createSessionForUser(userRow.id);
+      lastActiveWriteCache.set(userRow.id, Date.now());
+      await pool
+        .query(`UPDATE users SET last_login_at = NOW(), last_active_at = NOW() WHERE id = $1`, [
+          userRow.id,
+        ])
+        .catch(() => {});
       setSessionCookie(req, res, rawToken);
 
       res.json({

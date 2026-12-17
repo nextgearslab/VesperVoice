@@ -1,5 +1,7 @@
 export type CaptionSpeaker = 'user' | 'model' | 'system';
 
+export type CaptionInputMode = 'voice' | 'text';
+
 export interface CaptionEntry {
   id: string;
   transcriptId?: string;
@@ -11,6 +13,7 @@ export interface CaptionEntry {
   interrupted?: boolean;
   grounded?: boolean;
   imageThumbnail?: string;
+  inputMode?: CaptionInputMode;
   kind?: 'message' | 'divider';
 }
 
@@ -159,6 +162,7 @@ export function appendCaptionDelta(
     timestamp: now,
     createdAt: new Date(now).toISOString(),
     isFinal,
+    ...(speaker === 'user' ? { inputMode: 'voice' as const } : {}),
     kind: 'message',
   };
 
@@ -196,6 +200,7 @@ export function setInterimUserCaption(
       timestamp: now,
       createdAt: new Date(now).toISOString(),
       isFinal: false,
+      inputMode: 'voice',
       kind: 'message',
     },
   ];
@@ -267,6 +272,7 @@ export function appendUserTextCaption(
       timestamp: now,
       createdAt: new Date(now).toISOString(),
       isFinal: true,
+      inputMode: 'text',
       kind: 'message',
     },
   ];
@@ -322,6 +328,7 @@ export function startTrackedCaption(
     timestamp: now,
     createdAt: new Date(now).toISOString(),
     isFinal: false,
+    ...(speaker === 'user' ? { inputMode: 'voice' as const } : {}),
     kind: 'message',
   };
   const MAX_CAPTIONS = 300;
@@ -403,6 +410,7 @@ export function appendTrackedCaption(
     timestamp: now,
     createdAt: new Date(now).toISOString(),
     isFinal,
+    ...(speaker === 'user' ? { inputMode: 'voice' as const } : {}),
     kind: 'message',
   };
   const MAX_CAPTIONS = 300;

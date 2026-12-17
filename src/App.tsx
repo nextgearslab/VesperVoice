@@ -45,6 +45,7 @@ import { VisionPreviewStage } from './components/VisionPreviewStage';
 import { VoiceStage } from './components/VoiceStage';
 import { DEFAULT_LIVE_MODEL_ID } from './constants/defaultPrompt';
 import type { LiveModelId } from './constants/defaultPrompt';
+import { DUPLEX_MODEL_ID } from './duplex/duplexClient';
 import { hexToRgba } from './utils/visualizerMath';
 import { useDocumentPip } from './hooks/useDocumentPip';
 import { useDuplexVoiceCall } from './hooks/useDuplexVoiceCall';
@@ -227,6 +228,7 @@ export default function App() {
   const [hasUnreadAlert, setHasUnreadAlert] = useState(false);
   const [mobilePersonasOpen, setMobilePersonasOpen] = useState(false);
   const [isSnappingScreen, setIsSnappingScreen] = useState(false);
+  const [callImagesSentSeq, setCallImagesSentSeq] = useState(0);
   const [personaModalState, setPersonaModalState] = useState<{
     open: boolean;
     editing: Persona | null;
@@ -688,13 +690,20 @@ export default function App() {
   });
 
   // Track voice call usage sessions reliably in Postgres (heartbeat + keepalive pagehide + server fallback)
+  const activeSessionModel = isDuplexMode ? DUPLEX_MODEL_ID : activeLiveModel;
   const { flushEndUsageSession } = useUsageSessionTracker({
     authEnabled,
     isAuthenticated: Boolean(authUser),
     personaId: activePersona.id,
+    personaName: activePersona.name,
     mode: activePersona.mode,
+    model: activeSessionModel,
+    captions: activePersona.captions,
     isCallActive,
     status,
+    isWatchingScreen,
+    isWatchingCamera,
+    imagesSentSeq: callImagesSentSeq,
   });
 
   const runMemoryConsolidation = useCallback(
@@ -1735,6 +1744,7 @@ export default function App() {
           dimensionsLabel: `${frame.width}×${frame.height} JPEG`,
         });
         if (sent) {
+          setCallImagesSentSeq((n) => n + 1);
           showToast(`Sent image (${frame.width}×${frame.height} JPEG)`);
         }
       } catch (err) {
@@ -1754,6 +1764,7 @@ export default function App() {
     try {
       const ok = await snapScreen();
       if (ok) {
+        setCallImagesSentSeq((n) => n + 1);
         showToast('Sent 1 screen frame (768px JPEG) — screen share stopped.');
       }
     } finally {

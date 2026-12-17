@@ -1,12 +1,20 @@
 import {
   AlertCircle,
+  AppWindow,
   BarChart3,
   Clock,
+  Cpu,
   Flame,
+  Image as ImageIcon,
+  Keyboard,
   Loader2,
   MessageSquare,
+  Mic,
+  Monitor,
   Phone,
   RefreshCw,
+  Smartphone,
+  Video,
   X,
   Zap,
 } from 'lucide-react';
@@ -15,10 +23,17 @@ import type { LocalMemoryStoreState } from '../utils/memoryStorage';
 import type { Persona } from '../utils/personaStorage';
 import {
   computeClientFallbackStats,
+  computePercentageShare,
+  findPeakActivityHour,
   formatTalkDuration,
 } from '../utils/statsHelpers';
-import type { UserStatsResponse } from '../utils/statsHelpers';
+import type {
+  StatsRollupGranularity,
+  StatsTimeframe,
+  UserStatsResponse,
+} from '../utils/statsHelpers';
 import { fetchDbStats } from '../utils/syncClient';
+import type { UsageDeviceType } from '../utils/usageTracking';
 import { hexToRgba } from '../utils/visualizerMath';
 import { PersonaAvatar } from './PersonaAvatar';
 
@@ -32,6 +47,37 @@ interface StatsModalProps {
 
 type ChartMetric = 'duration' | 'messages';
 
+const TIMEFRAME_OPTIONS: readonly { id: StatsTimeframe; label: string }[] = [
+  { id: 'today', label: 'Today' },
+  { id: '7d', label: '7D' },
+  { id: '30d', label: '30D' },
+  { id: 'all', label: 'All Time' },
+];
+
+const ROLLUP_OPTIONS: readonly { id: StatsRollupGranularity; label: string }[] = [
+  { id: 'daily', label: 'Daily' },
+  { id: 'weekly', label: 'Weekly' },
+  { id: 'monthly', label: 'Monthly' },
+];
+
+function resolveBrowserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
+
+function DeviceIcon({ deviceType }: { deviceType: UsageDeviceType }) {
+  if (deviceType === 'pwa') {
+    return <AppWindow className="h-3.5 w-3.5 text-[#C5CCFF]" aria-hidden="true" />;
+  }
+  if (deviceType === 'mobile') {
+    return <Smartphone className="h-3.5 w-3.5 text-[#57F287]" aria-hidden="true" />;
+  }
+  return <Monitor className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />;
+}
+
 export function StatsModal({
   isOpen,
   isSyncedMode,
@@ -39,44 +85,67 @@ export function StatsModal({
   memoryStore,
   onClose,
 }: StatsModalProps) {
+  const [timeframe, setTimeframe] = useState<StatsTimeframe>('all');
+  const [granularity, setGranularity] = useState<StatsRollupGranularity>('daily');
   const [stats, setStats] = useState<UserStatsResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [metric, setMetric] = useState<ChartMetric>('duration');
-  const [selectedDayIdx, setSelectedDayIdx] = useState<number>(13);
+  const [selectedBucketIdx, setSelectedBucketIdx] = useState<number>(13);
+  const [selectedHourIdx, setSelectedHourIdx] = useState<number | null>(null);
   const backdropMouseDownRef = useRef(false);
+  const browserTimeZone = useMemo(() => resolveBrowserTimeZone(), []);
 
   const localFallbackStats = useMemo(
-    () => computeClientFallbackStats(personas, memoryStore),
-    [personas, memoryStore]
+    () =>
+      computeClientFallbackStats(personas, memoryStore, new Date(), {
+        timeframe,
+        timeZone: browserTimeZone,
+      }),
+    [browserTimeZone, memoryStore, personas, timeframe]
   );
 
-  const loadStats = useCallback(async () => {
-    if (!isSyncedMode) {
-      setStats(localFallbackStats);
-      setError(null);
-      setLoading(false);
-      return;
-    }
+  const loadStats = useCallback(
+    async (targetRange: StatsTimeframe = timeframe) => {
+      if (!isSyncedMode) {
+        setStats(
+          computeClientFallbackStats(personas, memoryStore, new Date(), {
+            timeframe: targetRange,
+            timeZone: browserTimeZone,
+          })
+        );
+        setError(null);
+        setLoading(false);
+        return;
+      }
 
-    setLoading(true);
-    setError(null);
-    try {
-      const data = await fetchDbStats();
-      setStats(data);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not load stats.');
-      setStats(localFallbackStats);
-    } finally {
-      setLoading(false);
-    }
-  }, [isSyncedMode, localFallbackStats]);
+      setLoading(true);
+      setError(null);
+      try {
+        const data = await fetchDbStats({
+          range: targetRange,
+          timeZone: browserTimeZone,
+        });
+        setStats(data);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not load stats.');
+        setStats(
+          computeClientFallbackStats(personas, memoryStore, new Date(), {
+            timeframe: targetRange,
+            timeZone: browserTimeZone,
+          })
+        );
+      } finally {
+        setLoading(false);
+      }
+    },
+    [browserTimeZone, isSyncedMode, memoryStore, personas, timeframe]
+  );
 
   useEffect(() => {
     if (!isOpen) return;
-    setSelectedDayIdx(13);
-    void loadStats();
-  }, [isOpen, loadStats]);
+    void loadStats(timeframe);
+  }, [isOpen, loadStats, timeframe]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -89,24 +158,98 @@ export function StatsModal({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose]);
 
+  const activeStats = stats ?? localFallbackStats;
+
+  const trendSeries = useMemo(() => {
+    if (granularity === 'weekly') {
+      return activeStats.weeklyActivity.map((item) => ({
+        key: item.bucketKey,
+        label: item.label,
+        durationSeconds: item.durationSeconds,
+        calls: item.calls,
+        messages: item.messages,
+        userMessages: item.userMessages,
+        aiMessages: item.aiMessages,
+      }));
+    }
+    if (granularity === 'monthly') {
+      return activeStats.monthlyActivity.map((item) => ({
+        key: item.bucketKey,
+        label: item.label,
+        durationSeconds: item.durationSeconds,
+        calls: item.calls,
+        messages: item.messages,
+        userMessages: item.userMessages,
+        aiMessages: item.aiMessages,
+      }));
+    }
+    return activeStats.dailyActivity.map((item) => ({
+      key: item.dateKey,
+      label: item.label,
+      durationSeconds: item.durationSeconds,
+      calls: item.calls,
+      messages: item.messages,
+      userMessages: item.userMessages,
+      aiMessages: item.aiMessages,
+    }));
+  }, [activeStats.dailyActivity, activeStats.monthlyActivity, activeStats.weeklyActivity, granularity]);
+
+  useEffect(() => {
+    setSelectedBucketIdx(Math.max(0, trendSeries.length - 1));
+  }, [granularity, timeframe, trendSeries.length]);
+
+  const peakHour = useMemo(
+    () =>
+      findPeakActivityHour(activeStats.hourlyActivity, metric) ??
+      findPeakActivityHour(activeStats.hourlyActivity, metric === 'duration' ? 'messages' : 'duration'),
+    [activeStats.hourlyActivity, metric]
+  );
+
+  useEffect(() => {
+    setSelectedHourIdx(peakHour ? peakHour.hour : null);
+  }, [peakHour, timeframe]);
+
   if (!isOpen) return null;
 
-  const activeStats = stats ?? localFallbackStats;
-  const daily = activeStats.dailyActivity;
   const maxBarValue = Math.max(
     1,
-    ...daily.map((d) => (metric === 'duration' ? d.durationSeconds : d.messages))
+    ...trendSeries.map((d) => (metric === 'duration' ? d.durationSeconds : d.messages))
   );
-  const clampedDayIdx = Math.min(Math.max(0, selectedDayIdx), Math.max(0, daily.length - 1));
-  const focusedDay = daily[clampedDayIdx] ?? null;
+  const clampedBucketIdx = Math.min(
+    Math.max(0, selectedBucketIdx),
+    Math.max(0, trendSeries.length - 1)
+  );
+  const focusedBucket = trendSeries[clampedBucketIdx] ?? null;
 
+  const hourly = activeStats.hourlyActivity;
+  const maxHourValue = Math.max(
+    1,
+    ...hourly.map((h) => (metric === 'duration' ? h.durationSeconds : h.messages))
+  );
+  const focusedHour =
+    selectedHourIdx !== null && hourly[selectedHourIdx]
+      ? hourly[selectedHourIdx]
+      : peakHour;
+
+  const totalModeDuration =
+    activeStats.modeBreakdown.liveDurationSeconds + activeStats.modeBreakdown.duplexDurationSeconds;
   const totalModeCalls =
     activeStats.modeBreakdown.liveCalls + activeStats.modeBreakdown.duplexCalls;
   const liveSharePct =
-    totalModeCalls > 0
-      ? Math.round((activeStats.modeBreakdown.liveCalls / totalModeCalls) * 100)
-      : 100;
-  const duplexSharePct = totalModeCalls > 0 ? 100 - liveSharePct : 0;
+    totalModeDuration > 0
+      ? computePercentageShare(activeStats.modeBreakdown.liveDurationSeconds, totalModeDuration)
+      : totalModeCalls > 0
+        ? computePercentageShare(activeStats.modeBreakdown.liveCalls, totalModeCalls)
+        : 100;
+  const duplexSharePct = totalModeCalls > 0 || totalModeDuration > 0 ? 100 - liveSharePct : 0;
+
+  const msgBreakdown = activeStats.messageBreakdown;
+  const userMsgPct =
+    msgBreakdown.total > 0
+      ? computePercentageShare(msgBreakdown.userMessages, msgBreakdown.total)
+      : 50;
+  const aiMsgPct = msgBreakdown.total > 0 ? 100 - userMsgPct : 50;
+  const trackedInputTotal = msgBreakdown.voiceMessages + msgBreakdown.typedMessages;
 
   const maxPersonaActivity = Math.max(
     1,
@@ -114,6 +257,13 @@ export function StatsModal({
       p.totalDurationSeconds > 0 ? p.totalDurationSeconds : p.messageCount
     )
   );
+
+  const trendHeading =
+    granularity === 'weekly'
+      ? 'Weekly Rollup (12 Weeks)'
+      : granularity === 'monthly'
+        ? 'Monthly Rollup (12 Months)'
+        : `Daily Activity (${trendSeries.length} Days)`;
 
   return (
     <div
@@ -135,7 +285,7 @@ export function StatsModal({
         aria-modal="true"
         aria-labelledby="stats-modal-title"
         data-testid="stats-modal"
-        className="flex max-h-[90vh] w-full max-w-[760px] flex-col overflow-hidden rounded-2xl border border-[#2A2C33] bg-elevated text-[#F2F3F5] shadow-2xl"
+        className="flex max-h-[90vh] w-full max-w-[840px] flex-col overflow-hidden rounded-2xl border border-[#2A2C33] bg-elevated text-[#F2F3F5] shadow-2xl"
       >
         {/* Header */}
         <div className="flex items-center justify-between gap-3 border-b border-hairline bg-sidebar px-5 py-4 sm:px-6">
@@ -156,7 +306,7 @@ export function StatsModal({
                 </span>
               </div>
               <p className="truncate text-xs text-[#80848E]">
-                Voice call activity, streaks, and per-persona engagement
+                Long-term voice telemetry, models, devices, peak hours, and per-persona share
               </p>
             </div>
           </div>
@@ -165,7 +315,7 @@ export function StatsModal({
             {isSyncedMode && (
               <button
                 type="button"
-                onClick={() => void loadStats()}
+                onClick={() => void loadStats(timeframe)}
                 disabled={loading}
                 aria-label="Refresh stats"
                 title="Refresh stats"
@@ -188,8 +338,41 @@ export function StatsModal({
           </div>
         </div>
 
+        {/* Timeframe Switcher Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline bg-sidebar/75 px-5 py-2.5 sm:px-6">
+          <div
+            role="group"
+            aria-label="Stats timeframe"
+            data-testid="stats-timeframe-switcher"
+            className="inline-flex items-center gap-0.5 rounded-lg border border-hairline bg-canvas p-0.5 text-xs font-medium"
+          >
+            {TIMEFRAME_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setTimeframe(opt.id)}
+                aria-pressed={timeframe === opt.id}
+                className={`rounded-md px-2.5 py-1 transition-colors whitespace-nowrap ${
+                  timeframe === opt.id
+                    ? 'bg-elevated-2 text-[#F2F3F5] shadow-xs'
+                    : 'text-[#80848E] hover:text-[#DBDEE1]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-2 text-[11px] text-[#80848E]">
+            {loading && stats && (
+              <Loader2 className="h-3 w-3 animate-spin text-[#9BA6FA]" aria-hidden="true" />
+            )}
+            <span className="truncate font-mono">TZ: {activeStats.timeZone || browserTimeZone}</span>
+          </div>
+        </div>
+
         {/* Body */}
-        <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-5 sm:px-6">
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-5 sm:px-6">
           {error && (
             <div
               role="alert"
@@ -221,20 +404,21 @@ export function StatsModal({
                     {formatTalkDuration(activeStats.totalDurationSeconds)}
                   </p>
                   <p className="mt-0.5 text-[11px] text-[#6D717A]">
-                    Longest: {formatTalkDuration(activeStats.longestCallSeconds)}
+                    Avg {formatTalkDuration(activeStats.averageCallSeconds)} · Best{' '}
+                    {formatTalkDuration(activeStats.longestCallSeconds)}
                   </p>
                 </div>
 
                 <div className="rounded-xl border border-hairline bg-sidebar p-3.5">
                   <div className="flex items-center gap-1.5 text-xs text-[#80848E]">
                     <Phone className="h-3.5 w-3.5 text-[#23A55A]" aria-hidden="true" />
-                    <span>Total Calls</span>
+                    <span>Calls</span>
                   </div>
                   <p
                     data-testid="stat-total-calls"
                     className="mt-1.5 font-mono text-xl font-semibold tabular-nums text-[#F2F3F5]"
                   >
-                    {activeStats.totalCalls}
+                    {activeStats.totalCalls.toLocaleString()}
                   </p>
                   <p className="mt-0.5 text-[11px] text-[#6D717A]">
                     {activeStats.modeBreakdown.liveCalls} Live · {activeStats.modeBreakdown.duplexCalls}{' '}
@@ -270,15 +454,124 @@ export function StatsModal({
                   >
                     {activeStats.totalMessages.toLocaleString()}
                   </p>
-                  <p className="mt-0.5 text-[11px] text-[#6D717A]">Spoken &amp; typed turns</p>
+                  <p className="mt-0.5 font-mono text-[11px] tabular-nums text-[#8B909A]">
+                    <span className="text-[#57F287]">You {msgBreakdown.userMessages.toLocaleString()}</span>
+                    {' · '}
+                    <span className="text-[#B4BDFF]">AI {msgBreakdown.aiMessages.toLocaleString()}</span>
+                  </p>
                 </div>
               </div>
 
-              {/* Engine Mode Split Bar */}
+              {/* Messages Split (You vs AI, Voice vs Typed) + Vision & Media Signals */}
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                <div
+                  data-testid="stats-message-breakdown"
+                  className="rounded-xl border border-hairline bg-sidebar p-4"
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-medium text-[#DBDEE1]">You vs AI Messages</span>
+                    <span className="font-mono text-[11px] tabular-nums text-[#949BA4]">
+                      {userMsgPct}% / {aiMsgPct}%
+                    </span>
+                  </div>
+                  <div className="mt-2.5 flex h-2 w-full overflow-hidden rounded-full bg-elevated-2">
+                    {msgBreakdown.total > 0 ? (
+                      <>
+                        <div
+                          className="h-full bg-[#23A55A] transition-all duration-300"
+                          style={{ width: `${userMsgPct}%` }}
+                        />
+                        <div
+                          className="h-full bg-[#5865F2] transition-all duration-300"
+                          style={{ width: `${aiMsgPct}%` }}
+                        />
+                      </>
+                    ) : (
+                      <div className="h-full w-full bg-elevated-2" />
+                    )}
+                  </div>
+                  <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#949BA4]">
+                    <div className="flex items-center gap-3 font-mono tabular-nums">
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="h-2 w-2 rounded-full bg-[#23A55A]" aria-hidden="true" />
+                        You: {msgBreakdown.userMessages.toLocaleString()}
+                      </span>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="h-2 w-2 rounded-full bg-[#5865F2]" aria-hidden="true" />
+                        AI: {msgBreakdown.aiMessages.toLocaleString()}
+                      </span>
+                    </div>
+                    {trackedInputTotal > 0 ? (
+                      <div className="flex items-center gap-2.5 font-mono text-[10px] text-[#80848E]">
+                        <span className="inline-flex items-center gap-1" title="Voice-transcribed user turns">
+                          <Mic className="h-3 w-3 text-[#57F287]" aria-hidden="true" />
+                          {msgBreakdown.voiceMessages.toLocaleString()} voice
+                        </span>
+                        <span className="inline-flex items-center gap-1" title="Typed mid-call messages">
+                          <Keyboard className="h-3 w-3 text-[#9BA6FA]" aria-hidden="true" />
+                          {msgBreakdown.typedMessages.toLocaleString()} typed
+                        </span>
+                      </div>
+                    ) : (
+                      <span className="text-[10px] text-[#6D717A]">Voice / typed tracked on new turns</span>
+                    )}
+                  </div>
+                </div>
+
+                <div
+                  data-testid="stats-vision-telemetry"
+                  className="rounded-xl border border-hairline bg-sidebar p-4"
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-medium text-[#DBDEE1]">Vision &amp; Session Activity</span>
+                    <span className="text-[11px] text-[#6D717A]">Metadata counters only</span>
+                  </div>
+                  <div className="mt-3 grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
+                    <div className="rounded-lg border border-hairline bg-canvas/70 px-2.5 py-2">
+                      <div className="flex items-center gap-1 text-[10px] text-[#80848E]">
+                        <ImageIcon className="h-3 w-3 text-[#06B6D4]" aria-hidden="true" />
+                        <span>Images</span>
+                      </div>
+                      <p className="mt-1 font-mono text-sm font-semibold tabular-nums text-[#F2F3F5]">
+                        {msgBreakdown.imagesSent.toLocaleString()}
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-hairline bg-canvas/70 px-2.5 py-2">
+                      <div className="flex items-center gap-1 text-[10px] text-[#80848E]">
+                        <Monitor className="h-3 w-3 text-[#23A55A]" aria-hidden="true" />
+                        <span>Screen</span>
+                      </div>
+                      <p className="mt-1 font-mono text-sm font-semibold tabular-nums text-[#F2F3F5]">
+                        {activeStats.visionStats.screenWatchCalls}
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-hairline bg-canvas/70 px-2.5 py-2">
+                      <div className="flex items-center gap-1 text-[10px] text-[#80848E]">
+                        <Video className="h-3 w-3 text-[#9BA6FA]" aria-hidden="true" />
+                        <span>Camera</span>
+                      </div>
+                      <p className="mt-1 font-mono text-sm font-semibold tabular-nums text-[#F2F3F5]">
+                        {activeStats.visionStats.cameraCalls}
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-hairline bg-canvas/70 px-2.5 py-2">
+                      <div className="flex items-center gap-1 text-[10px] text-[#80848E]">
+                        <RefreshCw className="h-3 w-3 text-[#F0B232]" aria-hidden="true" />
+                        <span>Reconnects</span>
+                      </div>
+                      <p className="mt-1 font-mono text-sm font-semibold tabular-nums text-[#F2F3F5]">
+                        {activeStats.visionStats.totalReconnects}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Engines, Models & Devices */}
               <div className="rounded-xl border border-hairline bg-sidebar p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="font-medium text-[#DBDEE1]">Engine Breakdown</span>
-                  <div className="flex items-center gap-3 text-[11px] text-[#949BA4]">
+                  <span className="font-medium text-[#DBDEE1]">Engines, Models &amp; Devices</span>
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#949BA4]">
                     <span className="inline-flex items-center gap-1.5">
                       <span className="h-2 w-2 rounded-full bg-[#23A55A]" aria-hidden="true" />
                       Live 1: {formatTalkDuration(activeStats.modeBreakdown.liveDurationSeconds)} (
@@ -292,7 +585,7 @@ export function StatsModal({
                   </div>
                 </div>
                 <div className="mt-2.5 flex h-2 w-full overflow-hidden rounded-full bg-elevated-2">
-                  {totalModeCalls > 0 ? (
+                  {totalModeCalls > 0 || totalModeDuration > 0 ? (
                     <>
                       <div
                         className="h-full bg-[#23A55A] transition-all duration-300"
@@ -307,75 +600,216 @@ export function StatsModal({
                     <div className="h-full w-full bg-elevated-2" />
                   )}
                 </div>
+
+                {/* Model + Device Sub-Grids */}
+                <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
+                  {/* Exact Models */}
+                  <div data-testid="stats-model-breakdown" className="space-y-2">
+                    <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#949BA4]">
+                      <Cpu className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
+                      <span>By Model</span>
+                    </div>
+                    {activeStats.modelBreakdown.length === 0 ? (
+                      <p className="rounded-lg border border-hairline bg-canvas/50 px-3 py-2.5 text-[11px] text-[#6D717A]">
+                        No calls recorded in this timeframe.
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {activeStats.modelBreakdown.map((item) => (
+                          <div
+                            key={`${item.engine}:${item.model}`}
+                            className="rounded-lg border border-hairline bg-canvas/60 px-3 py-2"
+                          >
+                            <div className="flex items-center justify-between gap-2 text-xs">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <span className="truncate font-mono text-[11px] font-medium text-[#F2F3F5]">
+                                  {item.displayName}
+                                </span>
+                                <span
+                                  className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9px] font-medium ${
+                                    item.engine === 'duplex1'
+                                      ? 'bg-[#5865F2]/20 text-[#C5CCFF]'
+                                      : 'bg-[#23A55A]/15 text-[#57F287]'
+                                  }`}
+                                >
+                                  {item.engine === 'duplex1' ? 'Duplex 1' : 'Live 1'}
+                                </span>
+                              </div>
+                              <span className="shrink-0 font-mono text-[11px] tabular-nums text-[#DBDEE1]">
+                                {formatTalkDuration(item.durationSeconds)} · {item.calls}
+                              </span>
+                            </div>
+                            <div className="mt-1.5 flex items-center gap-2">
+                              <div className="h-1 flex-1 overflow-hidden rounded-full bg-elevated-2">
+                                <div
+                                  className={`h-full rounded-full ${
+                                    item.engine === 'duplex1' ? 'bg-[#5865F2]' : 'bg-[#23A55A]'
+                                  }`}
+                                  style={{ width: `${Math.max(4, item.sharePct)}%` }}
+                                />
+                              </div>
+                              <span className="w-8 text-right font-mono text-[10px] tabular-nums text-[#80848E]">
+                                {item.sharePct}%
+                              </span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Devices (Desktop / Mobile / PWA) */}
+                  <div data-testid="stats-device-breakdown" className="space-y-2">
+                    <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#949BA4]">
+                      <Smartphone className="h-3.5 w-3.5 text-[#57F287]" aria-hidden="true" />
+                      <span>By Device</span>
+                    </div>
+                    {activeStats.deviceBreakdown.length === 0 ? (
+                      <p className="rounded-lg border border-hairline bg-canvas/50 px-3 py-2.5 text-[11px] text-[#6D717A]">
+                        No device sessions in this timeframe.
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {activeStats.deviceBreakdown.map((dev) => (
+                          <div
+                            key={dev.deviceType}
+                            className="rounded-lg border border-hairline bg-canvas/60 px-3 py-2"
+                          >
+                            <div className="flex items-center justify-between gap-2 text-xs">
+                              <div className="flex items-center gap-1.5">
+                                <DeviceIcon deviceType={dev.deviceType} />
+                                <span className="text-[11px] font-medium text-[#F2F3F5]">
+                                  {dev.label}
+                                </span>
+                              </div>
+                              <span className="shrink-0 font-mono text-[11px] tabular-nums text-[#DBDEE1]">
+                                {formatTalkDuration(dev.durationSeconds)} · {dev.calls}{' '}
+                                {dev.calls === 1 ? 'call' : 'calls'}
+                              </span>
+                            </div>
+                            <div className="mt-1.5 flex items-center gap-2">
+                              <div className="h-1 flex-1 overflow-hidden rounded-full bg-elevated-2">
+                                <div
+                                  className={`h-full rounded-full ${
+                                    dev.deviceType === 'pwa'
+                                      ? 'bg-[#9BA6FA]'
+                                      : dev.deviceType === 'mobile'
+                                        ? 'bg-[#23A55A]'
+                                        : 'bg-[#06B6D4]'
+                                  }`}
+                                  style={{ width: `${Math.max(4, dev.sharePct)}%` }}
+                                />
+                              </div>
+                              <span className="w-8 text-right font-mono text-[10px] tabular-nums text-[#80848E]">
+                                {dev.sharePct}%
+                              </span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
               </div>
 
-              {/* 14-Day Daily Activity Pure SVG/CSS Bar Chart */}
+              {/* Activity Trend Chart with Daily / Weekly / Monthly Rollup */}
               <div className="rounded-xl border border-hairline bg-sidebar p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <h3 className="text-sm font-medium text-[#F2F3F5]">Last 14 Days</h3>
-                    {focusedDay && (
+                    <h3 className="text-sm font-medium text-[#F2F3F5]">{trendHeading}</h3>
+                    {focusedBucket && (
                       <p className="mt-0.5 font-mono text-[11px] tabular-nums text-[#949BA4]">
-                        {focusedDay.label} · {formatTalkDuration(focusedDay.durationSeconds)} ·{' '}
-                        {focusedDay.calls} {focusedDay.calls === 1 ? 'call' : 'calls'} ·{' '}
-                        {focusedDay.messages} {focusedDay.messages === 1 ? 'msg' : 'msgs'}
+                        {focusedBucket.label} · {formatTalkDuration(focusedBucket.durationSeconds)} ·{' '}
+                        {focusedBucket.calls} {focusedBucket.calls === 1 ? 'call' : 'calls'} ·{' '}
+                        {focusedBucket.messages} {focusedBucket.messages === 1 ? 'msg' : 'msgs'}
+                        {focusedBucket.userMessages + focusedBucket.aiMessages > 0 && (
+                          <span className="text-[#6D717A]">
+                            {' '}
+                            ({focusedBucket.userMessages} You / {focusedBucket.aiMessages} AI)
+                          </span>
+                        )}
                       </p>
                     )}
                   </div>
 
-                  <div
-                    role="group"
-                    aria-label="Chart metric"
-                    className="inline-flex rounded-lg border border-hairline bg-canvas p-0.5 text-[11px] font-medium"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setMetric('duration')}
-                      aria-pressed={metric === 'duration'}
-                      className={`rounded-md px-2.5 py-1 transition-colors ${
-                        metric === 'duration'
-                          ? 'bg-elevated-2 text-[#F2F3F5]'
-                          : 'text-[#80848E] hover:text-[#DBDEE1]'
-                      }`}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div
+                      role="group"
+                      aria-label="Activity rollup granularity"
+                      data-testid="stats-rollup-switcher"
+                      className="inline-flex rounded-lg border border-hairline bg-canvas p-0.5 text-[11px] font-medium"
                     >
-                      Talk Time
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setMetric('messages')}
-                      aria-pressed={metric === 'messages'}
-                      className={`rounded-md px-2.5 py-1 transition-colors ${
-                        metric === 'messages'
-                          ? 'bg-elevated-2 text-[#F2F3F5]'
-                          : 'text-[#80848E] hover:text-[#DBDEE1]'
-                      }`}
+                      {ROLLUP_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setGranularity(opt.id)}
+                          aria-pressed={granularity === opt.id}
+                          className={`rounded-md px-2 py-1 transition-colors ${
+                            granularity === opt.id
+                              ? 'bg-elevated-2 text-[#F2F3F5]'
+                              : 'text-[#80848E] hover:text-[#DBDEE1]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div
+                      role="group"
+                      aria-label="Chart metric"
+                      className="inline-flex rounded-lg border border-hairline bg-canvas p-0.5 text-[11px] font-medium"
                     >
-                      Messages
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => setMetric('duration')}
+                        aria-pressed={metric === 'duration'}
+                        className={`rounded-md px-2.5 py-1 transition-colors ${
+                          metric === 'duration'
+                            ? 'bg-elevated-2 text-[#F2F3F5]'
+                            : 'text-[#80848E] hover:text-[#DBDEE1]'
+                        }`}
+                      >
+                        Talk Time
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMetric('messages')}
+                        aria-pressed={metric === 'messages'}
+                        className={`rounded-md px-2.5 py-1 transition-colors ${
+                          metric === 'messages'
+                            ? 'bg-elevated-2 text-[#F2F3F5]'
+                            : 'text-[#80848E] hover:text-[#DBDEE1]'
+                        }`}
+                      >
+                        Messages
+                      </button>
+                    </div>
                   </div>
                 </div>
 
-                {/* Pure SVG + Interactive Bar Columns */}
+                {/* Interactive Bar Columns */}
                 <div className="mt-4" data-testid="stats-14day-chart">
-                  <div className="grid h-28 grid-cols-14 items-end gap-1.5 sm:gap-2">
-                    {daily.map((point, idx) => {
+                  <div className="flex h-28 items-end gap-1 sm:gap-1.5">
+                    {trendSeries.map((point, idx) => {
                       const rawValue =
                         metric === 'duration' ? point.durationSeconds : point.messages;
                       const heightPct =
                         rawValue > 0 ? Math.max(10, Math.round((rawValue / maxBarValue) * 100)) : 4;
-                      const isSelected = idx === clampedDayIdx;
+                      const isSelected = idx === clampedBucketIdx;
                       return (
                         <button
-                          key={point.dateKey}
+                          key={point.key}
                           type="button"
-                          onClick={() => setSelectedDayIdx(idx)}
-                          onMouseEnter={() => setSelectedDayIdx(idx)}
+                          onClick={() => setSelectedBucketIdx(idx)}
+                          onMouseEnter={() => setSelectedBucketIdx(idx)}
                           aria-label={`${point.label}: ${formatTalkDuration(point.durationSeconds)}, ${point.messages} messages`}
-                          className="group flex h-full flex-col items-center justify-end focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                          className="group flex h-full min-w-0 flex-1 flex-col items-center justify-end focus-visible:outline-2 focus-visible:outline-[#5865F2]"
                         >
                           <div className="relative flex h-full w-full items-end justify-center">
                             <span
-                              className={`w-full max-w-[22px] rounded-t-md transition-all duration-200 ${
+                              className={`w-full max-w-[24px] rounded-t-md transition-all duration-200 ${
                                 rawValue > 0
                                   ? isSelected
                                     ? 'bg-[#7984F8] shadow-[0_0_12px_rgba(88,101,242,0.45)]'
@@ -392,9 +826,82 @@ export function StatsModal({
                     })}
                   </div>
                   <div className="mt-2 flex items-center justify-between text-[10px] font-mono text-[#6D717A]">
-                    <span>{daily[0]?.label ?? ''}</span>
-                    <span>{daily[Math.floor(daily.length / 2)]?.label ?? ''}</span>
-                    <span>{daily[daily.length - 1]?.label ?? 'Today'}</span>
+                    <span>{trendSeries[0]?.label ?? ''}</span>
+                    <span>{trendSeries[Math.floor(trendSeries.length / 2)]?.label ?? ''}</span>
+                    <span>{trendSeries[trendSeries.length - 1]?.label ?? 'Today'}</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Peak Hours (24h Local Activity) */}
+              <div
+                data-testid="stats-peak-hours-chart"
+                className="rounded-xl border border-hairline bg-sidebar p-4"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-medium text-[#F2F3F5]">Peak Hours (24h Local)</h3>
+                    {focusedHour ? (
+                      <p className="mt-0.5 font-mono text-[11px] tabular-nums text-[#949BA4]">
+                        {focusedHour.label} · {formatTalkDuration(focusedHour.durationSeconds)} ·{' '}
+                        {focusedHour.calls} {focusedHour.calls === 1 ? 'call' : 'calls'} ·{' '}
+                        {focusedHour.messages} {focusedHour.messages === 1 ? 'msg' : 'msgs'}
+                      </p>
+                    ) : (
+                      <p className="mt-0.5 text-[11px] text-[#6D717A]">
+                        Talk time &amp; message distribution across the day
+                      </p>
+                    )}
+                  </div>
+                  {peakHour && (
+                    <span className="inline-flex items-center gap-1.5 rounded-full border border-[#23A55A]/40 bg-[#182B20] px-2.5 py-0.5 font-mono text-[11px] font-medium text-[#57F287]">
+                      Peak: {peakHour.label}
+                    </span>
+                  )}
+                </div>
+
+                <div className="mt-3.5">
+                  <div className="flex h-20 items-end gap-[3px] sm:gap-1">
+                    {hourly.map((point) => {
+                      const rawValue =
+                        metric === 'duration' ? point.durationSeconds : point.messages;
+                      const heightPct =
+                        rawValue > 0 ? Math.max(12, Math.round((rawValue / maxHourValue) * 100)) : 5;
+                      const isPeak = peakHour?.hour === point.hour && rawValue > 0;
+                      const isSelected = focusedHour?.hour === point.hour;
+                      return (
+                        <button
+                          key={point.hour}
+                          type="button"
+                          onClick={() => setSelectedHourIdx(point.hour)}
+                          onMouseEnter={() => setSelectedHourIdx(point.hour)}
+                          aria-label={`${point.label}: ${formatTalkDuration(point.durationSeconds)}, ${point.calls} calls, ${point.messages} messages`}
+                          className="group flex h-full min-w-0 flex-1 items-end justify-center focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                        >
+                          <span
+                            className={`w-full rounded-t-sm transition-all duration-200 ${
+                              rawValue > 0
+                                ? isPeak
+                                  ? 'bg-[#23A55A] shadow-[0_0_10px_rgba(35,165,90,0.45)]'
+                                  : isSelected
+                                    ? 'bg-[#7984F8]'
+                                    : 'bg-[#5865F2]/65 group-hover:bg-[#7984F8]'
+                                : isSelected
+                                  ? 'bg-[#353740]'
+                                  : 'bg-elevated-2 group-hover:bg-[#2F3138]'
+                            }`}
+                            style={{ height: `${heightPct}%` }}
+                          />
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="mt-1.5 flex items-center justify-between font-mono text-[10px] text-[#6D717A]">
+                    <span>12a</span>
+                    <span>6a</span>
+                    <span>12p</span>
+                    <span>6p</span>
+                    <span>11p</span>
                   </div>
                 </div>
               </div>
@@ -436,7 +943,7 @@ export function StatsModal({
                                 size="sm"
                               />
                               <div className="min-w-0">
-                                <div className="flex items-center gap-1.5">
+                                <div className="flex flex-wrap items-center gap-1.5">
                                   <span className="truncate text-sm font-medium text-[#F2F3F5]">
                                     {item.name}
                                   </span>
@@ -446,17 +953,40 @@ export function StatsModal({
                                       Duplex
                                     </span>
                                   )}
+                                  {item.isDeleted && (
+                                    <span className="inline-flex shrink-0 items-center rounded-full border border-hairline bg-elevated-2 px-1.5 py-0.5 text-[10px] font-medium text-[#80848E]">
+                                      Deleted
+                                    </span>
+                                  )}
                                 </div>
                                 <p className="text-[11px] text-[#80848E]">
                                   {item.callCount} {item.callCount === 1 ? 'call' : 'calls'} ·{' '}
-                                  {item.messageCount}{' '}
-                                  {item.messageCount === 1 ? 'message' : 'messages'}
+                                  <span className="font-mono tabular-nums text-[#A8DFBE]">
+                                    {item.userMessages.toLocaleString()} You
+                                  </span>{' '}
+                                  /{' '}
+                                  <span className="font-mono tabular-nums text-[#C5CCFF]">
+                                    {item.aiMessages.toLocaleString()} AI
+                                  </span>
+                                  {item.imagesSent > 0 && (
+                                    <span>
+                                      {' '}
+                                      · {item.imagesSent} {item.imagesSent === 1 ? 'img' : 'imgs'}
+                                    </span>
+                                  )}
                                 </p>
                               </div>
                             </div>
-                            <span className="shrink-0 font-mono text-xs font-semibold tabular-nums text-[#DBDEE1]">
-                              {formatTalkDuration(item.totalDurationSeconds)}
-                            </span>
+                            <div className="flex shrink-0 items-center gap-2">
+                              {item.sharePct > 0 && (
+                                <span className="rounded-full border border-hairline bg-canvas px-2 py-0.5 font-mono text-[10px] tabular-nums text-[#949BA4]">
+                                  {item.sharePct}%
+                                </span>
+                              )}
+                              <span className="font-mono text-xs font-semibold tabular-nums text-[#DBDEE1]">
+                                {formatTalkDuration(item.totalDurationSeconds)}
+                              </span>
+                            </div>
                           </div>
                           {widthPct > 0 && (
                             <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-elevated-2">

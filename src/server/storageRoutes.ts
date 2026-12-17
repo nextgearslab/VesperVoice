@@ -8,7 +8,7 @@ import {
   normalizeLiveModelId,
 } from '../constants/defaultPrompt.ts';
 import { AVATAR_COLOR_OPTIONS, isValidVoiceName } from '../constants/personas.ts';
-import { getUserDecryptedApiKey } from './auth.ts';
+import { getUserDecryptedApiKey, touchUserLastActive } from './auth.ts';
 import type { RequestWithAuth } from './auth.ts';
 import {
   decryptSecret,
@@ -41,13 +41,36 @@ import {
 } from '../utils/personaTemplateStorage.ts';
 import type { CustomPersonaTemplate } from '../utils/personaTemplateStorage.ts';
 import {
-  build14DayActivitySeries,
+  build24HourActivitySeries,
+  buildDailyActivitySeries,
+  buildMonthlyRollupSeries,
+  buildWeeklyRollupSeries,
   computeConsecutiveDayStreak,
+  computePercentageShare,
+  normalizeStatsTimeframe,
   sortPersonaBreakdown,
+  toTimeZoneDateKey,
 } from '../utils/statsHelpers.ts';
-import type { DailyActivityInput, PersonaStatBreakdown } from '../utils/statsHelpers.ts';
+import type {
+  DailyActivityInput,
+  DeviceStatBreakdown,
+  HourlyActivityInput,
+  ModelStatBreakdown,
+  PersonaStatBreakdown,
+  RollupActivityInput,
+  StatsTimeframe,
+} from '../utils/statsHelpers.ts';
+import {
+  formatDeviceTypeLabel,
+  formatModelDisplayName,
+  normalizeDeviceType,
+  normalizeUsageEngine,
+  normalizeUsageModel,
+  sanitizeUsageTelemetryCounters,
+} from '../utils/usageTracking.ts';
 import {
   reconcileStaleUsageSessions,
+  resolveSafePostgresTimeZone,
   USAGE_EFFECTIVE_SECONDS_SQL,
   USAGE_ELAPSED_SQL,
 } from './usageSessions.ts';
@@ -110,6 +133,9 @@ interface MessageRow {
   role: string;
   text: string;
   image_data_url: string | null;
+  input_mode?: string | null;
+  has_image?: boolean | null;
+  attachment_count?: number | null;
   meta_json: Record<string, unknown> | null;
   created_at: Date | string;
 }
@@ -237,11 +263,27 @@ function sanitizeMessageInput(raw: unknown, fallbackIndex = 0) {
     return null;
   }
 
+  const rawInputMode =
+    typeof obj.inputMode === 'string'
+      ? obj.inputMode.trim().toLowerCase()
+      : typeof obj.input_mode === 'string'
+        ? obj.input_mode.trim().toLowerCase()
+        : '';
+  const inputMode: 'voice' | 'text' | null =
+    rawInputMode === 'voice' || rawInputMode === 'text' ? rawInputMode : null;
+  const rawAttachmentCount = Number(obj.attachmentCount ?? obj.attachment_count ?? 0);
+  const hasImage = Boolean(imageDataUrl) || obj.hasImage === true || obj.has_image === true;
+  const attachmentCount = Math.max(
+    hasImage ? 1 : 0,
+    Number.isFinite(rawAttachmentCount) ? Math.min(20, Math.max(0, Math.floor(rawAttachmentCount))) : 0
+  );
+
   const metaJson: Record<string, unknown> = {
     kind: obj.kind === 'divider' || rawRole === 'system' ? 'divider' : 'message',
   };
   if (obj.interrupted === true) metaJson.interrupted = true;
   if (obj.grounded === true) metaJson.grounded = true;
+  if (inputMode) metaJson.inputMode = inputMode;
   if (typeof obj.transcriptId === 'string' && obj.transcriptId.trim()) {
     metaJson.transcriptId = obj.transcriptId.trim().slice(0, 140);
   }
@@ -251,6 +293,9 @@ function sanitizeMessageInput(raw: unknown, fallbackIndex = 0) {
     role: rawRole,
     text,
     imageDataUrl,
+    inputMode,
+    hasImage,
+    attachmentCount,
     metaJson,
     createdAtDate,
   };
@@ -262,6 +307,8 @@ function mapMessageRowToCaption(row: MessageRow) {
   const meta = row.meta_json && typeof row.meta_json === 'object' ? row.meta_json : {};
   const speaker =
     row.role === 'user' || row.role === 'model' || row.role === 'system' ? row.role : 'model';
+  const rawInputMode = row.input_mode ?? (typeof meta.inputMode === 'string' ? meta.inputMode : null);
+  const inputMode = rawInputMode === 'voice' || rawInputMode === 'text' ? rawInputMode : undefined;
 
   return {
     id: row.id,
@@ -274,6 +321,7 @@ function mapMessageRowToCaption(row: MessageRow) {
     ...(meta.interrupted === true ? { interrupted: true } : {}),
     ...(meta.grounded === true ? { grounded: true } : {}),
     ...(row.image_data_url ? { imageThumbnail: row.image_data_url } : {}),
+    ...(inputMode ? { inputMode } : {}),
     kind: meta.kind === 'divider' || speaker === 'system' ? 'divider' : 'message',
   };
 }
@@ -370,10 +418,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       }
 
       const messagesRes = await pool.query<MessageRow>(
-        `SELECT id, persona_id, role, text, image_data_url, meta_json, created_at
+        `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, created_at
          FROM (
            SELECT
-             id, persona_id, role, text, image_data_url, meta_json, created_at,
+             id, persona_id, role, text, image_data_url, input_mode, meta_json, created_at,
              ROW_NUMBER() OVER (PARTITION BY persona_id ORDER BY created_at DESC, id DESC) AS rn
            FROM messages
            WHERE user_id = $1
@@ -930,7 +978,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const pool = getPool();
       const rowsRes = Number.isFinite(beforeMs)
         ? await pool.query<MessageRow>(
-            `SELECT id, persona_id, role, text, image_data_url, meta_json, created_at
+            `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, created_at
              FROM messages
              WHERE user_id = $1 AND persona_id = $2 AND created_at < $3
              ORDER BY created_at DESC, id DESC
@@ -938,7 +986,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             [auth.userId, personaId, new Date(beforeMs), limit + 1]
           )
         : await pool.query<MessageRow>(
-            `SELECT id, persona_id, role, text, image_data_url, meta_json, created_at
+            `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, created_at
              FROM messages
              WHERE user_id = $1 AND persona_id = $2
              ORDER BY created_at DESC, id DESC
@@ -988,11 +1036,14 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       let latestSpokenAt: Date | null = null;
       for (const msg of sanitized) {
         await pool.query(
-          `INSERT INTO messages (id, persona_id, user_id, role, text, image_data_url, meta_json, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
+          `INSERT INTO messages (id, persona_id, user_id, role, text, image_data_url, input_mode, has_image, attachment_count, meta_json, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11)
            ON CONFLICT (user_id, persona_id, id) DO UPDATE SET
              text = EXCLUDED.text,
              image_data_url = COALESCE(EXCLUDED.image_data_url, messages.image_data_url),
+             input_mode = COALESCE(EXCLUDED.input_mode, messages.input_mode),
+             has_image = messages.has_image OR EXCLUDED.has_image,
+             attachment_count = GREATEST(messages.attachment_count, EXCLUDED.attachment_count),
              meta_json = EXCLUDED.meta_json`,
           [
             msg.id,
@@ -1001,6 +1052,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             msg.role,
             msg.text,
             msg.imageDataUrl,
+            msg.inputMode,
+            msg.hasImage,
+            msg.attachmentCount,
             JSON.stringify(msg.metaJson),
             msg.createdAtDate,
           ]
@@ -1372,11 +1426,14 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           if (!cleanMsg) continue;
 
           await client.query(
-            `INSERT INTO messages (id, persona_id, user_id, role, text, image_data_url, meta_json, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
+            `INSERT INTO messages (id, persona_id, user_id, role, text, image_data_url, input_mode, has_image, attachment_count, meta_json, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11)
              ON CONFLICT (user_id, persona_id, id) DO UPDATE SET
                text = EXCLUDED.text,
                image_data_url = COALESCE(EXCLUDED.image_data_url, messages.image_data_url),
+               input_mode = COALESCE(EXCLUDED.input_mode, messages.input_mode),
+               has_image = messages.has_image OR EXCLUDED.has_image,
+               attachment_count = GREATEST(messages.attachment_count, EXCLUDED.attachment_count),
                meta_json = EXCLUDED.meta_json`,
             [
               cleanMsg.id,
@@ -1385,6 +1442,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
               cleanMsg.role,
               cleanMsg.text,
               cleanMsg.imageDataUrl,
+              cleanMsg.inputMode,
+              cleanMsg.hasImage,
+              cleanMsg.attachmentCount,
               JSON.stringify(cleanMsg.metaJson),
               cleanMsg.createdAtDate,
             ]
@@ -2039,17 +2099,35 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         ? body.personaId.trim().slice(0, 120)
         : 'unknown';
     const mode = body.mode === 'duplex' ? 'duplex' : 'live';
+    const engine = normalizeUsageEngine(body.engine, mode);
+    const model = normalizeUsageModel(body.model, engine);
+    const deviceType = normalizeDeviceType(body.deviceType);
+    let personaNameSnapshot =
+      typeof body.personaNameSnapshot === 'string' && body.personaNameSnapshot.trim()
+        ? body.personaNameSnapshot.trim().slice(0, 80)
+        : null;
     const sessionId = crypto.randomUUID();
 
     try {
       const pool = getPool();
       // Close any abandoned sessions (previous tab crashed / refreshed) before opening a new one.
       await reconcileStaleUsageSessions(pool, auth.userId).catch(() => {});
+      if (!personaNameSnapshot && personaId !== 'unknown') {
+        const personaLookup = await pool.query<{ name: string }>(
+          'SELECT name FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1',
+          [auth.userId, personaId]
+        );
+        personaNameSnapshot = personaLookup.rows[0]?.name?.trim().slice(0, 80) || null;
+      }
       await pool.query(
-        `INSERT INTO usage_sessions (id, user_id, persona_id, mode, started_at, last_seen_at, duration_seconds)
-         VALUES ($1, $2, $3, $4, NOW(), NOW(), 0)`,
-        [sessionId, auth.userId, personaId, mode]
+        `INSERT INTO usage_sessions (
+           id, user_id, persona_id, persona_name_snapshot, mode, engine, model, device_type,
+           started_at, last_seen_at, duration_seconds
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), NOW(), 0)`,
+        [sessionId, auth.userId, personaId, personaNameSnapshot, mode, engine, model, deviceType]
       );
+      touchUserLastActive(auth.userId);
       res.status(201).json({ id: sessionId });
     } catch {
       res.status(500).json({ error: 'Failed to log usage session start.' });
@@ -2066,16 +2144,36 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       return;
     }
 
+    const counters = sanitizeUsageTelemetryCounters(req.body);
+
     try {
       const pool = getPool();
-      // Server-authoritative elapsed time from started_at (client clock is never trusted).
+      // Server-authoritative elapsed time from started_at + monotonic telemetry counters.
       await pool.query(
         `UPDATE usage_sessions
          SET last_seen_at = NOW(),
-             duration_seconds = GREATEST(duration_seconds, ${USAGE_ELAPSED_SQL})
+             duration_seconds = GREATEST(duration_seconds, ${USAGE_ELAPSED_SQL}),
+             user_turns = GREATEST(user_turns, $3),
+             ai_turns = GREATEST(ai_turns, $4),
+             images_sent = GREATEST(images_sent, $5),
+             screen_watch_used = screen_watch_used OR $6,
+             camera_used = camera_used OR $7,
+             reconnect_count = GREATEST(reconnect_count, $8),
+             model = COALESCE($9, model)
          WHERE id = $1 AND user_id = $2 AND ended_at IS NULL`,
-        [sessionId, auth.userId]
+        [
+          sessionId,
+          auth.userId,
+          counters.userTurns,
+          counters.aiTurns,
+          counters.imagesSent,
+          counters.screenWatchUsed,
+          counters.cameraUsed,
+          counters.reconnectCount,
+          counters.model ?? null,
+        ]
       );
+      touchUserLastActive(auth.userId);
       res.json({ ok: true });
     } catch {
       res.status(500).json({ error: 'Failed to update usage heartbeat.' });
@@ -2092,6 +2190,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       return;
     }
 
+    const counters = sanitizeUsageTelemetryCounters(req.body);
+
     try {
       const pool = getPool();
       // Idempotent close: duration is computed server-side from started_at (NOW() - started_at),
@@ -2104,10 +2204,28 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
                duration_seconds,
                ${USAGE_ELAPSED_SQL},
                CASE WHEN NOW() > started_at THEN 1 ELSE 0 END
-             )
+             ),
+             user_turns = GREATEST(user_turns, $3),
+             ai_turns = GREATEST(ai_turns, $4),
+             images_sent = GREATEST(images_sent, $5),
+             screen_watch_used = screen_watch_used OR $6,
+             camera_used = camera_used OR $7,
+             reconnect_count = GREATEST(reconnect_count, $8),
+             model = COALESCE($9, model)
          WHERE id = $1 AND user_id = $2 AND ended_at IS NULL`,
-        [sessionId, auth.userId]
+        [
+          sessionId,
+          auth.userId,
+          counters.userTurns,
+          counters.aiTurns,
+          counters.imagesSent,
+          counters.screenWatchUsed,
+          counters.cameraUsed,
+          counters.reconnectCount,
+          counters.model ?? null,
+        ]
       );
+      touchUserLastActive(auth.userId);
       res.json({ ok: true });
     } catch {
       res.status(500).json({ error: 'Failed to update usage session.' });
@@ -2123,12 +2241,24 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const result = await pool.query<{
         id: string;
         persona_id: string;
+        persona_name_snapshot: string | null;
         mode: string;
+        engine: string;
+        model: string | null;
+        device_type: string;
         started_at: Date | string;
         ended_at: Date | string | null;
         duration_seconds: number;
+        user_turns: number;
+        ai_turns: number;
+        images_sent: number;
+        screen_watch_used: boolean;
+        camera_used: boolean;
+        reconnect_count: number;
       }>(
-        `SELECT id, persona_id, mode, started_at, ended_at, duration_seconds
+        `SELECT id, persona_id, persona_name_snapshot, mode, engine, model, device_type,
+                started_at, ended_at, duration_seconds,
+                user_turns, ai_turns, images_sent, screen_watch_used, camera_used, reconnect_count
          FROM usage_sessions
          WHERE user_id = $1
          ORDER BY started_at DESC
@@ -2143,18 +2273,51 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
   // ---- Stats & Insights Aggregation ----
 
+  function buildTimeframePredicateSql(columnSql: string, timeframe: StatsTimeframe, tzParam = '$2'): string {
+    if (timeframe === 'today') {
+      return `AND ${columnSql} >= (DATE_TRUNC('day', NOW() AT TIME ZONE ${tzParam}) AT TIME ZONE ${tzParam})`;
+    }
+    if (timeframe === '7d') {
+      return `AND ${columnSql} >= ((DATE_TRUNC('day', NOW() AT TIME ZONE ${tzParam}) - INTERVAL '6 days') AT TIME ZONE ${tzParam})`;
+    }
+    if (timeframe === '30d') {
+      return `AND ${columnSql} >= ((DATE_TRUNC('day', NOW() AT TIME ZONE ${tzParam}) - INTERVAL '29 days') AT TIME ZONE ${tzParam})`;
+    }
+    return '';
+  }
+
   router.get('/stats', async (req: RequestWithAuth, res: Response) => {
     const auth = requireAuthedDbUser(req, res);
     if (!auth) return;
 
+    const timeframe = normalizeStatsTimeframe(req.query.range);
+    const dailyWindowDays = timeframe === '7d' ? 7 : timeframe === '30d' ? 30 : 14;
+
     try {
       const pool = getPool();
-      await reconcileStaleUsageSessions(pool, auth.userId).catch(() => {});
+      const [timeZone] = await Promise.all([
+        resolveSafePostgresTimeZone(pool, req.query.tz),
+        reconcileStaleUsageSessions(pool, auth.userId).catch(() => {}),
+      ]);
+
+      const sessionRangeSql = buildTimeframePredicateSql('started_at', timeframe, '$2');
+      const messageRangeSql = buildTimeframePredicateSql('created_at', timeframe, '$2');
+      const summaryRangeSql = buildTimeframePredicateSql('created_at', timeframe, '$2');
+      const rangeParams = timeframe === 'all' ? [auth.userId] : [auth.userId, timeZone];
+
       const [
         usageTotalsRes,
-        msgTotalRes,
+        msgBreakdownRes,
+        modelBreakdownRes,
+        deviceBreakdownRes,
         dailyUsageRes,
         dailyMessagesRes,
+        weeklyUsageRes,
+        weeklyMessagesRes,
+        monthlyUsageRes,
+        monthlyMessagesRes,
+        hourlyUsageRes,
+        hourlyMessagesRes,
         activeDaysRes,
         personasRes,
         usageByPersonaRes,
@@ -2169,24 +2332,75 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           duplex_calls: string | number;
           live_duration: string | number;
           duplex_duration: string | number;
+          session_images_sent: string | number;
+          screen_watch_calls: string | number;
+          camera_calls: string | number;
+          total_reconnects: string | number;
         }>(
           `SELECT
              COALESCE(SUM(${USAGE_EFFECTIVE_SECONDS_SQL}), 0)::int AS total_duration,
              COUNT(*)::int AS total_calls,
              COALESCE(MAX(${USAGE_EFFECTIVE_SECONDS_SQL}), 0)::int AS longest_call,
-             COUNT(*) FILTER (WHERE mode = 'live')::int AS live_calls,
-             COUNT(*) FILTER (WHERE mode = 'duplex')::int AS duplex_calls,
-             COALESCE(SUM(CASE WHEN mode = 'live' THEN ${USAGE_EFFECTIVE_SECONDS_SQL} ELSE 0 END), 0)::int AS live_duration,
-             COALESCE(SUM(CASE WHEN mode = 'duplex' THEN ${USAGE_EFFECTIVE_SECONDS_SQL} ELSE 0 END), 0)::int AS duplex_duration
+             COUNT(*) FILTER (WHERE engine = 'live1' OR (engine IS NULL AND mode = 'live'))::int AS live_calls,
+             COUNT(*) FILTER (WHERE engine = 'duplex1' OR mode = 'duplex')::int AS duplex_calls,
+             COALESCE(SUM(CASE WHEN engine = 'live1' OR (engine IS NULL AND mode = 'live') THEN ${USAGE_EFFECTIVE_SECONDS_SQL} ELSE 0 END), 0)::int AS live_duration,
+             COALESCE(SUM(CASE WHEN engine = 'duplex1' OR mode = 'duplex' THEN ${USAGE_EFFECTIVE_SECONDS_SQL} ELSE 0 END), 0)::int AS duplex_duration,
+             COALESCE(SUM(GREATEST(images_sent, 0)), 0)::int AS session_images_sent,
+             COUNT(*) FILTER (WHERE screen_watch_used = true)::int AS screen_watch_calls,
+             COUNT(*) FILTER (WHERE camera_used = true)::int AS camera_calls,
+             COALESCE(SUM(GREATEST(reconnect_count, 0)), 0)::int AS total_reconnects
            FROM usage_sessions
-           WHERE user_id = $1`,
-          [auth.userId]
+           WHERE user_id = $1 ${sessionRangeSql}`,
+          rangeParams
         ),
-        pool.query<{ total_messages: string | number }>(
-          `SELECT COUNT(*)::int AS total_messages
+        pool.query<{
+          user_messages: string | number;
+          ai_messages: string | number;
+          voice_messages: string | number;
+          typed_messages: string | number;
+          msg_images_sent: string | number;
+        }>(
+          `SELECT
+             COUNT(*) FILTER (WHERE role = 'user')::int AS user_messages,
+             COUNT(*) FILTER (WHERE role = 'model')::int AS ai_messages,
+             COUNT(*) FILTER (WHERE role = 'user' AND input_mode = 'voice')::int AS voice_messages,
+             COUNT(*) FILTER (WHERE role = 'user' AND input_mode = 'text')::int AS typed_messages,
+             COALESCE(SUM(CASE WHEN role = 'user' AND has_image = true THEN GREATEST(attachment_count, 1) ELSE 0 END), 0)::int AS msg_images_sent
            FROM messages
-           WHERE user_id = $1 AND role IN ('user', 'model')`,
-          [auth.userId]
+           WHERE user_id = $1 AND role IN ('user', 'model') ${messageRangeSql}`,
+          rangeParams
+        ),
+        pool.query<{
+          engine: string;
+          model: string | null;
+          calls: string | number;
+          duration_seconds: string | number;
+        }>(
+          `SELECT
+             COALESCE(NULLIF(engine, ''), CASE WHEN mode = 'duplex' THEN 'duplex1' ELSE 'live1' END) AS engine,
+             NULLIF(TRIM(COALESCE(model, '')), '') AS model,
+             COUNT(*)::int AS calls,
+             COALESCE(SUM(${USAGE_EFFECTIVE_SECONDS_SQL}), 0)::int AS duration_seconds
+           FROM usage_sessions
+           WHERE user_id = $1 ${sessionRangeSql}
+           GROUP BY 1, 2
+           ORDER BY duration_seconds DESC, calls DESC`,
+          rangeParams
+        ),
+        pool.query<{
+          device_type: string | null;
+          calls: string | number;
+          duration_seconds: string | number;
+        }>(
+          `SELECT
+             COALESCE(NULLIF(TRIM(device_type), ''), 'desktop') AS device_type,
+             COUNT(*)::int AS calls,
+             COALESCE(SUM(${USAGE_EFFECTIVE_SECONDS_SQL}), 0)::int AS duration_seconds
+           FROM usage_sessions
+           WHERE user_id = $1 ${sessionRangeSql}
+           GROUP BY 1
+           ORDER BY duration_seconds DESC, calls DESC`,
+          rangeParams
         ),
         pool.query<{
           date_key: string;
@@ -2194,41 +2408,134 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           calls: string | number;
         }>(
           `SELECT
-             TO_CHAR(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date_key,
+             TO_CHAR(started_at AT TIME ZONE $2, 'YYYY-MM-DD') AS date_key,
              COALESCE(SUM(${USAGE_EFFECTIVE_SECONDS_SQL}), 0)::int AS duration_seconds,
              COUNT(*)::int AS calls
            FROM usage_sessions
-           WHERE user_id = $1 AND started_at >= (NOW() - INTERVAL '15 days')
+           WHERE user_id = $1
+             AND started_at >= ((DATE_TRUNC('day', NOW() AT TIME ZONE $2) - make_interval(days => $3)) AT TIME ZONE $2)
            GROUP BY 1`,
-          [auth.userId]
+          [auth.userId, timeZone, dailyWindowDays]
         ),
         pool.query<{
           date_key: string;
+          user_messages: string | number;
+          ai_messages: string | number;
+        }>(
+          `SELECT
+             TO_CHAR(created_at AT TIME ZONE $2, 'YYYY-MM-DD') AS date_key,
+             COUNT(*) FILTER (WHERE role = 'user')::int AS user_messages,
+             COUNT(*) FILTER (WHERE role = 'model')::int AS ai_messages
+           FROM messages
+           WHERE user_id = $1
+             AND role IN ('user', 'model')
+             AND created_at >= ((DATE_TRUNC('day', NOW() AT TIME ZONE $2) - make_interval(days => $3)) AT TIME ZONE $2)
+           GROUP BY 1`,
+          [auth.userId, timeZone, dailyWindowDays]
+        ),
+        pool.query<{
+          bucket_key: string;
+          duration_seconds: string | number;
+          calls: string | number;
+        }>(
+          `SELECT
+             TO_CHAR(DATE_TRUNC('week', started_at AT TIME ZONE $2), 'YYYY-MM-DD') AS bucket_key,
+             COALESCE(SUM(${USAGE_EFFECTIVE_SECONDS_SQL}), 0)::int AS duration_seconds,
+             COUNT(*)::int AS calls
+           FROM usage_sessions
+           WHERE user_id = $1
+             AND started_at >= ((DATE_TRUNC('week', NOW() AT TIME ZONE $2) - INTERVAL '12 weeks') AT TIME ZONE $2)
+           GROUP BY 1`,
+          [auth.userId, timeZone]
+        ),
+        pool.query<{
+          bucket_key: string;
+          user_messages: string | number;
+          ai_messages: string | number;
+        }>(
+          `SELECT
+             TO_CHAR(DATE_TRUNC('week', created_at AT TIME ZONE $2), 'YYYY-MM-DD') AS bucket_key,
+             COUNT(*) FILTER (WHERE role = 'user')::int AS user_messages,
+             COUNT(*) FILTER (WHERE role = 'model')::int AS ai_messages
+           FROM messages
+           WHERE user_id = $1
+             AND role IN ('user', 'model')
+             AND created_at >= ((DATE_TRUNC('week', NOW() AT TIME ZONE $2) - INTERVAL '12 weeks') AT TIME ZONE $2)
+           GROUP BY 1`,
+          [auth.userId, timeZone]
+        ),
+        pool.query<{
+          bucket_key: string;
+          duration_seconds: string | number;
+          calls: string | number;
+        }>(
+          `SELECT
+             TO_CHAR(DATE_TRUNC('month', started_at AT TIME ZONE $2), 'YYYY-MM') AS bucket_key,
+             COALESCE(SUM(${USAGE_EFFECTIVE_SECONDS_SQL}), 0)::int AS duration_seconds,
+             COUNT(*)::int AS calls
+           FROM usage_sessions
+           WHERE user_id = $1
+             AND started_at >= ((DATE_TRUNC('month', NOW() AT TIME ZONE $2) - INTERVAL '12 months') AT TIME ZONE $2)
+           GROUP BY 1`,
+          [auth.userId, timeZone]
+        ),
+        pool.query<{
+          bucket_key: string;
+          user_messages: string | number;
+          ai_messages: string | number;
+        }>(
+          `SELECT
+             TO_CHAR(DATE_TRUNC('month', created_at AT TIME ZONE $2), 'YYYY-MM') AS bucket_key,
+             COUNT(*) FILTER (WHERE role = 'user')::int AS user_messages,
+             COUNT(*) FILTER (WHERE role = 'model')::int AS ai_messages
+           FROM messages
+           WHERE user_id = $1
+             AND role IN ('user', 'model')
+             AND created_at >= ((DATE_TRUNC('month', NOW() AT TIME ZONE $2) - INTERVAL '12 months') AT TIME ZONE $2)
+           GROUP BY 1`,
+          [auth.userId, timeZone]
+        ),
+        pool.query<{
+          hour: string | number;
+          duration_seconds: string | number;
+          calls: string | number;
+        }>(
+          `SELECT
+             EXTRACT(HOUR FROM started_at AT TIME ZONE $2)::int AS hour,
+             COALESCE(SUM(${USAGE_EFFECTIVE_SECONDS_SQL}), 0)::int AS duration_seconds,
+             COUNT(*)::int AS calls
+           FROM usage_sessions
+           WHERE user_id = $1 ${sessionRangeSql}
+           GROUP BY 1`,
+          [auth.userId, timeZone]
+        ),
+        pool.query<{
+          hour: string | number;
           messages: string | number;
         }>(
           `SELECT
-             TO_CHAR(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date_key,
+             EXTRACT(HOUR FROM created_at AT TIME ZONE $2)::int AS hour,
              COUNT(*)::int AS messages
            FROM messages
-           WHERE user_id = $1 AND role IN ('user', 'model') AND created_at >= (NOW() - INTERVAL '15 days')
+           WHERE user_id = $1 AND role IN ('user', 'model') ${messageRangeSql}
            GROUP BY 1`,
-          [auth.userId]
+          [auth.userId, timeZone]
         ),
         pool.query<{ date_key: string }>(
           `SELECT DISTINCT date_key FROM (
-             SELECT TO_CHAR(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date_key
+             SELECT TO_CHAR(started_at AT TIME ZONE $2, 'YYYY-MM-DD') AS date_key
              FROM usage_sessions
              WHERE user_id = $1
              UNION
-             SELECT TO_CHAR(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date_key
+             SELECT TO_CHAR(created_at AT TIME ZONE $2, 'YYYY-MM-DD') AS date_key
              FROM messages
              WHERE user_id = $1 AND role IN ('user', 'model')
              UNION
-             SELECT TO_CHAR(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date_key
+             SELECT TO_CHAR(created_at AT TIME ZONE $2, 'YYYY-MM-DD') AS date_key
              FROM call_summaries
              WHERE user_id = $1
            ) all_days`,
-          [auth.userId]
+          [auth.userId, timeZone]
         ),
         pool.query<{
           id: string;
@@ -2245,27 +2552,43 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         ),
         pool.query<{
           persona_id: string;
+          latest_name_snapshot: string | null;
+          latest_mode: string | null;
           total_duration: string | number;
           call_count: string | number;
+          user_turns: string | number;
+          ai_turns: string | number;
+          images_sent: string | number;
         }>(
           `SELECT
              persona_id,
+             (ARRAY_AGG(persona_name_snapshot ORDER BY started_at DESC) FILTER (WHERE persona_name_snapshot IS NOT NULL))[1] AS latest_name_snapshot,
+             (ARRAY_AGG(mode ORDER BY started_at DESC))[1] AS latest_mode,
              COALESCE(SUM(${USAGE_EFFECTIVE_SECONDS_SQL}), 0)::int AS total_duration,
-             COUNT(*)::int AS call_count
+             COUNT(*)::int AS call_count,
+             COALESCE(SUM(GREATEST(user_turns, 0)), 0)::int AS user_turns,
+             COALESCE(SUM(GREATEST(ai_turns, 0)), 0)::int AS ai_turns,
+             COALESCE(SUM(GREATEST(images_sent, 0)), 0)::int AS images_sent
            FROM usage_sessions
-           WHERE user_id = $1
+           WHERE user_id = $1 ${sessionRangeSql}
            GROUP BY persona_id`,
-          [auth.userId]
+          rangeParams
         ),
         pool.query<{
           persona_id: string;
-          message_count: string | number;
+          user_messages: string | number;
+          ai_messages: string | number;
+          images_sent: string | number;
         }>(
-          `SELECT persona_id, COUNT(*)::int AS message_count
+          `SELECT
+             persona_id,
+             COUNT(*) FILTER (WHERE role = 'user')::int AS user_messages,
+             COUNT(*) FILTER (WHERE role = 'model')::int AS ai_messages,
+             COALESCE(SUM(CASE WHEN role = 'user' AND has_image = true THEN GREATEST(attachment_count, 1) ELSE 0 END), 0)::int AS images_sent
            FROM messages
-           WHERE user_id = $1 AND role IN ('user', 'model')
+           WHERE user_id = $1 AND role IN ('user', 'model') ${messageRangeSql}
            GROUP BY persona_id`,
-          [auth.userId]
+          rangeParams
         ),
         pool.query<{
           persona_id: string;
@@ -2277,21 +2600,69 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              COALESCE(SUM(GREATEST(duration_seconds, 0)), 0)::int AS total_duration,
              COUNT(*)::int AS call_count
            FROM call_summaries
-           WHERE user_id = $1
+           WHERE user_id = $1 ${summaryRangeSql}
            GROUP BY persona_id`,
-          [auth.userId]
+          rangeParams
         ),
       ]);
 
       const usageTotals = usageTotalsRes.rows[0];
       const totalCalls = Math.max(0, Number(usageTotals?.total_calls) || 0);
       const totalDurationSeconds = Math.max(0, Number(usageTotals?.total_duration) || 0);
+      const averageCallSeconds = totalCalls > 0 ? Math.round(totalDurationSeconds / totalCalls) : 0;
       const longestCallSeconds = Math.max(0, Number(usageTotals?.longest_call) || 0);
       const liveCalls = Math.max(0, Number(usageTotals?.live_calls) || 0);
       const duplexCalls = Math.max(0, Number(usageTotals?.duplex_calls) || 0);
       const liveDurationSeconds = Math.max(0, Number(usageTotals?.live_duration) || 0);
       const duplexDurationSeconds = Math.max(0, Number(usageTotals?.duplex_duration) || 0);
-      const totalMessages = Math.max(0, Number(msgTotalRes.rows[0]?.total_messages) || 0);
+      const sessionImagesSent = Math.max(0, Number(usageTotals?.session_images_sent) || 0);
+      const screenWatchCalls = Math.max(0, Number(usageTotals?.screen_watch_calls) || 0);
+      const cameraCalls = Math.max(0, Number(usageTotals?.camera_calls) || 0);
+      const totalReconnects = Math.max(0, Number(usageTotals?.total_reconnects) || 0);
+
+      const msgRow = msgBreakdownRes.rows[0];
+      const userMessages = Math.max(0, Number(msgRow?.user_messages) || 0);
+      const aiMessages = Math.max(0, Number(msgRow?.ai_messages) || 0);
+      const totalMessages = userMessages + aiMessages;
+      const voiceMessages = Math.max(0, Number(msgRow?.voice_messages) || 0);
+      const typedMessages = Math.max(0, Number(msgRow?.typed_messages) || 0);
+      const msgImagesSent = Math.max(0, Number(msgRow?.msg_images_sent) || 0);
+      const imagesSent = Math.max(sessionImagesSent, msgImagesSent);
+
+      const modelShareDenom = totalDurationSeconds > 0 ? totalDurationSeconds : totalCalls;
+      const modelBreakdown: ModelStatBreakdown[] = modelBreakdownRes.rows.map((r) => {
+        const engine = normalizeUsageEngine(r.engine);
+        const rawModel = r.model ?? '';
+        const calls = Math.max(0, Number(r.calls) || 0);
+        const durationSeconds = Math.max(0, Number(r.duration_seconds) || 0);
+        return {
+          model: rawModel || (engine === 'duplex1' ? 'gemini-live-duplex-1' : 'legacy-live1'),
+          displayName: formatModelDisplayName(rawModel, engine),
+          engine,
+          calls,
+          durationSeconds,
+          sharePct: computePercentageShare(
+            totalDurationSeconds > 0 ? durationSeconds : calls,
+            modelShareDenom
+          ),
+        };
+      });
+
+      const deviceBreakdown: DeviceStatBreakdown[] = deviceBreakdownRes.rows.map((r) => {
+        const deviceType = normalizeDeviceType(r.device_type);
+        const calls = Math.max(0, Number(r.calls) || 0);
+        const durationSeconds = Math.max(0, Number(r.duration_seconds) || 0);
+        return {
+          deviceType,
+          label: formatDeviceTypeLabel(deviceType),
+          calls,
+          durationSeconds,
+          sharePct: computePercentageShare(
+            totalDurationSeconds > 0 ? durationSeconds : calls,
+            modelShareDenom
+          ),
+        };
+      });
 
       const dailyInputs: DailyActivityInput[] = [
         ...dailyUsageRes.rows.map((r) => ({
@@ -2301,15 +2672,70 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         })),
         ...dailyMessagesRes.rows.map((r) => ({
           dateKey: r.date_key,
+          userMessages: Math.max(0, Number(r.user_messages) || 0),
+          aiMessages: Math.max(0, Number(r.ai_messages) || 0),
+        })),
+      ];
+
+      const weeklyInputs: RollupActivityInput[] = [
+        ...weeklyUsageRes.rows.map((r) => ({
+          bucketKey: r.bucket_key,
+          durationSeconds: Math.max(0, Number(r.duration_seconds) || 0),
+          calls: Math.max(0, Number(r.calls) || 0),
+        })),
+        ...weeklyMessagesRes.rows.map((r) => ({
+          bucketKey: r.bucket_key,
+          userMessages: Math.max(0, Number(r.user_messages) || 0),
+          aiMessages: Math.max(0, Number(r.ai_messages) || 0),
+        })),
+      ];
+
+      const monthlyInputs: RollupActivityInput[] = [
+        ...monthlyUsageRes.rows.map((r) => ({
+          bucketKey: r.bucket_key,
+          durationSeconds: Math.max(0, Number(r.duration_seconds) || 0),
+          calls: Math.max(0, Number(r.calls) || 0),
+        })),
+        ...monthlyMessagesRes.rows.map((r) => ({
+          bucketKey: r.bucket_key,
+          userMessages: Math.max(0, Number(r.user_messages) || 0),
+          aiMessages: Math.max(0, Number(r.ai_messages) || 0),
+        })),
+      ];
+
+      const hourlyInputs: HourlyActivityInput[] = [
+        ...hourlyUsageRes.rows.map((r) => ({
+          hour: Number(r.hour),
+          durationSeconds: Math.max(0, Number(r.duration_seconds) || 0),
+          calls: Math.max(0, Number(r.calls) || 0),
+        })),
+        ...hourlyMessagesRes.rows.map((r) => ({
+          hour: Number(r.hour),
           messages: Math.max(0, Number(r.messages) || 0),
         })),
       ];
 
-      const usageMap = new Map<string, { duration: number; calls: number }>();
+      const usageMap = new Map<
+        string,
+        {
+          latestNameSnapshot: string | null;
+          latestMode: 'live' | 'duplex';
+          duration: number;
+          calls: number;
+          userTurns: number;
+          aiTurns: number;
+          imagesSent: number;
+        }
+      >();
       for (const row of usageByPersonaRes.rows) {
         usageMap.set(row.persona_id, {
+          latestNameSnapshot: row.latest_name_snapshot?.trim() || null,
+          latestMode: row.latest_mode === 'duplex' ? 'duplex' : 'live',
           duration: Math.max(0, Number(row.total_duration) || 0),
           calls: Math.max(0, Number(row.call_count) || 0),
+          userTurns: Math.max(0, Number(row.user_turns) || 0),
+          aiTurns: Math.max(0, Number(row.ai_turns) || 0),
+          imagesSent: Math.max(0, Number(row.images_sent) || 0),
         });
       }
       const summaryMap = new Map<string, { duration: number; calls: number }>();
@@ -2319,16 +2745,27 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           calls: Math.max(0, Number(row.call_count) || 0),
         });
       }
-      const msgMap = new Map<string, number>();
+      const msgMap = new Map<
+        string,
+        { userMessages: number; aiMessages: number; imagesSent: number }
+      >();
       for (const row of messagesByPersonaRes.rows) {
-        msgMap.set(row.persona_id, Math.max(0, Number(row.message_count) || 0));
+        msgMap.set(row.persona_id, {
+          userMessages: Math.max(0, Number(row.user_messages) || 0),
+          aiMessages: Math.max(0, Number(row.ai_messages) || 0),
+          imagesSent: Math.max(0, Number(row.images_sent) || 0),
+        });
       }
 
-      const personaBreakdown: PersonaStatBreakdown[] = personasRes.rows.map((p) => {
+      const activePersonaIds = new Set(personasRes.rows.map((p) => p.id));
+      const rawPersonaBreakdown: PersonaStatBreakdown[] = personasRes.rows.map((p) => {
         const u = usageMap.get(p.id);
         const s = summaryMap.get(p.id);
+        const m = msgMap.get(p.id);
         const duration = u && u.duration > 0 ? u.duration : (s?.duration ?? 0);
         const calls = u && u.calls > 0 ? u.calls : (s?.calls ?? 0);
+        const pUserMsgs = m?.userMessages ?? 0;
+        const pAiMsgs = m?.aiMessages ?? 0;
         return {
           personaId: p.id,
           name: p.name,
@@ -2338,29 +2775,97 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           mode: p.mode === 'duplex' ? 'duplex' : 'live',
           totalDurationSeconds: duration,
           callCount: calls,
-          messageCount: msgMap.get(p.id) ?? 0,
+          messageCount: pUserMsgs + pAiMsgs,
+          userMessages: pUserMsgs,
+          aiMessages: pAiMsgs,
+          imagesSent: Math.max(u?.imagesSent ?? 0, m?.imagesSent ?? 0),
+          sharePct: 0,
         };
       });
 
+      // Preserve stats for deleted personas via usage_sessions.persona_name_snapshot
+      for (const [personaId, u] of usageMap.entries()) {
+        if (activePersonaIds.has(personaId)) continue;
+        if (u.duration <= 0 && u.calls <= 0) continue;
+        rawPersonaBreakdown.push({
+          personaId,
+          name: u.latestNameSnapshot || 'Deleted Persona',
+          avatarColor: '#6D717A',
+          avatarIcon: null,
+          avatarImageUrl: null,
+          mode: u.latestMode,
+          totalDurationSeconds: u.duration,
+          callCount: u.calls,
+          messageCount: u.userTurns + u.aiTurns,
+          userMessages: u.userTurns,
+          aiMessages: u.aiTurns,
+          imagesSent: u.imagesSent,
+          sharePct: 0,
+          isDeleted: true,
+        });
+      }
+
+      const personaTotalDuration = rawPersonaBreakdown.reduce(
+        (sum, p) => sum + p.totalDurationSeconds,
+        0
+      );
+      const personaTotalMessages = rawPersonaBreakdown.reduce((sum, p) => sum + p.messageCount, 0);
+      const personaShareDenom =
+        personaTotalDuration > 0 ? personaTotalDuration : personaTotalMessages;
+      const personaBreakdown = sortPersonaBreakdown(
+        rawPersonaBreakdown.map((item) => ({
+          ...item,
+          sharePct: computePercentageShare(
+            personaTotalDuration > 0 ? item.totalDurationSeconds : item.messageCount,
+            personaShareDenom
+          ),
+        }))
+      );
+
       const now = new Date();
+      const anchorDateKey = toTimeZoneDateKey(now, timeZone);
+
       res.json({
         source: 'postgres',
+        timeframe,
+        timeZone,
         totalDurationSeconds,
+        averageCallSeconds,
         totalCalls,
         longestCallSeconds,
         activeStreakDays: computeConsecutiveDayStreak(
           activeDaysRes.rows.map((r) => r.date_key),
-          now
+          now,
+          anchorDateKey
         ),
         totalMessages,
+        messageBreakdown: {
+          total: totalMessages,
+          userMessages,
+          aiMessages,
+          voiceMessages,
+          typedMessages,
+          imagesSent,
+        },
         modeBreakdown: {
           liveCalls,
           duplexCalls,
           liveDurationSeconds,
           duplexDurationSeconds,
         },
-        dailyActivity: build14DayActivitySeries(dailyInputs, now),
-        personaBreakdown: sortPersonaBreakdown(personaBreakdown),
+        modelBreakdown,
+        deviceBreakdown,
+        visionStats: {
+          imagesSent,
+          screenWatchCalls,
+          cameraCalls,
+          totalReconnects,
+        },
+        dailyActivity: buildDailyActivitySeries(dailyInputs, dailyWindowDays, now, anchorDateKey),
+        weeklyActivity: buildWeeklyRollupSeries(weeklyInputs, 12, now, anchorDateKey),
+        monthlyActivity: buildMonthlyRollupSeries(monthlyInputs, 12, now, anchorDateKey),
+        hourlyActivity: build24HourActivitySeries(hourlyInputs),
+        personaBreakdown,
       });
     } catch {
       res.status(500).json({ error: 'Failed to load usage stats.' });

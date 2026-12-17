@@ -214,6 +214,73 @@ CREATE TABLE IF NOT EXISTS persona_templates (
 
 CREATE INDEX IF NOT EXISTS idx_persona_templates_user_updated
   ON persona_templates(user_id, updated_at DESC, created_at DESC);
+
+-- Granular Long-Term Analytics & Admin Telemetry (lightweight metadata/counters only)
+ALTER TABLE usage_sessions ADD COLUMN IF NOT EXISTS engine TEXT NULL;
+UPDATE usage_sessions
+SET engine = CASE WHEN mode = 'duplex' THEN 'duplex1' ELSE 'live1' END
+WHERE engine IS NULL;
+ALTER TABLE usage_sessions ALTER COLUMN engine SET DEFAULT 'live1';
+ALTER TABLE usage_sessions ALTER COLUMN engine SET NOT NULL;
+
+ALTER TABLE usage_sessions ADD COLUMN IF NOT EXISTS model TEXT NULL;
+UPDATE usage_sessions
+SET model = 'gemini-live-duplex-1'
+WHERE model IS NULL AND (engine = 'duplex1' OR mode = 'duplex');
+
+ALTER TABLE usage_sessions ADD COLUMN IF NOT EXISTS persona_name_snapshot TEXT NULL;
+UPDATE usage_sessions us
+SET persona_name_snapshot = p.name
+FROM personas p
+WHERE us.user_id = p.user_id
+  AND us.persona_id = p.id
+  AND us.persona_name_snapshot IS NULL;
+
+ALTER TABLE usage_sessions ADD COLUMN IF NOT EXISTS device_type TEXT NOT NULL DEFAULT 'desktop';
+ALTER TABLE usage_sessions ADD COLUMN IF NOT EXISTS user_turns INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE usage_sessions ADD COLUMN IF NOT EXISTS ai_turns INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE usage_sessions ADD COLUMN IF NOT EXISTS images_sent INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE usage_sessions ADD COLUMN IF NOT EXISTS screen_watch_used BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE usage_sessions ADD COLUMN IF NOT EXISTS camera_used BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE usage_sessions ADD COLUMN IF NOT EXISTS reconnect_count INTEGER NOT NULL DEFAULT 0;
+
+CREATE INDEX IF NOT EXISTS idx_usage_sessions_persona_started
+  ON usage_sessions(persona_id, started_at DESC);
+
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS input_mode TEXT NULL;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS has_image BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS attachment_count INTEGER NOT NULL DEFAULT 0;
+
+UPDATE messages
+SET has_image = true,
+    attachment_count = GREATEST(attachment_count, 1)
+WHERE image_data_url IS NOT NULL
+  AND (has_image = false OR attachment_count = 0);
+
+CREATE INDEX IF NOT EXISTS idx_messages_user_created
+  ON messages(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_persona_role
+  ON messages(persona_id, role);
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMPTZ NULL;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ NULL;
+
+UPDATE users u
+SET last_active_at = sub.last_ts
+FROM (
+  SELECT user_id, MAX(ts) AS last_ts
+  FROM (
+    SELECT user_id, COALESCE(last_seen_at, ended_at, started_at) AS ts
+    FROM usage_sessions
+    UNION ALL
+    SELECT user_id, created_at AS ts
+    FROM messages
+    WHERE role IN ('user', 'model')
+  ) activity
+  GROUP BY user_id
+) sub
+WHERE u.id = sub.user_id
+  AND u.last_active_at IS NULL;
 `;
 
 export async function initDatabase(): Promise<{ configured: boolean; connected: boolean }> {
