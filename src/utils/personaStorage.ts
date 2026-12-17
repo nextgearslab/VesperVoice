@@ -34,6 +34,8 @@ export interface Persona {
   pinned?: boolean;
   lastMessageAt?: string | null;
   updatedAt?: string | null;
+  /** ISO timestamp of persona creation (persisted locally + from Postgres `created_at`). */
+  createdAt?: string | null;
   sortOrder?: number;
 }
 
@@ -166,6 +168,10 @@ function sanitizePersona(raw: unknown, index: number): Persona | null {
     typeof candidate.updatedAt === 'string' && Number.isFinite(Date.parse(candidate.updatedAt))
       ? candidate.updatedAt
       : null;
+  const createdAt =
+    typeof candidate.createdAt === 'string' && Number.isFinite(Date.parse(candidate.createdAt))
+      ? candidate.createdAt
+      : null;
 
   const avatarIcon = sanitizeAvatarIcon(candidate.avatarIcon);
   const avatarImageUrl = sanitizeAvatarImageUrl(candidate.avatarImageUrl);
@@ -187,6 +193,7 @@ function sanitizePersona(raw: unknown, index: number): Persona | null {
     ...(candidate.pinned === true ? { pinned: true } : {}),
     ...(lastMessageAt ? { lastMessageAt } : {}),
     ...(updatedAt ? { updatedAt } : {}),
+    ...(createdAt ? { createdAt } : {}),
     ...(typeof candidate.sortOrder === 'number' && Number.isFinite(candidate.sortOrder)
       ? { sortOrder: Math.floor(candidate.sortOrder) }
       : {}),
@@ -303,6 +310,7 @@ export function createPersonaInStore(
         : DEFAULT_SYSTEM_INSTRUCTIONS,
     captions: [],
     resumptionHandle: null,
+    createdAt: new Date().toISOString(),
   };
 
   return {
@@ -331,6 +339,8 @@ export function updatePersonaInStore(
         patch.pinned !== undefined ? Boolean(patch.pinned) : persona.pinned;
       const nextUpdatedAt =
         patch.updatedAt !== undefined ? patch.updatedAt : persona.updatedAt;
+      const nextCreatedAt =
+        patch.createdAt !== undefined ? patch.createdAt : persona.createdAt;
       const nextSortOrder =
         patch.sortOrder !== undefined ? patch.sortOrder : persona.sortOrder;
       const nextAvatarIcon =
@@ -372,6 +382,7 @@ export function updatePersonaInStore(
         ...(nextPinned !== undefined ? { pinned: nextPinned } : {}),
         ...(nextLastMessageAt !== undefined ? { lastMessageAt: nextLastMessageAt } : {}),
         ...(nextUpdatedAt !== undefined ? { updatedAt: nextUpdatedAt } : {}),
+        ...(nextCreatedAt !== undefined ? { createdAt: nextCreatedAt } : {}),
         ...(nextSortOrder !== undefined ? { sortOrder: nextSortOrder } : {}),
       };
       if (nextAvatarIcon) {
@@ -408,6 +419,7 @@ export function duplicatePersonaInStore(
     systemInstruction: source.systemInstruction,
     captions: [],
     resumptionHandle: null,
+    createdAt: new Date().toISOString(),
   };
 
   const sourceIdx = state.personas.findIndex((p) => p.id === id);

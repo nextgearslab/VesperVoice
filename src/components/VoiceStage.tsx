@@ -80,14 +80,14 @@ export function VoiceStage({
     isCallActive && (personaTalking || isModelSpeaking || modelLevel > MODEL_AUDIBLE_THRESHOLD);
   const userVisualizerAwake = isCallActive && !isMuted && userLevel > 0.008;
 
-  let personaStateLabel = 'Ready to join';
+  let personaStateLabel = 'Connecting...';
   let personaStatusTone = 'text-[#949BA4]';
   let showSpinner = false;
   let showSearchIcon = false;
 
   switch (callPhase) {
     case 'idle':
-      personaStateLabel = 'Ready to join';
+      personaStateLabel = 'Standby';
       personaStatusTone = 'text-[#949BA4]';
       break;
     case 'connecting':
@@ -140,10 +140,10 @@ export function VoiceStage({
 
   const userStateLabel = !isCallActive
     ? pushToTalkEnabled
-      ? 'Push-to-Talk ready'
+      ? 'Push-to-Talk'
       : isMuted
-        ? 'Mic muted'
-        : 'Mic ready'
+        ? 'Muted'
+        : 'Ready'
     : isMuted
       ? pushToTalkEnabled
         ? 'Hold Space to talk'
@@ -161,23 +161,29 @@ export function VoiceStage({
   return (
     <section
       aria-label="Voice channel participants"
-      className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4"
+      className="animate-stage-reveal grid grid-cols-1 gap-2.5 sm:grid-cols-2 sm:gap-3.5"
     >
       {/* Active AI Persona Card */}
       <div
         data-testid="participant-persona"
         data-call-phase={callPhase}
-        className={`relative flex items-center gap-4 overflow-hidden rounded-2xl border bg-[#1A1B1E]/95 px-4 py-3.5 shadow-[0_6px_24px_rgba(0,0,0,0.22)] transition-[border-color,box-shadow] duration-200 sm:px-5 ${
+        className={`relative flex items-center gap-3.5 overflow-hidden rounded-2xl border bg-elevated/90 px-4 py-3.5 backdrop-blur-sm transition-[border-color,box-shadow] duration-200 sm:gap-4 sm:px-5 ${
           personaTalking
-            ? 'border-[#23A55A]/80'
+            ? 'border-[#23A55A]/65'
             : callPhase === 'waiting_on_google' || callPhase === 'rolling_over' || callPhase === 'reconnecting'
-              ? 'border-[#F0B232]/55'
+              ? 'border-[#F0B232]/45'
               : callPhase === 'thinking' || callPhase === 'searching' || callPhase === 'loading_memory'
-                ? 'border-[#5865F2]/50'
-                : 'border-[#282A30]'
+                ? 'border-[#5865F2]/45'
+                : 'border-hairline'
         }`}
         style={{
-          backgroundImage: `radial-gradient(ellipse 65% 120% at 8% 0%, ${hexToRgba(persona.avatarColor, 0.14)}, transparent 68%)`,
+          backgroundImage: `radial-gradient(ellipse 75% 130% at 10% 0%, ${hexToRgba(
+            persona.avatarColor,
+            personaTalking ? 0.24 : 0.14
+          )}, transparent 70%)`,
+          boxShadow: personaTalking
+            ? `0 8px 32px ${hexToRgba(persona.avatarColor, 0.18)}, 0 4px 20px rgba(0, 0, 0, 0.28)`
+            : '0 6px 24px rgba(0, 0, 0, 0.2)',
         }}
       >
         <div className="relative flex h-14 w-14 shrink-0 items-center justify-center">
@@ -258,14 +264,14 @@ export function VoiceStage({
       {/* User Participant Card */}
       <div
         data-testid="participant-user"
-        className={`relative flex items-center gap-4 rounded-2xl border bg-[#1A1B1E]/95 px-4 py-3.5 shadow-[0_6px_24px_rgba(0,0,0,0.22)] transition-[border-color,box-shadow] duration-200 sm:px-5 ${
+        className={`relative flex items-center gap-3.5 rounded-2xl border bg-elevated/90 px-4 py-3.5 shadow-[0_6px_24px_rgba(0,0,0,0.2)] backdrop-blur-sm transition-[border-color,box-shadow] duration-200 sm:gap-4 sm:px-5 ${
           userClipping
-            ? 'border-[#DA373C]/80'
+            ? 'border-[#DA373C]/70'
             : userTalking
-              ? 'border-[#23A55A]/80'
+              ? 'border-[#23A55A]/65'
               : noMicSignalWarning
-                ? 'border-[#F0B232]/50'
-                : 'border-[#26282D]'
+                ? 'border-[#F0B232]/45'
+                : 'border-hairline'
         }`}
       >
         <div className="relative flex h-14 w-14 shrink-0 items-center justify-center">
@@ -283,13 +289,13 @@ export function VoiceStage({
                 : 'none',
             }}
           />
-          <div className="flex h-14 w-14 items-center justify-center rounded-full bg-[#2B2D31] text-[#DBDEE1]">
+          <div className="flex h-14 w-14 items-center justify-center rounded-full bg-elevated-2 text-[#DBDEE1]">
             <User className="h-6 w-6" aria-hidden="true" />
           </div>
           {isMuted && (
             <span
               aria-hidden="true"
-              className="absolute -right-0.5 -bottom-0.5 flex h-6 w-6 items-center justify-center rounded-full border-2 border-[#1A1B1E] bg-[#DA373C] text-white"
+              className="absolute -right-0.5 -bottom-0.5 flex h-6 w-6 items-center justify-center rounded-full border-2 border-elevated bg-[#DA373C] text-white"
             >
               <MicOff className="h-3 w-3" />
             </span>

@@ -101,13 +101,13 @@ export function TelemetryStrip({
           aria-expanded={expanded}
           data-testid="signal-pill-toggle"
           title={expanded ? 'Hide detailed call telemetry' : 'Show detailed call telemetry'}
-          className="inline-flex max-w-full items-center gap-2 rounded-full border border-[#26282D] bg-[#16171A]/95 px-3 py-1 text-[11px] font-medium text-[#B5BAC1] transition-colors hover:border-[#343740] hover:bg-[#1C1D22] hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+          className="inline-flex max-w-full items-center gap-2 rounded-full border border-hairline bg-sidebar/95 px-3 py-1 text-[11px] font-medium text-[#B5BAC1] transition-colors hover:border-[#343740] hover:bg-elevated hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
         >
           {/* 3-Bar Signal Icon */}
           <span className="inline-flex h-3 items-end gap-[2px]" aria-hidden="true">
-            <span className={`h-1.5 w-[2.5px] rounded-full ${activeBars >= 1 ? barColor : 'bg-[#35373E]'}`} />
-            <span className={`h-2.5 w-[2.5px] rounded-full ${activeBars >= 2 ? barColor : 'bg-[#35373E]'}`} />
-            <span className={`h-3 w-[2.5px] rounded-full ${activeBars >= 3 ? barColor : 'bg-[#35373E]'}`} />
+            <span className={`h-1.5 w-[2.5px] rounded-full ${activeBars >= 1 ? barColor : 'bg-white/[0.12]'}`} />
+            <span className={`h-2.5 w-[2.5px] rounded-full ${activeBars >= 2 ? barColor : 'bg-white/[0.12]'}`} />
+            <span className={`h-3 w-[2.5px] rounded-full ${activeBars >= 3 ? barColor : 'bg-white/[0.12]'}`} />
           </span>
 
           {/* Latency or Engine Label */}
@@ -173,7 +173,7 @@ export function TelemetryStrip({
           aria-label="Live call telemetry"
           data-testid="telemetry-strip"
           data-voice-mode={voiceMode}
-          className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-xl border border-[#232428] bg-[#16171A] px-3.5 py-2 text-[11px] text-[#949BA4]"
+          className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-xl border border-hairline bg-sidebar px-3.5 py-2 text-[11px] text-[#949BA4]"
         >
           {/* Left group: Mode-specific engine status, Latency, Last Server Packet */}
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
@@ -209,7 +209,7 @@ export function TelemetryStrip({
                   <div
                     data-testid="context-progress-bar"
                     data-near-limit={nearCompression ? 'true' : 'false'}
-                    className="h-1.5 w-14 overflow-hidden rounded-full bg-[#26282D]"
+                    className="h-1.5 w-14 overflow-hidden rounded-full bg-elevated-2"
                   >
                     <div
                       className={`h-full w-full origin-left rounded-full transition-transform duration-300 ${

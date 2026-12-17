@@ -374,9 +374,9 @@ export function SettingsDrawer({
         role="dialog"
         aria-modal="true"
         aria-labelledby="settings-drawer-title"
-        className="flex h-full w-full max-w-lg flex-col border-l border-[#26282D] bg-[#1A1B1E] text-[#F2F3F5] shadow-2xl"
+        className="flex h-full w-full max-w-lg flex-col border-l border-hairline bg-elevated text-[#F2F3F5] shadow-2xl"
       >
-        <div className="flex items-center justify-between border-b border-[#26282D] px-6 py-4">
+        <div className="flex items-center justify-between border-b border-hairline px-6 py-4">
           <div>
             <h2 id="settings-drawer-title" className="text-base font-semibold text-[#F2F3F5]">
               Call Settings
@@ -393,7 +393,7 @@ export function SettingsDrawer({
             type="button"
             onClick={handleCloseDrawer}
             aria-label="Close settings"
-            className="flex h-9 w-9 items-center justify-center rounded-lg text-[#949BA4] transition-colors hover:bg-[#2B2D31] hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+            className="flex h-9 w-9 items-center justify-center rounded-lg text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
           >
             <X className="h-5 w-5" aria-hidden="true" />
           </button>
@@ -432,7 +432,7 @@ export function SettingsDrawer({
                   }
                   autoComplete="off"
                   spellCheck={false}
-                  className="w-full rounded-lg border border-[#2B2D31] bg-[#111214] py-2.5 pr-20 pl-3.5 font-mono text-sm text-[#F2F3F5] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
+                  className="w-full rounded-lg border border-hairline bg-canvas py-2.5 pr-20 pl-3.5 font-mono text-sm text-[#F2F3F5] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
                 />
                 <div className="absolute right-2 flex items-center gap-1">
                   {draftApiKey.length > 0 && (
@@ -440,7 +440,7 @@ export function SettingsDrawer({
                       type="button"
                       onClick={() => setDraftApiKey('')}
                       aria-label="Clear API key"
-                      className="rounded px-1.5 py-1 text-xs text-[#949BA4] hover:bg-[#232428] hover:text-[#F2F3F5]"
+                      className="rounded px-1.5 py-1 text-xs text-[#949BA4] hover:bg-elevated-2 hover:text-[#F2F3F5]"
                     >
                       Clear
                     </button>
@@ -449,7 +449,7 @@ export function SettingsDrawer({
                     type="button"
                     onClick={() => setShowApiKey((prev) => !prev)}
                     aria-label={showApiKey ? 'Hide API key' : 'Show API key'}
-                    className="flex h-7 w-7 items-center justify-center rounded text-[#949BA4] hover:bg-[#232428] hover:text-[#F2F3F5]"
+                    className="flex h-7 w-7 items-center justify-center rounded text-[#949BA4] hover:bg-elevated-2 hover:text-[#F2F3F5]"
                   >
                     {showApiKey ? (
                       <EyeOff className="h-4 w-4" aria-hidden="true" />
@@ -501,13 +501,13 @@ export function SettingsDrawer({
                 data-testid="settings-live-model"
                 value={draftLiveModel}
                 onChange={(e) => handleSelectLiveModel(e.target.value as LiveModelId)}
-                className="w-full rounded-lg border border-[#2B2D31] bg-[#111214] px-3 py-2 text-sm text-[#F2F3F5] transition-colors focus:border-[#5865F2] focus:outline-none"
+                className="w-full rounded-lg border border-hairline bg-canvas px-3 py-2 text-sm text-[#F2F3F5] transition-colors focus:border-[#5865F2] focus:outline-none"
               >
                 {LIVE_MODEL_OPTIONS.map((option) => (
                   <option
                     key={option.id}
                     value={option.id}
-                    className="bg-[#1A1B1E] text-[#F2F3F5]"
+                    className="bg-elevated text-[#F2F3F5]"
                   >
                     {option.label} — {option.id === 'gemini-live-1' ? 'Default (GA)' : 'Legacy fallback'}
                   </option>
@@ -523,7 +523,7 @@ export function SettingsDrawer({
             {/* Compact Call Preferences Toggles */}
             <section
               aria-label="Call Preferences"
-              className="divide-y divide-[#232428] rounded-xl border border-[#2B2D31] bg-[#141518] px-4 py-1"
+              className="divide-y divide-white/[0.06] rounded-xl border border-hairline bg-sidebar px-4 py-1"
             >
               <div className="flex items-center justify-between gap-3 py-3">
                 <div className="min-w-0">
@@ -552,7 +552,7 @@ export function SettingsDrawer({
                     onChangeCallPreferences({ googleSearchEnabled: !googleSearchEnabled })
                   }
                   className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
-                    googleSearchEnabled ? 'bg-[#23A55A]' : 'bg-[#2B2D31]'
+                    googleSearchEnabled ? 'bg-[#23A55A]' : 'bg-elevated-2'
                   }`}
                 >
                   <span
@@ -579,7 +579,7 @@ export function SettingsDrawer({
                     onChangeCallPreferences({ pushToTalkEnabled: !pushToTalkEnabled })
                   }
                   className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
-                    pushToTalkEnabled ? 'bg-[#5865F2]' : 'bg-[#2B2D31]'
+                    pushToTalkEnabled ? 'bg-[#5865F2]' : 'bg-elevated-2'
                   }`}
                 >
                   <span
@@ -606,7 +606,7 @@ export function SettingsDrawer({
                     onChangeCallPreferences({ callChimesEnabled: !callChimesEnabled })
                   }
                   className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
-                    callChimesEnabled ? 'bg-[#23A55A]' : 'bg-[#2B2D31]'
+                    callChimesEnabled ? 'bg-[#23A55A]' : 'bg-elevated-2'
                   }`}
                 >
                   <span
@@ -636,7 +636,7 @@ export function SettingsDrawer({
                     onChangeCallPreferences({ alwaysShowTelemetry: !alwaysShowTelemetry })
                   }
                   className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
-                    alwaysShowTelemetry ? 'bg-[#5865F2]' : 'bg-[#2B2D31]'
+                    alwaysShowTelemetry ? 'bg-[#5865F2]' : 'bg-elevated-2'
                   }`}
                 >
                   <span
@@ -651,7 +651,7 @@ export function SettingsDrawer({
             {/* Compact Audio Check Section */}
             <section
               aria-label="Audio Check"
-              className="space-y-3 rounded-xl border border-[#2B2D31] bg-[#141518] p-4"
+              className="space-y-3 rounded-xl border border-hairline bg-sidebar p-4"
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-sm font-medium text-[#F2F3F5]">Audio Check</span>
@@ -663,7 +663,7 @@ export function SettingsDrawer({
                     className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 ${
                       isPlayingTone
                         ? 'border-[#5865F2]/60 bg-[#5865F2]/20 text-[#C7CCFF]'
-                        : 'border-[#2B2D31] bg-[#1E1F22] text-[#DBDEE1] hover:bg-[#2B2D31] hover:text-white'
+                        : 'border-hairline bg-elevated text-[#DBDEE1] hover:bg-elevated-2 hover:text-white'
                     }`}
                   >
                     <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -674,7 +674,7 @@ export function SettingsDrawer({
                     onClick={() => void refreshDevices()}
                     aria-label="Refresh microphones"
                     title="Refresh microphones"
-                    className="flex h-7 w-7 items-center justify-center rounded-md border border-[#2B2D31] bg-[#1E1F22] text-[#949BA4] transition-colors hover:bg-[#2B2D31] hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                    className="flex h-7 w-7 items-center justify-center rounded-md border border-hairline bg-elevated text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
                   >
                     <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
@@ -692,13 +692,13 @@ export function SettingsDrawer({
                   id="settings-mic-device"
                   value={draftMicDeviceId}
                   onChange={(e) => handleSelectMicDevice(e.target.value)}
-                  className="w-full rounded-lg border border-[#2B2D31] bg-[#111214] px-3 py-2 text-sm text-[#F2F3F5] transition-colors focus:border-[#5865F2] focus:outline-none"
+                  className="w-full rounded-lg border border-hairline bg-canvas px-3 py-2 text-sm text-[#F2F3F5] transition-colors focus:border-[#5865F2] focus:outline-none"
                 >
-                  <option value="" className="bg-[#1A1B1E] text-[#F2F3F5]">
+                  <option value="" className="bg-elevated text-[#F2F3F5]">
                     System Default
                   </option>
                   {selectedDeviceMissing && (
-                    <option value={draftMicDeviceId} className="bg-[#1A1B1E] text-[#F2F3F5]">
+                    <option value={draftMicDeviceId} className="bg-elevated text-[#F2F3F5]">
                       Saved Microphone (currently unplugged)
                     </option>
                   )}
@@ -706,7 +706,7 @@ export function SettingsDrawer({
                     <option
                       key={device.deviceId}
                       value={device.deviceId}
-                      className="bg-[#1A1B1E] text-[#F2F3F5]"
+                      className="bg-elevated text-[#F2F3F5]"
                     >
                       {device.label}
                     </option>
@@ -723,7 +723,7 @@ export function SettingsDrawer({
                   className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 ${
                     isTestingMic
                       ? 'border-[#DA373C]/60 bg-[#2E1A1C] text-[#F8D0D2] hover:bg-[#3A2023]'
-                      : 'border-[#2B2D31] bg-[#1E1F22] text-[#F2F3F5] hover:bg-[#2B2D31]'
+                      : 'border-hairline bg-elevated text-[#F2F3F5] hover:bg-elevated-2'
                   }`}
                 >
                   {isTestingMic ? (
@@ -747,7 +747,7 @@ export function SettingsDrawer({
                   className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 ${
                     hearMyself
                       ? 'border-[#5865F2]/70 bg-[#5865F2]/20 text-[#D8DCFF]'
-                      : 'border-[#2B2D31] bg-[#1E1F22] text-[#B5BAC1] hover:bg-[#2B2D31] hover:text-white'
+                      : 'border-hairline bg-elevated text-[#B5BAC1] hover:bg-elevated-2 hover:text-white'
                   }`}
                 >
                   <Headphones className="h-3.5 w-3.5" aria-hidden="true" />
@@ -763,7 +763,7 @@ export function SettingsDrawer({
                   aria-valuemin={0}
                   aria-valuemax={100}
                   aria-valuenow={meterPercent}
-                  className="h-2 w-full overflow-hidden rounded-full bg-[#232428]"
+                  className="h-2 w-full overflow-hidden rounded-full bg-elevated-2"
                 >
                   <div
                     className={`h-full rounded-full transition-[width] duration-75 ${meterFillColor}`}
@@ -788,7 +788,7 @@ export function SettingsDrawer({
             {/* Compact Backup & Transfer Section */}
             <section
               aria-label="Backup & Transfer"
-              className="space-y-3 rounded-xl border border-[#2B2D31] bg-[#141518] p-4"
+              className="space-y-3 rounded-xl border border-hairline bg-sidebar p-4"
             >
               <div className="flex items-baseline justify-between gap-2">
                 <span className="text-sm font-medium text-[#F2F3F5]">Backup &amp; Transfer</span>
@@ -799,7 +799,7 @@ export function SettingsDrawer({
                 <button
                   type="button"
                   onClick={handleExportAll}
-                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-[#2B2D31] bg-[#1E1F22] px-3 text-xs font-medium text-[#DBDEE1] transition-colors hover:bg-[#2B2D31] hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
+                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-hairline bg-elevated px-3 text-xs font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
                 >
                   <Download className="h-3.5 w-3.5 text-[#949BA4]" aria-hidden="true" />
                   <span>Export All (.json)</span>
@@ -808,7 +808,7 @@ export function SettingsDrawer({
                 <button
                   type="button"
                   onClick={handleExportCurrentChat}
-                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-[#2B2D31] bg-[#1E1F22] px-3 text-xs font-medium text-[#DBDEE1] transition-colors hover:bg-[#2B2D31] hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
+                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-hairline bg-elevated px-3 text-xs font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
                 >
                   <FileDown className="h-3.5 w-3.5 text-[#949BA4]" aria-hidden="true" />
                   <span>Export Current Chat (.json)</span>
@@ -848,7 +848,7 @@ export function SettingsDrawer({
             <section
               aria-label="Active Persona"
               data-testid="settings-active-persona-card"
-              className="flex items-center justify-between gap-3 rounded-xl border border-[#2B2D31] bg-[#141518] p-3.5"
+              className="flex items-center justify-between gap-3 rounded-xl border border-hairline bg-sidebar p-3.5"
             >
               <div className="flex min-w-0 items-center gap-3">
                 <PersonaAvatar
@@ -874,7 +874,7 @@ export function SettingsDrawer({
                   onClose();
                   onEditActivePersona();
                 }}
-                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[#2B2D31] bg-[#1E1F22] px-3 text-xs font-medium text-[#DBDEE1] transition-colors hover:bg-[#2B2D31] hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-hairline bg-elevated px-3 text-xs font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
               >
                 <Pencil className="h-3.5 w-3.5 text-[#949BA4]" aria-hidden="true" />
                 <span>Edit Persona</span>
@@ -884,7 +884,7 @@ export function SettingsDrawer({
             {/* Compact Deploy / Build Stamp Badge */}
             <div
               data-testid="build-stamp-badge"
-              className="flex flex-wrap items-center justify-between gap-2 border-t border-[#26282D] pt-4 text-[11px] text-[#6D717A]"
+              className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-4 text-[11px] text-[#6D717A]"
             >
               <span className="font-mono tabular-nums">
                 v · {effectiveBuildSha} · {formattedBuildTime}
@@ -901,11 +901,11 @@ export function SettingsDrawer({
             </div>
           </div>
 
-          <div className="flex items-center justify-end gap-3 border-t border-[#26282D] px-6 py-4">
+          <div className="flex items-center justify-end gap-3 border-t border-hairline px-6 py-4">
             <button
               type="button"
               onClick={handleCloseDrawer}
-              className="rounded-lg px-4 py-2 text-sm font-medium text-[#B5BAC1] transition-colors hover:bg-[#2B2D31] hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
+              className="rounded-lg px-4 py-2 text-sm font-medium text-[#B5BAC1] transition-colors hover:bg-elevated-2 hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
             >
               Cancel
             </button>

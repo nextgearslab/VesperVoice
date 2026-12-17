@@ -205,16 +205,16 @@ export function MemoryDrawer({
         aria-modal="true"
         aria-label="Living Memory"
         data-testid="memory-drawer"
-        className="flex h-full w-full max-w-lg flex-col border-l border-[#2B2D31] bg-[#18191D] text-[#F2F3F5] shadow-2xl"
+        className="flex h-full w-full max-w-lg flex-col border-l border-hairline bg-sidebar text-[#F2F3F5] shadow-2xl"
       >
         {/* Header */}
-        <div className="flex items-center justify-between gap-3 border-b border-[#26282D] px-5 py-4 safe-area-top">
+        <div className="flex items-center justify-between gap-3 border-b border-hairline px-5 py-4 safe-area-top">
           <div className="flex min-w-0 items-center gap-2.5">
             <Brain className="h-4 w-4 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h2 className="truncate text-sm font-semibold text-[#F2F3F5]">Living Memory</h2>
-                <span className="inline-flex items-center gap-1 rounded-full border border-[#2B2D31] bg-[#1E1F22] px-2 py-0.5 text-[11px] font-medium text-[#B5BAC1]">
+                <span className="inline-flex items-center gap-1 rounded-full border border-hairline bg-elevated px-2 py-0.5 text-[11px] font-medium text-[#B5BAC1]">
                   <span
                     className="h-2 w-2 rounded-full"
                     style={{ backgroundColor: persona.avatarColor }}
@@ -233,7 +233,7 @@ export function MemoryDrawer({
             type="button"
             onClick={onClose}
             aria-label="Close Living Memory"
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#949BA4] transition-colors hover:bg-[#26282D] hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -243,7 +243,7 @@ export function MemoryDrawer({
         <div
           role="tablist"
           aria-label="Memory layers"
-          className="grid shrink-0 grid-cols-3 gap-1 border-b border-[#26282D] bg-[#141518] px-4 py-2"
+          className="grid shrink-0 grid-cols-3 gap-1 border-b border-hairline bg-sidebar px-4 py-2"
         >
           <button
             type="button"
@@ -253,7 +253,7 @@ export function MemoryDrawer({
             className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
               activeTab === 'persona'
                 ? 'bg-[#23263A] text-[#E0E4FF] shadow-sm'
-                : 'text-[#949BA4] hover:bg-[#1E1F22] hover:text-[#F2F3F5]'
+                : 'text-[#949BA4] hover:bg-elevated hover:text-[#F2F3F5]'
             }`}
           >
             <User className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -268,7 +268,7 @@ export function MemoryDrawer({
             className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
               activeTab === 'global'
                 ? 'bg-[#23263A] text-[#E0E4FF] shadow-sm'
-                : 'text-[#949BA4] hover:bg-[#1E1F22] hover:text-[#F2F3F5]'
+                : 'text-[#949BA4] hover:bg-elevated hover:text-[#F2F3F5]'
             }`}
           >
             <Globe className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -283,13 +283,13 @@ export function MemoryDrawer({
             className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
               activeTab === 'summaries'
                 ? 'bg-[#23263A] text-[#E0E4FF] shadow-sm'
-                : 'text-[#949BA4] hover:bg-[#1E1F22] hover:text-[#F2F3F5]'
+                : 'text-[#949BA4] hover:bg-elevated hover:text-[#F2F3F5]'
             }`}
           >
             <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span className="truncate">Recaps</span>
             {summaries.length > 0 && (
-              <span className="rounded-full bg-[#2B2D31] px-1.5 py-0.5 font-mono text-[10px] leading-none text-[#DBDEE1]">
+              <span className="rounded-full bg-elevated-2 px-1.5 py-0.5 font-mono text-[10px] leading-none text-[#DBDEE1]">
                 {summaries.length}
               </span>
             )}
@@ -341,7 +341,7 @@ export function MemoryDrawer({
                   maxLength={MAX_PERSONA_MEMORY_CHARS}
                   rows={10}
                   placeholder={`Key facts, ongoing projects, inside jokes, and context specific to ${persona.name}...`}
-                  className="w-full resize-y rounded-xl border border-[#2B2D31] bg-[#111214] px-3.5 py-3 text-sm leading-relaxed text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
+                  className="w-full resize-y rounded-xl border border-hairline bg-canvas px-3.5 py-3 text-sm leading-relaxed text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
                 />
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
@@ -368,7 +368,7 @@ export function MemoryDrawer({
                     type="button"
                     onClick={() => void handleSavePersonaClick()}
                     disabled={savingPersona || !personaDirty}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#5865F2] px-3.5 text-xs font-semibold text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-[#2B2D31] disabled:text-[#80848E] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#5865F2] px-3.5 text-xs font-semibold text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-elevated-2 disabled:text-[#80848E] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
                   >
                     {savingPersona ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
@@ -383,7 +383,7 @@ export function MemoryDrawer({
               </div>
 
               {/* Behavior Toggles */}
-              <div className="space-y-2.5 rounded-xl border border-[#26282D] bg-[#131417] p-3.5">
+              <div className="space-y-2.5 rounded-xl border border-hairline bg-[#131417] p-3.5">
                 <div className="flex items-center justify-between gap-3">
                   <div className="min-w-0">
                     <p className="text-xs font-medium text-[#F2F3F5]">Auto-update after calls</p>
@@ -398,7 +398,7 @@ export function MemoryDrawer({
                     aria-label="Auto-update memory after calls"
                     onClick={() => void handleToggleAutoUpdate()}
                     className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
-                      personaMemory.autoUpdate ? 'bg-[#23A55A]' : 'bg-[#35373E]'
+                      personaMemory.autoUpdate ? 'bg-[#23A55A]' : 'bg-white/[0.12]'
                     }`}
                   >
                     <span
@@ -409,7 +409,7 @@ export function MemoryDrawer({
                   </button>
                 </div>
 
-                <div className="h-px bg-[#232428]" />
+                <div className="h-px bg-elevated-2" />
 
                 <div className="flex items-center justify-between gap-3">
                   <div className="min-w-0">
@@ -425,7 +425,7 @@ export function MemoryDrawer({
                     aria-label="Include Global Memory for this persona"
                     onClick={() => void handleToggleUseGlobal()}
                     className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
-                      personaMemory.useGlobalMemory ? 'bg-[#5865F2]' : 'bg-[#35373E]'
+                      personaMemory.useGlobalMemory ? 'bg-[#5865F2]' : 'bg-white/[0.12]'
                     }`}
                   >
                     <span
@@ -466,7 +466,7 @@ export function MemoryDrawer({
                   maxLength={MAX_GLOBAL_MEMORY_CHARS}
                   rows={11}
                   placeholder="Durable facts about you shared across personas (e.g. your name, timezone, work, pets, hardware, long-term preferences)..."
-                  className="w-full resize-y rounded-xl border border-[#2B2D31] bg-[#111214] px-3.5 py-3 text-sm leading-relaxed text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
+                  className="w-full resize-y rounded-xl border border-hairline bg-canvas px-3.5 py-3 text-sm leading-relaxed text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
                 />
 
                 <div className="flex items-center justify-end pt-0.5">
@@ -474,7 +474,7 @@ export function MemoryDrawer({
                     type="button"
                     onClick={() => void handleSaveGlobalClick()}
                     disabled={savingGlobal || !globalDirty}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#5865F2] px-3.5 text-xs font-semibold text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-[#2B2D31] disabled:text-[#80848E] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#5865F2] px-3.5 text-xs font-semibold text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-elevated-2 disabled:text-[#80848E] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
                   >
                     {savingGlobal ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
@@ -496,7 +496,7 @@ export function MemoryDrawer({
               </p>
 
               {summaries.length === 0 ? (
-                <div className="flex min-h-[180px] flex-col items-center justify-center rounded-xl border border-dashed border-[#2B2D31] bg-[#131417] px-5 py-8 text-center">
+                <div className="flex min-h-[180px] flex-col items-center justify-center rounded-xl border border-dashed border-hairline bg-[#131417] px-5 py-8 text-center">
                   <Clock className="h-6 w-6 text-[#6D717A]" aria-hidden="true" />
                   <p className="mt-2.5 text-sm font-medium text-[#B5BAC1]">No call summaries yet</p>
                   <p className="mt-1 max-w-xs text-xs leading-relaxed text-[#80848E]">
@@ -509,7 +509,7 @@ export function MemoryDrawer({
                   {summaries.map((item, idx) => (
                     <li
                       key={item.id}
-                      className="group rounded-xl border border-[#26282D] bg-[#131417] p-3.5"
+                      className="group rounded-xl border border-hairline bg-[#131417] p-3.5"
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#80848E]">
@@ -521,7 +521,7 @@ export function MemoryDrawer({
                             className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none ${
                               item.mode === 'duplex'
                                 ? 'bg-[#5865F2]/20 text-[#B4BDFF]'
-                                : 'bg-[#232428] text-[#B5BAC1]'
+                                : 'bg-elevated-2 text-[#B5BAC1]'
                             }`}
                           >
                             {item.mode === 'duplex' ? 'Duplex 1' : 'Live 1'}

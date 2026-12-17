@@ -135,10 +135,10 @@ export function StatsModal({
         aria-modal="true"
         aria-labelledby="stats-modal-title"
         data-testid="stats-modal"
-        className="flex max-h-[90vh] w-full max-w-[760px] flex-col overflow-hidden rounded-2xl border border-[#2A2C33] bg-[#1A1B1E] text-[#F2F3F5] shadow-2xl"
+        className="flex max-h-[90vh] w-full max-w-[760px] flex-col overflow-hidden rounded-2xl border border-[#2A2C33] bg-elevated text-[#F2F3F5] shadow-2xl"
       >
         {/* Header */}
-        <div className="flex items-center justify-between gap-3 border-b border-[#26282D] bg-[#16171A] px-5 py-4 sm:px-6">
+        <div className="flex items-center justify-between gap-3 border-b border-hairline bg-sidebar px-5 py-4 sm:px-6">
           <div className="flex min-w-0 items-center gap-3">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[#5865F2]/40 bg-[#5865F2]/15 text-[#9BA6FA]">
               <BarChart3 className="h-5 w-5" aria-hidden="true" />
@@ -151,7 +151,7 @@ export function StatsModal({
                 >
                   Stats &amp; Insights
                 </h2>
-                <span className="inline-flex shrink-0 items-center rounded-full border border-[#2B2D31] bg-[#1E1F22] px-2 py-0.5 text-[10px] font-medium text-[#949BA4]">
+                <span className="inline-flex shrink-0 items-center rounded-full border border-hairline bg-elevated px-2 py-0.5 text-[10px] font-medium text-[#949BA4]">
                   {activeStats.source === 'postgres' ? 'Synced' : 'Local'}
                 </span>
               </div>
@@ -169,7 +169,7 @@ export function StatsModal({
                 disabled={loading}
                 aria-label="Refresh stats"
                 title="Refresh stats"
-                className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#2B2D31] bg-[#1E1F22] text-[#949BA4] transition-colors hover:bg-[#2B2D31] hover:text-white disabled:opacity-50"
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-hairline bg-elevated text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-white disabled:opacity-50"
               >
                 <RefreshCw
                   className={`h-3.5 w-3.5 ${loading ? 'animate-spin text-[#9BA6FA]' : ''}`}
@@ -181,7 +181,7 @@ export function StatsModal({
               type="button"
               onClick={onClose}
               aria-label="Close stats"
-              className="flex h-9 w-9 items-center justify-center rounded-lg text-[#949BA4] transition-colors hover:bg-[#2B2D31] hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+              className="flex h-9 w-9 items-center justify-center rounded-lg text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
             >
               <X className="h-5 w-5" aria-hidden="true" />
             </button>
@@ -209,7 +209,7 @@ export function StatsModal({
             <>
               {/* KPI Grid */}
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                <div className="rounded-xl border border-[#26282D] bg-[#141518] p-3.5">
+                <div className="rounded-xl border border-hairline bg-sidebar p-3.5">
                   <div className="flex items-center gap-1.5 text-xs text-[#80848E]">
                     <Clock className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
                     <span>Talk Time</span>
@@ -225,7 +225,7 @@ export function StatsModal({
                   </p>
                 </div>
 
-                <div className="rounded-xl border border-[#26282D] bg-[#141518] p-3.5">
+                <div className="rounded-xl border border-hairline bg-sidebar p-3.5">
                   <div className="flex items-center gap-1.5 text-xs text-[#80848E]">
                     <Phone className="h-3.5 w-3.5 text-[#23A55A]" aria-hidden="true" />
                     <span>Total Calls</span>
@@ -242,7 +242,7 @@ export function StatsModal({
                   </p>
                 </div>
 
-                <div className="rounded-xl border border-[#26282D] bg-[#141518] p-3.5">
+                <div className="rounded-xl border border-hairline bg-sidebar p-3.5">
                   <div className="flex items-center gap-1.5 text-xs text-[#80848E]">
                     <Flame className="h-3.5 w-3.5 text-[#F97316]" aria-hidden="true" />
                     <span>Day Streak</span>
@@ -259,7 +259,7 @@ export function StatsModal({
                   <p className="mt-0.5 text-[11px] text-[#6D717A]">Consecutive active</p>
                 </div>
 
-                <div className="rounded-xl border border-[#26282D] bg-[#141518] p-3.5">
+                <div className="rounded-xl border border-hairline bg-sidebar p-3.5">
                   <div className="flex items-center gap-1.5 text-xs text-[#80848E]">
                     <MessageSquare className="h-3.5 w-3.5 text-[#06B6D4]" aria-hidden="true" />
                     <span>Messages</span>
@@ -275,7 +275,7 @@ export function StatsModal({
               </div>
 
               {/* Engine Mode Split Bar */}
-              <div className="rounded-xl border border-[#26282D] bg-[#141518] p-4">
+              <div className="rounded-xl border border-hairline bg-sidebar p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-medium text-[#DBDEE1]">Engine Breakdown</span>
                   <div className="flex items-center gap-3 text-[11px] text-[#949BA4]">
@@ -291,7 +291,7 @@ export function StatsModal({
                     </span>
                   </div>
                 </div>
-                <div className="mt-2.5 flex h-2 w-full overflow-hidden rounded-full bg-[#232428]">
+                <div className="mt-2.5 flex h-2 w-full overflow-hidden rounded-full bg-elevated-2">
                   {totalModeCalls > 0 ? (
                     <>
                       <div
@@ -304,13 +304,13 @@ export function StatsModal({
                       />
                     </>
                   ) : (
-                    <div className="h-full w-full bg-[#2B2D31]" />
+                    <div className="h-full w-full bg-elevated-2" />
                   )}
                 </div>
               </div>
 
               {/* 14-Day Daily Activity Pure SVG/CSS Bar Chart */}
-              <div className="rounded-xl border border-[#26282D] bg-[#141518] p-4">
+              <div className="rounded-xl border border-hairline bg-sidebar p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-medium text-[#F2F3F5]">Last 14 Days</h3>
@@ -326,7 +326,7 @@ export function StatsModal({
                   <div
                     role="group"
                     aria-label="Chart metric"
-                    className="inline-flex rounded-lg border border-[#2B2D31] bg-[#111214] p-0.5 text-[11px] font-medium"
+                    className="inline-flex rounded-lg border border-hairline bg-canvas p-0.5 text-[11px] font-medium"
                   >
                     <button
                       type="button"
@@ -334,7 +334,7 @@ export function StatsModal({
                       aria-pressed={metric === 'duration'}
                       className={`rounded-md px-2.5 py-1 transition-colors ${
                         metric === 'duration'
-                          ? 'bg-[#2B2D31] text-[#F2F3F5]'
+                          ? 'bg-elevated-2 text-[#F2F3F5]'
                           : 'text-[#80848E] hover:text-[#DBDEE1]'
                       }`}
                     >
@@ -346,7 +346,7 @@ export function StatsModal({
                       aria-pressed={metric === 'messages'}
                       className={`rounded-md px-2.5 py-1 transition-colors ${
                         metric === 'messages'
-                          ? 'bg-[#2B2D31] text-[#F2F3F5]'
+                          ? 'bg-elevated-2 text-[#F2F3F5]'
                           : 'text-[#80848E] hover:text-[#DBDEE1]'
                       }`}
                     >
@@ -382,7 +382,7 @@ export function StatsModal({
                                     : 'bg-[#5865F2]/75 group-hover:bg-[#7984F8]'
                                   : isSelected
                                     ? 'bg-[#353740]'
-                                    : 'bg-[#232428] group-hover:bg-[#2F3138]'
+                                    : 'bg-elevated-2 group-hover:bg-[#2F3138]'
                               }`}
                               style={{ height: `${heightPct}%` }}
                             />
@@ -407,7 +407,7 @@ export function StatsModal({
                 </div>
 
                 {activeStats.personaBreakdown.length === 0 ? (
-                  <p className="rounded-xl border border-[#26282D] bg-[#141518] px-4 py-6 text-center text-xs text-[#80848E]">
+                  <p className="rounded-xl border border-hairline bg-sidebar px-4 py-6 text-center text-xs text-[#80848E]">
                     Start a voice call to see per-persona insights here.
                   </p>
                 ) : (
@@ -424,7 +424,7 @@ export function StatsModal({
                       return (
                         <div
                           key={item.personaId}
-                          className="rounded-xl border border-[#26282D] bg-[#141518] px-3.5 py-3"
+                          className="rounded-xl border border-hairline bg-sidebar px-3.5 py-3"
                         >
                           <div className="flex items-center justify-between gap-3">
                             <div className="flex min-w-0 items-center gap-2.5">
@@ -459,7 +459,7 @@ export function StatsModal({
                             </span>
                           </div>
                           {widthPct > 0 && (
-                            <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[#232428]">
+                            <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-elevated-2">
                               <div
                                 className="h-full rounded-full transition-all duration-300"
                                 style={{

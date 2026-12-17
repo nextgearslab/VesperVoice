@@ -105,10 +105,10 @@ export function VisionPreviewStage({
       data-testid="vision-preview-stage"
       data-watch-source={watchSource}
       data-preview-mode={viewMode}
-      className="shrink-0 overflow-hidden rounded-2xl border border-[#23A55A]/40 bg-[#16171A] shadow-lg"
+      className="shrink-0 overflow-hidden rounded-2xl border border-[#23A55A]/40 bg-sidebar shadow-lg"
     >
       {/* Compact Header Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#232428] bg-[#18191D] px-3 py-2 sm:px-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline bg-sidebar px-3 py-2 sm:px-4">
         <div className="flex min-w-0 items-center gap-2">
           <span className="relative flex h-2.5 w-2.5 shrink-0">
             {framePulseActive && (
@@ -158,7 +158,7 @@ export function VisionPreviewStage({
           <div
             role="group"
             aria-label="Preview view mode"
-            className="inline-flex items-center rounded-lg border border-[#2B2D31] bg-[#111214] p-0.5 text-[11px] font-medium"
+            className="inline-flex items-center rounded-lg border border-hairline bg-canvas p-0.5 text-[11px] font-medium"
           >
             <button
               type="button"
@@ -169,7 +169,7 @@ export function VisionPreviewStage({
               aria-pressed={viewMode === 'live'}
               className={`inline-flex items-center gap-1 rounded-md px-2 py-1 transition-colors whitespace-nowrap ${
                 viewMode === 'live'
-                  ? 'bg-[#2B2D31] text-[#F2F3F5]'
+                  ? 'bg-elevated-2 text-[#F2F3F5]'
                   : 'text-[#80848E] hover:text-[#DBDEE1]'
               }`}
             >
@@ -201,7 +201,7 @@ export function VisionPreviewStage({
               onClick={onFlipCamera}
               aria-label="Flip front and rear camera"
               title="Flip between front and rear camera"
-              className="inline-flex h-7 items-center gap-1 rounded-lg border border-[#2B2D31] bg-[#1E1F22] px-2 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-[#2B2D31] hover:text-white whitespace-nowrap"
+              className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white whitespace-nowrap"
             >
               <SwitchCamera className="h-3.5 w-3.5 text-[#949BA4]" aria-hidden="true" />
               <span className="hidden sm:inline">Flip</span>
@@ -212,7 +212,7 @@ export function VisionPreviewStage({
               onClick={onSwitchScreen}
               aria-label="Switch shared screen or window"
               title="Switch shared screen or window"
-              className="inline-flex h-7 items-center gap-1 rounded-lg border border-[#2B2D31] bg-[#1E1F22] px-2 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-[#2B2D31] hover:text-white whitespace-nowrap"
+              className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white whitespace-nowrap"
             >
               <RefreshCw className="h-3 w-3 text-[#949BA4]" aria-hidden="true" />
               <span className="hidden sm:inline">Switch</span>
@@ -226,7 +226,7 @@ export function VisionPreviewStage({
             aria-expanded={!isMinimized}
             aria-label={isMinimized ? 'Expand preview' : 'Minimize preview'}
             title={isMinimized ? 'Expand preview' : 'Minimize preview'}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[#2B2D31] bg-[#1E1F22] text-[#949BA4] transition-colors hover:bg-[#2B2D31] hover:text-[#F2F3F5]"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-hairline bg-elevated text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-[#F2F3F5]"
           >
             {isMinimized ? (
               <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
@@ -302,7 +302,7 @@ export function VisionPreviewStage({
               className={`pointer-events-none absolute right-3 bottom-2.5 flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] tabular-nums backdrop-blur-md transition-colors duration-200 ${
                 framePulseActive
                   ? 'border-[#57F287]/70 bg-[#12261A]/90 text-[#B8F5CC]'
-                  : 'border-[#2B2D31]/90 bg-[#111214]/85 text-[#DBDEE1]'
+                  : 'border-hairline/90 bg-canvas/85 text-[#DBDEE1]'
               }`}
             >
               <span
@@ -320,7 +320,7 @@ export function VisionPreviewStage({
           )}
 
           {/* Top-left Mode Badge inside stage */}
-          <div className="pointer-events-none absolute top-2.5 left-3 rounded-md border border-[#2B2D31]/80 bg-[#111214]/80 px-2 py-0.5 text-[10px] font-medium text-[#B5BAC1] backdrop-blur-md">
+          <div className="pointer-events-none absolute top-2.5 left-3 rounded-md border border-hairline/80 bg-canvas/80 px-2 py-0.5 text-[10px] font-medium text-[#B5BAC1] backdrop-blur-md">
             {viewMode === 'live'
               ? isCamera
                 ? 'Live Camera Feed'

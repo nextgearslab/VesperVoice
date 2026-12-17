@@ -1,0 +1,105 @@
+import type pg from 'pg';
+
+/** Hard cap for a single call duration (12h) so a stuck open row can never explode totals. */
+export const MAX_USAGE_SESSION_SECONDS = 43_200;
+
+/** A session with no heartbeat for this long is considered abandoned (tab closed / crashed). */
+export const STALE_USAGE_SESSION_SECONDS = 90;
+
+/** Legacy (pre-heartbeat) rows are estimated from message timestamps, capped at 6h. */
+export const LEGACY_ESTIMATE_MAX_SECONDS = 21_600;
+
+/**
+ * Server-authoritative elapsed seconds for an open usage session, computed from `started_at`.
+ * Always clamped to [0, MAX_USAGE_SESSION_SECONDS].
+ */
+export const USAGE_ELAPSED_SQL = `LEAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - started_at))))::int, ${MAX_USAGE_SESSION_SECONDS})`;
+
+/**
+ * Reconciles abandoned usage sessions so Talk Time / Longest Call stay accurate even when a
+ * call never sent a clean `/end` (refresh, closed tab, killed PWA, crash, network loss).
+ *
+ * 1) One-time legacy estimate: rows that never received a heartbeat
+ *    (`last_seen_at IS NULL AND ended_at IS NULL AND duration_seconds = 0`) and are already stale
+ *    get their duration estimated from the last spoken message for that persona between
+ *    `started_at` and the next session start (or +6h), clamped with GREATEST(0, ...).
+ * 2) Heartbeat-tracked stale rows are closed at their last heartbeat (`last_seen_at`) so the
+ *    duration is never inflated by the time the tab was dead.
+ *
+ * Pass `userId = null` to reconcile across all users (admin overview).
+ */
+export async function reconcileStaleUsageSessions(
+  pool: pg.Pool,
+  userId: string | null
+): Promise<void> {
+  const params: unknown[] = userId ? [userId] : [];
+  const userFilter = userId ? 'AND us.user_id = $1' : '';
+
+  // 1) Legacy rows (pre-heartbeat): estimate from spoken message timestamps.
+  await pool.query(
+    `WITH est AS (
+       SELECT
+         us.id,
+         GREATEST(
+           0,
+           LEAST(
+             ${LEGACY_ESTIMATE_MAX_SECONDS},
+             COALESCE(
+               (
+                 SELECT FLOOR(EXTRACT(EPOCH FROM (MAX(m.created_at) - us.started_at)))::int
+                 FROM messages m
+                 WHERE m.user_id = us.user_id
+                   AND m.persona_id = us.persona_id
+                   AND m.role IN ('user', 'model')
+                   AND m.created_at >= us.started_at
+                   AND m.created_at < LEAST(
+                     us.started_at + INTERVAL '${LEGACY_ESTIMATE_MAX_SECONDS} seconds',
+                     COALESCE(
+                       (
+                         SELECT MIN(nxt.started_at)
+                         FROM usage_sessions nxt
+                         WHERE nxt.user_id = us.user_id
+                           AND nxt.started_at > us.started_at
+                       ),
+                       'infinity'::timestamptz
+                     )
+                   )
+               ),
+               0
+             )
+           )
+         )::int AS secs
+       FROM usage_sessions us
+       WHERE us.last_seen_at IS NULL
+         AND us.ended_at IS NULL
+         AND us.duration_seconds = 0
+         AND us.started_at < NOW() - INTERVAL '${STALE_USAGE_SESSION_SECONDS} seconds'
+         ${userFilter}
+     )
+     UPDATE usage_sessions u
+     SET duration_seconds = est.secs,
+         ended_at = u.started_at + make_interval(secs => est.secs)
+     FROM est
+     WHERE u.id = est.id`,
+    params
+  );
+
+  // 2) Heartbeat-tracked rows abandoned mid-call: close at the last heartbeat.
+  await pool.query(
+    `UPDATE usage_sessions us
+     SET
+       duration_seconds = GREATEST(
+         us.duration_seconds,
+         LEAST(
+           ${MAX_USAGE_SESSION_SECONDS},
+           GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (us.last_seen_at - us.started_at))))::int
+         )
+       ),
+       ended_at = us.last_seen_at
+     WHERE us.ended_at IS NULL
+       AND us.last_seen_at IS NOT NULL
+       AND us.last_seen_at < NOW() - INTERVAL '${STALE_USAGE_SESSION_SECONDS} seconds'
+       ${userFilter}`,
+    params
+  );
+}

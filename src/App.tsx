@@ -18,6 +18,7 @@ import {
   PictureInPicture2,
   RefreshCw,
   Settings,
+  SlidersHorizontal,
   SwitchCamera,
   Video,
   VideoOff,
@@ -34,6 +35,7 @@ import { AuthScreen } from './components/AuthScreen';
 import { LiveCaptions } from './components/LiveCaptions';
 import { MemoryDrawer } from './components/MemoryDrawer';
 import { MiniCallOverlay } from './components/MiniCallOverlay';
+import { PersonaAvatar } from './components/PersonaAvatar';
 import { PersonaModal } from './components/PersonaModal';
 import { PersonaSidebar } from './components/PersonaSidebar';
 import { SettingsDrawer } from './components/SettingsDrawer';
@@ -48,6 +50,7 @@ import { useDocumentPip } from './hooks/useDocumentPip';
 import { useDuplexVoiceCall } from './hooks/useDuplexVoiceCall';
 import { useLiveVoiceCall } from './hooks/useLiveVoiceCall';
 import type { CallNotice } from './hooks/useLiveVoiceCall';
+import { useUsageSessionTracker } from './hooks/useUsageSessionTracker';
 import { formatImportToastMessage } from './utils/backupTransfer';
 import type { MergeImportResult } from './utils/backupTransfer';
 import { deleteCaptionById, extractSpokenCaptions, formatCallDuration, isDividerEntry } from './utils/captions';
@@ -91,7 +94,6 @@ import {
   deleteDbMessage,
   deleteDbPersona,
   detectLegacyLocalData,
-  endDbUsageSession,
   fetchAuthMe,
   fetchDbGlobalMemory,
   fetchDbPersonaMemory,
@@ -105,7 +107,6 @@ import {
   saveDbMessage,
   saveDbPersonaMemory,
   saveDbSettings,
-  startDbUsageSession,
   updateDbPersona,
 } from './utils/syncClient';
 import type { AuthUser, LegacyLocalDataSummary } from './utils/syncClient';
@@ -170,7 +171,6 @@ export default function App() {
     dbConnected: false,
   });
   const syncedMessageFingerprintsRef = useRef<Map<string, string>>(new Map());
-  const activeUsageSessionRef = useRef<{ id: string; startedAtMs: number } | null>(null);
   const personaStoreRef = useRef<PersonaStoreState>(personaStore);
   personaStoreRef.current = personaStore;
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -199,6 +199,7 @@ export default function App() {
   const [personaModalState, setPersonaModalState] = useState<{
     open: boolean;
     editing: Persona | null;
+    initialTab?: 'custom' | 'templates';
   }>({ open: false, editing: null });
   const [toasts, setToasts] = useState<ToastBanner[]>([]);
   const toastTimersRef = useRef<Map<string, number>>(new Map());
@@ -591,32 +592,15 @@ export default function App() {
     title: `${activePersona.name} · Vesper Voice`,
   });
 
-  // Track voice call usage sessions in Postgres when authenticated
-  useEffect(() => {
-    if (!authEnabled || !authUser) return;
-
-    if (status === 'connected' && !activeUsageSessionRef.current) {
-      const startedAtMs = Date.now();
-      let cancelled = false;
-      void startDbUsageSession(activePersona.id, activePersona.mode)
-        .then(({ id }) => {
-          if (!cancelled) {
-            activeUsageSessionRef.current = { id, startedAtMs };
-          }
-        })
-        .catch(() => {});
-      return () => {
-        cancelled = true;
-      };
-    }
-
-    if (status === 'idle' && activeUsageSessionRef.current) {
-      const current = activeUsageSessionRef.current;
-      activeUsageSessionRef.current = null;
-      const elapsedSec = Math.max(1, Math.round((Date.now() - current.startedAtMs) / 1000));
-      void endDbUsageSession(current.id, elapsedSec).catch(() => {});
-    }
-  }, [activePersona.id, activePersona.mode, authEnabled, authUser, status]);
+  // Track voice call usage sessions reliably in Postgres (heartbeat + keepalive pagehide + server fallback)
+  const { flushEndUsageSession } = useUsageSessionTracker({
+    authEnabled,
+    isAuthenticated: Boolean(authUser),
+    personaId: activePersona.id,
+    mode: activePersona.mode,
+    isCallActive,
+    status,
+  });
 
   const runMemoryConsolidation = useCallback(
     async (
@@ -895,12 +879,7 @@ export default function App() {
     if (isCallActive) {
       endCall();
     }
-    if (activeUsageSessionRef.current) {
-      const current = activeUsageSessionRef.current;
-      activeUsageSessionRef.current = null;
-      const elapsedSec = Math.max(1, Math.round((Date.now() - current.startedAtMs) / 1000));
-      void endDbUsageSession(current.id, elapsedSec).catch(() => {});
-    }
+    flushEndUsageSession({ keepalive: true });
     try {
       await logoutAccount();
     } catch {
@@ -916,7 +895,7 @@ export default function App() {
     setSavedApiKeyPreview(null);
     setCustomApiKey('');
     setLegacyImportBanner(null);
-  }, [endCall, isCallActive]);
+  }, [endCall, flushEndUsageSession, isCallActive]);
 
   const handleImportLegacyLocalData = useCallback(async () => {
     if (!authUser || !legacyImportBanner || isImportingLegacy) return;
@@ -1184,14 +1163,46 @@ export default function App() {
       const target = personaStoreRef.current.personas.find((p) => p.id === id);
       if (!target) return;
       const nextPinned = !Boolean(target.pinned);
-      // Pinning/unpinning never alters lastMessageAt so unpinning returns to true chronological spot
+      // Pinning/unpinning never alters lastMessageAt or createdAt so unpinning restores true chronological spot
       setPersonaStore((prev) => updatePersonaInStore(prev, id, { pinned: nextPinned }));
       if (authEnabled && authUser && dbHydrated) {
-        void updateDbPersona(id, { pinned: nextPinned }).catch(() => {});
+        void updateDbPersona(id, { pinned: nextPinned })
+          .then((res) => {
+            if (res?.createdAt && !target.createdAt) {
+              setPersonaStore((prev) =>
+                updatePersonaInStore(prev, id, { createdAt: res.createdAt })
+              );
+            }
+          })
+          .catch(() => {});
       }
     },
     [authEnabled, authUser, dbHydrated]
   );
+
+  const handleQuickSwitchMode = useCallback(
+    (nextMode: PersonaMode) => {
+      if (isCallActive || nextMode === activePersona.mode) return;
+      const id = activePersona.id;
+      setPersonaStore((prev) => updatePersonaInStore(prev, id, { mode: nextMode }));
+      if (authEnabled && authUser && dbHydrated) {
+        void updateDbPersona(id, { mode: nextMode })
+          .then((res) => {
+            if (res?.createdAt && !activePersona.createdAt) {
+              setPersonaStore((prev) =>
+                updatePersonaInStore(prev, id, { createdAt: res.createdAt })
+              );
+            }
+          })
+          .catch(() => {});
+      }
+    },
+    [activePersona.createdAt, activePersona.id, activePersona.mode, authEnabled, authUser, dbHydrated, isCallActive]
+  );
+
+  const openCustomizeActivePersona = useCallback(() => {
+    setPersonaModalState({ open: true, editing: activePersona, initialTab: 'custom' });
+  }, [activePersona]);
 
   const handleNewChat = useCallback(() => {
     if (isCallActive) {
@@ -1290,7 +1301,18 @@ export default function App() {
         void bulkImportToDb({
           personas: importedPersonas,
           activePersonaId: result.nextState.activePersonaId,
-        }).catch(() => {});
+        })
+          .then((res) => {
+            const createdMap = res?.createdAtById;
+            if (!createdMap || Object.keys(createdMap).length === 0) return;
+            setPersonaStore((prev) => ({
+              ...prev,
+              personas: prev.personas.map((p) =>
+                !p.createdAt && createdMap[p.id] ? { ...p, createdAt: createdMap[p.id] } : p
+              ),
+            }));
+          })
+          .catch(() => {});
       }
       showToast(formatImportToastMessage(result));
     },
@@ -1465,7 +1487,7 @@ export default function App() {
 
   if (!authChecked) {
     return (
-      <div className="flex h-dvh items-center justify-center bg-[#111214] text-[#949BA4]">
+      <div className="flex h-dvh items-center justify-center bg-canvas text-[#949BA4]">
         <div className="flex items-center gap-2.5 text-sm">
           <Loader2 className="h-4 w-4 animate-spin text-[#5865F2]" aria-hidden="true" />
           <span>Loading Vesper Voice...</span>
@@ -1484,12 +1506,99 @@ export default function App() {
     );
   }
 
+  const isEmptyChat = activePersona.captions.length === 0;
+
+  const modeSwitcherControl = (
+    <div
+      role="group"
+      aria-label="Voice engine mode"
+      data-testid="mode-quick-switcher"
+      className="inline-flex h-8 shrink-0 items-center rounded-full border border-hairline bg-canvas/80 p-0.5 text-xs font-medium"
+    >
+      <button
+        type="button"
+        onClick={() => handleQuickSwitchMode('live')}
+        aria-pressed={!isDuplexMode}
+        title="Live 1: voice, hybrid text, memory & web search"
+        className={`inline-flex h-7 items-center rounded-full px-2.5 transition-colors whitespace-nowrap ${
+          !isDuplexMode
+            ? 'bg-elevated-2 text-white shadow-xs'
+            : 'text-[#8B909A] hover:text-[#DBDEE1]'
+        }`}
+      >
+        Live 1
+      </button>
+      <button
+        type="button"
+        onClick={() => handleQuickSwitchMode('duplex')}
+        aria-pressed={isDuplexMode}
+        title="Duplex 1: full-duplex voice + 1 FPS live screen share"
+        className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 transition-colors whitespace-nowrap ${
+          isDuplexMode
+            ? 'bg-[#5865F2]/25 text-[#D8DCFF] shadow-xs'
+            : 'text-[#8B909A] hover:text-[#DBDEE1]'
+        }`}
+      >
+        <Zap
+          className={`h-3 w-3 shrink-0 ${isDuplexMode ? 'text-[#9BA6FA]' : 'text-[#6E737E]'}`}
+          aria-hidden="true"
+        />
+        <span>Duplex 1</span>
+      </button>
+    </div>
+  );
+
+  const idleComposerAccessory = !isCallActive ? (
+    <>
+      {modeSwitcherControl}
+      <button
+        type="button"
+        onClick={handleCallToggle}
+        data-testid="idle-start-call-button"
+        className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-full bg-[#23A55A] px-4 text-sm font-semibold text-white shadow-[0_4px_16px_rgba(35,165,90,0.28)] transition-all hover:bg-[#1E8E4C] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap"
+      >
+        <Phone className="h-3.5 w-3.5" aria-hidden="true" />
+        <span>Start Call</span>
+      </button>
+    </>
+  ) : null;
+
+  const compactVolumeControl = (
+    <div
+      className="flex items-center gap-1.5 rounded-full border border-hairline bg-elevated px-2.5 py-1"
+      title={`AI Volume: ${Math.round(aiVolume * 100)}%`}
+    >
+      <button
+        type="button"
+        onClick={handleToggleAiVolumeMute}
+        aria-label={aiVolume === 0 ? 'Unmute AI audio' : 'Mute AI audio'}
+        className="flex h-6 w-6 items-center justify-center rounded-full text-[#949BA4] transition-colors hover:text-[#F2F3F5]"
+      >
+        {aiVolume === 0 ? (
+          <VolumeX className="h-3.5 w-3.5 text-[#F2797D]" aria-hidden="true" />
+        ) : (
+          <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+        )}
+      </button>
+      <input
+        type="range"
+        min={0}
+        max={100}
+        step={5}
+        value={Math.round(aiVolume * 100)}
+        onChange={(e) => handleChangeAiVolume(Number(e.target.value) / 100)}
+        aria-label="AI voice volume"
+        className="h-1 w-14 cursor-pointer accent-[#5865F2] sm:w-16"
+      />
+    </div>
+  );
+
   return (
     <div
       data-call-status={status}
       data-call-phase={callPhase}
       data-voice-mode={voiceMode}
-      className="flex h-dvh overflow-hidden bg-[#111214] text-[#F2F3F5]"
+      className="flex h-dvh overflow-hidden bg-canvas text-[#F2F3F5]"
     >
       <PersonaSidebar
         personas={personaStore.personas}
@@ -1504,202 +1613,98 @@ export default function App() {
         }
         onCloseMobile={() => setMobilePersonasOpen(false)}
         onSelectPersona={handleSelectPersona}
-        onCreatePersona={() => setPersonaModalState({ open: true, editing: null })}
-        onEditPersona={(persona) => setPersonaModalState({ open: true, editing: persona })}
+        onCreatePersona={() =>
+          setPersonaModalState({ open: true, editing: null, initialTab: 'custom' })
+        }
+        onCreateFromTemplate={() =>
+          setPersonaModalState({ open: true, editing: null, initialTab: 'templates' })
+        }
+        onEditPersona={(persona) =>
+          setPersonaModalState({ open: true, editing: persona, initialTab: 'custom' })
+        }
         onDuplicatePersona={handleDuplicatePersona}
         onDeletePersona={handleDeletePersona}
         onTogglePinPersona={handleTogglePinPersona}
       />
 
-      <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* Subtle Ambient Room Theme Glow driven by Active Persona Accent Color */}
+      <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
+        {/* Tasteful 2-Layer Ambient Persona Room Theme Glow */}
         <div
           aria-hidden="true"
           data-testid="ambient-room-glow"
-          className="pointer-events-none absolute inset-x-0 top-0 h-[360px] transition-all duration-500"
+          className="pointer-events-none absolute inset-x-0 top-0 h-[440px] transition-all duration-500"
           style={{
-            background: `radial-gradient(ellipse 75% 65% at 50% -12%, ${hexToRgba(activePersona.avatarColor, 0.16)}, transparent 72%)`,
+            background: [
+              `radial-gradient(ellipse 68% 54% at 50% -10%, ${hexToRgba(activePersona.avatarColor, 0.18)}, transparent 72%)`,
+              `radial-gradient(ellipse 90% 52% at 50% 24%, ${hexToRgba(activePersona.avatarColor, 0.08)}, transparent 75%)`,
+            ].join(', '),
           }}
         />
 
-        {/* Top Bar */}
-        <header className="safe-area-top relative z-10 flex min-h-14 shrink-0 items-center justify-between gap-1.5 border-b border-[#232428] bg-[#141518]/85 px-2.5 backdrop-blur-md sm:gap-3 sm:px-6">
+        {/* Decluttered Top Header */}
+        <header className="safe-area-top relative z-10 flex min-h-14 shrink-0 items-center justify-between gap-2 border-b border-hairline bg-canvas/75 px-3 backdrop-blur-md sm:gap-3 sm:px-6">
+          {/* Left: Mobile Menu + Clickable Persona Identity + 1-Click Customize */}
           <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
             <button
               type="button"
               onClick={() => setMobilePersonasOpen(true)}
               aria-label="Open personas menu"
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#2B2D31] bg-[#1E1F22] text-[#DBDEE1] transition-colors hover:bg-[#2B2D31] lg:hidden"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-[#DBDEE1] transition-colors hover:bg-white/[0.07] lg:hidden"
             >
               <Menu className="h-4 w-4" aria-hidden="true" />
             </button>
 
-            <Volume2 className="hidden h-5 w-5 shrink-0 text-[#80848E] sm:block" aria-hidden="true" />
-            <h1 className="truncate text-sm font-semibold tracking-tight text-[#F2F3F5] sm:text-base whitespace-nowrap">
-              {activePersona.name}
-            </h1>
-            <span aria-hidden="true" className="hidden text-[#4E5058] sm:inline">
-              ·
-            </span>
-            <span className="hidden text-sm text-[#949BA4] sm:inline whitespace-nowrap">
-              {activePersona.voiceName}
-            </span>
-            {hasCustomApiKey && (
-              <>
-                <span aria-hidden="true" className="hidden text-[#4E5058] xl:inline">
-                  ·
-                </span>
-                <span className="hidden text-xs text-[#80848E] xl:inline whitespace-nowrap">
-                  Custom API key
-                </span>
-              </>
-            )}
+            <button
+              type="button"
+              onClick={openCustomizeActivePersona}
+              data-testid="header-persona-identity"
+              title={`Customize ${activePersona.name} (avatar, accent color, voice, mode & prompt)`}
+              className="group flex min-w-0 items-center gap-2.5 rounded-xl px-1.5 py-1 text-left transition-colors hover:bg-white/[0.05] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+            >
+              <PersonaAvatar
+                name={activePersona.name}
+                avatarColor={activePersona.avatarColor}
+                avatarIcon={activePersona.avatarIcon}
+                avatarImageUrl={activePersona.avatarImageUrl}
+                size="sm"
+                showRing={isCallActive}
+              />
+              <div className="min-w-0">
+                <h1 className="truncate text-sm font-semibold tracking-tight text-[#F2F3F5] sm:text-[15px]">
+                  {activePersona.name}
+                </h1>
+                <p className="flex items-center gap-1.5 truncate text-[11px] leading-tight text-[#8B909A]">
+                  <span className="truncate">{activePersona.voiceName}</span>
+                  <span aria-hidden="true" className="text-white/20">
+                    ·
+                  </span>
+                  <span
+                    data-testid="active-mode-badge"
+                    className={isDuplexMode ? 'font-medium text-[#B4BDFF]' : ''}
+                  >
+                    {isDuplexMode ? 'Duplex 1' : 'Live 1'}
+                  </span>
+                </p>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={openCustomizeActivePersona}
+              data-testid="header-customize-button"
+              aria-label={`Customize ${activePersona.name}`}
+              title={`Customize ${activePersona.name}`}
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-hairline bg-white/[0.03] px-2.5 text-xs font-medium text-[#B5BAC1] transition-colors hover:bg-white/[0.08] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5 text-[#8B909A]" aria-hidden="true" />
+              <span className="hidden sm:inline">Customize</span>
+            </button>
           </div>
 
-          {/* Right controls: Read-Only Persona Mode Badge + AI Volume Slider + Live Telemetry Pill + Memory + Activity + Settings */}
-          <div className="flex shrink-0 items-center gap-1 sm:gap-2">
-            {/* Read-only Mode Badge driven by active persona */}
-            <div
-              data-testid="active-mode-badge"
-              title={
-                isDuplexMode
-                  ? 'This persona uses Duplex 1 (Full-Duplex voice + 1 FPS screen share). Edit persona to change.'
-                  : 'This persona uses Live 1 (voice, hybrid text, memory & search). Edit persona to change.'
-              }
-              className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium whitespace-nowrap sm:px-2.5 sm:text-xs ${
-                isDuplexMode
-                  ? 'border-[#5865F2]/45 bg-[#5865F2]/15 text-[#C5CCFF]'
-                  : 'border-[#2B2D31] bg-[#1E1F22] text-[#B5BAC1]'
-              }`}
-            >
-              {isDuplexMode && <Zap className="h-3 w-3 shrink-0 text-[#9BA6FA]" aria-hidden="true" />}
-              <span>{isDuplexMode ? 'Duplex 1' : 'Live 1'}</span>
-            </div>
-
-            {/* Compact AI Volume Slider */}
-            <div
-              className="hidden items-center gap-1.5 rounded-lg border border-[#26282D] bg-[#1A1B1E] px-2 py-1 md:flex"
-              title={`AI Volume: ${Math.round(aiVolume * 100)}%`}
-            >
-              <button
-                type="button"
-                onClick={handleToggleAiVolumeMute}
-                aria-label={aiVolume === 0 ? 'Unmute AI audio' : 'Mute AI audio'}
-                className="flex h-6 w-6 items-center justify-center rounded text-[#949BA4] transition-colors hover:text-[#F2F3F5]"
-              >
-                {aiVolume === 0 ? (
-                  <VolumeX className="h-3.5 w-3.5 text-[#F2797D]" aria-hidden="true" />
-                ) : (
-                  <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
-                )}
-              </button>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                step={5}
-                value={Math.round(aiVolume * 100)}
-                onChange={(e) => handleChangeAiVolume(Number(e.target.value) / 100)}
-                aria-label="AI voice volume"
-                className="h-1 w-16 cursor-pointer accent-[#5865F2]"
-              />
-            </div>
-
-            {/* Live Connection Status & Phase Readout */}
-            <div
-              data-testid="connection-status"
-              aria-live="polite"
-              className="flex items-center gap-1.5 text-xs font-medium whitespace-nowrap"
-            >
-              {callPhase === 'connecting' && (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#949BA4]" aria-hidden="true" />
-                  <span className="text-[#B5BAC1]">Connecting...</span>
-                </>
-              )}
-
-              {callPhase === 'loading_memory' && (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#9BA6FA]" aria-hidden="true" />
-                  <span className="text-[#9BA6FA]">
-                    {loadingMemoryLines > 0
-                      ? `Loading memory (${loadingMemoryLines} lines)...`
-                      : 'Loading memory...'}
-                  </span>
-                </>
-              )}
-
-              {callPhase === 'rolling_over' && (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#F0B232]" aria-hidden="true" />
-                  <span className="text-[#F0B232]">Rolling over...</span>
-                  <span aria-hidden="true" className="text-[#4E5058]">
-                    ·
-                  </span>
-                  <span className="font-mono tabular-nums text-[#949BA4]">
-                    {formatCallDuration(durationSeconds)}
-                  </span>
-                </>
-              )}
-
-              {callPhase === 'reconnecting' && (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#F0B232]" aria-hidden="true" />
-                  <span className="text-[#F0B232]">Reconnecting...</span>
-                  <span aria-hidden="true" className="text-[#4E5058]">
-                    ·
-                  </span>
-                  <span className="font-mono tabular-nums text-[#949BA4]">
-                    {formatCallDuration(durationSeconds)}
-                  </span>
-                </>
-              )}
-
-              {status === 'connected' && callPhase !== 'loading_memory' && (
-                <>
-                  {callPhase === 'searching' ? (
-                    <>
-                      <Globe className="h-3.5 w-3.5 animate-pulse text-[#7DD3FC]" aria-hidden="true" />
-                      <span className="text-[#7DD3FC]">Searching web...</span>
-                    </>
-                  ) : callPhase === 'waiting_on_google' ? (
-                    <>
-                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#F0B232]" aria-hidden="true" />
-                      <span className="tabular-nums text-[#F0B232]">
-                        Waiting on Google... ({waitingOnGoogleSec ?? 1}s)
-                      </span>
-                    </>
-                  ) : callPhase === 'thinking' ? (
-                    <>
-                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#9BA6FA]" aria-hidden="true" />
-                      <span className="tabular-nums text-[#9BA6FA]">
-                        Thinking ({thinkingElapsedSec.toFixed(1)}s)...
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <span aria-hidden="true" className="h-2 w-2 rounded-full bg-[#23A55A]" />
-                      <span className="text-[#23A55A]">
-                        {callPhase === 'speaking' ? 'Speaking' : 'Connected'}
-                      </span>
-                    </>
-                  )}
-                  <span aria-hidden="true" className="text-[#4E5058]">
-                    ·
-                  </span>
-                  <span className="font-mono tabular-nums text-[#949BA4]">
-                    {formatCallDuration(durationSeconds)}
-                  </span>
-                </>
-              )}
-
-              {callPhase === 'idle' && (
-                <span className="hidden text-[#80848E] sm:inline">Standby</span>
-              )}
-            </div>
-
-            {/* Pop Out (Document Picture-in-Picture — feature-detected) */}
-            {documentPip.isSupported && (
+          {/* Right: Clean, Compact Icon-Button Toolbar */}
+          <div className="flex shrink-0 items-center gap-1">
+            {/* Pop Out (Document Picture-in-Picture — only shown while call is active or already popped out) */}
+            {documentPip.isSupported && (isCallActive || documentPip.isOpen) && (
               <button
                 type="button"
                 onClick={() => void documentPip.togglePip()}
@@ -1710,21 +1715,17 @@ export default function App() {
                     ? 'Close floating mini call overlay'
                     : 'Pop out always-on-top mini call overlay'
                 }
-                className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 ${
+                className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
                   documentPip.isOpen
-                    ? 'border-[#5865F2]/60 bg-[#23263A] text-[#D8DCFF] hover:bg-[#2A2E46]'
-                    : 'border-[#2B2D31] bg-[#1E1F22] text-[#DBDEE1] hover:bg-[#2B2D31] hover:text-white'
+                    ? 'bg-[#5865F2]/20 text-[#C5CCFF] hover:bg-[#5865F2]/30'
+                    : 'text-[#8B909A] hover:bg-white/[0.07] hover:text-[#F2F3F5]'
                 }`}
               >
-                <PictureInPicture2
-                  className={`h-4 w-4 ${documentPip.isOpen ? 'text-[#9BA6FA]' : 'text-[#949BA4]'}`}
-                  aria-hidden="true"
-                />
-                <span className="hidden xl:inline">{documentPip.isOpen ? 'Popped Out' : 'Pop Out'}</span>
+                <PictureInPicture2 className="h-4 w-4" aria-hidden="true" />
               </button>
             )}
 
-            {/* Living Memory Button (icon-only on small/mobile screens to keep single-row header clean) */}
+            {/* Living Memory Button */}
             <button
               type="button"
               onClick={() => setMemoryDrawerOpen(true)}
@@ -1738,25 +1739,24 @@ export default function App() {
                     ? `Living Memory active for ${activePersona.name}`
                     : `Open Living Memory for ${activePersona.name}`
               }
-              className={`relative inline-flex h-9 items-center gap-1.5 rounded-lg border px-2 sm:px-2.5 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 ${
+              className={`relative inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
                 memoryDrawerOpen
-                  ? 'border-[#5865F2]/60 bg-[#23263A] text-[#D8DCFF]'
-                  : 'border-[#2B2D31] bg-[#1E1F22] text-[#DBDEE1] hover:bg-[#2B2D31] hover:text-white'
+                  ? 'bg-[#5865F2]/20 text-[#C5CCFF]'
+                  : 'text-[#8B909A] hover:bg-white/[0.07] hover:text-[#F2F3F5]'
               }`}
             >
               {isActivePersonaConsolidating ? (
                 <Loader2 className="h-4 w-4 animate-spin text-[#9BA6FA]" aria-hidden="true" />
               ) : (
                 <Brain
-                  className={`h-4 w-4 ${hasActiveLivingMemory ? 'text-[#9BA6FA]' : 'text-[#949BA4]'}`}
+                  className={`h-4 w-4 ${hasActiveLivingMemory ? 'text-[#9BA6FA]' : ''}`}
                   aria-hidden="true"
                 />
               )}
-              <span className="hidden xl:inline">Memory</span>
               {(hasActiveLivingMemory || isActivePersonaConsolidating) && (
                 <span
                   aria-hidden="true"
-                  className={`absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full ${
+                  className={`absolute top-2 right-2 h-1.5 w-1.5 rounded-full ${
                     isActivePersonaConsolidating
                       ? 'animate-pulse bg-[#57F287]'
                       : 'bg-[#9BA6FA]'
@@ -1765,7 +1765,7 @@ export default function App() {
               )}
             </button>
 
-            {/* Activity Log (Pulse) Button */}
+            {/* Activity Log Drawer Toggle */}
             <button
               type="button"
               onClick={() => {
@@ -1774,41 +1774,51 @@ export default function App() {
               }}
               aria-label="Open Activity Log"
               aria-expanded={activityLogOpen}
-              title="Live Activity Log (last 60 session events)"
-              className="relative inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#2B2D31] bg-[#1E1F22] px-2 sm:px-2.5 text-sm font-medium text-[#DBDEE1] transition-colors hover:bg-[#2B2D31] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
+              title="Live Activity Log"
+              className={`relative inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
+                activityLogOpen
+                  ? 'bg-white/[0.09] text-[#F2F3F5]'
+                  : 'text-[#8B909A] hover:bg-white/[0.07] hover:text-[#F2F3F5]'
+              }`}
             >
               <Activity
-                className={`h-4 w-4 ${hasUnreadAlert ? 'text-[#F0B232]' : 'text-[#949BA4]'}`}
+                className={`h-4 w-4 ${hasUnreadAlert ? 'text-[#F0B232]' : ''}`}
                 aria-hidden="true"
               />
-              <span className="hidden xl:inline">Activity</span>
               {hasUnreadAlert && (
                 <span
                   aria-hidden="true"
-                  className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-[#F0B232]"
+                  className="absolute top-2 right-2 h-1.5 w-1.5 rounded-full bg-[#F0B232]"
                 />
               )}
             </button>
 
+            {/* Settings Gear */}
             <button
               type="button"
               onClick={() => setSettingsOpen(true)}
               aria-label="Open Settings"
-              className="inline-flex h-9 items-center gap-2 rounded-lg border border-[#2B2D31] bg-[#1E1F22] px-2 sm:px-3 text-sm font-medium text-[#DBDEE1] transition-colors hover:bg-[#2B2D31] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
+              title={hasCustomApiKey ? 'Settings (Custom API key active)' : 'Settings'}
+              className="relative inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-[#8B909A] transition-colors hover:bg-white/[0.07] hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
             >
-              <Settings className="h-4 w-4 text-[#949BA4]" aria-hidden="true" />
-              <span className="hidden sm:inline">Settings</span>
+              <Settings className="h-4 w-4" aria-hidden="true" />
+              {hasCustomApiKey && (
+                <span
+                  aria-hidden="true"
+                  className="absolute top-2 right-2 h-1.5 w-1.5 rounded-full bg-[#57F287]"
+                />
+              )}
             </button>
           </div>
         </header>
 
         {/* Main Content Workspace */}
-        <main className="relative z-10 mx-auto flex min-h-0 w-full max-w-4xl flex-1 flex-col gap-3 px-4 py-4 sm:gap-3.5 sm:px-6 sm:py-5">
+        <main className="relative z-10 mx-auto flex min-h-0 w-full max-w-4xl flex-1 flex-col gap-3 px-3 pt-3 pb-3 sm:gap-3.5 sm:px-6 sm:pt-4 sm:pb-4">
           {/* 1-Click Legacy LocalStorage Migration Banner */}
           {legacyImportBanner && (
             <div
               data-testid="legacy-import-banner"
-              className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[#5865F2]/40 bg-[#1B1D2A] px-3.5 py-2.5 text-xs text-[#DBDEE1]"
+              className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[#5865F2]/35 bg-elevated/95 px-4 py-2.5 text-xs text-[#DBDEE1]"
             >
               <div className="flex min-w-0 items-center gap-2">
                 <Database className="h-4 w-4 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
@@ -1836,7 +1846,7 @@ export default function App() {
                   type="button"
                   onClick={() => void handleImportLegacyLocalData()}
                   disabled={isImportingLegacy}
-                  className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-[#5865F2] px-3 text-xs font-semibold text-white transition-colors hover:bg-[#4752C4] disabled:opacity-60 whitespace-nowrap"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-full bg-[#5865F2] px-3 text-xs font-semibold text-white transition-colors hover:bg-[#4752C4] disabled:opacity-60 whitespace-nowrap"
                 >
                   {isImportingLegacy && (
                     <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
@@ -1851,7 +1861,7 @@ export default function App() {
                   type="button"
                   onClick={handleDismissLegacyImport}
                   disabled={isImportingLegacy}
-                  className="rounded-lg px-2 py-1 text-xs text-[#949BA4] transition-colors hover:bg-[#26293B] hover:text-[#F2F3F5] whitespace-nowrap"
+                  className="rounded-full px-2.5 py-1 text-xs text-[#949BA4] transition-colors hover:bg-white/[0.07] hover:text-[#F2F3F5] whitespace-nowrap"
                 >
                   Dismiss
                 </button>
@@ -1859,25 +1869,28 @@ export default function App() {
             </div>
           )}
 
-          <VoiceStage
-            persona={activePersona}
-            status={status}
-            callPhase={callPhase}
-            isMuted={isMuted}
-            pushToTalkEnabled={pushToTalkEnabled}
-            isModelSpeaking={isModelSpeaking}
-            userLevel={userLevel}
-            userClipping={userClipping}
-            modelLevel={modelLevel}
-            inputAnalyser={inputAnalyser}
-            outputAnalyser={outputAnalyser}
-            activeMicName={activeMicName}
-            noMicSignalWarning={noMicSignalWarning}
-            loadingMemoryLines={loadingMemoryLines}
-            thinkingElapsedSec={thinkingElapsedSec}
-            waitingOnGoogleSec={waitingOnGoogleSec}
-            lastResponseLatencyMs={lastResponseLatencyMs}
-          />
+          {/* Voice Stage: revealed smoothly ONLY during an active call */}
+          {isCallActive && (
+            <VoiceStage
+              persona={activePersona}
+              status={status}
+              callPhase={callPhase}
+              isMuted={isMuted}
+              pushToTalkEnabled={pushToTalkEnabled}
+              isModelSpeaking={isModelSpeaking}
+              userLevel={userLevel}
+              userClipping={userClipping}
+              modelLevel={modelLevel}
+              inputAnalyser={inputAnalyser}
+              outputAnalyser={outputAnalyser}
+              activeMicName={activeMicName}
+              noMicSignalWarning={noMicSignalWarning}
+              loadingMemoryLines={loadingMemoryLines}
+              thinkingElapsedSec={thinkingElapsedSec}
+              waitingOnGoogleSec={waitingOnGoogleSec}
+              lastResponseLatencyMs={lastResponseLatencyMs}
+            />
+          )}
 
           {isCallActive && (
             <TelemetryStrip
@@ -1922,6 +1935,10 @@ export default function App() {
             status={status}
             voiceMode={voiceMode}
             onStartCall={() => void startCall()}
+            onCustomize={openCustomizeActivePersona}
+            modeSwitcher={!isCallActive ? modeSwitcherControl : undefined}
+            composerAccessory={idleComposerAccessory}
+            hideComposer={!isCallActive && isEmptyChat}
             onNewChat={handleNewChat}
             onDeleteCaption={handleDeleteCaption}
             onSendText={sendTextMessage}
@@ -1929,217 +1946,302 @@ export default function App() {
           />
         </main>
 
-        {/* Bottom Call Control Dock */}
-        <footer className="safe-area-bottom shrink-0 border-t border-[#232428] bg-[#141518] px-3 pt-3 sm:px-6 sm:pt-3.5">
-          <div className="mx-auto flex max-w-4xl items-center justify-center gap-1.5 sm:gap-2.5">
-            {/* Mute / Push-to-Talk Control */}
-            <button
-              type="button"
-              onClick={pushToTalkEnabled ? undefined : toggleMute}
-              onPointerDown={pushToTalkEnabled ? () => setPttHolding(true) : undefined}
-              onPointerUp={pushToTalkEnabled ? () => setPttHolding(false) : undefined}
-              onPointerLeave={pushToTalkEnabled ? () => setPttHolding(false) : undefined}
-              aria-pressed={pushToTalkEnabled ? isPttHolding : isMuted}
-              aria-label={
-                pushToTalkEnabled
-                  ? isPttHolding
-                    ? 'Push-to-Talk active'
-                    : 'Hold Space or press to talk'
-                  : isMuted
-                    ? 'Unmute microphone'
-                    : 'Mute microphone'
-              }
-              title={
-                pushToTalkEnabled
-                  ? 'Push-to-Talk: Hold Space (or press & hold button)'
-                  : 'Toggle mute (M)'
-              }
-              className={`inline-flex h-11 items-center justify-center gap-2 rounded-xl border px-3 sm:px-3.5 text-sm font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 ${
-                pushToTalkEnabled
-                  ? isPttHolding
-                    ? 'border-[#23A55A]/70 bg-[#1B3324] text-[#B8F5CC]'
-                    : 'border-[#5865F2]/50 bg-[#1E1F2A] text-[#DBDEE1] hover:bg-[#262836]'
-                  : isMuted
-                    ? 'border-[#DA373C]/60 bg-[#2E1A1C] text-[#F8D0D2] hover:bg-[#3A2023]'
-                    : 'border-[#2B2D31] bg-[#1E1F22] text-[#F2F3F5] hover:bg-[#2B2D31]'
-              }`}
-            >
-              {isMuted ? (
-                <MicOff
-                  className={`h-4 w-4 ${pushToTalkEnabled ? 'text-[#9BA6FA]' : 'text-[#F2797D]'}`}
-                  aria-hidden="true"
-                />
-              ) : (
-                <Mic
-                  className={`h-4 w-4 ${isPttHolding ? 'text-[#23A55A]' : 'text-[#B5BAC1]'}`}
-                  aria-hidden="true"
-                />
-              )}
-              <span className="hidden sm:inline">
-                {pushToTalkEnabled
-                  ? isPttHolding
-                    ? 'Talking'
-                    : 'Hold Space'
-                  : isMuted
-                    ? 'Unmute'
-                    : 'Mute'}
-              </span>
-            </button>
+        {/* Active Call Control Dock — ONLY rendered during an active call (zero dead buttons when idle) */}
+        {isCallActive && (
+          <footer
+            data-testid="active-call-dock"
+            className="animate-stage-reveal safe-area-bottom shrink-0 border-t border-hairline bg-sidebar/95 px-3 pt-2.5 backdrop-blur-md sm:px-6 sm:pt-3"
+          >
+            <div className="mx-auto flex w-full max-w-4xl flex-col gap-2 md:flex-row md:items-center md:justify-between md:gap-3">
+              {/* Mobile Row 1 / Desktop Left: Live Status Chip (+ mobile Volume) */}
+              <div className="flex items-center justify-between gap-2 md:justify-start">
+                <div
+                  data-testid="connection-status"
+                  aria-live="polite"
+                  className="inline-flex h-8 min-w-0 items-center gap-1.5 rounded-full border border-hairline bg-elevated px-3 text-xs font-medium whitespace-nowrap"
+                >
+                  {callPhase === 'connecting' && (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#949BA4]" aria-hidden="true" />
+                      <span className="text-[#B5BAC1]">Connecting...</span>
+                    </>
+                  )}
 
-            {/* Low-Token Snap Screen (1 single 768px JPEG frame, stops immediately) */}
-            <button
-              type="button"
-              onClick={() => void handleSnapScreenClick()}
-              disabled={status !== 'connected' || isSnappingScreen}
-              aria-label="Snap Screen"
-              title="Send 1 screen snapshot (768px JPEG) and immediately stop screen share"
-              className="inline-flex h-11 items-center justify-center gap-2 rounded-xl border border-[#2B2D31] bg-[#1E1F22] px-3 sm:px-3.5 text-sm font-medium text-[#F2F3F5] transition-colors duration-150 hover:bg-[#2B2D31] disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
-            >
-              <Camera className="h-4 w-4 text-[#B5BAC1]" aria-hidden="true" />
-              <span className="hidden md:inline">Snap Screen</span>
-            </button>
+                  {callPhase === 'loading_memory' && (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#9BA6FA]" aria-hidden="true" />
+                      <span className="truncate text-[#9BA6FA]">
+                        {loadingMemoryLines > 0
+                          ? `Memory (${loadingMemoryLines})...`
+                          : 'Loading memory...'}
+                      </span>
+                    </>
+                  )}
 
-            {/* Watch Screen (Live 1: 0.125 FPS / 8s · Duplex 1: 1 FPS live JPEG stream) */}
-            <button
-              type="button"
-              onClick={() => void toggleWatchScreen()}
-              disabled={!isWatchingScreen && status !== 'connected'}
-              aria-pressed={isWatchingScreen}
-              aria-label={
-                isWatchingScreen
-                  ? isDuplexMode
-                    ? 'Stop Sharing Screen (1 FPS)'
-                    : 'Stop watching screen'
-                  : isDuplexMode
-                    ? 'Share Screen (1 FPS)'
-                    : 'Watch Screen (Low-FPS)'
-              }
-              title={
-                isDuplexMode
-                  ? isWatchingScreen
-                    ? 'Sharing Screen (1 FPS) — click to stop'
-                    : 'Share Screen at 1 FPS (768px JPEG, quality 0.7)'
-                  : isWatchingScreen
-                    ? 'Watching screen (1 frame / 8s) — click to stop'
-                    : 'Watch Screen at 0.125 FPS (1 frame every 8s to save tokens)'
-              }
-              className={`inline-flex h-11 items-center justify-center gap-2 rounded-xl border px-3 sm:px-3.5 text-sm font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 ${
-                isWatchingScreen
-                  ? 'border-[#23A55A]/70 bg-[#182B20] text-[#D2F7DE] hover:border-[#DA373C]/70 hover:bg-[#2E1A1C] hover:text-[#F8D0D2]'
-                  : 'border-[#2B2D31] bg-[#1E1F22] text-[#F2F3F5] hover:bg-[#2B2D31]'
-              }`}
-            >
-              {isWatchingScreen ? (
-                <>
-                  <span
+                  {callPhase === 'rolling_over' && (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#F0B232]" aria-hidden="true" />
+                      <span className="text-[#F0B232]">Rolling over</span>
+                      <span aria-hidden="true" className="text-white/20">
+                        ·
+                      </span>
+                      <span className="font-mono tabular-nums text-[#8B909A]">
+                        {formatCallDuration(durationSeconds)}
+                      </span>
+                    </>
+                  )}
+
+                  {callPhase === 'reconnecting' && (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#F0B232]" aria-hidden="true" />
+                      <span className="text-[#F0B232]">Reconnecting</span>
+                      <span aria-hidden="true" className="text-white/20">
+                        ·
+                      </span>
+                      <span className="font-mono tabular-nums text-[#8B909A]">
+                        {formatCallDuration(durationSeconds)}
+                      </span>
+                    </>
+                  )}
+
+                  {status === 'connected' && callPhase !== 'loading_memory' && (
+                    <>
+                      {callPhase === 'searching' ? (
+                        <>
+                          <Globe className="h-3.5 w-3.5 animate-pulse text-[#7DD3FC]" aria-hidden="true" />
+                          <span className="text-[#7DD3FC]">Searching</span>
+                        </>
+                      ) : callPhase === 'waiting_on_google' ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#F0B232]" aria-hidden="true" />
+                          <span className="tabular-nums text-[#F0B232]">
+                            Waiting ({waitingOnGoogleSec ?? 1}s)
+                          </span>
+                        </>
+                      ) : callPhase === 'thinking' ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#9BA6FA]" aria-hidden="true" />
+                          <span className="tabular-nums text-[#9BA6FA]">
+                            Thinking ({thinkingElapsedSec.toFixed(1)}s)
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <span aria-hidden="true" className="h-2 w-2 rounded-full bg-[#23A55A]" />
+                          <span className="text-[#57F287]">
+                            {callPhase === 'speaking' ? 'Speaking' : 'Live'}
+                          </span>
+                        </>
+                      )}
+                      <span aria-hidden="true" className="text-white/20">
+                        ·
+                      </span>
+                      <span className="font-mono tabular-nums text-[#8B909A]">
+                        {formatCallDuration(durationSeconds)}
+                      </span>
+                    </>
+                  )}
+                </div>
+
+                {/* Mobile AI Volume slider sits cleanly beside status chip */}
+                <div className="md:hidden">{compactVolumeControl}</div>
+              </div>
+
+              {/* Mobile Row 2 / Desktop Center: Call Action Controls (wraps cleanly at 390px) */}
+              <div className="flex flex-wrap items-center justify-center gap-1.5 sm:gap-2">
+                {/* Mute / Push-to-Talk Control */}
+                <button
+                  type="button"
+                  onClick={pushToTalkEnabled ? undefined : toggleMute}
+                  onPointerDown={pushToTalkEnabled ? () => setPttHolding(true) : undefined}
+                  onPointerUp={pushToTalkEnabled ? () => setPttHolding(false) : undefined}
+                  onPointerLeave={pushToTalkEnabled ? () => setPttHolding(false) : undefined}
+                  aria-pressed={pushToTalkEnabled ? isPttHolding : isMuted}
+                  aria-label={
+                    pushToTalkEnabled
+                      ? isPttHolding
+                        ? 'Push-to-Talk active'
+                        : 'Hold Space or press to talk'
+                      : isMuted
+                        ? 'Unmute microphone'
+                        : 'Mute microphone'
+                  }
+                  title={
+                    pushToTalkEnabled
+                      ? 'Push-to-Talk: Hold Space (or press & hold button)'
+                      : 'Toggle mute (M)'
+                  }
+                  className={`inline-flex h-10 items-center justify-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:px-3.5 sm:text-sm ${
+                    pushToTalkEnabled
+                      ? isPttHolding
+                        ? 'border-[#23A55A]/60 bg-[#182B20] text-[#B8F5CC]'
+                        : 'border-[#5865F2]/45 bg-[#1D2030] text-[#DBDEE1] hover:bg-[#25293D]'
+                      : isMuted
+                        ? 'border-[#DA373C]/55 bg-[#2E1A1C] text-[#F8D0D2] hover:bg-[#3A2023]'
+                        : 'border-hairline bg-elevated text-[#F2F3F5] hover:bg-elevated-2'
+                  }`}
+                >
+                  {isMuted ? (
+                    <MicOff
+                      className={`h-4 w-4 ${pushToTalkEnabled ? 'text-[#9BA6FA]' : 'text-[#F2797D]'}`}
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <Mic
+                      className={`h-4 w-4 ${isPttHolding ? 'text-[#23A55A]' : 'text-[#B5BAC1]'}`}
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span className="hidden sm:inline">
+                    {pushToTalkEnabled
+                      ? isPttHolding
+                        ? 'Talking'
+                        : 'Hold Space'
+                      : isMuted
+                        ? 'Unmute'
+                        : 'Mute'}
+                  </span>
+                </button>
+
+                {/* Low-Token Snap Screen */}
+                <button
+                  type="button"
+                  onClick={() => void handleSnapScreenClick()}
+                  disabled={status !== 'connected' || isSnappingScreen}
+                  aria-label="Snap Screen"
+                  title="Send 1 screen snapshot (768px JPEG) and immediately stop screen share"
+                  className="inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-full border border-hairline bg-elevated text-xs font-medium text-[#F2F3F5] transition-colors duration-150 hover:bg-elevated-2 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:w-auto sm:px-3.5 sm:text-sm"
+                >
+                  <Camera className="h-4 w-4 text-[#B5BAC1]" aria-hidden="true" />
+                  <span className="hidden lg:inline">Snap</span>
+                </button>
+
+                {/* Watch Screen */}
+                <button
+                  type="button"
+                  onClick={() => void toggleWatchScreen()}
+                  disabled={!isWatchingScreen && status !== 'connected'}
+                  aria-pressed={isWatchingScreen}
+                  aria-label={
+                    isWatchingScreen
+                      ? isDuplexMode
+                        ? 'Stop Sharing Screen (1 FPS)'
+                        : 'Stop watching screen'
+                      : isDuplexMode
+                        ? 'Share Screen (1 FPS)'
+                        : 'Watch Screen (Low-FPS)'
+                  }
+                  title={
+                    isDuplexMode
+                      ? isWatchingScreen
+                        ? 'Sharing Screen (1 FPS) — click to stop'
+                        : 'Share Screen at 1 FPS (768px JPEG, quality 0.7)'
+                      : isWatchingScreen
+                        ? 'Watching screen (1 frame / 8s) — click to stop'
+                        : 'Watch Screen at 0.125 FPS (1 frame every 8s to save tokens)'
+                  }
+                  className={`inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-full border text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:w-auto sm:px-3.5 sm:text-sm ${
+                    isWatchingScreen
+                      ? 'border-[#23A55A]/60 bg-[#182B20] text-[#D2F7DE] hover:border-[#DA373C]/60 hover:bg-[#2E1A1C] hover:text-[#F8D0D2]'
+                      : 'border-hairline bg-elevated text-[#F2F3F5] hover:bg-elevated-2'
+                  }`}
+                >
+                  {isWatchingScreen ? (
+                    <>
+                      <span aria-hidden="true" className="hidden h-2 w-2 rounded-full bg-[#23A55A] sm:inline-block" />
+                      <MonitorOff className="h-4 w-4" aria-hidden="true" />
+                      <span className="hidden lg:inline">Stop Watch</span>
+                    </>
+                  ) : (
+                    <>
+                      <Monitor className="h-4 w-4 text-[#B5BAC1]" aria-hidden="true" />
+                      <span className="hidden lg:inline">Watch</span>
+                    </>
+                  )}
+                </button>
+
+                {/* Camera Share */}
+                <button
+                  type="button"
+                  onClick={() => void toggleWatchCamera()}
+                  disabled={!isWatchingCamera && status !== 'connected'}
+                  aria-pressed={isWatchingCamera}
+                  aria-label={isWatchingCamera ? 'Stop camera share' : 'Share camera'}
+                  title={
+                    isWatchingCamera
+                      ? `Sharing ${cameraFacingMode === 'environment' ? 'rear' : 'front'} camera — click to stop`
+                      : isDuplexMode
+                        ? 'Share camera at 1 FPS (768px JPEG)'
+                        : 'Share camera at 0.125 FPS (1 frame every 8s)'
+                  }
+                  className={`inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-full border text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:w-auto sm:px-3.5 sm:text-sm ${
+                    isWatchingCamera
+                      ? 'border-[#23A55A]/60 bg-[#182B20] text-[#D2F7DE] hover:border-[#DA373C]/60 hover:bg-[#2E1A1C] hover:text-[#F8D0D2]'
+                      : 'border-hairline bg-elevated text-[#F2F3F5] hover:bg-elevated-2'
+                  }`}
+                >
+                  {isWatchingCamera ? (
+                    <>
+                      <span aria-hidden="true" className="hidden h-2 w-2 rounded-full bg-[#23A55A] sm:inline-block" />
+                      <VideoOff className="h-4 w-4" aria-hidden="true" />
+                      <span className="hidden lg:inline">Stop Cam</span>
+                    </>
+                  ) : (
+                    <>
+                      <Video className="h-4 w-4 text-[#B5BAC1]" aria-hidden="true" />
+                      <span className="hidden lg:inline">Camera</span>
+                    </>
+                  )}
+                </button>
+
+                {isWatchingCamera && (
+                  <button
+                    type="button"
+                    onClick={() => void flipWatchCamera()}
+                    aria-label="Flip front and rear camera"
+                    title={`Flip camera (currently ${cameraFacingMode === 'environment' ? 'rear' : 'front'})`}
+                    className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-hairline bg-elevated text-[#DBDEE1] transition-colors duration-150 hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] shrink-0"
+                  >
+                    <SwitchCamera className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                )}
+
+                {/* Manual Reconnect */}
+                <button
+                  type="button"
+                  onClick={reconnectCall}
+                  disabled={status === 'reconnecting' || status === 'rolling_over'}
+                  aria-label="Reconnect voice session"
+                  title="Reconnect session cleanly without losing conversation memory"
+                  className="inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-full border border-hairline bg-elevated text-xs font-medium text-[#F2F3F5] transition-colors duration-150 hover:bg-elevated-2 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:w-auto sm:px-3.5 sm:text-sm"
+                >
+                  <RefreshCw
+                    className={`h-4 w-4 text-[#B5BAC1] ${
+                      status === 'reconnecting' || status === 'rolling_over'
+                        ? 'animate-spin text-[#F0B232]'
+                        : ''
+                    }`}
                     aria-hidden="true"
-                    className="h-2 w-2 rounded-full bg-[#23A55A]"
                   />
-                  <MonitorOff className="h-4 w-4" aria-hidden="true" />
-                  <span className="hidden md:inline">
-                    {isDuplexMode ? 'Sharing Screen (1 FPS)' : 'Stop Watch'}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <Monitor className="h-4 w-4 text-[#B5BAC1]" aria-hidden="true" />
-                  <span className="hidden lg:inline">
-                    {isDuplexMode ? 'Watch (1 FPS)' : 'Watch'}
-                  </span>
-                </>
-              )}
-            </button>
+                  <span className="hidden xl:inline">Reconnect</span>
+                </button>
 
-            {/* Camera Share (with front/rear flip when active) */}
-            <button
-              type="button"
-              onClick={() => void toggleWatchCamera()}
-              disabled={!isWatchingCamera && status !== 'connected'}
-              aria-pressed={isWatchingCamera}
-              aria-label={isWatchingCamera ? 'Stop camera share' : 'Share camera'}
-              title={
-                isWatchingCamera
-                  ? `Sharing ${cameraFacingMode === 'environment' ? 'rear' : 'front'} camera — click to stop`
-                  : isDuplexMode
-                    ? 'Share camera at 1 FPS (768px JPEG)'
-                    : 'Share camera at 0.125 FPS (1 frame every 8s)'
-              }
-              className={`inline-flex h-11 items-center justify-center gap-2 rounded-xl border px-3 sm:px-3.5 text-sm font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 ${
-                isWatchingCamera
-                  ? 'border-[#23A55A]/70 bg-[#182B20] text-[#D2F7DE] hover:border-[#DA373C]/70 hover:bg-[#2E1A1C] hover:text-[#F8D0D2]'
-                  : 'border-[#2B2D31] bg-[#1E1F22] text-[#F2F3F5] hover:bg-[#2B2D31]'
-              }`}
-            >
-              {isWatchingCamera ? (
-                <>
-                  <span aria-hidden="true" className="h-2 w-2 rounded-full bg-[#23A55A]" />
-                  <VideoOff className="h-4 w-4" aria-hidden="true" />
-                  <span className="hidden md:inline">Stop Cam</span>
-                </>
-              ) : (
-                <>
-                  <Video className="h-4 w-4 text-[#B5BAC1]" aria-hidden="true" />
-                  <span className="hidden lg:inline">Camera</span>
-                </>
-              )}
-            </button>
+                {/* Desktop Volume + Primary Red End Call */}
+                <div className="hidden md:block">{compactVolumeControl}</div>
 
-            {isWatchingCamera && (
-              <button
-                type="button"
-                onClick={() => void flipWatchCamera()}
-                aria-label="Flip front and rear camera"
-                title={`Flip camera (currently ${cameraFacingMode === 'environment' ? 'rear' : 'front'})`}
-                className="inline-flex h-11 w-11 items-center justify-center rounded-xl border border-[#2B2D31] bg-[#1E1F22] text-[#DBDEE1] transition-colors duration-150 hover:bg-[#2B2D31] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] shrink-0"
-              >
-                <SwitchCamera className="h-4 w-4" aria-hidden="true" />
-              </button>
-            )}
-
-            {/* Manual Reconnect */}
-            <button
-              type="button"
-              onClick={reconnectCall}
-              disabled={!isCallActive || status === 'reconnecting' || status === 'rolling_over'}
-              aria-label="Reconnect voice session"
-              title="Reconnect session cleanly without losing conversation memory"
-              className="inline-flex h-11 items-center justify-center gap-2 rounded-xl border border-[#2B2D31] bg-[#1E1F22] px-3 sm:px-3.5 text-sm font-medium text-[#F2F3F5] transition-colors duration-150 hover:bg-[#2B2D31] disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
-            >
-              <RefreshCw
-                className={`h-4 w-4 text-[#B5BAC1] ${
-                  status === 'reconnecting' || status === 'rolling_over'
-                    ? 'animate-spin text-[#F0B232]'
-                    : ''
-                }`}
-                aria-hidden="true"
-              />
-              <span className="hidden sm:inline">Reconnect</span>
-            </button>
-
-            {/* Primary Start / End Call */}
-            <button
-              type="button"
-              onClick={handleCallToggle}
-              className={`inline-flex h-11 min-w-[116px] sm:min-w-[144px] items-center justify-center gap-2 rounded-xl px-4 sm:px-5 text-sm font-semibold text-white transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap shrink-0 ${
-                isCallActive
-                  ? 'bg-[#DA373C] hover:bg-[#C12F34]'
-                  : 'bg-[#23A55A] hover:bg-[#1E8E4C]'
-              }`}
-            >
-              {isCallActive ? (
-                <>
+                <button
+                  type="button"
+                  onClick={handleCallToggle}
+                  className="inline-flex h-10 items-center justify-center gap-1.5 rounded-full bg-[#DA373C] px-4 text-sm font-semibold text-white shadow-[0_4px_14px_rgba(218,55,60,0.3)] transition-all hover:bg-[#C12F34] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap shrink-0"
+                >
                   <PhoneOff className="h-4 w-4" aria-hidden="true" />
-                  <span>End Call</span>
-                </>
-              ) : (
-                <>
-                  <Phone className="h-4 w-4" aria-hidden="true" />
-                  <span>Start Call</span>
-                </>
-              )}
-            </button>
-          </div>
-        </footer>
+                  <span>End</span>
+                  <span className="hidden sm:inline">Call</span>
+                </button>
+              </div>
+            </div>
+          </footer>
+        )}
       </div>
 
       <SettingsDrawer
@@ -2217,6 +2319,7 @@ export default function App() {
       <PersonaModal
         isOpen={personaModalState.open}
         editingPersona={personaModalState.editing}
+        initialTab={personaModalState.initialTab}
         customApiKey={customApiKey}
         onClose={() => setPersonaModalState({ open: false, editing: null })}
         onSave={handleSavePersonaModal}

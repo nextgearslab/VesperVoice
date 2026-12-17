@@ -8,12 +8,14 @@ import {
   Phone,
   Search,
   SendHorizontal,
+  SlidersHorizontal,
   SquarePen,
   Trash2,
   X,
   Zap,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import type { CallStatus } from '../hooks/useLiveVoiceCall';
 import {
   extractSpokenCaptions,
@@ -35,6 +37,10 @@ interface LiveCaptionsProps {
   status: CallStatus;
   voiceMode?: VoiceEngineMode;
   onStartCall?: () => void;
+  onCustomize?: () => void;
+  modeSwitcher?: ReactNode;
+  composerAccessory?: ReactNode;
+  hideComposer?: boolean;
   onNewChat: () => void;
   onDeleteCaption: (captionId: string) => void;
   onSendText: (text: string) => boolean;
@@ -47,6 +53,10 @@ export function LiveCaptions({
   status,
   voiceMode = 'live1',
   onStartCall,
+  onCustomize,
+  modeSwitcher,
+  composerAccessory,
+  hideComposer = false,
   onNewChat,
   onDeleteCaption,
   onSendText,
@@ -184,108 +194,112 @@ export function LiveCaptions({
   return (
     <section
       aria-label="Live captions"
-      className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-[#282A30] bg-[#16171A]/95 shadow-[0_8px_28px_rgba(0,0,0,0.22)]"
+      className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
     >
-      <div className="flex min-h-[44px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#232428] px-4 py-2 sm:px-5 sm:py-2.5">
-        <div className="flex min-w-0 items-center gap-2 text-xs font-medium text-[#949BA4]">
-          <span className="whitespace-nowrap">Live Captions</span>
-          {spokenCount > 0 && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span className="font-mono tabular-nums text-[#80848E] whitespace-nowrap">
-                {spokenCount} {spokenCount === 1 ? 'line' : 'lines'}
-              </span>
-            </>
-          )}
-        </div>
+      {captions.length > 0 && (
+        <div className="flex min-h-[40px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-hairline px-1 pb-2 sm:px-2">
+          <div className="flex min-w-0 items-center gap-2 text-xs font-medium text-[#8B909A]">
+            <span className="whitespace-nowrap">Transcript</span>
+            {spokenCount > 0 && (
+              <>
+                <span aria-hidden="true" className="text-white/15">
+                  ·
+                </span>
+                <span className="font-mono tabular-nums text-[#6E737E] whitespace-nowrap">
+                  {spokenCount} {spokenCount === 1 ? 'line' : 'lines'}
+                </span>
+              </>
+            )}
+          </div>
 
-        <div className="flex items-center gap-1.5">
-          {searchOpen ? (
-            <div className="flex items-center gap-1 rounded-lg border border-[#2B2D31] bg-[#111214] px-2 py-0.5">
-              <Search className="h-3.5 w-3.5 shrink-0 text-[#6D717A]" aria-hidden="true" />
-              <input
-                ref={searchInputRef}
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Escape') {
+          <div className="flex items-center gap-1">
+            {searchOpen ? (
+              <div className="flex items-center gap-1 rounded-full border border-hairline bg-elevated px-2.5 py-0.5">
+                <Search className="h-3.5 w-3.5 shrink-0 text-[#6E737E]" aria-hidden="true" />
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      setSearchQuery('');
+                      setSearchOpen(false);
+                    }
+                  }}
+                  placeholder="Search transcript..."
+                  aria-label="Search captions"
+                  className="w-28 bg-transparent py-0.5 text-xs text-[#F2F3F5] placeholder-[#6E737E] focus:outline-none sm:w-44"
+                />
+                {isFiltering && (
+                  <span
+                    data-testid="caption-search-count"
+                    className="shrink-0 font-mono text-[11px] tabular-nums text-[#9BA6FA]"
+                  >
+                    {filteredCaptions.length}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
                     setSearchQuery('');
                     setSearchOpen(false);
-                  }
-                }}
-                placeholder="Search captions..."
-                aria-label="Search captions"
-                className="w-28 bg-transparent py-0.5 text-xs text-[#F2F3F5] placeholder-[#6D717A] focus:outline-none sm:w-40"
-              />
-              {isFiltering && (
-                <span
-                  data-testid="caption-search-count"
-                  className="shrink-0 font-mono text-[11px] tabular-nums text-[#9BA6FA]"
+                  }}
+                  aria-label="Close caption search"
+                  className="flex h-5 w-5 items-center justify-center rounded-full text-[#8B909A] hover:bg-white/[0.08] hover:text-white"
                 >
-                  {filteredCaptions.length}
-                </span>
-              )}
+                  <X className="h-3 w-3" aria-hidden="true" />
+                </button>
+              </div>
+            ) : (
               <button
                 type="button"
-                onClick={() => {
-                  setSearchQuery('');
-                  setSearchOpen(false);
-                }}
-                aria-label="Close caption search"
-                className="flex h-5 w-5 items-center justify-center rounded text-[#80848E] hover:bg-[#232428] hover:text-white"
+                onClick={() => setSearchOpen(true)}
+                disabled={spokenCount === 0}
+                aria-label="Search captions"
+                title="Search transcript"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[#8B909A] transition-colors hover:bg-white/[0.06] hover:text-[#F2F3F5] disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
               >
-                <X className="h-3 w-3" aria-hidden="true" />
+                <Search className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setSearchOpen(true)}
-              disabled={spokenCount === 0}
-              aria-label="Search captions"
-              title="Search captions"
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#949BA4] transition-colors hover:bg-[#232428] hover:text-[#F2F3F5] disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
-            >
-              <Search className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          )}
+            )}
 
-          {confirmingNewChat ? (
-            <div className="flex items-center gap-2 text-xs">
-              <span className="hidden text-[#B5BAC1] sm:inline whitespace-nowrap">
-                Wipe chat &amp; memory?
-              </span>
+            {confirmingNewChat ? (
+              <div className="flex items-center gap-1.5 text-xs">
+                <span className="hidden text-[#B5BAC1] sm:inline whitespace-nowrap">
+                  Wipe chat?
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setConfirmingNewChat(false)}
+                  className="rounded-lg px-2 py-1 font-medium text-[#949BA4] transition-colors hover:bg-white/[0.06] hover:text-[#F2F3F5] whitespace-nowrap shrink-0"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmNewChat}
+                  className="rounded-lg bg-[#DA373C] px-2.5 py-1 font-medium text-white transition-colors hover:bg-[#C12F34] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap shrink-0"
+                >
+                  Confirm New Chat
+                </button>
+              </div>
+            ) : (
               <button
                 type="button"
-                onClick={() => setConfirmingNewChat(false)}
-                className="rounded-md px-2 py-1 font-medium text-[#949BA4] transition-colors hover:bg-[#232428] hover:text-[#F2F3F5] whitespace-nowrap shrink-0"
+                onClick={handleNewChatClick}
+                disabled={spokenCount === 0}
+                aria-label={`Start new chat with ${personaName}`}
+                title="Clear this persona's saved chat log and start fresh"
+                className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-[#8B909A] transition-colors hover:bg-white/[0.06] hover:text-[#F2F3F5] disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
               >
-                Cancel
+                <SquarePen className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>New Chat</span>
               </button>
-              <button
-                type="button"
-                onClick={handleConfirmNewChat}
-                className="rounded-md bg-[#DA373C] px-2.5 py-1 font-medium text-white transition-colors hover:bg-[#C12F34] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap shrink-0"
-              >
-                Confirm New Chat
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={handleNewChatClick}
-              disabled={spokenCount === 0}
-              aria-label={`Start new chat with ${personaName}`}
-              title="Clear this persona's saved chat log and start fresh"
-              className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium text-[#949BA4] transition-colors hover:bg-[#232428] hover:text-[#F2F3F5] disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
-            >
-              <SquarePen className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>New Chat</span>
-            </button>
-          )}
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
       <div
         ref={scrollContainerRef}
@@ -293,22 +307,22 @@ export function LiveCaptions({
         role="log"
         aria-live="polite"
         aria-relevant="additions text"
-        className="relative min-h-0 flex-1 overflow-y-auto px-5 py-4"
+        className="relative min-h-0 flex-1 overflow-y-auto px-1 py-4 sm:px-2"
       >
         {captions.length === 0 ? (
-          <div className="flex min-h-full items-center justify-center py-3 sm:py-4">
+          <div className="flex min-h-full items-center justify-center py-4">
             <div
               data-testid="persona-welcome-card"
-              className="relative flex w-full max-w-md flex-col items-center overflow-hidden rounded-2xl border border-[#282A30] bg-[#1A1B1E]/90 px-5 py-5 text-center shadow-lg sm:px-6 sm:py-7"
+              className="relative flex w-full max-w-md flex-col items-center overflow-hidden rounded-3xl border border-hairline bg-elevated/80 px-6 py-7 text-center shadow-[0_20px_60px_rgba(0,0,0,0.45)] backdrop-blur-md sm:px-8 sm:py-9"
               style={{
-                backgroundImage: `radial-gradient(ellipse 80% 70% at 50% 0%, ${hexToRgba(persona.avatarColor, 0.2)}, transparent 72%)`,
+                backgroundImage: `radial-gradient(ellipse 85% 68% at 50% -6%, ${hexToRgba(persona.avatarColor, 0.22)}, transparent 72%)`,
               }}
             >
               <div className="relative">
                 <div
                   aria-hidden="true"
-                  className="pointer-events-none absolute -inset-3 rounded-full blur-xl"
-                  style={{ backgroundColor: hexToRgba(persona.avatarColor, 0.24) }}
+                  className="pointer-events-none absolute -inset-4 rounded-full blur-2xl"
+                  style={{ backgroundColor: hexToRgba(persona.avatarColor, 0.28) }}
                 />
                 <PersonaAvatar
                   name={persona.name}
@@ -319,29 +333,32 @@ export function LiveCaptions({
                 />
               </div>
 
-              <h2 className="mt-4 text-lg font-semibold tracking-tight text-[#F2F3F5]">
+              <h2 className="mt-5 text-xl font-semibold tracking-tight text-[#F2F3F5]">
                 {personaName}
               </h2>
 
-              <div className="mt-1.5 flex flex-wrap items-center justify-center gap-1.5 text-[11px]">
-                <span className="rounded-full border border-[#2E3038] bg-[#141518] px-2.5 py-0.5 font-medium text-[#B5BAC1]">
-                  {persona.voiceName} voice
-                </span>
-                <span
-                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-medium ${
-                    isDuplex
-                      ? 'border-[#5865F2]/45 bg-[#5865F2]/15 text-[#C5CCFF]'
-                      : 'border-[#2E3038] bg-[#141518] text-[#949BA4]'
-                  }`}
-                >
-                  {isDuplex && <Zap className="h-2.5 w-2.5 text-[#9BA6FA]" aria-hidden="true" />}
-                  <span>{isDuplex ? 'Duplex 1' : 'Live 1'}</span>
-                </span>
+              <div className="mt-2 flex flex-wrap items-center justify-center gap-1.5 text-xs text-[#949BA4]">
+                <span>{persona.voiceName} voice</span>
+                {!modeSwitcher && (
+                  <>
+                    <span aria-hidden="true" className="text-white/20">
+                      ·
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      {isDuplex && <Zap className="h-3 w-3 text-[#9BA6FA]" aria-hidden="true" />}
+                      <span>{isDuplex ? 'Duplex 1' : 'Live 1'}</span>
+                    </span>
+                  </>
+                )}
               </div>
 
-              <p className="mt-3 max-w-xs text-xs leading-relaxed text-[#949BA4] sm:text-sm">
+              {status === 'idle' && modeSwitcher && (
+                <div className="mt-4">{modeSwitcher}</div>
+              )}
+
+              <p className="mt-3.5 max-w-xs text-xs leading-relaxed text-[#8B909A] sm:text-sm">
                 {status === 'idle'
-                  ? `Hop on a call to hang out with ${personaName}. Live scrolling captions and memory will build here.`
+                  ? `Hop on a call to hang out with ${personaName}. Live captions and memory build here automatically.`
                   : status === 'connecting'
                     ? 'Connecting to voice channel...'
                     : isDuplex
@@ -349,16 +366,31 @@ export function LiveCaptions({
                       : 'Channel is live. Start speaking, type below, or paste an image.'}
               </p>
 
-              {status === 'idle' && onStartCall && (
-                <button
-                  type="button"
-                  onClick={onStartCall}
-                  data-testid="welcome-start-call-button"
-                  className="mt-5 inline-flex h-10 items-center justify-center gap-2 rounded-xl bg-[#23A55A] px-5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-[#1E8E4C] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap"
-                >
-                  <Phone className="h-4 w-4" aria-hidden="true" />
-                  <span>Start Voice Call</span>
-                </button>
+              {status === 'idle' && (onStartCall || onCustomize) && (
+                <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+                  {onStartCall && (
+                    <button
+                      type="button"
+                      onClick={onStartCall}
+                      data-testid="welcome-start-call-button"
+                      className="inline-flex h-10 items-center justify-center gap-2 rounded-full bg-[#23A55A] px-5 text-sm font-semibold text-white shadow-[0_6px_20px_rgba(35,165,90,0.3)] transition-all hover:bg-[#1E8E4C] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap"
+                    >
+                      <Phone className="h-4 w-4" aria-hidden="true" />
+                      <span>Start Voice Call</span>
+                    </button>
+                  )}
+                  {onCustomize && (
+                    <button
+                      type="button"
+                      onClick={onCustomize}
+                      data-testid="welcome-customize-button"
+                      className="inline-flex h-10 items-center justify-center gap-1.5 rounded-full border border-hairline bg-white/[0.04] px-4 text-sm font-medium text-[#DBDEE1] transition-colors hover:bg-white/[0.09] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
+                    >
+                      <SlidersHorizontal className="h-3.5 w-3.5 text-[#949BA4]" aria-hidden="true" />
+                      <span>Customize</span>
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           </div>
@@ -387,14 +419,14 @@ export function LiveCaptions({
                     aria-label={item.label}
                     className="flex items-center gap-3 pt-1 pb-0.5 text-[11px] font-semibold tracking-wide text-[#80848E]"
                   >
-                    <span className="h-px flex-1 bg-[#26282D]" aria-hidden="true" />
+                    <span className="h-px flex-1 bg-white/[0.06]" aria-hidden="true" />
                     <time
                       dateTime={item.dateIso}
-                      className="shrink-0 rounded-full border border-[#26282D] bg-[#1A1B1E] px-2.5 py-0.5 whitespace-nowrap"
+                      className="shrink-0 rounded-full border border-hairline bg-elevated px-2.5 py-0.5 whitespace-nowrap"
                     >
                       {item.label}
                     </time>
-                    <span className="h-px flex-1 bg-[#26282D]" aria-hidden="true" />
+                    <span className="h-px flex-1 bg-white/[0.06]" aria-hidden="true" />
                   </div>
                 );
               }
@@ -409,7 +441,7 @@ export function LiveCaptions({
                     role="separator"
                     className="flex items-center gap-3 py-1 text-xs text-[#6D717A]"
                   >
-                    <span className="h-px flex-1 bg-[#26282D]" aria-hidden="true" />
+                    <span className="h-px flex-1 bg-white/[0.06]" aria-hidden="true" />
                     <span className="shrink-0 whitespace-nowrap">
                       {entry.text}
                       <span aria-hidden="true" className="mx-1.5">
@@ -422,7 +454,7 @@ export function LiveCaptions({
                         {formatCaptionTime(entryTs)}
                       </time>
                     </span>
-                    <span className="h-px flex-1 bg-[#26282D]" aria-hidden="true" />
+                    <span className="h-px flex-1 bg-white/[0.06]" aria-hidden="true" />
                   </div>
                 );
               }
@@ -433,7 +465,7 @@ export function LiveCaptions({
                 <article
                   key={entry.id}
                   data-testid={`caption-entry-${entry.id}`}
-                  className="group relative rounded-lg px-2 py-1 -mx-2 transition-colors hover:bg-[#1C1D22]/80"
+                  className="group relative rounded-xl px-2.5 py-1.5 -mx-2.5 transition-colors hover:bg-white/[0.03]"
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
@@ -558,11 +590,11 @@ export function LiveCaptions({
       </div>
 
       {!autoScrollPinned && captions.length > 0 && (
-        <div className="pointer-events-none absolute inset-x-0 bottom-16 flex justify-center">
+        <div className="pointer-events-none absolute inset-x-0 bottom-20 flex justify-center">
           <button
             type="button"
             onClick={jumpToLatest}
-            className="pointer-events-auto inline-flex items-center gap-1.5 rounded-lg border border-[#35373E] bg-[#1E1F22] px-3 py-1.5 text-xs font-medium text-[#F2F3F5] shadow-md transition-colors hover:bg-[#2B2D31] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
+            className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-hairline bg-elevated-2 px-3.5 py-1.5 text-xs font-medium text-[#F2F3F5] shadow-lg transition-colors hover:bg-[#2A2F3A] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
           >
             <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
             Latest captions
@@ -570,62 +602,76 @@ export function LiveCaptions({
         </div>
       )}
 
-      {/* Hybrid Text + Image Input Bar (Live 1) vs Voice + Screen Share Hint (Duplex 1) */}
-      {isDuplex ? (
-        <div
-          data-testid="duplex-voice-only-hint"
-          className="flex min-h-[44px] shrink-0 items-center justify-center gap-2 border-t border-[#232428] bg-[#141518] px-4 py-2.5 text-xs text-[#80848E]"
-        >
-          <Mic className="h-3.5 w-3.5 shrink-0 text-[#6D717A]" aria-hidden="true" />
-          <span>Duplex 1 is voice + live screen share only</span>
+      {/* Sleek Bottom Composer + Optional Idle Start Call Accessory */}
+      {!hideComposer && (
+        <div className="shrink-0 pt-2">
+          <div className="flex flex-col gap-2 rounded-2xl border border-hairline bg-elevated/90 p-2 shadow-[0_8px_28px_rgba(0,0,0,0.28)] backdrop-blur-md sm:flex-row sm:items-center sm:gap-2.5 sm:px-3 sm:py-2">
+            {isDuplex ? (
+              <div
+                data-testid="duplex-voice-only-hint"
+                className="flex min-h-[36px] min-w-0 flex-1 items-center gap-2 px-2 text-xs text-[#8B909A]"
+              >
+                <Mic className="h-3.5 w-3.5 shrink-0 text-[#6E737E]" aria-hidden="true" />
+                <span className="truncate">Duplex 1 is voice + live screen share only</span>
+              </div>
+            ) : (
+              <form
+                onSubmit={handleSubmitText}
+                className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2"
+              >
+                <input
+                  ref={imageInputRef}
+                  type="file"
+                  accept="image/*"
+                  onChange={handleImageFileChange}
+                  aria-label="Upload image to call"
+                  className="sr-only"
+                />
+                <button
+                  type="button"
+                  onClick={() => imageInputRef.current?.click()}
+                  disabled={!canSendLive}
+                  aria-label="Send an image"
+                  title="Upload image (max 768px JPEG) or press Ctrl+V anywhere"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#8B909A] transition-colors hover:bg-white/[0.07] hover:text-[#F2F3F5] disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                >
+                  <ImagePlus className="h-4 w-4" aria-hidden="true" />
+                </button>
+
+                <input
+                  type="text"
+                  value={draftText}
+                  onChange={(e) => setDraftText(e.target.value)}
+                  disabled={!canSendLive}
+                  placeholder={
+                    canSendLive
+                      ? 'Message, paste a link, or Ctrl+V an image...'
+                      : `Start a call to message ${personaName}...`
+                  }
+                  aria-label="Send text message to voice call"
+                  className="min-w-0 flex-1 bg-transparent text-sm text-[#F2F3F5] placeholder-[#6E737E] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+                />
+
+                {canSendLive && (
+                  <button
+                    type="submit"
+                    disabled={draftText.trim().length === 0}
+                    aria-label="Send message"
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#5865F2] text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-white/[0.06] disabled:text-[#6E737E] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+                  >
+                    <SendHorizontal className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                )}
+              </form>
+            )}
+
+            {composerAccessory && (
+              <div className="flex shrink-0 items-center justify-between gap-2 border-t border-hairline pt-2 sm:justify-end sm:border-t-0 sm:border-l sm:pt-0 sm:pl-2.5">
+                {composerAccessory}
+              </div>
+            )}
+          </div>
         </div>
-      ) : (
-        <form
-          onSubmit={handleSubmitText}
-          className="flex shrink-0 items-center gap-2 border-t border-[#232428] bg-[#141518] px-3 py-2.5 sm:px-4"
-        >
-          <input
-            ref={imageInputRef}
-            type="file"
-            accept="image/*"
-            onChange={handleImageFileChange}
-            aria-label="Upload image to call"
-            className="sr-only"
-          />
-          <button
-            type="button"
-            onClick={() => imageInputRef.current?.click()}
-            disabled={!canSendLive}
-            aria-label="Send an image"
-            title="Upload image (max 768px JPEG) or press Ctrl+V anywhere"
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#949BA4] transition-colors hover:bg-[#232428] hover:text-[#F2F3F5] disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-          >
-            <ImagePlus className="h-4 w-4" aria-hidden="true" />
-          </button>
-
-          <input
-            type="text"
-            value={draftText}
-            onChange={(e) => setDraftText(e.target.value)}
-            disabled={!canSendLive}
-            placeholder={
-              canSendLive
-                ? 'Type a message, paste a link, or Ctrl+V an image...'
-                : `Start a call to message ${personaName} or paste an image...`
-            }
-            aria-label="Send text message to voice call"
-            className="min-w-0 flex-1 bg-transparent text-sm text-[#F2F3F5] placeholder-[#6D717A] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
-          />
-
-          <button
-            type="submit"
-            disabled={!canSendLive || draftText.trim().length === 0}
-            aria-label="Send message"
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#5865F2] text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-[#232428] disabled:text-[#6D717A] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
-          >
-            <SendHorizontal className="h-4 w-4" aria-hidden="true" />
-          </button>
-        </form>
       )}
     </section>
   );

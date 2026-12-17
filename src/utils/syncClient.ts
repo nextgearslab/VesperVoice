@@ -170,6 +170,7 @@ export async function createDbPersona(persona: Persona, sortOrder = 0): Promise<
       systemInstruction: persona.systemInstruction,
       sortOrder,
       pinned: Boolean(persona.pinned),
+      ...(persona.createdAt ? { createdAt: persona.createdAt } : {}),
     }),
   });
 }
@@ -187,11 +188,14 @@ export async function updateDbPersona(
     sortOrder: number;
     pinned: boolean;
   }>
-): Promise<void> {
-  await apiJson(`/api/personas/${encodeURIComponent(id)}`, {
-    method: 'PUT',
-    body: JSON.stringify(patch),
-  });
+): Promise<{ ok: boolean; id: string; pinned: boolean; createdAt?: string | null }> {
+  return apiJson<{ ok: boolean; id: string; pinned: boolean; createdAt?: string | null }>(
+    `/api/personas/${encodeURIComponent(id)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }
+  );
 }
 
 export async function deleteDbPersona(id: string): Promise<void> {
@@ -250,8 +254,18 @@ export async function bulkImportToDb(payload: {
   personas: Persona[];
   activePersonaId?: string;
   settings?: Partial<SyncedUserSettings>;
-}): Promise<{ ok: boolean; importedPersonas: number; importedMessages: number }> {
-  return apiJson<{ ok: boolean; importedPersonas: number; importedMessages: number }>(
+}): Promise<{
+  ok: boolean;
+  importedPersonas: number;
+  importedMessages: number;
+  createdAtById?: Record<string, string>;
+}> {
+  return apiJson<{
+    ok: boolean;
+    importedPersonas: number;
+    importedMessages: number;
+    createdAtById?: Record<string, string>;
+  }>(
     '/api/import',
     {
       method: 'POST',
@@ -272,11 +286,28 @@ export async function startDbUsageSession(
 
 export async function endDbUsageSession(
   sessionId: string,
-  durationSeconds: number
+  durationSeconds: number,
+  options: { keepalive?: boolean } = {}
 ): Promise<void> {
   await apiJson(`/api/usage/${encodeURIComponent(sessionId)}/end`, {
     method: 'POST',
     body: JSON.stringify({ durationSeconds }),
+    ...(options.keepalive ? { keepalive: true } : {}),
+  });
+}
+
+/**
+ * Lightweight periodic heartbeat (~20s) for an active call. The server computes elapsed
+ * seconds from `started_at`, so Talk Time stays accurate even if the tab dies mid-call.
+ */
+export async function heartbeatDbUsageSession(
+  sessionId: string,
+  options: { keepalive?: boolean } = {}
+): Promise<void> {
+  await apiJson(`/api/usage/${encodeURIComponent(sessionId)}/heartbeat`, {
+    method: 'POST',
+    body: '{}',
+    ...(options.keepalive ? { keepalive: true } : {}),
   });
 }
 

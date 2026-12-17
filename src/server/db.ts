@@ -109,6 +109,11 @@ CREATE TABLE IF NOT EXISTS usage_sessions (
 CREATE INDEX IF NOT EXISTS idx_usage_sessions_user_started
   ON usage_sessions(user_id, started_at DESC);
 
+ALTER TABLE usage_sessions ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ NULL;
+
+CREATE INDEX IF NOT EXISTS idx_usage_sessions_open
+  ON usage_sessions(user_id) WHERE ended_at IS NULL;
+
 ALTER TABLE personas ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE personas ADD COLUMN IF NOT EXISTS last_message_at TIMESTAMPTZ NULL;
 

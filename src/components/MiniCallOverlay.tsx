@@ -131,7 +131,7 @@ export function MiniCallOverlay({
   return (
     <div
       data-testid="mini-call-overlay"
-      className="flex h-full w-full flex-col justify-between bg-[#111214] p-3 text-[#F2F3F5] select-none"
+      className="flex h-full w-full flex-col justify-between bg-canvas p-3 text-[#F2F3F5] select-none"
     >
       {/* Top Row: Persona Identity + Timer + Return to Tab */}
       <div className="flex items-center justify-between gap-2">
@@ -160,7 +160,7 @@ export function MiniCallOverlay({
                 className={`inline-flex shrink-0 items-center gap-0.5 rounded-full border px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${
                   isDuplex
                     ? 'border-[#5865F2]/45 bg-[#5865F2]/15 text-[#C5CCFF]'
-                    : 'border-[#2B2D31] bg-[#1E1F22] text-[#949BA4]'
+                    : 'border-hairline bg-elevated text-[#949BA4]'
                 }`}
               >
                 {isDuplex && <Zap className="h-2.5 w-2.5 text-[#9BA6FA]" aria-hidden="true" />}
@@ -190,7 +190,7 @@ export function MiniCallOverlay({
             onClick={onReturnToTab}
             aria-label="Return to main window"
             title="Return to main window"
-            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[#2B2D31] bg-[#1E1F22] text-[#949BA4] transition-colors hover:bg-[#2B2D31] hover:text-[#F2F3F5]"
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-hairline bg-elevated text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-[#F2F3F5]"
           >
             <ArrowUpLeft className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
@@ -198,12 +198,12 @@ export function MiniCallOverlay({
       </div>
 
       {/* Middle Row: Compact Dual Live Audio Meter (AI Output + Mic Input) */}
-      <div className="space-y-1.5 rounded-xl border border-[#232428] bg-[#16171A] px-2.5 py-2">
+      <div className="space-y-1.5 rounded-xl border border-hairline bg-sidebar px-2.5 py-2">
         <div className="flex items-center gap-2">
           <span className="w-7 shrink-0 text-[10px] font-medium text-[#80848E] whitespace-nowrap">
             AI
           </span>
-          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#26282D]">
+          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-elevated-2">
             <div
               className="h-full w-full origin-left rounded-full transition-transform duration-75"
               style={{
@@ -217,7 +217,7 @@ export function MiniCallOverlay({
           <span className="w-7 shrink-0 text-[10px] font-medium text-[#80848E] whitespace-nowrap">
             Mic
           </span>
-          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#26282D]">
+          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-elevated-2">
             <div
               className={`h-full w-full origin-left rounded-full transition-transform duration-75 ${micBarClass}`}
               style={{ transform: `scaleX(${Math.max(0.02, userPercent / 100)})` }}
@@ -244,7 +244,7 @@ export function MiniCallOverlay({
                 : 'border-[#5865F2]/50 bg-[#1E1F2A] text-[#DBDEE1] hover:bg-[#262836]'
               : isMuted
                 ? 'border-[#DA373C]/60 bg-[#2E1A1C] text-[#F8D0D2] hover:bg-[#3A2023]'
-                : 'border-[#2B2D31] bg-[#1E1F22] text-[#F2F3F5] hover:bg-[#2B2D31]'
+                : 'border-hairline bg-elevated text-[#F2F3F5] hover:bg-elevated-2'
           }`}
         >
           {isMuted ? (
@@ -265,7 +265,7 @@ export function MiniCallOverlay({
           className={`inline-flex h-9 items-center justify-center gap-1 rounded-lg border px-1.5 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap ${
             isWatchingScreen
               ? 'border-[#23A55A]/70 bg-[#182B20] text-[#D2F7DE] hover:bg-[#2E1A1C] hover:border-[#DA373C]/70 hover:text-[#F8D0D2]'
-              : 'border-[#2B2D31] bg-[#1E1F22] text-[#F2F3F5] hover:bg-[#2B2D31]'
+              : 'border-hairline bg-elevated text-[#F2F3F5] hover:bg-elevated-2'
           }`}
         >
           {isWatchingScreen ? (
@@ -282,7 +282,7 @@ export function MiniCallOverlay({
           onClick={onSnapScreen}
           disabled={!canUseVision || isSnappingScreen}
           title="Snap 1 screen frame (768px JPEG)"
-          className="inline-flex h-9 items-center justify-center gap-1 rounded-lg border border-[#2B2D31] bg-[#1E1F22] px-1.5 text-[11px] font-medium text-[#F2F3F5] transition-colors hover:bg-[#2B2D31] disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
+          className="inline-flex h-9 items-center justify-center gap-1 rounded-lg border border-hairline bg-elevated px-1.5 text-[11px] font-medium text-[#F2F3F5] transition-colors hover:bg-elevated-2 disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
         >
           <Camera className="h-3.5 w-3.5 shrink-0 text-[#B5BAC1]" aria-hidden="true" />
           <span>Snap</span>

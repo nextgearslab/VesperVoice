@@ -45,10 +45,36 @@ function resolveUpdatedAtMs(persona: Pick<Persona, 'updatedAt'>): number {
   return 0;
 }
 
+/** Parses persisted `createdAt` (ISO) into epoch ms, or null when missing/invalid. */
+export function resolvePersonaCreatedAtMs(persona: Pick<Persona, 'createdAt'>): number | null {
+  if (typeof persona.createdAt === 'string' && persona.createdAt.trim().length > 0) {
+    const parsed = Date.parse(persona.createdAt);
+    if (Number.isFinite(parsed)) {
+      return parsed;
+    }
+  }
+  return null;
+}
+
+/**
+ * Sidebar recency key: `Math.max(lastMessageAtMs, createdAtMs)` so a brand-new persona
+ * (no messages yet) immediately sorts to the top of the non-pinned list.
+ * Returns null when neither timestamp exists.
+ */
+export function resolvePersonaRecencyMs(
+  persona: Pick<Persona, 'lastMessageAt' | 'captions' | 'createdAt'>
+): number | null {
+  const lastActive = resolvePersonaLastActiveMs(persona);
+  const created = resolvePersonaCreatedAtMs(persona);
+  if (lastActive === null) return created;
+  if (created === null) return lastActive;
+  return Math.max(lastActive, created);
+}
+
 /**
  * Discord DM-style persona sort:
  * 1) Pinned personas first
- * 2) Most recently active (`lastMessageAt` / latest spoken caption timestamp) descending
+ * 2) Most recent of (`lastMessageAt` / latest spoken caption, `createdAt`) descending
  * 3) Fallback: `updatedAt` descending -> `sortOrder` ascending -> original index ascending
  */
 export function sortPersonasForSidebar<T extends Persona>(personas: readonly T[]): T[] {
@@ -57,7 +83,7 @@ export function sortPersonasForSidebar<T extends Persona>(personas: readonly T[]
       persona,
       index,
       pinned: Boolean(persona.pinned),
-      lastActiveMs: resolvePersonaLastActiveMs(persona),
+      lastActiveMs: resolvePersonaRecencyMs(persona),
       updatedAtMs: resolveUpdatedAtMs(persona),
       sortOrder:
         typeof persona.sortOrder === 'number' && Number.isFinite(persona.sortOrder)

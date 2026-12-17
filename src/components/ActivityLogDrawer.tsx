@@ -64,9 +64,9 @@ export function ActivityLogDrawer({
         aria-modal="true"
         aria-label="Live Activity Log"
         data-testid="activity-log-drawer"
-        className="flex h-full w-full max-w-md flex-col border-l border-[#2B2D31] bg-[#18191D] text-[#F2F3F5] shadow-2xl"
+        className="flex h-full w-full max-w-md flex-col border-l border-hairline bg-sidebar text-[#F2F3F5] shadow-2xl"
       >
-        <div className="flex items-center justify-between gap-3 border-b border-[#26282D] px-5 py-4">
+        <div className="flex items-center justify-between gap-3 border-b border-hairline px-5 py-4">
           <div className="flex min-w-0 items-center gap-2">
             <Activity className="h-4 w-4 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
             <h2 className="truncate text-sm font-semibold text-[#F2F3F5]">Live Activity Log</h2>
@@ -81,7 +81,7 @@ export function ActivityLogDrawer({
               onClick={onClear}
               disabled={events.length === 0}
               aria-label="Clear activity log"
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-[#949BA4] transition-colors hover:bg-[#26282D] hover:text-[#F2F3F5] disabled:cursor-not-allowed disabled:opacity-35"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-[#F2F3F5] disabled:cursor-not-allowed disabled:opacity-35"
             >
               <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Clear</span>
@@ -90,7 +90,7 @@ export function ActivityLogDrawer({
               type="button"
               onClick={onClose}
               aria-label="Close activity log"
-              className="flex h-8 w-8 items-center justify-center rounded-lg text-[#949BA4] transition-colors hover:bg-[#26282D] hover:text-white"
+              className="flex h-8 w-8 items-center justify-center rounded-lg text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-white"
             >
               <X className="h-4 w-4" aria-hidden="true" />
             </button>
@@ -114,7 +114,7 @@ export function ActivityLogDrawer({
                 return (
                   <li
                     key={event.id}
-                    className="rounded-lg border border-[#232428] bg-[#131417] px-3 py-2 text-xs"
+                    className="rounded-lg border border-hairline bg-[#131417] px-3 py-2 text-xs"
                   >
                     <div className="flex items-baseline gap-2">
                       <time

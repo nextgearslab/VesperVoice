@@ -52,7 +52,7 @@ function getInviteStatus(invite: AdminInviteCode): {
   if (invite.usesCount >= invite.maxUses) {
     return {
       label: 'Used up',
-      className: 'border-[#35373E] bg-[#232428] text-[#949BA4]',
+      className: 'border-hairline bg-elevated-2 text-[#949BA4]',
       active: false,
     };
   }
@@ -269,10 +269,10 @@ export function AdminModal({
         aria-modal="true"
         aria-labelledby="admin-modal-title"
         data-testid="admin-modal"
-        className="flex max-h-[90vh] w-full max-w-[820px] flex-col overflow-hidden rounded-2xl border border-[#2A2C33] bg-[#1A1B1E] text-[#F2F3F5] shadow-2xl"
+        className="flex max-h-[90vh] w-full max-w-[820px] flex-col overflow-hidden rounded-2xl border border-[#2A2C33] bg-elevated text-[#F2F3F5] shadow-2xl"
       >
         {/* Header */}
-        <div className="flex items-center justify-between gap-3 border-b border-[#26282D] bg-[#16171A] px-5 py-4 sm:px-6">
+        <div className="flex items-center justify-between gap-3 border-b border-hairline bg-sidebar px-5 py-4 sm:px-6">
           <div className="flex min-w-0 items-center gap-3">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[#5865F2]/45 bg-[#5865F2]/15 text-[#9BA6FA]">
               <ShieldCheck className="h-5 w-5" aria-hidden="true" />
@@ -297,7 +297,7 @@ export function AdminModal({
               disabled={loading}
               aria-label="Refresh admin overview"
               title="Refresh"
-              className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#2B2D31] bg-[#1E1F22] text-[#949BA4] transition-colors hover:bg-[#2B2D31] hover:text-white disabled:opacity-50"
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-hairline bg-elevated text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-white disabled:opacity-50"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${loading ? 'animate-spin text-[#9BA6FA]' : ''}`}
@@ -308,7 +308,7 @@ export function AdminModal({
               type="button"
               onClick={onClose}
               aria-label="Close admin panel"
-              className="flex h-9 w-9 items-center justify-center rounded-lg text-[#949BA4] transition-colors hover:bg-[#2B2D31] hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+              className="flex h-9 w-9 items-center justify-center rounded-lg text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
             >
               <X className="h-5 w-5" aria-hidden="true" />
             </button>
@@ -316,11 +316,11 @@ export function AdminModal({
         </div>
 
         {/* Sub-nav Tabs */}
-        <div className="flex items-center justify-between gap-2 border-b border-[#26282D] bg-[#141518] px-5 py-2.5 sm:px-6">
+        <div className="flex items-center justify-between gap-2 border-b border-hairline bg-sidebar px-5 py-2.5 sm:px-6">
           <div
             role="tablist"
             aria-label="Admin sections"
-            className="inline-flex items-center gap-0.5 rounded-lg border border-[#2B2D31] bg-[#111214] p-1"
+            className="inline-flex items-center gap-0.5 rounded-lg border border-hairline bg-canvas p-1"
           >
             <button
               type="button"
@@ -329,7 +329,7 @@ export function AdminModal({
               onClick={() => setActiveTab('invites')}
               className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                 activeTab === 'invites'
-                  ? 'bg-[#2B2D31] text-[#F2F3F5]'
+                  ? 'bg-elevated-2 text-[#F2F3F5]'
                   : 'text-[#949BA4] hover:text-[#F2F3F5]'
               }`}
             >
@@ -343,7 +343,7 @@ export function AdminModal({
               onClick={() => setActiveTab('users')}
               className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                 activeTab === 'users'
-                  ? 'bg-[#2B2D31] text-[#F2F3F5]'
+                  ? 'bg-elevated-2 text-[#F2F3F5]'
                   : 'text-[#949BA4] hover:text-[#F2F3F5]'
               }`}
             >
@@ -391,7 +391,7 @@ export function AdminModal({
           ) : activeTab === 'invites' ? (
             <>
               {/* Live Public Registration Toggle */}
-              <div className="flex items-center justify-between gap-4 rounded-xl border border-[#2B2D31] bg-[#141518] p-4">
+              <div className="flex items-center justify-between gap-4 rounded-xl border border-hairline bg-sidebar p-4">
                 <div className="min-w-0">
                   <div className="text-sm font-semibold text-[#F2F3F5]">
                     Allow Public Registration
@@ -408,7 +408,7 @@ export function AdminModal({
                   disabled={togglingConfig || !overview}
                   onClick={() => void handleTogglePublicRegistration()}
                   className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
-                    overview?.allowPublicRegistration ? 'bg-[#23A55A]' : 'bg-[#2B2D31]'
+                    overview?.allowPublicRegistration ? 'bg-[#23A55A]' : 'bg-elevated-2'
                   }`}
                 >
                   <span
@@ -422,7 +422,7 @@ export function AdminModal({
               {/* Generate Invite Code Form */}
               <form
                 onSubmit={(e) => void handleCreateInvite(e)}
-                className="space-y-3 rounded-xl border border-[#26282D] bg-[#141518] p-4"
+                className="space-y-3 rounded-xl border border-hairline bg-sidebar p-4"
               >
                 <div className="text-sm font-semibold text-[#F2F3F5]">
                   Generate Invite Code
@@ -439,7 +439,7 @@ export function AdminModal({
                       onChange={(e) => setLabel(e.target.value)}
                       maxLength={80}
                       placeholder="e.g. Friend beta"
-                      className="h-9 w-full rounded-lg border border-[#2B2D31] bg-[#111214] px-3 text-xs text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
+                      className="h-9 w-full rounded-lg border border-hairline bg-canvas px-3 text-xs text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
                     />
                   </div>
                   <div className="sm:col-span-2">
@@ -453,7 +453,7 @@ export function AdminModal({
                       max={1000}
                       value={maxUses}
                       onChange={(e) => setMaxUses(e.target.value)}
-                      className="h-9 w-full rounded-lg border border-[#2B2D31] bg-[#111214] px-3 font-mono text-xs text-[#F2F3F5] focus:border-[#5865F2] focus:outline-none"
+                      className="h-9 w-full rounded-lg border border-hairline bg-canvas px-3 font-mono text-xs text-[#F2F3F5] focus:border-[#5865F2] focus:outline-none"
                     />
                   </div>
                   <div className="sm:col-span-3">
@@ -464,7 +464,7 @@ export function AdminModal({
                       id="invite-expiry"
                       value={expiresInDays}
                       onChange={(e) => setExpiresInDays(e.target.value)}
-                      className="h-9 w-full rounded-lg border border-[#2B2D31] bg-[#111214] px-2.5 text-xs text-[#F2F3F5] focus:border-[#5865F2] focus:outline-none"
+                      className="h-9 w-full rounded-lg border border-hairline bg-canvas px-2.5 text-xs text-[#F2F3F5] focus:border-[#5865F2] focus:outline-none"
                     >
                       <option value="">Never</option>
                       <option value="7">In 7 days</option>
@@ -495,7 +495,7 @@ export function AdminModal({
                   Invite Codes
                 </h3>
                 {invites.length === 0 ? (
-                  <p className="rounded-xl border border-[#26282D] bg-[#141518] px-4 py-6 text-center text-xs text-[#80848E]">
+                  <p className="rounded-xl border border-hairline bg-sidebar px-4 py-6 text-center text-xs text-[#80848E]">
                     No invite codes yet. Generate one above to share a 1-click signup link.
                   </p>
                 ) : (
@@ -506,7 +506,7 @@ export function AdminModal({
                       return (
                         <div
                           key={invite.code}
-                          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#26282D] bg-[#141518] px-3.5 py-3"
+                          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-hairline bg-sidebar px-3.5 py-3"
                         >
                           <div className="min-w-0 space-y-1">
                             <div className="flex flex-wrap items-center gap-2">
@@ -547,7 +547,7 @@ export function AdminModal({
                               className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap ${
                                 isCopied
                                   ? 'border-[#23A55A]/50 bg-[#182B20] text-[#57F287]'
-                                  : 'border-[#2B2D31] bg-[#1E1F22] text-[#DBDEE1] hover:bg-[#2B2D31] hover:text-white'
+                                  : 'border-hairline bg-elevated text-[#DBDEE1] hover:bg-elevated-2 hover:text-white'
                               }`}
                             >
                               {isCopied ? (
@@ -570,7 +570,7 @@ export function AdminModal({
                                 disabled={revokingCode === invite.code}
                                 aria-label={`Revoke ${invite.code}`}
                                 title="Revoke invite code"
-                                className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#2B2D31] bg-[#1E1F22] px-2.5 text-xs font-medium text-[#949BA4] transition-colors hover:border-[#DA373C]/50 hover:bg-[#2E1A1C] hover:text-[#F2797D] disabled:opacity-50 whitespace-nowrap"
+                                className="inline-flex h-8 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2.5 text-xs font-medium text-[#949BA4] transition-colors hover:border-[#DA373C]/50 hover:bg-[#2E1A1C] hover:text-[#F2797D] disabled:opacity-50 whitespace-nowrap"
                               >
                                 <Ban className="h-3.5 w-3.5" aria-hidden="true" />
                                 <span>Revoke</span>
@@ -596,10 +596,10 @@ export function AdminModal({
                 </span>
               </div>
 
-              <div className="overflow-x-auto rounded-xl border border-[#26282D] bg-[#141518]">
+              <div className="overflow-x-auto rounded-xl border border-hairline bg-sidebar">
                 <table className="w-full min-w-[560px] border-collapse text-left text-xs">
                   <thead>
-                    <tr className="border-b border-[#232428] bg-[#111214]/70 text-[11px] font-semibold text-[#80848E]">
+                    <tr className="border-b border-hairline bg-canvas/70 text-[11px] font-semibold text-[#80848E]">
                       <th className="px-4 py-2.5">User</th>
                       <th className="px-3 py-2.5">Joined</th>
                       <th className="px-3 py-2.5 text-right">Calls</th>
@@ -608,7 +608,7 @@ export function AdminModal({
                       <th className="px-4 py-2.5 text-right">Messages</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[#232428]">
+                  <tbody className="divide-y divide-white/[0.06]">
                     {users.map((u) => (
                       <tr key={u.id} className="hover:bg-[#1A1B1F]">
                         <td className="px-4 py-3 font-medium text-[#F2F3F5]">

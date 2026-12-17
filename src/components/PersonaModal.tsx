@@ -45,6 +45,7 @@ import { PERSONA_ICON_COMPONENTS, PersonaAvatar } from './PersonaAvatar';
 interface PersonaModalProps {
   isOpen: boolean;
   editingPersona: Persona | null;
+  initialTab?: ModalTab;
   customApiKey: string;
   onClose: () => void;
   onSave: (draft: PersonaDraftInput, editingId: string | null) => void;
@@ -67,6 +68,7 @@ interface GeneratePersonaResponse {
 export function PersonaModal({
   isOpen,
   editingPersona,
+  initialTab = 'custom',
   customApiKey,
   onClose,
   onSave,
@@ -134,7 +136,7 @@ export function PersonaModal({
       stopVoicePreview();
       return;
     }
-    setActiveTab('custom');
+    setActiveTab(editingPersona ? 'custom' : initialTab);
     setAiPrompt('');
     setIsGenerating(false);
     setGenerateError(null);
@@ -177,7 +179,7 @@ export function PersonaModal({
     window.setTimeout(() => {
       nameInputRef.current?.focus();
     }, 20);
-  }, [isOpen, editingPersona, stopVoicePreview]);
+  }, [isOpen, editingPersona, initialTab, stopVoicePreview]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -445,11 +447,11 @@ export function PersonaModal({
         aria-modal="true"
         aria-labelledby="persona-modal-title"
         data-testid="persona-modal"
-        className="flex max-h-[92vh] w-full max-w-[820px] flex-col overflow-hidden rounded-2xl border border-[#2A2C33] bg-[#1A1B1E] text-[#F2F3F5] shadow-2xl"
+        className="flex max-h-[92vh] w-full max-w-[820px] flex-col overflow-hidden rounded-2xl border border-[#2A2C33] bg-elevated text-[#F2F3F5] shadow-2xl"
       >
         {/* Sleek Live Profile Card Header with Ambient Accent Glow */}
         <div
-          className="relative flex items-center justify-between gap-3 border-b border-[#26282D] px-5 py-4 transition-[background] duration-300 sm:px-6"
+          className="relative flex items-center justify-between gap-3 border-b border-hairline px-5 py-4 transition-[background] duration-300 sm:px-6"
           style={{
             background: `radial-gradient(ellipse 65% 130% at 10% 0%, ${hexToRgba(avatarColor, 0.26)}, transparent 72%), linear-gradient(180deg, rgba(255,255,255,0.02), transparent)`,
           }}
@@ -508,12 +510,12 @@ export function PersonaModal({
         </div>
 
         {/* Engine Mode selector (+ Create Tabs when creating a new persona) */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[#26282D] bg-[#16171A] px-5 py-2.5 sm:px-6">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-hairline bg-sidebar px-5 py-2.5 sm:px-6">
           {isCreateMode ? (
             <div
               role="tablist"
               aria-label="Create persona mode"
-              className="inline-flex items-center gap-0.5 rounded-lg border border-[#2B2D31] bg-[#111214] p-1"
+              className="inline-flex items-center gap-0.5 rounded-lg border border-hairline bg-canvas p-1"
             >
               <button
                 type="button"
@@ -522,7 +524,7 @@ export function PersonaModal({
                 onClick={() => setActiveTab('custom')}
                 className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                   activeTab === 'custom'
-                    ? 'bg-[#2B2D31] text-[#F2F3F5]'
+                    ? 'bg-elevated-2 text-[#F2F3F5]'
                     : 'text-[#949BA4] hover:text-[#F2F3F5]'
                 }`}
               >
@@ -536,7 +538,7 @@ export function PersonaModal({
                 onClick={() => setActiveTab('templates')}
                 className={`inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                   activeTab === 'templates'
-                    ? 'bg-[#2B2D31] text-[#F2F3F5]'
+                    ? 'bg-elevated-2 text-[#F2F3F5]'
                     : 'text-[#949BA4] hover:text-[#F2F3F5]'
                 }`}
               >
@@ -565,7 +567,7 @@ export function PersonaModal({
               role="group"
               aria-label="Persona engine mode"
               data-testid="persona-mode-toggle"
-              className="inline-flex h-8 shrink-0 items-center rounded-lg border border-[#2B2D31] bg-[#111214] p-0.5"
+              className="inline-flex h-8 shrink-0 items-center rounded-lg border border-hairline bg-canvas p-0.5"
             >
               <button
                 type="button"
@@ -574,7 +576,7 @@ export function PersonaModal({
                 data-testid="persona-mode-live-btn"
                 className={`h-full rounded-md px-2.5 text-xs font-medium transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
                   mode === 'live'
-                    ? 'bg-[#2B2D31] text-[#F2F3F5] shadow-xs'
+                    ? 'bg-elevated-2 text-[#F2F3F5] shadow-xs'
                     : 'text-[#80848E] hover:text-[#DBDEE1]'
                 }`}
               >
@@ -613,7 +615,7 @@ export function PersonaModal({
                     <div
                       key={template.id}
                       data-testid={`template-card-${template.id}`}
-                      className="rounded-xl border border-[#26282D] bg-[#141518] p-3.5 transition-colors hover:border-[#343740]"
+                      className="rounded-xl border border-hairline bg-sidebar p-3.5 transition-colors hover:border-[#343740]"
                     >
                       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                         <div className="flex min-w-0 items-start gap-3">
@@ -646,7 +648,7 @@ export function PersonaModal({
                             }
                             aria-expanded={isExpanded}
                             aria-label={`Preview ${template.title}`}
-                            className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#2B2D31] bg-[#1E1F22] px-2.5 text-xs font-medium text-[#DBDEE1] transition-colors hover:bg-[#2B2D31] whitespace-nowrap"
+                            className="inline-flex h-8 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2.5 text-xs font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 whitespace-nowrap"
                           >
                             <span>Preview</span>
                             {isExpanded ? (
@@ -669,7 +671,7 @@ export function PersonaModal({
                       </div>
 
                       {isExpanded && (
-                        <div className="mt-3 space-y-2.5 border-t border-[#232428] pt-3">
+                        <div className="mt-3 space-y-2.5 border-t border-hairline pt-3">
                           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#80848E]">
                             <span>
                               Default name: <strong className="text-[#DBDEE1]">{template.defaultName}</strong> · Voice:{' '}
@@ -683,7 +685,7 @@ export function PersonaModal({
                               Customize in Editor
                             </button>
                           </div>
-                          <pre className="max-h-40 overflow-y-auto rounded-lg border border-[#232428] bg-[#111214] p-3 font-sans text-xs leading-relaxed whitespace-pre-wrap text-[#B5BAC1]">
+                          <pre className="max-h-40 overflow-y-auto rounded-lg border border-hairline bg-canvas p-3 font-sans text-xs leading-relaxed whitespace-pre-wrap text-[#B5BAC1]">
                             {template.systemInstruction}
                           </pre>
                         </div>
@@ -694,11 +696,11 @@ export function PersonaModal({
               </div>
             </div>
 
-            <div className="flex items-center justify-end border-t border-[#26282D] px-6 py-4">
+            <div className="flex items-center justify-end border-t border-hairline px-6 py-4">
               <button
                 type="button"
                 onClick={onClose}
-                className="rounded-lg px-4 py-2 text-sm font-medium text-[#B5BAC1] transition-colors hover:bg-[#2B2D31] hover:text-[#F2F3F5] whitespace-nowrap"
+                className="rounded-lg px-4 py-2 text-sm font-medium text-[#B5BAC1] transition-colors hover:bg-elevated-2 hover:text-[#F2F3F5] whitespace-nowrap"
               >
                 Close
               </button>
@@ -790,7 +792,7 @@ export function PersonaModal({
                     value={name}
                     onChange={(e) => setName(e.target.value)}
                     placeholder="e.g. Nova"
-                    className="w-full rounded-lg border border-[#2B2D31] bg-[#111214] px-3.5 py-2.5 text-sm text-[#F2F3F5] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
+                    className="w-full rounded-lg border border-hairline bg-canvas px-3.5 py-2.5 text-sm text-[#F2F3F5] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
                   />
                 </div>
 
@@ -807,10 +809,10 @@ export function PersonaModal({
                         setPreviewError(null);
                         setVoiceName(e.target.value as GeminiLiveVoiceName);
                       }}
-                      className="min-w-0 flex-1 rounded-lg border border-[#2B2D31] bg-[#111214] px-3 py-2.5 text-sm text-[#F2F3F5] transition-colors focus:border-[#5865F2] focus:outline-none"
+                      className="min-w-0 flex-1 rounded-lg border border-hairline bg-canvas px-3 py-2.5 text-sm text-[#F2F3F5] transition-colors focus:border-[#5865F2] focus:outline-none"
                     >
                       {GEMINI_LIVE_VOICES.map((voice) => (
-                        <option key={voice.id} value={voice.id} className="bg-[#1A1B1E] text-[#F2F3F5]">
+                        <option key={voice.id} value={voice.id} className="bg-elevated text-[#F2F3F5]">
                           {voice.label} — {voice.note}
                         </option>
                       ))}
@@ -832,7 +834,7 @@ export function PersonaModal({
                       className={`inline-flex h-[42px] shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap ${
                         isPreviewPlaying
                           ? 'border-[#23A55A]/60 bg-[#1B3324] text-[#B8F5CC] hover:bg-[#23402D]'
-                          : 'border-[#2B2D31] bg-[#1E1F22] text-[#DBDEE1] hover:bg-[#2B2D31] hover:text-white'
+                          : 'border-hairline bg-elevated text-[#DBDEE1] hover:bg-elevated-2 hover:text-white'
                       }`}
                     >
                       {isPreviewLoading ? (
@@ -861,7 +863,7 @@ export function PersonaModal({
               </div>
 
               {/* Avatar Style & Accent Room Theme Card */}
-              <div className="space-y-4 rounded-xl border border-[#26282D] bg-[#141518] p-4">
+              <div className="space-y-4 rounded-xl border border-hairline bg-sidebar p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <span className="block text-sm font-medium text-[#F2F3F5]">
@@ -877,7 +879,7 @@ export function PersonaModal({
                     role="tablist"
                     aria-label="Avatar style"
                     data-testid="avatar-mode-tabs"
-                    className="inline-flex items-center gap-0.5 rounded-lg border border-[#2B2D31] bg-[#111214] p-0.5"
+                    className="inline-flex items-center gap-0.5 rounded-lg border border-hairline bg-canvas p-0.5"
                   >
                     <button
                       type="button"
@@ -889,7 +891,7 @@ export function PersonaModal({
                       }}
                       className={`inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-xs font-medium transition-colors whitespace-nowrap ${
                         avatarMode === 'letter'
-                          ? 'bg-[#2B2D31] text-[#F2F3F5]'
+                          ? 'bg-elevated-2 text-[#F2F3F5]'
                           : 'text-[#80848E] hover:text-[#DBDEE1]'
                       }`}
                     >
@@ -906,7 +908,7 @@ export function PersonaModal({
                       }}
                       className={`inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-xs font-medium transition-colors whitespace-nowrap ${
                         avatarMode === 'icon'
-                          ? 'bg-[#2B2D31] text-[#F2F3F5]'
+                          ? 'bg-elevated-2 text-[#F2F3F5]'
                           : 'text-[#80848E] hover:text-[#DBDEE1]'
                       }`}
                     >
@@ -923,7 +925,7 @@ export function PersonaModal({
                       }}
                       className={`inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-xs font-medium transition-colors whitespace-nowrap ${
                         avatarMode === 'image'
-                          ? 'bg-[#2B2D31] text-[#F2F3F5]'
+                          ? 'bg-elevated-2 text-[#F2F3F5]'
                           : 'text-[#80848E] hover:text-[#DBDEE1]'
                       }`}
                     >
@@ -956,7 +958,7 @@ export function PersonaModal({
                           className={`flex h-9 w-full items-center justify-center rounded-lg border transition-all focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
                             selected
                               ? 'border-white/75 text-white shadow-sm'
-                              : 'border-[#26282D] bg-[#1A1B1E] text-[#949BA4] hover:border-[#3A3D45] hover:text-[#F2F3F5]'
+                              : 'border-hairline bg-elevated text-[#949BA4] hover:border-[#3A3D45] hover:text-[#F2F3F5]'
                           }`}
                           style={
                             selected
@@ -985,7 +987,7 @@ export function PersonaModal({
                       aria-label="Upload persona avatar image"
                       className="sr-only"
                     />
-                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-[#343740] bg-[#111214] p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-[#343740] bg-canvas p-3">
                       <div className="flex min-w-0 items-center gap-3">
                         <PersonaAvatar
                           name={previewName}
@@ -1027,7 +1029,7 @@ export function PersonaModal({
                               setAvatarUploadError(null);
                             }}
                             aria-label="Remove uploaded avatar image"
-                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#2B2D31] bg-[#1A1B1E] text-[#949BA4] transition-colors hover:bg-[#2E1A1C] hover:text-[#F2797D]"
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-hairline bg-elevated text-[#949BA4] transition-colors hover:bg-[#2E1A1C] hover:text-[#F2797D]"
                           >
                             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                           </button>
@@ -1044,7 +1046,7 @@ export function PersonaModal({
                 )}
 
                 {/* Curated Accent Color Swatches */}
-                <div className="space-y-2 border-t border-[#232428] pt-3">
+                <div className="space-y-2 border-t border-hairline pt-3">
                   <span className="block text-xs font-medium text-[#B5BAC1]">
                     Accent &amp; Room Glow Color
                   </span>
@@ -1097,7 +1099,7 @@ export function PersonaModal({
                     type="button"
                     onClick={() => setSystemInstruction(defaultPrompt)}
                     disabled={isDefaultPrompt}
-                    className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-[#949BA4] transition-colors hover:bg-[#2B2D31] hover:text-[#F2F3F5] disabled:pointer-events-none disabled:opacity-40 whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-[#F2F3F5] disabled:pointer-events-none disabled:opacity-40 whitespace-nowrap shrink-0"
                   >
                     <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                     Reset to Default
@@ -1108,16 +1110,16 @@ export function PersonaModal({
                   value={systemInstruction}
                   onChange={(e) => setSystemInstruction(e.target.value)}
                   rows={12}
-                  className="min-h-[240px] h-[32vh] w-full resize-y rounded-lg border border-[#2B2D31] bg-[#111214] px-4 py-3 text-[14px] leading-relaxed text-[#DBDEE1] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
+                  className="min-h-[240px] h-[32vh] w-full resize-y rounded-lg border border-hairline bg-canvas px-4 py-3 text-[14px] leading-relaxed text-[#DBDEE1] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
                 />
               </div>
             </div>
 
-            <div className="flex items-center justify-end gap-3 border-t border-[#26282D] bg-[#16171A] px-5 py-3.5 sm:px-6">
+            <div className="flex items-center justify-end gap-3 border-t border-hairline bg-sidebar px-5 py-3.5 sm:px-6">
               <button
                 type="button"
                 onClick={onClose}
-                className="rounded-lg px-4 py-2 text-sm font-medium text-[#B5BAC1] transition-colors hover:bg-[#2B2D31] hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
+                className="rounded-lg px-4 py-2 text-sm font-medium text-[#B5BAC1] transition-colors hover:bg-elevated-2 hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
               >
                 Cancel
               </button>

@@ -107,13 +107,13 @@ export function AuthScreen({
   return (
     <div
       data-testid="auth-screen"
-      className="flex min-h-dvh items-center justify-center bg-[#111214] px-4 py-8 text-[#F2F3F5]"
+      className="flex min-h-dvh items-center justify-center bg-canvas px-4 py-8 text-[#F2F3F5]"
       style={{
         backgroundImage:
           'radial-gradient(ellipse 60% 45% at 50% 0%, rgba(88, 101, 242, 0.14), transparent 70%)',
       }}
     >
-      <div className="w-full max-w-md rounded-2xl border border-[#2A2C33] bg-[#1A1B1E] p-6 shadow-2xl sm:p-7">
+      <div className="w-full max-w-md rounded-2xl border border-[#2A2C33] bg-elevated p-6 shadow-2xl sm:p-7">
         {/* Brand Header */}
         <div className="flex flex-col items-center text-center">
           <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-[#5865F2]/40 bg-[#5865F2]/15 text-[#9BA6FA] shadow-[0_0_24px_rgba(88,101,242,0.22)]">
@@ -138,7 +138,7 @@ export function AuthScreen({
           <div
             role="tablist"
             aria-label="Authentication mode"
-            className="mt-5 grid grid-cols-2 rounded-xl border border-[#26282D] bg-[#141518] p-1 text-xs font-medium"
+            className="mt-5 grid grid-cols-2 rounded-xl border border-hairline bg-sidebar p-1 text-xs font-medium"
           >
             <button
               type="button"
@@ -150,7 +150,7 @@ export function AuthScreen({
               }}
               className={`rounded-lg py-2 transition-colors ${
                 mode === 'login'
-                  ? 'bg-[#2B2D31] text-[#F2F3F5]'
+                  ? 'bg-elevated-2 text-[#F2F3F5]'
                   : 'text-[#80848E] hover:text-[#DBDEE1]'
               }`}
             >
@@ -166,7 +166,7 @@ export function AuthScreen({
               }}
               className={`rounded-lg py-2 transition-colors ${
                 mode === 'register'
-                  ? 'bg-[#2B2D31] text-[#F2F3F5]'
+                  ? 'bg-elevated-2 text-[#F2F3F5]'
                   : 'text-[#80848E] hover:text-[#DBDEE1]'
               }`}
             >
@@ -211,7 +211,7 @@ export function AuthScreen({
                 onChange={(e) => setInviteCode(e.target.value.toUpperCase())}
                 placeholder="VSP-XXXX-XXXX"
                 maxLength={40}
-                className="w-full rounded-xl border border-[#5865F2]/45 bg-[#111214] px-3.5 py-2.5 font-mono text-sm tracking-wider text-[#F2F3F5] uppercase placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
+                className="w-full rounded-xl border border-[#5865F2]/45 bg-canvas px-3.5 py-2.5 font-mono text-sm tracking-wider text-[#F2F3F5] uppercase placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
               />
             </div>
           )}
@@ -229,7 +229,7 @@ export function AuthScreen({
               onChange={(e) => setUsername(e.target.value)}
               placeholder="e.g. alex"
               maxLength={32}
-              className="w-full rounded-xl border border-[#2B2D31] bg-[#111214] px-3.5 py-2.5 text-sm text-[#F2F3F5] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
+              className="w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 text-sm text-[#F2F3F5] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
             />
           </div>
 
@@ -245,7 +245,7 @@ export function AuthScreen({
               onChange={(e) => setPassword(e.target.value)}
               placeholder={mode === 'register' ? 'At least 8 characters' : 'Enter password'}
               maxLength={128}
-              className="w-full rounded-xl border border-[#2B2D31] bg-[#111214] px-3.5 py-2.5 text-sm text-[#F2F3F5] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
+              className="w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 text-sm text-[#F2F3F5] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
             />
           </div>
 
@@ -265,7 +265,7 @@ export function AuthScreen({
                 onChange={(e) => setConfirmPassword(e.target.value)}
                 placeholder="Repeat password"
                 maxLength={128}
-                className="w-full rounded-xl border border-[#2B2D31] bg-[#111214] px-3.5 py-2.5 text-sm text-[#F2F3F5] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
+                className="w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 text-sm text-[#F2F3F5] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
               />
             </div>
           )}

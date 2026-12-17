@@ -7,6 +7,7 @@ import {
 import type { RequestWithAuth } from './auth.ts';
 import { generateReadableInviteCode, normalizeInviteCode } from './cryptoUtils.ts';
 import { getPool } from './db.ts';
+import { reconcileStaleUsageSessions } from './usageSessions.ts';
 
 interface InviteRow {
   code: string;
@@ -61,6 +62,8 @@ export function createAdminRouter(): express.Router {
   router.get('/overview', async (_req: RequestWithAuth, res: Response) => {
     try {
       const pool = getPool();
+      // Close abandoned / legacy open sessions so Talk Time totals are accurate.
+      await reconcileStaleUsageSessions(pool, null).catch(() => {});
       const [allowPublicRegistration, invitesRes, usersRes] = await Promise.all([
         getPublicRegistrationSetting(pool),
         pool.query<InviteRow>(

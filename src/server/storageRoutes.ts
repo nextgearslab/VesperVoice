@@ -36,6 +36,9 @@ import {
   sortPersonaBreakdown,
 } from '../utils/statsHelpers.ts';
 import type { DailyActivityInput, PersonaStatBreakdown } from '../utils/statsHelpers.ts';
+import { reconcileStaleUsageSessions, USAGE_ELAPSED_SQL } from './usageSessions.ts';
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type TextClientResolver = (customApiKey?: string | null) => {
   client: GoogleGenAI | null;
@@ -102,6 +105,22 @@ function requireAuthedDbUser(req: RequestWithAuth, res: Response): { userId: str
   return { userId: req.authUser.id };
 }
 
+function toIsoOrNull(value: Date | string | null | undefined): string | null {
+  if (value === null || value === undefined) return null;
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
+
+/** Accepts a client-provided ISO createdAt only if valid and not in the future (+1 day skew). */
+function sanitizeCreatedAtInput(value: unknown): string | null {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms) || ms > Date.now() + 86_400_000 || ms < Date.UTC(2020, 0, 1)) {
+    return null;
+  }
+  return new Date(ms).toISOString();
+}
+
 function sanitizePersonaInput(raw: unknown, fallbackIndex = 0) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
@@ -130,6 +149,7 @@ function sanitizePersonaInput(raw: unknown, fallbackIndex = 0) {
       ? Math.floor(obj.sortOrder)
       : fallbackIndex;
   const pinned = obj.pinned === true;
+  const createdAt = sanitizeCreatedAtInput(obj.createdAt);
 
   return {
     id,
@@ -142,6 +162,7 @@ function sanitizePersonaInput(raw: unknown, fallbackIndex = 0) {
     systemInstruction,
     sortOrder,
     pinned,
+    createdAt,
   };
 }
 
@@ -289,7 +310,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
          FROM personas
          WHERE user_id = $1
-         ORDER BY pinned DESC, last_message_at DESC NULLS LAST, updated_at DESC, sort_order ASC, created_at ASC`,
+         ORDER BY pinned DESC, GREATEST(COALESCE(last_message_at, created_at), created_at) DESC, updated_at DESC, sort_order ASC, created_at ASC`,
         [auth.userId]
       );
 
@@ -341,6 +362,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
               ? lastMsgDate.toISOString()
               : null,
           updatedAt: Number.isFinite(updatedDate.getTime()) ? updatedDate.toISOString() : null,
+          createdAt: toIsoOrNull(p.created_at),
           sortOrder: p.sort_order,
         };
       });
@@ -363,9 +385,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
     try {
       const pool = getPool();
-      await pool.query(
-        `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, voice_name, mode, system_instruction, sort_order, pinned)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+      const insertRes = await pool.query<{ created_at: Date | string }>(
+        `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, voice_name, mode, system_instruction, sort_order, pinned, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE($12::timestamptz, NOW()))
          ON CONFLICT (user_id, id) DO UPDATE SET
            name = EXCLUDED.name,
            avatar_color = EXCLUDED.avatar_color,
@@ -376,7 +398,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
            system_instruction = EXCLUDED.system_instruction,
            sort_order = EXCLUDED.sort_order,
            pinned = EXCLUDED.pinned,
-           updated_at = NOW()`,
+           updated_at = NOW()
+         RETURNING created_at`,
         [
           clean.id,
           auth.userId,
@@ -389,6 +412,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           clean.systemInstruction,
           clean.sortOrder,
           clean.pinned,
+          clean.createdAt,
         ]
       );
 
@@ -399,6 +423,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           resumptionHandle: null,
           lastMessageAt: null,
           updatedAt: new Date().toISOString(),
+          createdAt: toIsoOrNull(insertRes.rows[0]?.created_at) ?? clean.createdAt,
         },
       });
     } catch {
@@ -420,7 +445,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     try {
       const pool = getPool();
       const existingRes = await pool.query<PersonaRow>(
-        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, voice_name, mode, system_instruction, sort_order, pinned
+        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, voice_name, mode, system_instruction, sort_order, pinned, created_at
          FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1`,
         [auth.userId, personaId]
       );
@@ -431,9 +456,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           res.status(404).json({ error: 'Persona not found.' });
           return;
         }
-        await pool.query(
-          `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, voice_name, mode, system_instruction, sort_order, pinned)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+        const insertRes = await pool.query<{ created_at: Date | string }>(
+          `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, voice_name, mode, system_instruction, sort_order, pinned, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE($12::timestamptz, NOW()))
+           RETURNING created_at`,
           [
             created.id,
             auth.userId,
@@ -446,9 +472,15 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             created.systemInstruction,
             created.sortOrder,
             created.pinned,
+            created.createdAt,
           ]
         );
-        res.json({ ok: true, id: created.id, pinned: created.pinned });
+        res.json({
+          ok: true,
+          id: created.id,
+          pinned: created.pinned,
+          createdAt: toIsoOrNull(insertRes.rows[0]?.created_at) ?? created.createdAt,
+        });
         return;
       }
 
@@ -520,7 +552,12 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           : [auth.userId, personaId, nextPinned]
       );
 
-      res.json({ ok: true, id: personaId, pinned: nextPinned });
+      res.json({
+        ok: true,
+        id: personaId,
+        pinned: nextPinned,
+        createdAt: toIsoOrNull(existing.created_at),
+      });
     } catch {
       res.status(500).json({ error: 'Failed to update persona.' });
     }
@@ -857,15 +894,17 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
       let importedPersonas = 0;
       let importedMessages = 0;
+      const createdAtById: Record<string, string> = {};
 
       for (let i = 0; i < rawPersonas.length; i += 1) {
         const rawPersona = rawPersonas[i];
         const cleanPersona = sanitizePersonaInput(rawPersona, i);
         if (!cleanPersona) continue;
 
-        await client.query(
-          `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, voice_name, mode, system_instruction, sort_order, pinned)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        // created_at is preserved on conflict (never overwritten by re-imports)
+        const upsertRes = await client.query<{ created_at: Date | string }>(
+          `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, voice_name, mode, system_instruction, sort_order, pinned, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE($12::timestamptz, NOW()))
            ON CONFLICT (user_id, id) DO UPDATE SET
              name = EXCLUDED.name,
              avatar_color = EXCLUDED.avatar_color,
@@ -876,7 +915,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              system_instruction = EXCLUDED.system_instruction,
              sort_order = EXCLUDED.sort_order,
              pinned = COALESCE(personas.pinned, false) OR EXCLUDED.pinned,
-             updated_at = NOW()`,
+             updated_at = NOW()
+           RETURNING created_at`,
           [
             cleanPersona.id,
             auth.userId,
@@ -889,8 +929,13 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             cleanPersona.systemInstruction,
             cleanPersona.sortOrder,
             cleanPersona.pinned,
+            cleanPersona.createdAt,
           ]
         );
+        const importedCreatedAt = toIsoOrNull(upsertRes.rows[0]?.created_at);
+        if (importedCreatedAt) {
+          createdAtById[cleanPersona.id] = importedCreatedAt;
+        }
         importedPersonas += 1;
 
         const rawCaptions =
@@ -956,6 +1001,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         ok: true,
         importedPersonas,
         importedMessages,
+        createdAtById,
       });
     } catch {
       await client.query('ROLLBACK').catch(() => {});
@@ -1478,9 +1524,11 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
     try {
       const pool = getPool();
+      // Close any abandoned sessions (previous tab crashed / refreshed) before opening a new one.
+      await reconcileStaleUsageSessions(pool, auth.userId).catch(() => {});
       await pool.query(
-        `INSERT INTO usage_sessions (id, user_id, persona_id, mode, started_at, duration_seconds)
-         VALUES ($1, $2, $3, $4, NOW(), 0)`,
+        `INSERT INTO usage_sessions (id, user_id, persona_id, mode, started_at, last_seen_at, duration_seconds)
+         VALUES ($1, $2, $3, $4, NOW(), NOW(), 0)`,
         [sessionId, auth.userId, personaId, mode]
       );
       res.status(201).json({ id: sessionId });
@@ -1489,24 +1537,57 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     }
   });
 
+  router.post('/usage/:id/heartbeat', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    const sessionId = String(req.params.id ?? '').trim();
+    if (!UUID_PATTERN.test(sessionId)) {
+      res.status(400).json({ error: 'Invalid usage session id.' });
+      return;
+    }
+
+    try {
+      const pool = getPool();
+      // Server-authoritative elapsed time from started_at (client clock is never trusted).
+      await pool.query(
+        `UPDATE usage_sessions
+         SET last_seen_at = NOW(),
+             duration_seconds = GREATEST(duration_seconds, ${USAGE_ELAPSED_SQL})
+         WHERE id = $1 AND user_id = $2 AND ended_at IS NULL`,
+        [sessionId, auth.userId]
+      );
+      res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'Failed to update usage heartbeat.' });
+    }
+  });
+
   router.post('/usage/:id/end', async (req: RequestWithAuth, res: Response) => {
     const auth = requireAuthedDbUser(req, res);
     if (!auth) return;
 
     const sessionId = String(req.params.id ?? '').trim();
-    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
-    const durationSeconds =
-      typeof body.durationSeconds === 'number' && Number.isFinite(body.durationSeconds)
-        ? Math.max(0, Math.floor(body.durationSeconds))
-        : 0;
+    if (!UUID_PATTERN.test(sessionId)) {
+      res.status(400).json({ error: 'Invalid usage session id.' });
+      return;
+    }
 
     try {
       const pool = getPool();
+      // Idempotent close: duration is computed server-side from started_at (NOW() - started_at),
+      // and never decreases below the last heartbeat value. A second /end is a no-op.
       await pool.query(
         `UPDATE usage_sessions
-         SET ended_at = NOW(), duration_seconds = $3
-         WHERE id = $1 AND user_id = $2`,
-        [sessionId, auth.userId, durationSeconds]
+         SET ended_at = NOW(),
+             last_seen_at = NOW(),
+             duration_seconds = GREATEST(
+               duration_seconds,
+               ${USAGE_ELAPSED_SQL},
+               CASE WHEN NOW() > started_at THEN 1 ELSE 0 END
+             )
+         WHERE id = $1 AND user_id = $2 AND ended_at IS NULL`,
+        [sessionId, auth.userId]
       );
       res.json({ ok: true });
     } catch {
@@ -1549,6 +1630,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
     try {
       const pool = getPool();
+      await reconcileStaleUsageSessions(pool, auth.userId).catch(() => {});
       const [
         usageTotalsRes,
         msgTotalRes,
