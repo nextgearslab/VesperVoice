@@ -4,13 +4,21 @@ import { buildMemoryConsolidationSystemInstruction } from '../server/memoryEngin
 import {
   formatMemoryInjectionLog,
   rewritePersonaNameInMemoryText,
+  shouldRunPostCallConsolidation,
 } from './memoryHelpers.ts';
+import {
+  loadLocalMemoryStore,
+  resetPersonaMemoryInStore,
+  saveLocalMemoryStore,
+} from './memoryStorage.ts';
+import type { LocalMemoryStoreState } from './memoryStorage.ts';
 import {
   resolvePersonaCreatedAtMs,
   resolvePersonaRecencyMs,
   sortPersonasForSidebar,
 } from './personaSorting.ts';
 import {
+  clearPersonaChatInStore,
   createPersonaInStore,
   duplicatePersonaInStore,
   updatePersonaInStore,
@@ -337,6 +345,164 @@ test('formatMemoryInjectionLog formats word and recap counts cleanly and returns
       recapCount: 3,
     }),
     'Living Memory injected (Persona: 3w · Global: 0w · 3 recaps)'
+  );
+});
+
+test('resetPersonaMemoryInStore wipes target persona notes and summaries while preserving global memory, other personas, and toggles', () => {
+  const initial: LocalMemoryStoreState = {
+    global: {
+      content: '- User lives in EST and uses Windows + Galaxy S25 Ultra',
+      updatedAt: '2026-12-10T10:00:00.000Z',
+    },
+    byPersona: {
+      'persona-a': {
+        memory: {
+          personaId: 'persona-a',
+          content: '- Building Vesper Voice together',
+          autoUpdate: false,
+          useGlobalMemory: false,
+          updatedAt: '2026-12-16T12:00:00.000Z',
+        },
+        summaries: [
+          {
+            id: 'sum-1',
+            personaId: 'persona-a',
+            mode: 'live',
+            summary: 'Debugged WebSocket rollover.',
+            durationSeconds: 420,
+            messageCount: 18,
+            createdAt: '2026-12-16T12:00:00.000Z',
+          },
+        ],
+      },
+      'persona-b': {
+        memory: {
+          personaId: 'persona-b',
+          content: '- Loves sci-fi movies',
+          autoUpdate: true,
+          useGlobalMemory: true,
+          updatedAt: '2026-12-15T12:00:00.000Z',
+        },
+        summaries: [
+          {
+            id: 'sum-b',
+            personaId: 'persona-b',
+            mode: 'duplex',
+            summary: 'Talked about Dune.',
+            durationSeconds: 300,
+            messageCount: 10,
+            createdAt: '2026-12-15T12:00:00.000Z',
+          },
+        ],
+      },
+    },
+  };
+
+  const reset = resetPersonaMemoryInStore(initial, 'persona-a');
+
+  // Target persona's memory notes & recaps wiped, toggle preferences preserved
+  assert.equal(reset.byPersona['persona-a'].memory.content, '');
+  assert.equal(reset.byPersona['persona-a'].memory.updatedAt, null);
+  assert.equal(reset.byPersona['persona-a'].memory.autoUpdate, false);
+  assert.equal(reset.byPersona['persona-a'].memory.useGlobalMemory, false);
+  assert.deepEqual(reset.byPersona['persona-a'].summaries, []);
+
+  // Global memory untouched
+  assert.deepEqual(reset.global, initial.global);
+
+  // Other personas untouched
+  assert.deepEqual(reset.byPersona['persona-b'], initial.byPersona['persona-b']);
+
+  // Persists cleanly through local fallback storage
+  const map = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => map.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      map.set(k, v);
+    },
+  };
+  saveLocalMemoryStore(reset, storage);
+  const reloaded = loadLocalMemoryStore(storage);
+  assert.equal(reloaded.global.content, initial.global.content);
+  assert.equal(reloaded.byPersona['persona-a'].memory.content, '');
+  assert.equal(reloaded.byPersona['persona-a'].summaries.length, 0);
+  assert.equal(reloaded.byPersona['persona-a'].memory.autoUpdate, false);
+  assert.equal(reloaded.byPersona['persona-a'].memory.useGlobalMemory, false);
+  assert.equal(reloaded.byPersona['persona-b'].summaries.length, 1);
+});
+
+test('clearPersonaChatInStore clears transcript, handle, and lastMessageAt while preserving systemInstruction', () => {
+  const state: PersonaStoreState = {
+    activePersonaId: 'p1',
+    personas: [
+      makePersona({
+        id: 'p1',
+        name: 'Vesper',
+        systemInstruction: 'Custom witty prompt',
+        resumptionHandle: 'handle-123',
+        lastMessageAt: '2026-12-17T10:00:00.000Z',
+        captions: [
+          {
+            id: 'c1',
+            speaker: 'user',
+            text: 'Hey there',
+            timestamp: 1700000000000,
+            isFinal: true,
+          },
+        ],
+      }),
+    ],
+  };
+
+  const cleared = clearPersonaChatInStore(state, 'p1');
+  assert.deepEqual(cleared.personas[0].captions, []);
+  assert.equal(cleared.personas[0].resumptionHandle, null);
+  assert.equal(cleared.personas[0].lastMessageAt, null);
+  assert.equal(cleared.personas[0].systemInstruction, 'Custom witty prompt');
+});
+
+test('shouldRunPostCallConsolidation blocks late distillation after Clear Chat or Full Reset', () => {
+  assert.equal(
+    shouldRunPostCallConsolidation({
+      hadConnected: true,
+      suppressedByReset: false,
+      resetGenerationAtStart: 0,
+      currentResetGeneration: 0,
+    }),
+    true
+  );
+
+  // Blocked if never connected
+  assert.equal(
+    shouldRunPostCallConsolidation({
+      hadConnected: false,
+      suppressedByReset: false,
+      resetGenerationAtStart: 0,
+      currentResetGeneration: 0,
+    }),
+    false
+  );
+
+  // Blocked if explicitly suppressed by Clear Chat / Full Reset during active call
+  assert.equal(
+    shouldRunPostCallConsolidation({
+      hadConnected: true,
+      suppressedByReset: true,
+      resetGenerationAtStart: 0,
+      currentResetGeneration: 0,
+    }),
+    false
+  );
+
+  // Blocked if reset generation incremented since call started
+  assert.equal(
+    shouldRunPostCallConsolidation({
+      hadConnected: true,
+      suppressedByReset: false,
+      resetGenerationAtStart: 1,
+      currentResetGeneration: 2,
+    }),
+    false
   );
 });
 

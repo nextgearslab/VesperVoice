@@ -199,7 +199,7 @@ export function PersonaSidebar({
                   </button>
                 )}
                 <div className="mt-1 border-t border-hairline px-2.5 pt-1.5 pb-1 text-[10px] leading-snug text-[#6E737E]">
-                  Want a fresh chat with an existing persona? Use <strong className="text-[#949BA4]">New Chat</strong> in the transcript bar.
+                  Need a clean slate? Use <strong className="text-[#949BA4]">Reset</strong> in the transcript bar to Clear Chat or Full Reset.
                 </div>
               </div>
             )}

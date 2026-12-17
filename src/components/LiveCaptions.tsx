@@ -1,15 +1,17 @@
 import {
   ArrowDown,
   Check,
+  ChevronDown,
   Copy,
+  Eraser,
   Globe,
   ImagePlus,
   Mic,
   Phone,
+  RotateCcw,
   Search,
   SendHorizontal,
   SlidersHorizontal,
-  SquarePen,
   Trash2,
   X,
   Zap,
@@ -41,7 +43,9 @@ interface LiveCaptionsProps {
   modeSwitcher?: ReactNode;
   composerAccessory?: ReactNode;
   hideComposer?: boolean;
-  onNewChat: () => void;
+  hasPersonaMemory?: boolean;
+  onClearChat: () => void;
+  onFullReset: () => void;
   onDeleteCaption: (captionId: string) => void;
   onSendText: (text: string) => boolean;
   onUploadImage: (file: File) => void;
@@ -57,7 +61,9 @@ export function LiveCaptions({
   modeSwitcher,
   composerAccessory,
   hideComposer = false,
-  onNewChat,
+  hasPersonaMemory = false,
+  onClearChat,
+  onFullReset,
   onDeleteCaption,
   onSendText,
   onUploadImage,
@@ -68,15 +74,20 @@ export function LiveCaptions({
   const bottomAnchorRef = useRef<HTMLDivElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const resetMenuContainerRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const [autoScrollPinned, setAutoScrollPinned] = useState(true);
-  const [confirmingNewChat, setConfirmingNewChat] = useState(false);
+  const [resetMenuOpen, setResetMenuOpen] = useState(false);
+  const [confirmingReset, setConfirmingReset] = useState<'clear_chat' | 'full_reset' | null>(null);
   const [draftText, setDraftText] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [copiedCaptionId, setCopiedCaptionId] = useState<string | null>(null);
 
   const spokenCount = extractSpokenCaptions(captions, 300).length;
+  const hasTranscript = captions.length > 0;
+  const canResetAny = hasTranscript || hasPersonaMemory;
+  const isCallActive = status !== 'idle';
   const canSendLive = status === 'connected';
   const trimmedSearch = searchQuery.trim();
   const isFiltering = trimmedSearch.length > 0;
@@ -95,8 +106,32 @@ export function LiveCaptions({
   );
 
   useEffect(() => {
-    setConfirmingNewChat(false);
-  }, [personaName, spokenCount]);
+    setResetMenuOpen(false);
+    setConfirmingReset(null);
+  }, [persona.id]);
+
+  useEffect(() => {
+    if (!resetMenuOpen) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (resetMenuContainerRef.current && target && !resetMenuContainerRef.current.contains(target)) {
+        setResetMenuOpen(false);
+        setConfirmingReset(null);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setResetMenuOpen(false);
+        setConfirmingReset(null);
+      }
+    };
+    window.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [resetMenuOpen]);
 
   useEffect(() => {
     setSearchOpen(false);
@@ -164,16 +199,19 @@ export function LiveCaptions({
     bottomAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   };
 
-  const handleNewChatClick = () => {
-    if (spokenCount === 0) {
-      return;
-    }
-    setConfirmingNewChat(true);
+  const closeResetMenu = () => {
+    setResetMenuOpen(false);
+    setConfirmingReset(null);
   };
 
-  const handleConfirmNewChat = () => {
-    setConfirmingNewChat(false);
-    onNewChat();
+  const handleConfirmClearChat = () => {
+    closeResetMenu();
+    onClearChat();
+  };
+
+  const handleConfirmFullReset = () => {
+    closeResetMenu();
+    onFullReset();
   };
 
   const handleSubmitText = (event: React.FormEvent) => {
@@ -196,11 +234,11 @@ export function LiveCaptions({
       aria-label="Live captions"
       className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
     >
-      {captions.length > 0 && (
+      {(hasTranscript || hasPersonaMemory) && (
         <div className="flex min-h-[40px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-hairline px-1 pb-2 sm:px-2">
           <div className="flex min-w-0 items-center gap-2 text-xs font-medium text-[#8B909A]">
             <span className="whitespace-nowrap">Transcript</span>
-            {spokenCount > 0 && (
+            {spokenCount > 0 ? (
               <>
                 <span aria-hidden="true" className="text-white/15">
                   ·
@@ -209,7 +247,14 @@ export function LiveCaptions({
                   {spokenCount} {spokenCount === 1 ? 'line' : 'lines'}
                 </span>
               </>
-            )}
+            ) : hasPersonaMemory ? (
+              <>
+                <span aria-hidden="true" className="text-white/15">
+                  ·
+                </span>
+                <span className="text-[#6E737E] whitespace-nowrap">Memory saved</span>
+              </>
+            ) : null}
           </div>
 
           <div className="flex items-center gap-1">
@@ -264,39 +309,143 @@ export function LiveCaptions({
               </button>
             )}
 
-            {confirmingNewChat ? (
-              <div className="flex items-center gap-1.5 text-xs">
-                <span className="hidden text-[#B5BAC1] sm:inline whitespace-nowrap">
-                  Wipe chat?
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setConfirmingNewChat(false)}
-                  className="rounded-lg px-2 py-1 font-medium text-[#949BA4] transition-colors hover:bg-white/[0.06] hover:text-[#F2F3F5] whitespace-nowrap shrink-0"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={handleConfirmNewChat}
-                  className="rounded-lg bg-[#DA373C] px-2.5 py-1 font-medium text-white transition-colors hover:bg-[#C12F34] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap shrink-0"
-                >
-                  Confirm New Chat
-                </button>
-              </div>
-            ) : (
+            <div ref={resetMenuContainerRef} className="relative">
               <button
                 type="button"
-                onClick={handleNewChatClick}
-                disabled={spokenCount === 0}
-                aria-label={`Start new chat with ${personaName}`}
-                title="Clear this persona's saved chat log and start fresh"
-                className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-[#8B909A] transition-colors hover:bg-white/[0.06] hover:text-[#F2F3F5] disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
+                data-testid="reset-menu-trigger"
+                onClick={() => {
+                  setResetMenuOpen((prev) => {
+                    const next = !prev;
+                    if (!next) setConfirmingReset(null);
+                    return next;
+                  });
+                }}
+                disabled={!canResetAny}
+                aria-haspopup="menu"
+                aria-expanded={resetMenuOpen}
+                aria-label={`Reset transcript or memory for ${personaName}`}
+                title="Clear Chat or Full Reset"
+                className={`inline-flex h-7 items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 ${
+                  resetMenuOpen
+                    ? 'bg-white/[0.08] text-[#F2F3F5]'
+                    : 'text-[#8B909A] hover:bg-white/[0.06] hover:text-[#F2F3F5]'
+                }`}
               >
-                <SquarePen className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>New Chat</span>
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Reset</span>
+                <ChevronDown
+                  className={`h-3 w-3 transition-transform ${resetMenuOpen ? 'rotate-180' : ''}`}
+                  aria-hidden="true"
+                />
               </button>
-            )}
+
+              {resetMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label={`Reset options for ${personaName}`}
+                  data-testid="reset-menu"
+                  className="absolute right-0 top-full z-30 mt-1.5 w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-hairline bg-sidebar p-1.5 shadow-[0_16px_40px_rgba(0,0,0,0.6)]"
+                >
+                  {confirmingReset === null ? (
+                    <div className="space-y-1">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="reset-option-clear-chat"
+                        disabled={!hasTranscript}
+                        onClick={() => setConfirmingReset('clear_chat')}
+                        className="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-white/[0.07] disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                      >
+                        <Eraser className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#B5BAC1]" aria-hidden="true" />
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-[#F2F3F5]">Clear Chat</div>
+                          <p className="mt-0.5 text-[11px] leading-snug text-[#8B909A]">
+                            Clears visible transcript only. Keeps prompt &amp; saved memory.
+                          </p>
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="reset-option-full-reset"
+                        disabled={!canResetAny}
+                        onClick={() => setConfirmingReset('full_reset')}
+                        className="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[#2E1A1C] disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#DA373C]"
+                      >
+                        <RotateCcw className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#F2797D]" aria-hidden="true" />
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-[#F8D0D2]">Full Reset</div>
+                          <p className="mt-0.5 text-[11px] leading-snug text-[#949BA4]">
+                            Clears transcript, persona memory &amp; call recaps. Global Memory stays intact.
+                          </p>
+                        </div>
+                      </button>
+                    </div>
+                  ) : confirmingReset === 'clear_chat' ? (
+                    <div className="space-y-2.5 p-2">
+                      <div>
+                        <p className="text-xs font-semibold text-[#F2F3F5]">
+                          Clear chat for {personaName}?
+                        </p>
+                        <p className="mt-1 text-[11px] leading-relaxed text-[#949BA4]">
+                          Wipes visible transcript only. Persona prompt, stored memory, and call
+                          recaps stay intact.
+                          {isCallActive ? ' Your active call will end cleanly.' : ''}
+                        </p>
+                      </div>
+                      <div className="flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={closeResetMenu}
+                          className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-[#949BA4] transition-colors hover:bg-white/[0.06] hover:text-[#F2F3F5]"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="confirm-clear-chat"
+                          onClick={handleConfirmClearChat}
+                          className="rounded-lg bg-[#5865F2] px-2.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#4752C4] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+                        >
+                          Clear Chat
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5 p-2">
+                      <div>
+                        <p className="text-xs font-semibold text-[#F8D0D2]">
+                          Full reset for {personaName}?
+                        </p>
+                        <p className="mt-1 text-[11px] leading-relaxed text-[#949BA4]">
+                          Wipes visible transcript, this persona&rsquo;s memory notes, and all call
+                          recaps. Global Memory and prompt stay intact.
+                          {isCallActive ? ' Your active call will end cleanly.' : ''}
+                        </p>
+                      </div>
+                      <div className="flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={closeResetMenu}
+                          className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-[#949BA4] transition-colors hover:bg-white/[0.06] hover:text-[#F2F3F5]"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="confirm-full-reset"
+                          onClick={handleConfirmFullReset}
+                          className="rounded-lg bg-[#DA373C] px-2.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#C12F34] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+                        >
+                          Confirm Full Reset
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}

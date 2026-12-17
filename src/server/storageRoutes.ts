@@ -290,6 +290,7 @@ function sanitizeSyncedSettingsPatch(raw: unknown): Record<string, unknown> {
 export function createStorageRouter(options: StorageRouterOptions = {}): express.Router {
   const router = express.Router();
   const inFlightConsolidations = new Set<string>();
+  const resetEpochByKey = new Map<string, number>();
 
   function mapCallSummaryRow(row: CallSummaryRow) {
     const createdAtDate = new Date(row.created_at);
@@ -860,6 +861,97 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     }
   });
 
+  // Honest persona reset:
+  // - scope === 'chat': wipes visible messages & last_message_at only (keeps persona_memory & call_summaries)
+  // - scope === 'full': atomically wipes messages, last_message_at, persona_memory notes, and call_summaries
+  //                     while leaving user_global_memory and persona prompt intact.
+  router.post('/personas/:id/reset', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    const personaId = String(req.params.id ?? '').trim().slice(0, 120);
+    if (!personaId) {
+      res.status(400).json({ error: 'Invalid persona ID.' });
+      return;
+    }
+
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const rawScope = typeof body.scope === 'string' ? body.scope.trim().toLowerCase() : 'full';
+    if (rawScope !== 'chat' && rawScope !== 'full') {
+      res.status(400).json({ error: 'Reset scope must be "chat" or "full".' });
+      return;
+    }
+    const scope: 'chat' | 'full' = rawScope;
+
+    const pool = getPool();
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const ownerCheck = await client.query<{ id: string }>(
+        'SELECT id FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1',
+        [auth.userId, personaId]
+      );
+      if (ownerCheck.rows.length === 0) {
+        await client.query('ROLLBACK');
+        res.status(404).json({ error: 'Persona not found.' });
+        return;
+      }
+
+      await client.query('DELETE FROM messages WHERE user_id = $1 AND persona_id = $2', [
+        auth.userId,
+        personaId,
+      ]);
+      await client.query(
+        'UPDATE personas SET last_message_at = NULL WHERE user_id = $1 AND id = $2',
+        [auth.userId, personaId]
+      );
+
+      if (scope === 'full') {
+        const lockKey = `${auth.userId}::${personaId}`;
+        resetEpochByKey.set(lockKey, (resetEpochByKey.get(lockKey) ?? 0) + 1);
+        const memRes = await client.query<{
+          auto_update: boolean;
+          use_global_memory: boolean;
+        }>(
+          `UPDATE persona_memory
+           SET content = '', updated_at = NOW()
+           WHERE user_id = $1 AND persona_id = $2
+           RETURNING auto_update, use_global_memory`,
+          [auth.userId, personaId]
+        );
+        await client.query(
+          'DELETE FROM call_summaries WHERE user_id = $1 AND persona_id = $2',
+          [auth.userId, personaId]
+        );
+        await client.query('COMMIT');
+
+        const existingPrefs = memRes.rows[0];
+        res.json({
+          ok: true,
+          scope,
+          memory: {
+            personaId,
+            content: '',
+            autoUpdate: existingPrefs ? Boolean(existingPrefs.auto_update) : true,
+            useGlobalMemory: existingPrefs ? Boolean(existingPrefs.use_global_memory) : true,
+            updatedAt: null,
+          },
+          summaries: [],
+        });
+        return;
+      }
+
+      await client.query('COMMIT');
+      res.json({ ok: true, scope });
+    } catch {
+      await client.query('ROLLBACK').catch(() => {});
+      res.status(500).json({ error: 'Failed to reset persona.' });
+    } finally {
+      client.release();
+    }
+  });
+
   // ---- User Settings (Synced prefs + AES-256-GCM encrypted API key) ----
 
   router.get('/settings', async (req: RequestWithAuth, res: Response) => {
@@ -1371,6 +1463,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         typeof body.customApiKey === 'string' ? body.customApiKey.trim().slice(0, 256) : '';
 
       inFlightConsolidations.add(lockKey);
+      const startResetEpoch = resetEpochByKey.get(lockKey) ?? 0;
       try {
         let personaName =
           typeof body.personaName === 'string' && body.personaName.trim()
@@ -1496,6 +1589,14 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           response.text ?? '',
           existingGlobalMemory
         );
+
+        if ((resetEpochByKey.get(lockKey) ?? 0) !== startResetEpoch) {
+          res.status(409).json({
+            error: 'Persona was reset while consolidating memory.',
+            code: 'reset_in_progress',
+          });
+          return;
+        }
 
         const skipCallSummary = body.skipCallSummary === true;
         const nowIso = new Date().toISOString();

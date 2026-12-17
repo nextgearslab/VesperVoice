@@ -139,3 +139,32 @@ export function getPersonaMemoryBundle(
     }
   );
 }
+
+/**
+ * Pure helper for Full Reset: clears a single persona's accumulated memory notes and
+ * call recaps while preserving its toggle preferences (`autoUpdate`, `useGlobalMemory`),
+ * all other personas' memories, and `global` memory (`user_global_memory`).
+ */
+export function resetPersonaMemoryInStore(
+  state: LocalMemoryStoreState,
+  personaId: string
+): LocalMemoryStoreState {
+  if (!personaId) return state;
+  const existing = state.byPersona[personaId];
+  const baseMemory = existing?.memory ?? createDefaultPersonaMemory(personaId);
+  return {
+    ...state,
+    byPersona: {
+      ...state.byPersona,
+      [personaId]: {
+        memory: {
+          ...baseMemory,
+          personaId,
+          content: '',
+          updatedAt: null,
+        },
+        summaries: [],
+      },
+    },
+  };
+}

@@ -251,6 +251,25 @@ export async function clearDbMessages(personaId: string): Promise<void> {
   });
 }
 
+export type PersonaResetScope = 'chat' | 'full';
+
+export interface ResetPersonaResponse {
+  ok: boolean;
+  scope: PersonaResetScope;
+  memory?: PersonaMemoryState;
+  summaries?: CallSummaryEntry[];
+}
+
+export async function resetDbPersona(
+  personaId: string,
+  scope: PersonaResetScope
+): Promise<ResetPersonaResponse> {
+  return apiJson<ResetPersonaResponse>(`/api/personas/${encodeURIComponent(personaId)}/reset`, {
+    method: 'POST',
+    body: JSON.stringify({ scope }),
+  });
+}
+
 export async function fetchDbSettings(): Promise<SyncedSettingsResponse> {
   return apiJson<SyncedSettingsResponse>('/api/settings', { method: 'GET' });
 }

@@ -359,3 +359,21 @@ export function formatMemoryInjectionLog(input: {
   return `Living Memory injected (Persona: ${personaWords}w · Global: ${globalWords}w · ${recapLabel})`;
 }
 
+export interface CallConsolidationGuardInput {
+  hadConnected: boolean;
+  suppressedByReset?: boolean;
+  resetGenerationAtStart: number;
+  currentResetGeneration: number;
+}
+
+/**
+ * Pure guard ensuring a Clear Chat or Full Reset triggered during (or right after)
+ * a live call cannot schedule or apply late post-call memory distillation.
+ */
+export function shouldRunPostCallConsolidation(input: CallConsolidationGuardInput): boolean {
+  if (!input.hadConnected) return false;
+  if (input.suppressedByReset) return false;
+  if (input.currentResetGeneration !== input.resetGenerationAtStart) return false;
+  return true;
+}
+

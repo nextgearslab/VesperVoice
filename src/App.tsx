@@ -62,11 +62,13 @@ import {
   formatMemoryInjectionLog,
   MAX_CONSOLIDATION_TRANSCRIPT_LINES,
   rewritePersonaNameInMemoryText,
+  shouldRunPostCallConsolidation,
 } from './utils/memoryHelpers';
 import type { MemoryTranscriptLine } from './utils/memoryHelpers';
 import {
   getPersonaMemoryBundle,
   loadLocalMemoryStore,
+  resetPersonaMemoryInStore,
   saveLocalMemoryStore,
 } from './utils/memoryStorage';
 import type { LocalMemoryStoreState } from './utils/memoryStorage';
@@ -89,7 +91,6 @@ import {
 import type { VoiceEngineMode } from './utils/settingsStorage';
 import {
   bulkImportToDb,
-  clearDbMessages,
   consolidatePersonaMemory,
   createDbPersona,
   deleteDbCallSummary,
@@ -105,6 +106,7 @@ import {
   hasAcknowledgedLocalImport,
   logoutAccount,
   markLocalImportAcknowledged,
+  resetDbPersona,
   saveDbGlobalMemory,
   saveDbMessage,
   saveDbPersonaMemory,
@@ -188,6 +190,8 @@ export default function App() {
   const [loadingMemoryPersonaId, setLoadingMemoryPersonaId] = useState<string | null>(null);
   const [consolidatingPersonaIds, setConsolidatingPersonaIds] = useState<string[]>([]);
   const consolidatingIdsRef = useRef<Set<string>>(new Set());
+  const resetGenerationByPersonaRef = useRef<Map<string, number>>(new Map());
+  const postCallConsolidationTimerRef = useRef<number | null>(null);
   const callStartSnapshotRef = useRef<{
     personaId: string;
     mode: PersonaMode;
@@ -195,6 +199,8 @@ export default function App() {
     existingIds: Set<string>;
     hadConnected: boolean;
     lastCheckpointTurnCount: number;
+    resetGenerationAtStart: number;
+    suppressedByReset?: boolean;
   } | null>(null);
   const [hasUnreadAlert, setHasUnreadAlert] = useState(false);
   const [mobilePersonasOpen, setMobilePersonasOpen] = useState(false);
@@ -662,6 +668,7 @@ export default function App() {
         return;
       }
 
+      const startResetGen = resetGenerationByPersonaRef.current.get(personaId) ?? 0;
       consolidatingIdsRef.current.add(personaId);
       setConsolidatingPersonaIds(Array.from(consolidatingIdsRef.current));
 
@@ -683,6 +690,11 @@ export default function App() {
               }
             : {}),
         });
+
+        // If Clear Chat or Full Reset ran while distillation was in-flight, discard stale output
+        if ((resetGenerationByPersonaRef.current.get(personaId) ?? 0) !== startResetGen) {
+          return;
+        }
 
         setMemoryStore((prev) => {
           const prevBundle = getPersonaMemoryBundle(prev, personaId);
@@ -754,15 +766,20 @@ export default function App() {
           existingIds: new Set(activePersona.captions.map((c) => c.id)),
           hadConnected: status === 'connected',
           lastCheckpointTurnCount: 0,
+          resetGenerationAtStart: resetGenerationByPersonaRef.current.get(activePersona.id) ?? 0,
+          suppressedByReset: false,
         };
       } else {
         if (status === 'connected') {
           callStartSnapshotRef.current.hadConnected = true;
         }
         const snapshot = callStartSnapshotRef.current;
+        const currentResetGen = resetGenerationByPersonaRef.current.get(snapshot.personaId) ?? 0;
         if (
           status === 'connected' &&
           snapshot.personaId === activePersona.id &&
+          !snapshot.suppressedByReset &&
+          currentResetGen === snapshot.resetGenerationAtStart &&
           !consolidatingIdsRef.current.has(snapshot.personaId)
         ) {
           const finalizedNewTurns: MemoryTranscriptLine[] = activePersona.captions
@@ -801,12 +818,30 @@ export default function App() {
     if (!snapshot) return;
     callStartSnapshotRef.current = null;
 
-    if (!snapshot.hadConnected) {
+    const currentResetGen = resetGenerationByPersonaRef.current.get(snapshot.personaId) ?? 0;
+    if (
+      !shouldRunPostCallConsolidation({
+        hadConnected: snapshot.hadConnected,
+        suppressedByReset: snapshot.suppressedByReset,
+        resetGenerationAtStart: snapshot.resetGenerationAtStart,
+        currentResetGeneration: currentResetGen,
+      })
+    ) {
       return;
     }
 
     const elapsedSec = Math.max(1, Math.round((Date.now() - snapshot.startedAtMs) / 1000));
+    if (postCallConsolidationTimerRef.current !== null) {
+      window.clearTimeout(postCallConsolidationTimerRef.current);
+    }
     const timer = window.setTimeout(() => {
+      postCallConsolidationTimerRef.current = null;
+      if (
+        (resetGenerationByPersonaRef.current.get(snapshot.personaId) ?? 0) !==
+        snapshot.resetGenerationAtStart
+      ) {
+        return;
+      }
       const targetPersona = personaStoreRef.current.personas.find(
         (p) => p.id === snapshot.personaId
       );
@@ -835,8 +870,14 @@ export default function App() {
         });
       }
     }, 200);
+    postCallConsolidationTimerRef.current = timer;
 
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      if (postCallConsolidationTimerRef.current === timer) {
+        postCallConsolidationTimerRef.current = null;
+      }
+    };
   }, [activePersona.captions, activePersona.id, activePersona.mode, isCallActive, runMemoryConsolidation, status]);
 
   const handleSavePersonaMemory = useCallback(
@@ -1330,20 +1371,93 @@ export default function App() {
     setPersonaModalState({ open: true, editing: activePersona, initialTab: 'custom' });
   }, [activePersona]);
 
-  const handleNewChat = useCallback(() => {
-    if (isCallActive) {
-      endCall();
-    }
-    setPersonaStore((prev) => clearPersonaChatInStore(prev, activePersona.id));
-    if (authEnabled && authUser && dbHydrated) {
-      for (const key of Array.from(syncedMessageFingerprintsRef.current.keys())) {
-        if (key.startsWith(`${activePersona.id}::`)) {
-          syncedMessageFingerprintsRef.current.delete(key);
-        }
+  const suppressConsolidationAndEndCallForReset = useCallback(
+    (personaId: string): number => {
+      const nextResetGen = (resetGenerationByPersonaRef.current.get(personaId) ?? 0) + 1;
+      resetGenerationByPersonaRef.current.set(personaId, nextResetGen);
+      if (postCallConsolidationTimerRef.current !== null) {
+        window.clearTimeout(postCallConsolidationTimerRef.current);
+        postCallConsolidationTimerRef.current = null;
       }
-      void clearDbMessages(activePersona.id).catch(() => {});
+      if (callStartSnapshotRef.current && callStartSnapshotRef.current.personaId === personaId) {
+        callStartSnapshotRef.current.suppressedByReset = true;
+      }
+      if (isCallActive) {
+        endCall();
+      }
+      return nextResetGen;
+    },
+    [endCall, isCallActive]
+  );
+
+  const clearSyncedFingerprintsForPersona = useCallback((personaId: string) => {
+    for (const key of Array.from(syncedMessageFingerprintsRef.current.keys())) {
+      if (key.startsWith(`${personaId}::`)) {
+        syncedMessageFingerprintsRef.current.delete(key);
+      }
     }
-  }, [activePersona.id, authEnabled, authUser, dbHydrated, endCall, isCallActive]);
+  }, []);
+
+  const handleClearChat = useCallback(() => {
+    const personaId = activePersona.id;
+    const personaName = activePersona.name;
+    suppressConsolidationAndEndCallForReset(personaId);
+    setPersonaStore((prev) => clearPersonaChatInStore(prev, personaId));
+    clearSyncedFingerprintsForPersona(personaId);
+    if (authEnabled && authUser && dbHydrated) {
+      void resetDbPersona(personaId, 'chat').catch(() => {});
+    }
+    showToast(`Cleared chat for ${personaName} (memory kept).`);
+  }, [
+    activePersona.id,
+    activePersona.name,
+    authEnabled,
+    authUser,
+    clearSyncedFingerprintsForPersona,
+    dbHydrated,
+    showToast,
+    suppressConsolidationAndEndCallForReset,
+  ]);
+
+  const handleFullReset = useCallback(() => {
+    const personaId = activePersona.id;
+    const personaName = activePersona.name;
+    const resetGen = suppressConsolidationAndEndCallForReset(personaId);
+    setPersonaStore((prev) => clearPersonaChatInStore(prev, personaId));
+    clearSyncedFingerprintsForPersona(personaId);
+    setMemoryStore((prev) => resetPersonaMemoryInStore(prev, personaId));
+    if (authEnabled && authUser && dbHydrated) {
+      void resetDbPersona(personaId, 'full')
+        .then((res) => {
+          if ((resetGenerationByPersonaRef.current.get(personaId) ?? 0) !== resetGen) {
+            return;
+          }
+          if (res?.memory) {
+            setMemoryStore((prev) => ({
+              ...prev,
+              byPersona: {
+                ...prev.byPersona,
+                [personaId]: {
+                  memory: res.memory!,
+                  summaries: Array.isArray(res.summaries) ? res.summaries : [],
+                },
+              },
+            }));
+          }
+        })
+        .catch(() => {});
+    }
+    showToast(`Full reset complete for ${personaName} (transcript & persona memory wiped).`);
+  }, [
+    activePersona.id,
+    activePersona.name,
+    authEnabled,
+    authUser,
+    clearSyncedFingerprintsForPersona,
+    dbHydrated,
+    showToast,
+    suppressConsolidationAndEndCallForReset,
+  ]);
 
   const handleDeleteCaption = useCallback(
     (captionId: string) => {
@@ -2065,7 +2179,12 @@ export default function App() {
             modeSwitcher={!isCallActive ? modeSwitcherControl : undefined}
             composerAccessory={idleComposerAccessory}
             hideComposer={!isCallActive && isEmptyChat}
-            onNewChat={handleNewChat}
+            hasPersonaMemory={
+              activeMemoryBundle.memory.content.trim().length > 0 ||
+              activeMemoryBundle.summaries.length > 0
+            }
+            onClearChat={handleClearChat}
+            onFullReset={handleFullReset}
             onDeleteCaption={handleDeleteCaption}
             onSendText={sendTextMessage}
             onUploadImage={(file) => void handleImageBlobSend(file, 'Shared an image')}
