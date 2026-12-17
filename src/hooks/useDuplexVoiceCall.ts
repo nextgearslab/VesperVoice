@@ -37,6 +37,16 @@ import type {
 } from '../utils/imageFrame';
 import type { Persona } from '../utils/personaStorage';
 import {
+  clampScreenAudioVolume,
+  DEFAULT_SCREEN_AUDIO_VOLUME,
+  deriveScreenAudioStatus,
+  shouldFlushAudioStreamEnd,
+} from '../utils/screenAudio';
+import type {
+  AudioCaptureTransmissionState,
+  ScreenAudioStatus,
+} from '../utils/screenAudio';
+import {
   evaluateLastServerPacketState,
   formatPlainEnglishError,
   MIC_SPEECH_THRESHOLD,
@@ -59,6 +69,8 @@ export interface UseDuplexVoiceCallParams {
   pushToTalkEnabled: boolean;
   callChimesEnabled: boolean;
   aiVolume: number;
+  includeScreenAudio?: boolean;
+  screenAudioVolume?: number;
   onUpdatePersonaCaptions: (
     personaId: string,
     updater: (prev: CaptionEntry[]) => CaptionEntry[]
@@ -78,6 +90,8 @@ export interface UseDuplexVoiceCallResult {
   watchSource: VisionWatchSource | null;
   watchStream: MediaStream | null;
   watchTrackLabel: string;
+  screenAudioStatus: ScreenAudioStatus;
+  isScreenAudioMuted: boolean;
   cameraFacingMode: CameraFacingMode;
   lastSentFrame: TransmittedVisionFrame | null;
   inputAnalyser: AnalyserNode | null;
@@ -105,7 +119,8 @@ export interface UseDuplexVoiceCallResult {
   ) => boolean;
   snapScreen: () => Promise<boolean>;
   toggleWatchScreen: () => Promise<void>;
-  switchWatchScreen: () => Promise<void>;
+  switchWatchScreen: (overrideIncludeAudio?: boolean) => Promise<void>;
+  toggleScreenAudioMute: () => void;
   toggleWatchCamera: () => Promise<void>;
   flipWatchCamera: () => Promise<void>;
   stopScreenWatch: () => void;
@@ -131,6 +146,8 @@ export function useDuplexVoiceCall({
   pushToTalkEnabled,
   callChimesEnabled,
   aiVolume,
+  includeScreenAudio = false,
+  screenAudioVolume = DEFAULT_SCREEN_AUDIO_VOLUME,
   onUpdatePersonaCaptions,
   onNotice,
 }: UseDuplexVoiceCallParams): UseDuplexVoiceCallResult {
@@ -141,6 +158,9 @@ export function useDuplexVoiceCall({
   const [watchSource, setWatchSource] = useState<VisionWatchSource | null>(null);
   const [watchStream, setWatchStream] = useState<MediaStream | null>(null);
   const [watchTrackLabel, setWatchTrackLabel] = useState('');
+  const [hasScreenAudioTrack, setHasScreenAudioTrack] = useState(false);
+  const [isScreenAudioMuted, setIsScreenAudioMuted] = useState(false);
+  const [screenAudioRequested, setScreenAudioRequested] = useState(false);
   const [cameraFacingMode, setCameraFacingMode] = useState<CameraFacingMode>('user');
   const [lastSentFrame, setLastSentFrame] = useState<TransmittedVisionFrame | null>(null);
   const [inputAnalyser, setInputAnalyser] = useState<AnalyserNode | null>(null);
@@ -181,6 +201,16 @@ export function useDuplexVoiceCall({
 
   const aiVolumeRef = useRef(aiVolume);
   aiVolumeRef.current = aiVolume;
+
+  const includeScreenAudioRef = useRef(Boolean(includeScreenAudio));
+  includeScreenAudioRef.current = Boolean(includeScreenAudio);
+
+  const screenAudioVolumeRef = useRef(
+    clampScreenAudioVolume(screenAudioVolume, DEFAULT_SCREEN_AUDIO_VOLUME)
+  );
+  const hasScreenAudioTrackRef = useRef(false);
+  const isScreenAudioMutedRef = useRef(false);
+  const screenAudioRequestedRef = useRef(false);
 
   const onUpdateCaptionsRef = useRef(onUpdatePersonaCaptions);
   onUpdateCaptionsRef.current = onUpdatePersonaCaptions;
@@ -262,6 +292,31 @@ export function useDuplexVoiceCall({
   useEffect(() => {
     audioEngineRef.current?.setOutputVolume(aiVolume);
   }, [aiVolume]);
+
+  // Apply Screen Audio volume immediately to live mixer GainNode (and flush if zeroed while mic muted)
+  useEffect(() => {
+    const nextVol = clampScreenAudioVolume(screenAudioVolume, DEFAULT_SCREEN_AUDIO_VOLUME);
+    const prevState: AudioCaptureTransmissionState = {
+      isMicMuted: isMutedRef.current,
+      hasScreenAudioTrack: hasScreenAudioTrackRef.current,
+      isScreenAudioMuted: isScreenAudioMutedRef.current,
+      screenAudioVolume: screenAudioVolumeRef.current,
+    };
+    screenAudioVolumeRef.current = nextVol;
+    audioEngineRef.current?.setScreenAudioVolume(nextVol);
+    const nextState: AudioCaptureTransmissionState = {
+      ...prevState,
+      screenAudioVolume: nextVol,
+    };
+    if (
+      callActiveRef.current &&
+      statusRef.current === 'connected' &&
+      shouldFlushAudioStreamEnd(prevState, nextState)
+    ) {
+      duplexClientRef.current?.sendAudioStop();
+      logActivityEvent('info', 'Screen audio volume set to 0% while mic muted (Duplex 1)');
+    }
+  }, [logActivityEvent, screenAudioVolume]);
 
   const clearNoMicSignalTimer = useCallback(() => {
     if (noMicSignalTimerRef.current !== null) {
@@ -359,13 +414,119 @@ export function useDuplexVoiceCall({
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, [requestWakeLock]);
 
+  const detachScreenAudioAndResetState = useCallback(
+    (options?: { flushIfAllSilent?: boolean; reason?: string; preserveRequested?: boolean }) => {
+      const prevState: AudioCaptureTransmissionState = {
+        isMicMuted: isMutedRef.current,
+        hasScreenAudioTrack: hasScreenAudioTrackRef.current,
+        isScreenAudioMuted: isScreenAudioMutedRef.current,
+        screenAudioVolume: screenAudioVolumeRef.current,
+      };
+      audioEngineRef.current?.detachScreenAudio();
+      hasScreenAudioTrackRef.current = false;
+      setHasScreenAudioTrack(false);
+      isScreenAudioMutedRef.current = false;
+      setIsScreenAudioMuted(false);
+      audioEngineRef.current?.setScreenAudioMuted(false);
+      if (!options?.preserveRequested) {
+        screenAudioRequestedRef.current = false;
+        setScreenAudioRequested(false);
+      }
+      if (options?.flushIfAllSilent && callActiveRef.current && statusRef.current === 'connected') {
+        const nextState: AudioCaptureTransmissionState = {
+          ...prevState,
+          hasScreenAudioTrack: false,
+          isScreenAudioMuted: false,
+        };
+        if (shouldFlushAudioStreamEnd(prevState, nextState)) {
+          duplexClientRef.current?.sendAudioStop();
+          logActivityEvent(
+            'info',
+            options.reason || 'Screen audio ended while mic muted (Duplex 1)'
+          );
+        }
+      }
+    },
+    [logActivityEvent]
+  );
+
+  const syncCapturedScreenAudio = useCallback(
+    (controller: ScreenWatchController, requestedAudio: boolean) => {
+      const prevState: AudioCaptureTransmissionState = {
+        isMicMuted: isMutedRef.current,
+        hasScreenAudioTrack: hasScreenAudioTrackRef.current,
+        isScreenAudioMuted: isScreenAudioMutedRef.current,
+        screenAudioVolume: screenAudioVolumeRef.current,
+      };
+
+      const audioTrack = controller.getAudioTrack();
+      screenAudioRequestedRef.current = requestedAudio;
+      setScreenAudioRequested(requestedAudio);
+
+      if (audioTrack && audioEngineRef.current?.attachScreenAudioTrack(audioTrack)) {
+        hasScreenAudioTrackRef.current = true;
+        setHasScreenAudioTrack(true);
+        isScreenAudioMutedRef.current = false;
+        setIsScreenAudioMuted(false);
+        audioEngineRef.current.setScreenAudioMuted(false);
+        audioEngineRef.current.setScreenAudioVolume(screenAudioVolumeRef.current);
+        logActivityEvent(
+          'vision',
+          'Screen share audio mixing active (Duplex 1)',
+          `Volume ${Math.round(screenAudioVolumeRef.current * 100)}% (restrictOwnAudio enabled)`
+        );
+        return;
+      }
+
+      audioEngineRef.current?.detachScreenAudio();
+      hasScreenAudioTrackRef.current = false;
+      setHasScreenAudioTrack(false);
+      isScreenAudioMutedRef.current = false;
+      setIsScreenAudioMuted(false);
+      audioEngineRef.current?.setScreenAudioMuted(false);
+
+      if (requestedAudio) {
+        logActivityEvent(
+          'vision',
+          'Screen share started (Video only — no audio shared)',
+          'Check "Share audio" in Chrome’s screen picker to mix tab/system audio.'
+        );
+        pushNotice({
+          title: 'Video only — no audio shared',
+          detail:
+            'No audio track was shared. Click Switch and check "Share audio" in Chrome’s picker to mix tab or system audio.',
+          severity: 'info',
+        });
+      }
+
+      const nextState: AudioCaptureTransmissionState = {
+        ...prevState,
+        hasScreenAudioTrack: false,
+        isScreenAudioMuted: false,
+      };
+      if (
+        callActiveRef.current &&
+        statusRef.current === 'connected' &&
+        shouldFlushAudioStreamEnd(prevState, nextState)
+      ) {
+        duplexClientRef.current?.sendAudioStop();
+        logActivityEvent('info', 'Switched to video-only share while mic muted (Duplex 1)');
+      }
+    },
+    [logActivityEvent, pushNotice]
+  );
+
   const clearWatchUiState = useCallback(() => {
+    detachScreenAudioAndResetState({
+      flushIfAllSilent: true,
+      reason: 'Screen share ended while mic muted (Duplex 1)',
+    });
     setWatchSource(null);
     setWatchStream(null);
     setWatchTrackLabel('');
     setLastSentFrame(null);
     screenFramesSentRef.current = 0;
-  }, []);
+  }, [detachScreenAudioAndResetState]);
 
   const stopScreenWatch = useCallback(() => {
     screenWatchRef.current?.stop();
@@ -667,6 +828,8 @@ export function useDuplexVoiceCall({
     });
     engine.setOutputVolume(aiVolumeRef.current);
     engine.setMuted(isMutedRef.current);
+    engine.setScreenAudioVolume(screenAudioVolumeRef.current);
+    engine.setScreenAudioMuted(false);
     audioEngineRef.current = engine;
 
     try {
@@ -737,30 +900,51 @@ export function useDuplexVoiceCall({
   }, [logActivityEvent, openDuplexConnection]);
 
   const toggleMute = useCallback(() => {
-    setIsMuted((prev) => {
-      const next = !prev;
-      isMutedRef.current = next;
-      audioEngineRef.current?.setMuted(next);
-      if (callChimesEnabledRef.current) {
-        playMuteChime(next);
-      }
-      if (next) {
-        clearNoMicSignalTimer();
-        if (callActiveRef.current && statusRef.current === 'connected') {
+    const prevMuted = isMutedRef.current;
+    const next = !prevMuted;
+    const prevState: AudioCaptureTransmissionState = {
+      isMicMuted: prevMuted,
+      hasScreenAudioTrack: hasScreenAudioTrackRef.current,
+      isScreenAudioMuted: isScreenAudioMutedRef.current,
+      screenAudioVolume: screenAudioVolumeRef.current,
+    };
+    const nextState: AudioCaptureTransmissionState = {
+      ...prevState,
+      isMicMuted: next,
+    };
+
+    isMutedRef.current = next;
+    setIsMuted(next);
+    audioEngineRef.current?.setMuted(next);
+    if (callChimesEnabledRef.current) {
+      playMuteChime(next);
+    }
+    if (next) {
+      clearNoMicSignalTimer();
+      if (callActiveRef.current && statusRef.current === 'connected') {
+        if (shouldFlushAudioStreamEnd(prevState, nextState)) {
           duplexClientRef.current?.sendAudioStop();
           logActivityEvent('info', 'Mic muted (Duplex 1)');
+        } else {
+          logActivityEvent('info', 'Mic muted (Duplex 1 — screen audio still live)');
         }
-      } else if (callActiveRef.current && statusRef.current === 'connected') {
-        armNoMicSignalCheck();
       }
-      return next;
-    });
+    } else if (callActiveRef.current && statusRef.current === 'connected') {
+      armNoMicSignalCheck();
+    }
   }, [armNoMicSignalCheck, clearNoMicSignalTimer, logActivityEvent]);
 
   const setPttHolding = useCallback(
     (holding: boolean) => {
       if (!pushToTalkEnabledRef.current || !callActiveRef.current) return;
       if (isPttHoldingRef.current === holding) return;
+
+      const prevState: AudioCaptureTransmissionState = {
+        isMicMuted: isMutedRef.current,
+        hasScreenAudioTrack: hasScreenAudioTrackRef.current,
+        isScreenAudioMuted: isScreenAudioMutedRef.current,
+        screenAudioVolume: screenAudioVolumeRef.current,
+      };
 
       isPttHoldingRef.current = holding;
       setIsPttHoldingState(holding);
@@ -774,13 +958,51 @@ export function useDuplexVoiceCall({
         armNoMicSignalCheck();
       } else {
         clearNoMicSignalTimer();
-        if (statusRef.current === 'connected') {
+        const nextState: AudioCaptureTransmissionState = {
+          ...prevState,
+          isMicMuted: nextMuted,
+        };
+        if (statusRef.current === 'connected' && shouldFlushAudioStreamEnd(prevState, nextState)) {
           duplexClientRef.current?.sendAudioStop();
         }
       }
     },
     [armNoMicSignalCheck, clearNoMicSignalTimer]
   );
+
+  const toggleScreenAudioMute = useCallback(() => {
+    if (!hasScreenAudioTrackRef.current) return;
+    const prevScreenMuted = isScreenAudioMutedRef.current;
+    const nextScreenMuted = !prevScreenMuted;
+    const prevState: AudioCaptureTransmissionState = {
+      isMicMuted: isMutedRef.current,
+      hasScreenAudioTrack: hasScreenAudioTrackRef.current,
+      isScreenAudioMuted: prevScreenMuted,
+      screenAudioVolume: screenAudioVolumeRef.current,
+    };
+    const nextState: AudioCaptureTransmissionState = {
+      ...prevState,
+      isScreenAudioMuted: nextScreenMuted,
+    };
+
+    isScreenAudioMutedRef.current = nextScreenMuted;
+    setIsScreenAudioMuted(nextScreenMuted);
+    audioEngineRef.current?.setScreenAudioMuted(nextScreenMuted);
+
+    if (
+      callActiveRef.current &&
+      statusRef.current === 'connected' &&
+      shouldFlushAudioStreamEnd(prevState, nextState)
+    ) {
+      duplexClientRef.current?.sendAudioStop();
+      logActivityEvent('info', 'Screen audio muted while mic muted (Duplex 1)');
+    } else {
+      logActivityEvent(
+        'vision',
+        nextScreenMuted ? 'Screen audio muted (Duplex 1)' : 'Screen audio unmuted (Duplex 1)'
+      );
+    }
+  }, [logActivityEvent]);
 
   const sendImageFrame = useCallback(
     (
@@ -872,11 +1094,13 @@ export function useDuplexVoiceCall({
       }
 
       const isCamera = source === 'camera';
+      const shouldRequestAudio = !isCamera && includeScreenAudioRef.current;
       try {
         screenFramesSentRef.current = 0;
         await controller.start({
           source,
           facingMode,
+          includeAudio: shouldRequestAudio,
           intervalMs: DUPLEX_SCREEN_SHARE_INTERVAL_MS,
           quality: DUPLEX_SCREEN_SHARE_JPEG_QUALITY,
           onFrame: (frame, isFirstFrame) => {
@@ -910,6 +1134,14 @@ export function useDuplexVoiceCall({
               });
             }
           },
+          onAudioTrackEnded: () => {
+            detachScreenAudioAndResetState({
+              flushIfAllSilent: true,
+              preserveRequested: true,
+              reason: 'Screen audio track ended while mic muted (Duplex 1)',
+            });
+            logActivityEvent('vision', 'Screen audio track ended (continuing video only)');
+          },
           onStopped: () => {
             clearWatchUiState();
             logActivityEvent('vision', isCamera ? 'Camera share (1 FPS) ended' : 'Screen share (1 FPS) ended');
@@ -921,6 +1153,9 @@ export function useDuplexVoiceCall({
         if (isCamera) {
           cameraFacingModeRef.current = controller.getFacingMode();
           setCameraFacingMode(controller.getFacingMode());
+          detachScreenAudioAndResetState({ flushIfAllSilent: false });
+        } else {
+          syncCapturedScreenAudio(controller, shouldRequestAudio);
         }
       } catch (err) {
         clearWatchUiState();
@@ -957,7 +1192,14 @@ export function useDuplexVoiceCall({
         });
       }
     },
-    [clearWatchUiState, logActivityEvent, pushNotice, sendImageFrame]
+    [
+      clearWatchUiState,
+      detachScreenAudioAndResetState,
+      logActivityEvent,
+      pushNotice,
+      sendImageFrame,
+      syncCapturedScreenAudio,
+    ]
   );
 
   const toggleWatchScreen = useCallback(async (): Promise<void> => {
@@ -971,37 +1213,58 @@ export function useDuplexVoiceCall({
     await startVisionWatch('screen');
   }, [clearWatchUiState, logActivityEvent, startVisionWatch]);
 
-  const switchWatchScreen = useCallback(async (): Promise<void> => {
-    const controller = screenWatchRef.current;
-    if (!controller || controller.getSource() !== 'screen' || !callActiveRef.current || statusRef.current !== 'connected') {
-      return;
-    }
-    try {
-      await controller.switchScreen();
-      setWatchStream(controller.getStream());
-      setWatchTrackLabel(controller.getTrackLabel());
-      logActivityEvent('vision', 'Switched shared screen/window', controller.getTrackLabel() || undefined);
-    } catch (err) {
-      if (isDisplayCaptureBlockedByPolicy(err)) {
-        logActivityEvent('warning', 'Screen share blocked by iframe Permissions Policy', SCREEN_SHARE_IFRAME_BLOCKED_MESSAGE);
+  const switchWatchScreen = useCallback(
+    async (overrideIncludeAudio?: boolean): Promise<void> => {
+      const controller = screenWatchRef.current;
+      if (
+        !controller ||
+        controller.getSource() !== 'screen' ||
+        !callActiveRef.current ||
+        statusRef.current !== 'connected'
+      ) {
+        return;
+      }
+      const shouldRequestAudio =
+        overrideIncludeAudio !== undefined
+          ? Boolean(overrideIncludeAudio)
+          : includeScreenAudioRef.current;
+      try {
+        await controller.switchScreen(shouldRequestAudio);
+        setWatchStream(controller.getStream());
+        setWatchTrackLabel(controller.getTrackLabel());
+        syncCapturedScreenAudio(controller, shouldRequestAudio);
+        logActivityEvent(
+          'vision',
+          'Switched shared screen/window',
+          controller.getTrackLabel() || undefined
+        );
+      } catch (err) {
+        if (isDisplayCaptureBlockedByPolicy(err)) {
+          logActivityEvent(
+            'warning',
+            'Screen share blocked by iframe Permissions Policy',
+            SCREEN_SHARE_IFRAME_BLOCKED_MESSAGE
+          );
+          pushNotice({
+            title: SCREEN_SHARE_IFRAME_BLOCKED_MESSAGE,
+            severity: 'warning',
+          });
+          return;
+        }
+        if (err instanceof DOMException && err.name === 'NotAllowedError') {
+          return;
+        }
+        const msg = err instanceof Error ? err.message : 'Could not switch shared screen.';
+        logActivityEvent('error', 'Switch screen failed', msg);
         pushNotice({
-          title: SCREEN_SHARE_IFRAME_BLOCKED_MESSAGE,
-          severity: 'warning',
+          title: 'Could not switch screen',
+          detail: msg,
+          severity: 'error',
         });
-        return;
       }
-      if (err instanceof DOMException && err.name === 'NotAllowedError') {
-        return;
-      }
-      const msg = err instanceof Error ? err.message : 'Could not switch shared screen.';
-      logActivityEvent('error', 'Switch screen failed', msg);
-      pushNotice({
-        title: 'Could not switch screen',
-        detail: msg,
-        severity: 'error',
-      });
-    }
-  }, [logActivityEvent, pushNotice]);
+    },
+    [logActivityEvent, pushNotice, syncCapturedScreenAudio]
+  );
 
   const toggleWatchCamera = useCallback(async (): Promise<void> => {
     const controller = screenWatchRef.current;
@@ -1058,6 +1321,16 @@ export function useDuplexVoiceCall({
     return 'listening';
   })();
 
+  const screenAudioStatus: ScreenAudioStatus =
+    watchSource === 'screen'
+      ? deriveScreenAudioStatus({
+          requestedAudio: screenAudioRequested,
+          hasAudioTrack: hasScreenAudioTrack,
+          isMuted: isScreenAudioMuted,
+          volume: screenAudioVolume,
+        })
+      : 'off';
+
   return {
     status,
     callPhase,
@@ -1070,6 +1343,8 @@ export function useDuplexVoiceCall({
     watchSource,
     watchStream,
     watchTrackLabel,
+    screenAudioStatus,
+    isScreenAudioMuted,
     cameraFacingMode,
     lastSentFrame,
     inputAnalyser,
@@ -1095,6 +1370,7 @@ export function useDuplexVoiceCall({
     snapScreen,
     toggleWatchScreen,
     switchWatchScreen,
+    toggleScreenAudioMute,
     toggleWatchCamera,
     flipWatchCamera,
     stopScreenWatch,

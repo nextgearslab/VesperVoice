@@ -4,6 +4,10 @@ import {
   normalizeLiveModelId,
 } from '../constants/defaultPrompt.ts';
 import type { LiveModelId } from '../constants/defaultPrompt.ts';
+import {
+  clampScreenAudioVolume,
+  DEFAULT_SCREEN_AUDIO_VOLUME,
+} from './screenAudio.ts';
 
 export const SETTINGS_STORAGE_KEY = 'vesper_voice_settings_v1';
 
@@ -26,6 +30,8 @@ export interface VoiceSettings {
   callChimesEnabled?: boolean;
   alwaysShowTelemetry?: boolean;
   aiVolume?: number;
+  includeScreenAudio?: boolean;
+  screenAudioVolume?: number;
 }
 
 export interface StorageLike {
@@ -52,6 +58,8 @@ export function getDefaultVoiceSettings(): VoiceSettings {
     callChimesEnabled: true,
     alwaysShowTelemetry: false,
     aiVolume: 1,
+    includeScreenAudio: false,
+    screenAudioVolume: DEFAULT_SCREEN_AUDIO_VOLUME,
   };
 }
 
@@ -92,6 +100,12 @@ export function loadVoiceSettings(storage?: StorageLike | null): VoiceSettings {
       alwaysShowTelemetry:
         typeof parsed.alwaysShowTelemetry === 'boolean' ? parsed.alwaysShowTelemetry : false,
       aiVolume: clampVolume(parsed.aiVolume, 1),
+      includeScreenAudio:
+        typeof parsed.includeScreenAudio === 'boolean' ? parsed.includeScreenAudio : false,
+      screenAudioVolume: clampScreenAudioVolume(
+        parsed.screenAudioVolume,
+        DEFAULT_SCREEN_AUDIO_VOLUME
+      ),
     };
   } catch {
     return fallback;
@@ -150,6 +164,14 @@ export function saveVoiceSettings(
       settings.aiVolume !== undefined
         ? clampVolume(settings.aiVolume, 1)
         : clampVolume(existing.aiVolume, 1),
+    includeScreenAudio:
+      settings.includeScreenAudio !== undefined
+        ? Boolean(settings.includeScreenAudio)
+        : (existing.includeScreenAudio ?? false),
+    screenAudioVolume:
+      settings.screenAudioVolume !== undefined
+        ? clampScreenAudioVolume(settings.screenAudioVolume, DEFAULT_SCREEN_AUDIO_VOLUME)
+        : clampScreenAudioVolume(existing.screenAudioVolume, DEFAULT_SCREEN_AUDIO_VOLUME),
   };
 
   if (target) {

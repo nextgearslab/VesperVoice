@@ -99,6 +99,11 @@ import type {
   CustomPersonaTemplateInput,
 } from './utils/personaTemplateStorage';
 import {
+  clampScreenAudioVolume,
+  DEFAULT_SCREEN_AUDIO_VOLUME,
+  isDesktopScreenAudioSupported,
+} from './utils/screenAudio';
+import {
   loadVoiceSettings,
   saveVoiceSettings,
 } from './utils/settingsStorage';
@@ -170,6 +175,18 @@ export default function App() {
   const [aiVolume, setAiVolume] = useState<number>(initialSettings.aiVolume ?? 1);
   const lastNonZeroVolumeRef = useRef<number>(
     (initialSettings.aiVolume ?? 1) > 0 ? (initialSettings.aiVolume ?? 1) : 0.8
+  );
+  const desktopScreenAudioSupported = useMemo(() => isDesktopScreenAudioSupported(), []);
+  const [includeScreenAudio, setIncludeScreenAudio] = useState<boolean>(
+    initialSettings.includeScreenAudio ?? false
+  );
+  const [screenAudioVolume, setScreenAudioVolume] = useState<number>(
+    initialSettings.screenAudioVolume ?? DEFAULT_SCREEN_AUDIO_VOLUME
+  );
+  const lastNonZeroScreenAudioVolumeRef = useRef<number>(
+    (initialSettings.screenAudioVolume ?? DEFAULT_SCREEN_AUDIO_VOLUME) > 0
+      ? (initialSettings.screenAudioVolume ?? DEFAULT_SCREEN_AUDIO_VOLUME)
+      : DEFAULT_SCREEN_AUDIO_VOLUME
   );
 
   const [personaStore, setPersonaStore] = useState<PersonaStoreState>(() => loadPersonaStore());
@@ -572,6 +589,8 @@ export default function App() {
     ]
   );
 
+  const effectiveIncludeScreenAudio = desktopScreenAudioSupported && includeScreenAudio;
+
   const liveCall = useLiveVoiceCall({
     activePersona,
     composedSystemInstruction: effectiveSystemInstruction,
@@ -583,6 +602,8 @@ export default function App() {
     pushToTalkEnabled,
     callChimesEnabled,
     aiVolume,
+    includeScreenAudio: effectiveIncludeScreenAudio,
+    screenAudioVolume,
     onUpdatePersonaCaptions: handleUpdatePersonaCaptions,
     onUpdatePersonaHandle: handleUpdatePersonaHandle,
     onNotice: pushToast,
@@ -597,6 +618,8 @@ export default function App() {
     pushToTalkEnabled,
     callChimesEnabled,
     aiVolume,
+    includeScreenAudio: effectiveIncludeScreenAudio,
+    screenAudioVolume,
     onUpdatePersonaCaptions: handleUpdatePersonaCaptions,
     onNotice: pushToast,
   });
@@ -615,6 +638,12 @@ export default function App() {
   const watchSource = isDuplexMode ? duplexCall.watchSource : liveCall.watchSource;
   const watchStream = isDuplexMode ? duplexCall.watchStream : liveCall.watchStream;
   const watchTrackLabel = isDuplexMode ? duplexCall.watchTrackLabel : liveCall.watchTrackLabel;
+  const screenAudioStatus = isDuplexMode
+    ? duplexCall.screenAudioStatus
+    : liveCall.screenAudioStatus;
+  const isScreenAudioMuted = isDuplexMode
+    ? duplexCall.isScreenAudioMuted
+    : liveCall.isScreenAudioMuted;
   const cameraFacingMode = isDuplexMode ? duplexCall.cameraFacingMode : liveCall.cameraFacingMode;
   const lastSentFrame = isDuplexMode ? duplexCall.lastSentFrame : liveCall.lastSentFrame;
   const inputAnalyser = isDuplexMode ? duplexCall.inputAnalyser : liveCall.inputAnalyser;
@@ -680,6 +709,9 @@ export default function App() {
   const snapScreen = isDuplexMode ? duplexCall.snapScreen : liveCall.snapScreen;
   const toggleWatchScreen = isDuplexMode ? duplexCall.toggleWatchScreen : liveCall.toggleWatchScreen;
   const switchWatchScreen = isDuplexMode ? duplexCall.switchWatchScreen : liveCall.switchWatchScreen;
+  const rawToggleScreenAudioMute = isDuplexMode
+    ? duplexCall.toggleScreenAudioMute
+    : liveCall.toggleScreenAudioMute;
   const toggleWatchCamera = isDuplexMode ? duplexCall.toggleWatchCamera : liveCall.toggleWatchCamera;
   const flipWatchCamera = isDuplexMode ? duplexCall.flipWatchCamera : liveCall.flipWatchCamera;
   const stopScreenWatch = isDuplexMode ? duplexCall.stopScreenWatch : liveCall.stopScreenWatch;
@@ -1202,6 +1234,8 @@ export default function App() {
       callChimesEnabled?: boolean;
       alwaysShowTelemetry?: boolean;
       aiVolume?: number;
+      includeScreenAudio?: boolean;
+      screenAudioVolume?: number;
     }) => {
       const saved = saveVoiceSettings({
         customApiKey: authEnabled ? '' : (patch.customApiKey ?? customApiKey),
@@ -1213,6 +1247,8 @@ export default function App() {
         callChimesEnabled: patch.callChimesEnabled ?? callChimesEnabled,
         alwaysShowTelemetry: patch.alwaysShowTelemetry ?? alwaysShowTelemetry,
         aiVolume: patch.aiVolume ?? aiVolume,
+        includeScreenAudio: patch.includeScreenAudio ?? includeScreenAudio,
+        screenAudioVolume: patch.screenAudioVolume ?? screenAudioVolume,
       });
 
       if (authEnabled && authUser && dbHydrated) {
@@ -1261,9 +1297,11 @@ export default function App() {
       customApiKey,
       dbHydrated,
       googleSearchEnabled,
+      includeScreenAudio,
       liveModel,
       micDeviceId,
       pushToTalkEnabled,
+      screenAudioVolume,
     ]
   );
 
@@ -1650,15 +1688,74 @@ export default function App() {
       pushToTalkEnabled?: boolean;
       callChimesEnabled?: boolean;
       alwaysShowTelemetry?: boolean;
+      includeScreenAudio?: boolean;
     }) => {
       const saved = persistPrefs(patch);
       setGoogleSearchEnabled(saved.googleSearchEnabled ?? false);
       setPushToTalkEnabled(saved.pushToTalkEnabled ?? false);
       setCallChimesEnabled(saved.callChimesEnabled ?? true);
       setAlwaysShowTelemetry(saved.alwaysShowTelemetry ?? false);
+      setIncludeScreenAudio(saved.includeScreenAudio ?? false);
     },
     [persistPrefs]
   );
+
+  const handleChangeScreenAudioVolume = useCallback(
+    (nextVol: number) => {
+      const clamped = clampScreenAudioVolume(nextVol, DEFAULT_SCREEN_AUDIO_VOLUME);
+      if (clamped > 0) {
+        lastNonZeroScreenAudioVolumeRef.current = clamped;
+      }
+      setScreenAudioVolume(clamped);
+      persistPrefs({ screenAudioVolume: clamped });
+      if (clamped > 0 && isScreenAudioMuted) {
+        rawToggleScreenAudioMute();
+      }
+    },
+    [isScreenAudioMuted, persistPrefs, rawToggleScreenAudioMute]
+  );
+
+  const handleToggleScreenAudioMute = useCallback(() => {
+    if (!isScreenAudioMuted && screenAudioVolume === 0) {
+      const restored = lastNonZeroScreenAudioVolumeRef.current || DEFAULT_SCREEN_AUDIO_VOLUME;
+      setScreenAudioVolume(restored);
+      persistPrefs({ screenAudioVolume: restored });
+      return;
+    }
+    if (isScreenAudioMuted && screenAudioVolume === 0) {
+      const restored = lastNonZeroScreenAudioVolumeRef.current || DEFAULT_SCREEN_AUDIO_VOLUME;
+      setScreenAudioVolume(restored);
+      persistPrefs({ screenAudioVolume: restored });
+    }
+    rawToggleScreenAudioMute();
+  }, [isScreenAudioMuted, persistPrefs, rawToggleScreenAudioMute, screenAudioVolume]);
+
+  const handleSwitchScreenWithAudio = useCallback(() => {
+    setIncludeScreenAudio(true);
+    persistPrefs({ includeScreenAudio: true });
+    void switchWatchScreen(true);
+  }, [persistPrefs, switchWatchScreen]);
+
+  const handleDockScreenAudioClick = useCallback(() => {
+    if (isWatchingScreen) {
+      if (screenAudioStatus === 'active' || screenAudioStatus === 'muted') {
+        handleToggleScreenAudioMute();
+      } else {
+        handleSwitchScreenWithAudio();
+      }
+      return;
+    }
+    const next = !includeScreenAudio;
+    setIncludeScreenAudio(next);
+    persistPrefs({ includeScreenAudio: next });
+  }, [
+    handleSwitchScreenWithAudio,
+    handleToggleScreenAudioMute,
+    includeScreenAudio,
+    isWatchingScreen,
+    persistPrefs,
+    screenAudioStatus,
+  ]);
 
   const handleChangeAiVolume = useCallback(
     (nextVol: number) => {
@@ -2331,6 +2428,7 @@ export default function App() {
               isWatchingScreen={isWatchingScreen}
               watchSource={watchSource}
               watchNextFrameSeconds={watchNextFrameSeconds}
+              screenAudioStatus={screenAudioStatus}
               alwaysShowTelemetry={alwaysShowTelemetry}
             />
           )}
@@ -2344,6 +2442,14 @@ export default function App() {
               lastSentFrame={lastSentFrame}
               voiceMode={voiceMode}
               watchNextFrameSeconds={watchNextFrameSeconds}
+              screenAudioStatus={screenAudioStatus}
+              isScreenAudioMuted={isScreenAudioMuted}
+              screenAudioVolume={screenAudioVolume}
+              onToggleScreenAudioMute={handleToggleScreenAudioMute}
+              onChangeScreenAudioVolume={handleChangeScreenAudioVolume}
+              onSwitchScreenWithAudio={
+                desktopScreenAudioSupported ? handleSwitchScreenWithAudio : undefined
+              }
               onSwitchScreen={() => void switchWatchScreen()}
               onFlipCamera={() => void flipWatchCamera()}
               onStopSharing={stopScreenWatch}
@@ -2542,49 +2648,179 @@ export default function App() {
                   <span className="hidden lg:inline">Snap</span>
                 </button>
 
-                {/* Watch Screen */}
-                <button
-                  type="button"
-                  onClick={() => void toggleWatchScreen()}
-                  disabled={!isWatchingScreen && status !== 'connected'}
-                  aria-pressed={isWatchingScreen}
-                  aria-label={
-                    isWatchingScreen
-                      ? isDuplexMode
-                        ? 'Stop Sharing Screen (1 FPS)'
-                        : 'Stop watching screen'
-                      : isDuplexMode
-                        ? 'Share Screen (1 FPS)'
-                        : 'Watch Screen (Low-FPS)'
-                  }
-                  title={
-                    isDuplexMode
-                      ? isWatchingScreen
-                        ? 'Sharing Screen (1 FPS) — click to stop'
-                        : 'Share Screen at 1 FPS (768px JPEG, quality 0.7)'
-                      : isWatchingScreen
-                        ? 'Watching screen (1 frame / 8s) — click to stop'
-                        : 'Watch Screen at 0.125 FPS (1 frame every 8s to save tokens)'
-                  }
-                  className={`inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-full border text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:w-auto sm:px-3.5 sm:text-sm ${
-                    isWatchingScreen
-                      ? 'border-[#23A55A]/60 bg-[#182B20] text-[#D2F7DE] hover:border-[#DA373C]/60 hover:bg-[#2E1A1C] hover:text-[#F8D0D2]'
-                      : 'border-hairline bg-elevated text-[#F2F3F5] hover:bg-elevated-2'
-                  }`}
-                >
-                  {isWatchingScreen ? (
-                    <>
-                      <span aria-hidden="true" className="hidden h-2 w-2 rounded-full bg-[#23A55A] sm:inline-block" />
-                      <MonitorOff className="h-4 w-4" aria-hidden="true" />
-                      <span className="hidden lg:inline">Stop Watch</span>
-                    </>
-                  ) : (
-                    <>
-                      <Monitor className="h-4 w-4 text-[#B5BAC1]" aria-hidden="true" />
-                      <span className="hidden lg:inline">Watch</span>
-                    </>
-                  )}
-                </button>
+                {/* Watch Screen (+ Desktop-Only Screen Audio Toggle) */}
+                {desktopScreenAudioSupported ? (
+                  <div
+                    role="group"
+                    aria-label="Watch screen and audio controls"
+                    className={`inline-flex h-10 shrink-0 items-center overflow-hidden rounded-full border transition-colors duration-150 ${
+                      isWatchingScreen
+                        ? 'border-[#23A55A]/60 bg-[#182B20]'
+                        : includeScreenAudio
+                          ? 'border-[#23A55A]/40 bg-elevated'
+                          : 'border-hairline bg-elevated'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => void toggleWatchScreen()}
+                      disabled={!isWatchingScreen && status !== 'connected'}
+                      aria-pressed={isWatchingScreen}
+                      aria-label={
+                        isWatchingScreen
+                          ? isDuplexMode
+                            ? 'Stop Sharing Screen (1 FPS)'
+                            : 'Stop watching screen'
+                          : isDuplexMode
+                            ? 'Share Screen (1 FPS)'
+                            : 'Watch Screen (Low-FPS)'
+                      }
+                      title={
+                        isDuplexMode
+                          ? isWatchingScreen
+                            ? 'Sharing Screen (1 FPS) — click to stop'
+                            : includeScreenAudio
+                              ? 'Share Screen + System/Tab Audio at 1 FPS'
+                              : 'Share Screen at 1 FPS (768px JPEG, quality 0.7)'
+                          : isWatchingScreen
+                            ? 'Watching screen (1 frame / 8s) — click to stop'
+                            : includeScreenAudio
+                              ? 'Watch Screen + System/Tab Audio (1 frame / 8s)'
+                              : 'Watch Screen at 0.125 FPS (1 frame every 8s to save tokens)'
+                      }
+                      className={`inline-flex h-full items-center justify-center gap-1.5 px-3 text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2] whitespace-nowrap sm:text-sm ${
+                        isWatchingScreen
+                          ? 'text-[#D2F7DE] hover:bg-[#2E1A1C] hover:text-[#F8D0D2]'
+                          : 'text-[#F2F3F5] hover:bg-elevated-2'
+                      }`}
+                    >
+                      {isWatchingScreen ? (
+                        <>
+                          <span aria-hidden="true" className="hidden h-2 w-2 rounded-full bg-[#23A55A] sm:inline-block" />
+                          <MonitorOff className="h-4 w-4" aria-hidden="true" />
+                          <span className="hidden lg:inline">Stop Watch</span>
+                        </>
+                      ) : (
+                        <>
+                          <Monitor className="h-4 w-4 text-[#B5BAC1]" aria-hidden="true" />
+                          <span className="hidden lg:inline">Watch</span>
+                        </>
+                      )}
+                    </button>
+
+                    <span
+                      aria-hidden="true"
+                      className={`h-5 w-px shrink-0 ${
+                        isWatchingScreen ? 'bg-[#23A55A]/30' : 'bg-white/[0.08]'
+                      }`}
+                    />
+
+                    <button
+                      type="button"
+                      onClick={handleDockScreenAudioClick}
+                      disabled={isWatchingScreen && status !== 'connected'}
+                      data-testid="watch-screen-audio-toggle"
+                      aria-pressed={
+                        isWatchingScreen
+                          ? screenAudioStatus === 'active'
+                          : includeScreenAudio
+                      }
+                      aria-label={
+                        isWatchingScreen
+                          ? screenAudioStatus === 'active'
+                            ? 'Mute shared screen audio'
+                            : screenAudioStatus === 'muted'
+                              ? 'Unmute shared screen audio'
+                              : 'Switch screen share to include audio'
+                          : includeScreenAudio
+                            ? 'Include Screen Audio: ON (click to turn off)'
+                            : 'Include Screen Audio: OFF (click to include tab/system audio)'
+                      }
+                      title={
+                        isWatchingScreen
+                          ? screenAudioStatus === 'active'
+                            ? `Screen Audio ON (${Math.round(screenAudioVolume * 100)}%) — click to mute`
+                            : screenAudioStatus === 'muted'
+                              ? 'Screen Audio Muted — click to unmute'
+                              : 'Video only — click to re-pick screen with audio'
+                          : includeScreenAudio
+                            ? 'Include Screen Audio: ON (will request tab/system audio on Watch)'
+                            : 'Include Screen Audio: OFF (video only; click to mix tab/system audio)'
+                      }
+                      className={`inline-flex h-full items-center justify-center gap-1 px-2.5 text-[11px] font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2] whitespace-nowrap ${
+                        isWatchingScreen
+                          ? screenAudioStatus === 'active'
+                            ? 'bg-[#23A55A]/20 text-[#57F287] hover:bg-[#23A55A]/30'
+                            : screenAudioStatus === 'muted' || screenAudioStatus === 'no_audio_shared'
+                              ? 'text-[#F0B232] hover:bg-white/[0.06]'
+                              : 'text-[#8B909A] hover:bg-white/[0.06] hover:text-[#DBDEE1]'
+                          : includeScreenAudio
+                            ? 'bg-[#23A55A]/15 text-[#57F287] hover:bg-[#23A55A]/25'
+                            : 'text-[#80848E] hover:bg-elevated-2 hover:text-[#DBDEE1]'
+                      }`}
+                    >
+                      {(isWatchingScreen ? screenAudioStatus === 'active' : includeScreenAudio) ? (
+                        <Volume2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      ) : (
+                        <VolumeX className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      )}
+                      <span className="hidden xl:inline">
+                        {isWatchingScreen
+                          ? screenAudioStatus === 'active'
+                            ? 'Audio'
+                            : screenAudioStatus === 'muted'
+                              ? 'Muted'
+                              : '+ Audio'
+                          : includeScreenAudio
+                            ? '+ Audio'
+                            : 'Audio'}
+                      </span>
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void toggleWatchScreen()}
+                    disabled={!isWatchingScreen && status !== 'connected'}
+                    aria-pressed={isWatchingScreen}
+                    aria-label={
+                      isWatchingScreen
+                        ? isDuplexMode
+                          ? 'Stop Sharing Screen (1 FPS)'
+                          : 'Stop watching screen'
+                        : isDuplexMode
+                          ? 'Share Screen (1 FPS)'
+                          : 'Watch Screen (Low-FPS)'
+                    }
+                    title={
+                      isDuplexMode
+                        ? isWatchingScreen
+                          ? 'Sharing Screen (1 FPS) — click to stop'
+                          : 'Share Screen at 1 FPS (768px JPEG, quality 0.7)'
+                        : isWatchingScreen
+                          ? 'Watching screen (1 frame / 8s) — click to stop'
+                          : 'Watch Screen at 0.125 FPS (1 frame every 8s to save tokens)'
+                    }
+                    className={`inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-full border text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:w-auto sm:px-3.5 sm:text-sm ${
+                      isWatchingScreen
+                        ? 'border-[#23A55A]/60 bg-[#182B20] text-[#D2F7DE] hover:border-[#DA373C]/60 hover:bg-[#2E1A1C] hover:text-[#F8D0D2]'
+                        : 'border-hairline bg-elevated text-[#F2F3F5] hover:bg-elevated-2'
+                    }`}
+                  >
+                    {isWatchingScreen ? (
+                      <>
+                        <span aria-hidden="true" className="hidden h-2 w-2 rounded-full bg-[#23A55A] sm:inline-block" />
+                        <MonitorOff className="h-4 w-4" aria-hidden="true" />
+                        <span className="hidden lg:inline">Stop Watch</span>
+                      </>
+                    ) : (
+                      <>
+                        <Monitor className="h-4 w-4 text-[#B5BAC1]" aria-hidden="true" />
+                        <span className="hidden lg:inline">Watch</span>
+                      </>
+                    )}
+                  </button>
+                )}
 
                 {/* Camera Share */}
                 <button
@@ -2679,6 +2915,8 @@ export default function App() {
         pushToTalkEnabled={pushToTalkEnabled}
         callChimesEnabled={callChimesEnabled}
         alwaysShowTelemetry={alwaysShowTelemetry}
+        showScreenAudioOption={desktopScreenAudioSupported}
+        includeScreenAudio={includeScreenAudio}
         personaStore={personaStore}
         activePersona={activePersona}
         isCallActive={isCallActive}

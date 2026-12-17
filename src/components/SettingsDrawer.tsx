@@ -39,6 +39,8 @@ interface SettingsDrawerProps {
   pushToTalkEnabled: boolean;
   callChimesEnabled: boolean;
   alwaysShowTelemetry: boolean;
+  showScreenAudioOption?: boolean;
+  includeScreenAudio?: boolean;
   personaStore: PersonaStoreState;
   activePersona: Persona;
   isCallActive: boolean;
@@ -56,6 +58,7 @@ interface SettingsDrawerProps {
     pushToTalkEnabled?: boolean;
     callChimesEnabled?: boolean;
     alwaysShowTelemetry?: boolean;
+    includeScreenAudio?: boolean;
   }) => void;
   onImportBackup: (result: MergeImportResult) => void;
   onNotifyToast: (message: string) => void;
@@ -75,6 +78,8 @@ export function SettingsDrawer({
   pushToTalkEnabled,
   callChimesEnabled,
   alwaysShowTelemetry,
+  showScreenAudioOption = false,
+  includeScreenAudio = false,
   personaStore,
   activePersona,
   isCallActive,
@@ -646,6 +651,39 @@ export function SettingsDrawer({
                   />
                 </button>
               </div>
+
+              {showScreenAudioOption && (
+                <div className="flex items-center justify-between gap-3 py-3">
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium text-[#F2F3F5]">
+                      Include Screen Audio (Watch)
+                    </div>
+                    <p className="text-xs text-[#80848E]">
+                      Mix shared tab or system audio with your mic during Watch Screen (desktop only,
+                      off by default)
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={includeScreenAudio}
+                    aria-label="Toggle Include Screen Audio when watching"
+                    data-testid="toggle-include-screen-audio"
+                    onClick={() =>
+                      onChangeCallPreferences({ includeScreenAudio: !includeScreenAudio })
+                    }
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
+                      includeScreenAudio ? 'bg-[#23A55A]' : 'bg-elevated-2'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 rounded-full bg-white transition-transform ${
+                        includeScreenAudio ? 'translate-x-6' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
+              )}
             </section>
 
             {/* Compact Audio Check Section */}

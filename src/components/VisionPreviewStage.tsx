@@ -9,6 +9,8 @@ import {
   Square,
   SwitchCamera,
   Video,
+  Volume2,
+  VolumeX,
   X,
   ZoomIn,
   ZoomOut,
@@ -31,6 +33,8 @@ import type {
   VisionPanOffset,
   VisionWatchSource,
 } from '../utils/imageFrame';
+import { DEFAULT_SCREEN_AUDIO_VOLUME } from '../utils/screenAudio';
+import type { ScreenAudioStatus } from '../utils/screenAudio';
 import type { VoiceEngineMode } from '../utils/settingsStorage';
 
 type PreviewMode = 'live' | 'ai-frame';
@@ -43,6 +47,12 @@ interface VisionPreviewStageProps {
   lastSentFrame: TransmittedVisionFrame | null;
   voiceMode: VoiceEngineMode;
   watchNextFrameSeconds: number | null;
+  screenAudioStatus?: ScreenAudioStatus;
+  isScreenAudioMuted?: boolean;
+  screenAudioVolume?: number;
+  onToggleScreenAudioMute?: () => void;
+  onChangeScreenAudioVolume?: (volume: number) => void;
+  onSwitchScreenWithAudio?: () => void;
   onSwitchScreen: () => void;
   onFlipCamera: () => void;
   onStopSharing: () => void;
@@ -63,6 +73,12 @@ export function VisionPreviewStage({
   lastSentFrame,
   voiceMode,
   watchNextFrameSeconds,
+  screenAudioStatus = 'off',
+  isScreenAudioMuted = false,
+  screenAudioVolume = DEFAULT_SCREEN_AUDIO_VOLUME,
+  onToggleScreenAudioMute,
+  onChangeScreenAudioVolume,
+  onSwitchScreenWithAudio,
   onSwitchScreen,
   onFlipCamera,
   onStopSharing,
@@ -383,6 +399,115 @@ export function VisionPreviewStage({
   const isAtFit = zoom <= VISION_ZOOM_MIN && pan.x === 0 && pan.y === 0;
   const dialogExtraProps = { closedby: 'any' } as Record<string, string>;
 
+  const isScreen = !isCamera;
+  const hasScreenAudioControls =
+    isScreen && (screenAudioStatus === 'active' || screenAudioStatus === 'muted');
+  const screenAudioPercent = Math.round(
+    Math.max(0, Math.min(1, Number.isFinite(screenAudioVolume) ? screenAudioVolume : DEFAULT_SCREEN_AUDIO_VOLUME)) *
+      100
+  );
+  const isEffectivelyAudioMuted = screenAudioStatus === 'muted' || isScreenAudioMuted || screenAudioPercent === 0;
+
+  const renderScreenAudioBadge = (testId: string) => {
+    if (!isScreen) return null;
+    if (screenAudioStatus === 'active') {
+      return (
+        <span
+          data-testid={testId}
+          data-audio-status="active"
+          title={`Mixing screen/tab audio at ${screenAudioPercent}%`}
+          className="inline-flex items-center gap-1 rounded-full border border-[#23A55A]/45 bg-[#23A55A]/15 px-2 py-0.5 text-[10px] font-medium text-[#57F287] whitespace-nowrap"
+        >
+          <Volume2 className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+          <span>Audio ON</span>
+        </span>
+      );
+    }
+    if (screenAudioStatus === 'muted') {
+      return (
+        <span
+          data-testid={testId}
+          data-audio-status="muted"
+          title="Screen audio captured but currently muted"
+          className="inline-flex items-center gap-1 rounded-full border border-white/[0.12] bg-elevated px-2 py-0.5 text-[10px] font-medium text-[#B5BAC1] whitespace-nowrap"
+        >
+          <VolumeX className="h-2.5 w-2.5 shrink-0 text-[#F0B232]" aria-hidden="true" />
+          <span>Audio Muted</span>
+        </span>
+      );
+    }
+    if (screenAudioStatus === 'no_audio_shared') {
+      return (
+        <span
+          data-testid={testId}
+          data-audio-status="no_audio_shared"
+          title="Include Screen Audio is on, but no audio track was shared in Chrome's picker"
+          className="inline-flex items-center gap-1 rounded-full border border-[#F0B232]/40 bg-[#F0B232]/12 px-2 py-0.5 text-[10px] font-medium text-[#FCE4B3] whitespace-nowrap"
+        >
+          <VolumeX className="h-2.5 w-2.5 shrink-0 text-[#F0B232]" aria-hidden="true" />
+          <span>Video only — no audio shared</span>
+        </span>
+      );
+    }
+    return (
+      <span
+        data-testid={testId}
+        data-audio-status="off"
+        className="inline-flex items-center rounded-full border border-hairline bg-canvas px-2 py-0.5 text-[10px] font-medium text-[#80848E] whitespace-nowrap"
+      >
+        Video Only
+      </span>
+    );
+  };
+
+  const renderScreenAudioMixerControl = (testIdPrefix: string) => {
+    if (!hasScreenAudioControls || !onToggleScreenAudioMute || !onChangeScreenAudioVolume) {
+      return null;
+    }
+    return (
+      <div
+        data-testid={`${testIdPrefix}-mixer`}
+        className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-canvas px-2 py-0.5"
+        title={`Screen audio mix volume: ${isEffectivelyAudioMuted ? 'Muted' : `${screenAudioPercent}%`}`}
+      >
+        <button
+          type="button"
+          onClick={onToggleScreenAudioMute}
+          aria-pressed={isEffectivelyAudioMuted}
+          aria-label={isEffectivelyAudioMuted ? 'Unmute screen audio' : 'Mute screen audio'}
+          data-testid={`${testIdPrefix}-mute`}
+          className={`flex h-5 w-5 items-center justify-center rounded transition-colors ${
+            isEffectivelyAudioMuted
+              ? 'text-[#F0B232] hover:text-[#FCE4B3]'
+              : 'text-[#57F287] hover:text-[#B8F5CC]'
+          }`}
+        >
+          {isEffectivelyAudioMuted ? (
+            <VolumeX className="h-3.5 w-3.5" aria-hidden="true" />
+          ) : (
+            <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+          )}
+        </button>
+        <input
+          type="range"
+          min={0}
+          max={100}
+          step={5}
+          value={screenAudioPercent}
+          onChange={(e) => onChangeScreenAudioVolume(Number(e.target.value) / 100)}
+          aria-label="Screen audio volume"
+          data-testid={`${testIdPrefix}-volume`}
+          className={`h-1 w-16 cursor-pointer accent-[#23A55A] transition-opacity sm:w-20 ${
+            isEffectivelyAudioMuted ? 'opacity-50' : 'opacity-100'
+          }`}
+        />
+        <span className="min-w-[30px] text-right font-mono text-[10px] tabular-nums text-[#B5BAC1]">
+          {isEffectivelyAudioMuted ? 'Mute' : `${screenAudioPercent}%`}
+        </span>
+      </div>
+    );
+  };
+
   return (
     <>
       <section
@@ -426,6 +551,7 @@ export function VisionPreviewStage({
               <span className="hidden font-mono text-[11px] tabular-nums text-[#80848E] sm:inline whitespace-nowrap">
                 ({cadenceLabel})
               </span>
+              {renderScreenAudioBadge('vision-audio-status')}
               {watchTrackLabel && (
                 <span
                   title={watchTrackLabel}
@@ -546,6 +672,52 @@ export function VisionPreviewStage({
             </button>
           </div>
         </div>
+
+        {/* Optional Screen Audio Mixer Bar (shown ONLY when desktop screen audio is captured) */}
+        {hasScreenAudioControls && (
+          <div
+            data-testid="vision-audio-bar"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline bg-[#121316] px-3 py-1.5 text-[11px] text-[#949BA4] sm:px-4"
+          >
+            <span className="inline-flex items-center gap-1.5 text-[#B5BAC1]">
+              <span
+                aria-hidden="true"
+                className={`h-1.5 w-1.5 rounded-full ${
+                  isEffectivelyAudioMuted ? 'bg-[#F0B232]' : 'bg-[#23A55A]'
+                }`}
+              />
+              <span className="font-medium text-[#DBDEE1]">Screen Audio Mix</span>
+              <span className="hidden text-[#80848E] sm:inline">
+                · Mixed with mic (own tab excluded)
+              </span>
+            </span>
+            {renderScreenAudioMixerControl('vision-inline-audio')}
+          </div>
+        )}
+
+        {/* Non-blocking Notice when Include Screen Audio was ON but Chrome returned no audio track */}
+        {isScreen && screenAudioStatus === 'no_audio_shared' && (
+          <div
+            data-testid="vision-no-audio-notice"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-[#F0B232]/25 bg-[#1F1A12] px-3 py-1.5 text-[11px] text-[#FCE4B3] sm:px-4"
+          >
+            <span className="leading-snug">
+              Video only — no audio shared. Check{' '}
+              <strong className="font-semibold text-white">&ldquo;Share audio&rdquo;</strong> in
+              Chrome&rsquo;s picker to include tab or system audio.
+            </span>
+            {onSwitchScreenWithAudio && (
+              <button
+                type="button"
+                onClick={onSwitchScreenWithAudio}
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-[#F0B232]/45 bg-[#2B2316] px-2 text-[11px] font-medium text-[#FCE4B3] transition-colors hover:bg-[#382D1C] whitespace-nowrap"
+              >
+                <Volume2 className="h-3 w-3" aria-hidden="true" />
+                <span>Pick with Audio</span>
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Minimized compact readout strip */}
         {isMinimized && lastSentFrame && (
@@ -703,6 +875,7 @@ export function VisionPreviewStage({
               <span className="font-mono text-[11px] tabular-nums text-[#80848E] whitespace-nowrap">
                 ({cadenceLabel})
               </span>
+              {renderScreenAudioBadge('vision-modal-audio-status')}
               {watchTrackLabel && (
                 <span
                   title={watchTrackLabel}
@@ -715,6 +888,8 @@ export function VisionPreviewStage({
           </div>
 
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {renderScreenAudioMixerControl('vision-modal-audio')}
+
             {/* Live Video | AI Frame Segmented Toggle */}
             <div
               role="group"

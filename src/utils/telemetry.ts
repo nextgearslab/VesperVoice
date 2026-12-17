@@ -1,3 +1,5 @@
+import type { ScreenAudioStatus } from './screenAudio';
+
 export const COMPRESSION_TRIGGER_LIMIT = 14000;
 export const COMPRESSION_AMBER_THRESHOLD = 12000;
 export const MIC_SPEECH_THRESHOLD = 0.08;
@@ -57,7 +59,10 @@ export type TelemetryTooltipKey =
   | 'watch_live'
   | 'camera_live'
   | 'watch_duplex'
-  | 'camera_duplex';
+  | 'camera_duplex'
+  | 'screen_audio_on'
+  | 'screen_audio_muted'
+  | 'screen_audio_none';
 
 export const TELEMETRY_TOOLTIPS: Record<TelemetryTooltipKey, string> = {
   context:
@@ -96,7 +101,51 @@ export const TELEMETRY_TOOLTIPS: Record<TelemetryTooltipKey, string> = {
     'Streams your shared screen to Duplex 1 continuously at 1 frame per second.',
   camera_duplex:
     'Streams your camera feed to Duplex 1 continuously at 1 frame per second.',
+  screen_audio_on:
+    'Tab or system audio from your shared screen is being mixed with your mic into the 16kHz voice stream.',
+  screen_audio_muted:
+    'Screen share audio is captured but currently muted; unmute it in What It Sees to mix it back in.',
+  screen_audio_none:
+    'Include Screen Audio is on, but no audio track was shared. Click Switch and check "Share audio" in Chrome.',
 };
+
+export interface TelemetryScreenAudioBadgeInfo {
+  label: string;
+  tone: 'emerald' | 'amber' | 'neutral';
+  tooltipKey: 'screen_audio_on' | 'screen_audio_muted' | 'screen_audio_none';
+}
+
+/**
+ * Formats an optional Screen Audio badge for the expanded TelemetryStrip Tier 2 rail.
+ * Returns null when screen audio is OFF so default video-only telemetry stays unchanged.
+ */
+export function formatTelemetryScreenAudioBadge(
+  status: ScreenAudioStatus
+): TelemetryScreenAudioBadgeInfo | null {
+  switch (status) {
+    case 'active':
+      return {
+        label: 'Screen Audio ON',
+        tone: 'emerald',
+        tooltipKey: 'screen_audio_on',
+      };
+    case 'muted':
+      return {
+        label: 'Screen Audio Muted',
+        tone: 'neutral',
+        tooltipKey: 'screen_audio_muted',
+      };
+    case 'no_audio_shared':
+      return {
+        label: 'Video Only (No Audio)',
+        tone: 'amber',
+        tooltipKey: 'screen_audio_none',
+      };
+    case 'off':
+    default:
+      return null;
+  }
+}
 
 export interface TelemetryVisionBadgeInfo {
   kind: 'screen' | 'camera';
