@@ -2,24 +2,36 @@ import {
   Brain,
   Check,
   Clock,
+  Copy,
   Globe,
   Loader2,
+  Pencil,
+  Plus,
   Save,
   Sparkles,
   Trash2,
   User,
   X,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { FormEvent } from 'react';
 import { formatCallDuration } from '../utils/captions';
 import {
+  addMemoryBulletItem,
   countWords,
   DEFAULT_MAX_INJECTED_SUMMARIES,
+  hasAboutYouProfileContent,
+  MAX_ABOUT_YOU_FIELD_CHARS,
   MAX_GLOBAL_MEMORY_CHARS,
   MAX_PERSONA_MEMORY_CHARS,
   MAX_PERSONA_MEMORY_WORDS,
+  parseMemoryBulletItems,
+  removeMemoryBulletItem,
+  sanitizeAboutYouProfile,
+  syncAboutYouToGlobalMemory,
 } from '../utils/memoryHelpers';
 import type {
+  AboutYouProfile,
   CallSummaryEntry,
   GlobalMemoryState,
   PersonaMemoryState,
@@ -41,10 +53,15 @@ interface MemoryDrawerProps {
   onClose: () => void;
   onSavePersonaMemory: (patch: {
     content?: string;
+    memoryEnabled?: boolean;
     autoUpdate?: boolean;
     useGlobalMemory?: boolean;
+    injectRecaps?: boolean;
   }) => Promise<void>;
-  onSaveGlobalMemory: (content: string) => Promise<void>;
+  onSaveGlobalMemory: (patch: {
+    content?: string;
+    profile?: AboutYouProfile;
+  }) => Promise<void>;
   onDeleteSummary: (summaryId: string) => Promise<void>;
   onConsolidateNow: () => Promise<void>;
 }
@@ -58,6 +75,16 @@ function formatSummaryDate(iso: string): string {
     hour: 'numeric',
     minute: '2-digit',
   }).format(new Date(ms));
+}
+
+function profilesEqual(a: AboutYouProfile, b: AboutYouProfile): boolean {
+  return (
+    a.name.trim() === b.name.trim() &&
+    a.birthdayOrAge.trim() === b.birthdayOrAge.trim() &&
+    a.gender.trim() === b.gender.trim() &&
+    a.location.trim() === b.location.trim() &&
+    Boolean(a.syncToGlobalMemory) === Boolean(b.syncToGlobalMemory)
+  );
 }
 
 export function MemoryDrawer({
@@ -79,26 +106,46 @@ export function MemoryDrawer({
   const [activeTab, setActiveTab] = useState<MemoryTab>('persona');
   const [personaDraft, setPersonaDraft] = useState(personaMemory.content);
   const [globalDraft, setGlobalDraft] = useState(globalMemory.content);
+  const [profileDraft, setProfileDraft] = useState<AboutYouProfile>(() =>
+    sanitizeAboutYouProfile(globalMemory.profile)
+  );
+  const [newPersonaItem, setNewPersonaItem] = useState('');
+  const [newGlobalItem, setNewGlobalItem] = useState('');
+  const [editPersonaRaw, setEditPersonaRaw] = useState(false);
+  const [editGlobalRaw, setEditGlobalRaw] = useState(false);
   const [savingPersona, setSavingPersona] = useState(false);
   const [savingGlobal, setSavingGlobal] = useState(false);
+  const [savingProfile, setSavingProfile] = useState(false);
   const [savedPersonaFlash, setSavedPersonaFlash] = useState(false);
   const [savedGlobalFlash, setSavedGlobalFlash] = useState(false);
+  const [profileFeedback, setProfileFeedback] = useState<string | null>(null);
   const [deletingSummaryId, setDeletingSummaryId] = useState<string | null>(null);
   const [inlineError, setInlineError] = useState<string | null>(null);
+  const [inlineNotice, setInlineNotice] = useState<string | null>(null);
   const backdropMouseDownRef = useRef(false);
+
+  const savedProfile = useMemo(
+    () => sanitizeAboutYouProfile(globalMemory.profile),
+    [globalMemory.profile]
+  );
 
   // Sync drafts when switching personas or when consolidation/hydration updates memory
   useEffect(() => {
     setPersonaDraft(personaMemory.content);
+    setNewPersonaItem('');
+    setEditPersonaRaw(false);
   }, [persona.id, personaMemory.content, personaMemory.updatedAt]);
 
   useEffect(() => {
     setGlobalDraft(globalMemory.content);
-  }, [globalMemory.content, globalMemory.updatedAt]);
+    setProfileDraft(sanitizeAboutYouProfile(globalMemory.profile));
+  }, [globalMemory.content, globalMemory.profile, globalMemory.updatedAt]);
 
   useEffect(() => {
     if (!isOpen) {
       setInlineError(null);
+      setInlineNotice(null);
+      setProfileFeedback(null);
       return;
     }
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -110,20 +157,45 @@ export function MemoryDrawer({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose]);
 
+  const personaItems = useMemo(
+    () => parseMemoryBulletItems(personaMemory.content),
+    [personaMemory.content]
+  );
+  const globalItems = useMemo(
+    () => parseMemoryBulletItems(globalMemory.content),
+    [globalMemory.content]
+  );
+  const missingProfileSyncPreview = useMemo(
+    () => syncAboutYouToGlobalMemory(globalMemory.content, profileDraft),
+    [globalMemory.content, profileDraft]
+  );
+
   if (!isOpen) {
     return null;
   }
 
+  const memoryEnabled = personaMemory.memoryEnabled !== false;
   const personaDirty = personaDraft.trim() !== personaMemory.content.trim();
   const globalDirty = globalDraft.trim() !== globalMemory.content.trim();
-  const personaWordCount = countWords(personaDraft);
+  const profileDirty = !profilesEqual(profileDraft, savedProfile);
+  const personaWordCount = countWords(editPersonaRaw ? personaDraft : personaMemory.content);
+  const hasProfileValues = hasAboutYouProfileContent(profileDraft);
+  const missingProfileCount = missingProfileSyncPreview.addedItems.length;
 
-  const handleSavePersonaClick = async () => {
+  const flashNotice = (msg: string) => {
+    setInlineNotice(msg);
+    window.setTimeout(() => {
+      setInlineNotice((curr) => (curr === msg ? null : curr));
+    }, 2400);
+  };
+
+  const handleSavePersonaRawClick = async () => {
     setSavingPersona(true);
     setInlineError(null);
     try {
       await onSavePersonaMemory({ content: personaDraft });
       setSavedPersonaFlash(true);
+      setEditPersonaRaw(false);
       window.setTimeout(() => setSavedPersonaFlash(false), 1600);
     } catch (err) {
       setInlineError(err instanceof Error ? err.message : 'Failed to save persona memory.');
@@ -132,12 +204,53 @@ export function MemoryDrawer({
     }
   };
 
-  const handleSaveGlobalClick = async () => {
+  const handleAddPersonaItem = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = newPersonaItem.trim();
+    if (!trimmed) return;
+    setInlineError(null);
+    const result = addMemoryBulletItem(personaMemory.content, trimmed, MAX_PERSONA_MEMORY_CHARS);
+    if (result.duplicate) {
+      flashNotice('That memory item is already saved.');
+      setNewPersonaItem('');
+      return;
+    }
+    if (!result.added) return;
+    setSavingPersona(true);
+    try {
+      await onSavePersonaMemory({ content: result.content });
+      setNewPersonaItem('');
+    } catch (err) {
+      setInlineError(err instanceof Error ? err.message : 'Failed to add memory item.');
+    } finally {
+      setSavingPersona(false);
+    }
+  };
+
+  const handleRemovePersonaItem = async (index: number) => {
+    setSavingPersona(true);
+    setInlineError(null);
+    try {
+      const nextContent = removeMemoryBulletItem(
+        personaMemory.content,
+        index,
+        MAX_PERSONA_MEMORY_CHARS
+      );
+      await onSavePersonaMemory({ content: nextContent });
+    } catch (err) {
+      setInlineError(err instanceof Error ? err.message : 'Failed to remove memory item.');
+    } finally {
+      setSavingPersona(false);
+    }
+  };
+
+  const handleSaveGlobalRawClick = async () => {
     setSavingGlobal(true);
     setInlineError(null);
     try {
-      await onSaveGlobalMemory(globalDraft);
+      await onSaveGlobalMemory({ content: globalDraft });
       setSavedGlobalFlash(true);
+      setEditGlobalRaw(false);
       window.setTimeout(() => setSavedGlobalFlash(false), 1600);
     } catch (err) {
       setInlineError(err instanceof Error ? err.message : 'Failed to save global memory.');
@@ -146,7 +259,93 @@ export function MemoryDrawer({
     }
   };
 
+  const handleAddGlobalItem = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = newGlobalItem.trim();
+    if (!trimmed) return;
+    setInlineError(null);
+    const result = addMemoryBulletItem(globalMemory.content, trimmed, MAX_GLOBAL_MEMORY_CHARS);
+    if (result.duplicate) {
+      flashNotice('That global memory item is already saved.');
+      setNewGlobalItem('');
+      return;
+    }
+    if (!result.added) return;
+    setSavingGlobal(true);
+    try {
+      await onSaveGlobalMemory({ content: result.content });
+      setNewGlobalItem('');
+    } catch (err) {
+      setInlineError(err instanceof Error ? err.message : 'Failed to add global memory item.');
+    } finally {
+      setSavingGlobal(false);
+    }
+  };
+
+  const handleRemoveGlobalItem = async (index: number) => {
+    setSavingGlobal(true);
+    setInlineError(null);
+    try {
+      const nextContent = removeMemoryBulletItem(
+        globalMemory.content,
+        index,
+        MAX_GLOBAL_MEMORY_CHARS
+      );
+      await onSaveGlobalMemory({ content: nextContent });
+    } catch (err) {
+      setInlineError(err instanceof Error ? err.message : 'Failed to remove global memory item.');
+    } finally {
+      setSavingGlobal(false);
+    }
+  };
+
+  const handleSaveAboutYouProfile = async (forceCopyToGlobal = false) => {
+    setSavingProfile(true);
+    setInlineError(null);
+    try {
+      const cleanProfile = sanitizeAboutYouProfile(profileDraft);
+      const shouldCopy = forceCopyToGlobal || Boolean(cleanProfile.syncToGlobalMemory);
+      if (shouldCopy) {
+        const synced = syncAboutYouToGlobalMemory(globalMemory.content, cleanProfile);
+        await onSaveGlobalMemory({
+          profile: cleanProfile,
+          ...(synced.addedItems.length > 0 ? { content: synced.content } : {}),
+        });
+        const feedback =
+          synced.addedItems.length > 0
+            ? `Saved · added ${synced.addedItems.length} ${synced.addedItems.length === 1 ? 'item' : 'items'} to Global Memory`
+            : forceCopyToGlobal
+              ? 'Already in Global Memory'
+              : 'Profile saved';
+        setProfileFeedback(feedback);
+        window.setTimeout(() => {
+          setProfileFeedback((curr) => (curr === feedback ? null : curr));
+        }, 2400);
+      } else {
+        await onSaveGlobalMemory({ profile: cleanProfile });
+        setProfileFeedback('Profile saved');
+        window.setTimeout(() => {
+          setProfileFeedback((curr) => (curr === 'Profile saved' ? null : curr));
+        }, 2000);
+      }
+    } catch (err) {
+      setInlineError(err instanceof Error ? err.message : 'Failed to save About You profile.');
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const handleToggleMemoryEnabled = async () => {
+    setInlineError(null);
+    try {
+      await onSavePersonaMemory({ memoryEnabled: !memoryEnabled });
+    } catch (err) {
+      setInlineError(err instanceof Error ? err.message : 'Failed to update preference.');
+    }
+  };
+
   const handleToggleAutoUpdate = async () => {
+    if (!memoryEnabled) return;
     setInlineError(null);
     try {
       await onSavePersonaMemory({ autoUpdate: !personaMemory.autoUpdate });
@@ -156,9 +355,20 @@ export function MemoryDrawer({
   };
 
   const handleToggleUseGlobal = async () => {
+    if (!memoryEnabled) return;
     setInlineError(null);
     try {
       await onSavePersonaMemory({ useGlobalMemory: !personaMemory.useGlobalMemory });
+    } catch (err) {
+      setInlineError(err instanceof Error ? err.message : 'Failed to update preference.');
+    }
+  };
+
+  const handleToggleInjectRecaps = async () => {
+    if (!memoryEnabled) return;
+    setInlineError(null);
+    try {
+      await onSavePersonaMemory({ injectRecaps: !personaMemory.injectRecaps });
     } catch (err) {
       setInlineError(err instanceof Error ? err.message : 'Failed to update preference.');
     }
@@ -210,9 +420,12 @@ export function MemoryDrawer({
         {/* Header */}
         <div className="flex items-center justify-between gap-3 border-b border-hairline px-5 py-4 safe-area-top">
           <div className="flex min-w-0 items-center gap-2.5">
-            <Brain className="h-4 w-4 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+            <Brain
+              className={`h-4 w-4 shrink-0 ${memoryEnabled ? 'text-[#9BA6FA]' : 'text-[#F0B232]'}`}
+              aria-hidden="true"
+            />
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h2 className="truncate text-sm font-semibold text-[#F2F3F5]">Living Memory</h2>
                 <span className="inline-flex items-center gap-1 rounded-full border border-hairline bg-elevated px-2 py-0.5 text-[11px] font-medium text-[#B5BAC1]">
                   <span
@@ -222,9 +435,19 @@ export function MemoryDrawer({
                   />
                   <span className="max-w-[110px] truncate">{persona.name}</span>
                 </span>
+                {!memoryEnabled && (
+                  <span
+                    data-testid="drawer-memory-off-badge"
+                    className="inline-flex items-center rounded-full border border-[#F0B232]/45 bg-[#262014] px-2 py-0.5 text-[10px] font-semibold text-[#FCE4B3]"
+                  >
+                    Memory: Off
+                  </span>
+                )}
               </div>
               <p className="mt-0.5 text-[11px] text-[#80848E]">
-                Injected automatically at Start Call · {isSyncedMode ? 'Synced to account' : 'Saved locally'}
+                {memoryEnabled
+                  ? `Injected automatically at Start Call · ${isSyncedMode ? 'Synced to account' : 'Saved locally'}`
+                  : `Memory disabled for ${persona.name} · No injection or learning`}
               </p>
             </div>
           </div>
@@ -258,6 +481,11 @@ export function MemoryDrawer({
           >
             <User className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span className="truncate">Persona</span>
+            {personaItems.length > 0 && (
+              <span className="rounded-full bg-elevated-2 px-1.5 py-0.5 font-mono text-[10px] leading-none text-[#DBDEE1]">
+                {personaItems.length}
+              </span>
+            )}
           </button>
 
           <button
@@ -273,6 +501,11 @@ export function MemoryDrawer({
           >
             <Globe className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span className="truncate">Global</span>
+            {globalItems.length > 0 && (
+              <span className="rounded-full bg-elevated-2 px-1.5 py-0.5 font-mono text-[10px] leading-none text-[#DBDEE1]">
+                {globalItems.length}
+              </span>
+            )}
           </button>
 
           <button
@@ -296,13 +529,21 @@ export function MemoryDrawer({
           </button>
         </div>
 
-        {/* Inline Error Banner */}
+        {/* Inline Error / Notice Banner */}
         {inlineError && (
           <div
             role="alert"
             className="mx-5 mt-3 rounded-lg border border-[#DA373C]/50 bg-[#2A1719] px-3 py-2 text-xs text-[#F8D0D2]"
           >
             {inlineError}
+          </div>
+        )}
+        {inlineNotice && !inlineError && (
+          <div
+            role="status"
+            className="mx-5 mt-3 rounded-lg border border-[#5865F2]/40 bg-[#1E2136] px-3 py-2 text-xs text-[#D8DCFF]"
+          >
+            {inlineNotice}
           </div>
         )}
 
@@ -315,44 +556,156 @@ export function MemoryDrawer({
             </div>
           ) : activeTab === 'persona' ? (
             <div role="tabpanel" className="space-y-4">
-              <div className="space-y-2">
+              {!memoryEnabled && (
+                <div className="rounded-xl border border-[#F0B232]/40 bg-[#262014] px-3.5 py-2.5 text-xs leading-relaxed text-[#FCE4B3]">
+                  <strong>Memory: Off</strong> for {persona.name}. Calls skip all stored persona
+                  facts, About You, global memory, and call recaps, and mid-call/post-call learning
+                  is paused.
+                </div>
+              )}
+
+              {/* Persona Bullet Items */}
+              <div className="space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
-                  <label
-                    htmlFor="persona-memory-textarea"
-                    className="text-xs font-semibold text-[#DBDEE1]"
-                  >
-                    What {persona.name} remembers about your conversations
-                  </label>
-                  <span
-                    className={`font-mono text-[11px] tabular-nums ${
-                      personaWordCount > MAX_PERSONA_MEMORY_WORDS
-                        ? 'text-[#F0B232]'
-                        : 'text-[#80848E]'
-                    }`}
-                  >
-                    {personaWordCount}/{MAX_PERSONA_MEMORY_WORDS} words
+                  <span className="text-xs font-semibold text-[#DBDEE1]">
+                    What {persona.name} remembers
                   </span>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`font-mono text-[11px] tabular-nums ${
+                        personaWordCount > MAX_PERSONA_MEMORY_WORDS
+                          ? 'text-[#F0B232]'
+                          : 'text-[#80848E]'
+                      }`}
+                    >
+                      {personaWordCount}/{MAX_PERSONA_MEMORY_WORDS}w
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPersonaDraft(personaMemory.content);
+                        setEditPersonaRaw((v) => !v);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-hairline bg-elevated px-2 py-0.5 text-[11px] font-medium text-[#B5BAC1] transition-colors hover:bg-elevated-2 hover:text-white"
+                    >
+                      <Pencil className="h-2.5 w-2.5" aria-hidden="true" />
+                      <span>{editPersonaRaw ? 'Bullets' : 'Raw'}</span>
+                    </button>
+                  </div>
                 </div>
 
-                <textarea
-                  id="persona-memory-textarea"
-                  value={personaDraft}
-                  onChange={(e) => setPersonaDraft(e.target.value)}
-                  maxLength={MAX_PERSONA_MEMORY_CHARS}
-                  rows={10}
-                  placeholder={`Key facts, ongoing projects, inside jokes, and context specific to ${persona.name}...`}
-                  className="w-full resize-y rounded-xl border border-hairline bg-canvas px-3.5 py-3 text-sm leading-relaxed text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
-                />
+                {editPersonaRaw ? (
+                  <div className="space-y-2">
+                    <textarea
+                      id="persona-memory-textarea"
+                      aria-label={`Raw memory notes for ${persona.name}`}
+                      value={personaDraft}
+                      onChange={(e) => setPersonaDraft(e.target.value)}
+                      maxLength={MAX_PERSONA_MEMORY_CHARS}
+                      rows={9}
+                      placeholder={`- Concise durable facts, preferences, and ongoing topics with ${persona.name}...`}
+                      className="w-full resize-y rounded-xl border border-hairline bg-canvas px-3.5 py-3 text-sm leading-relaxed text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
+                    />
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPersonaDraft(personaMemory.content);
+                          setEditPersonaRaw(false);
+                        }}
+                        className="h-8 rounded-lg px-2.5 text-xs font-medium text-[#949BA4] hover:bg-elevated hover:text-white"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleSavePersonaRawClick()}
+                        disabled={savingPersona || !personaDirty}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#5865F2] px-3 text-xs font-semibold text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-elevated-2 disabled:text-[#80848E]"
+                      >
+                        {savingPersona ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        ) : savedPersonaFlash ? (
+                          <Check className="h-3.5 w-3.5 text-[#57F287]" aria-hidden="true" />
+                        ) : (
+                          <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                        <span>{savedPersonaFlash ? 'Saved' : 'Save'}</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {personaItems.length === 0 ? (
+                      <div className="rounded-xl border border-dashed border-hairline bg-[#131417] px-4 py-5 text-center text-xs text-[#80848E]">
+                        No durable facts saved for {persona.name} yet. Add one below or finish a
+                        call to distill notes.
+                      </div>
+                    ) : (
+                      <ul
+                        className="space-y-1.5"
+                        data-testid="persona-memory-items"
+                      >
+                        {personaItems.map((item, idx) => (
+                          <li
+                            key={`${idx}-${item}`}
+                            className="group flex items-start justify-between gap-2 rounded-xl border border-hairline bg-[#131417] px-3 py-2 text-xs leading-relaxed text-[#E3E5E8]"
+                          >
+                            <div className="flex min-w-0 items-start gap-2">
+                              <span
+                                aria-hidden="true"
+                                className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-[#9BA6FA]/75"
+                              />
+                              <span className="break-words">{item}</span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void handleRemovePersonaItem(idx)}
+                              disabled={savingPersona}
+                              aria-label={`Delete memory item: ${item}`}
+                              title="Remove item"
+                              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[#6D717A] transition-colors hover:bg-[#2E1A1C] hover:text-[#F2797D] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                            >
+                              <X className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    <form onSubmit={(e) => void handleAddPersonaItem(e)} className="flex gap-2">
+                      <input
+                        type="text"
+                        value={newPersonaItem}
+                        onChange={(e) => setNewPersonaItem(e.target.value)}
+                        placeholder={`+ Add item for ${persona.name}...`}
+                        aria-label={`Add memory item for ${persona.name}`}
+                        maxLength={240}
+                        className="h-9 min-w-0 flex-1 rounded-lg border border-hairline bg-canvas px-3 text-xs text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        disabled={savingPersona || !newPersonaItem.trim()}
+                        className="inline-flex h-9 shrink-0 items-center gap-1 rounded-lg border border-hairline bg-elevated px-3 text-xs font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                      >
+                        <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Add</span>
+                      </button>
+                    </form>
+                  </div>
+                )}
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                   <button
                     type="button"
                     onClick={() => void handleConsolidateClick()}
-                    disabled={isConsolidating || !canConsolidate}
+                    disabled={isConsolidating || !canConsolidate || !memoryEnabled}
                     title={
-                      canConsolidate
-                        ? 'Distill recent spoken captions into updated Persona Memory, Global Memory, and a Call Summary'
-                        : 'Have at least 2 spoken turns with this persona first'
+                      !memoryEnabled
+                        ? 'Turn on Memory Enabled to consolidate calls'
+                        : canConsolidate
+                          ? 'Distill recent spoken captions into durable Persona Memory facts and a 1-sentence Call Recap'
+                          : 'Have at least 2 spoken turns with this persona first'
                     }
                     className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#5865F2]/45 bg-[#202338] px-3 text-xs font-medium text-[#D8DCFF] transition-colors hover:bg-[#282C47] disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
                   >
@@ -363,47 +716,34 @@ export function MemoryDrawer({
                     )}
                     <span>{isConsolidating ? 'Consolidating...' : 'Consolidate Now'}</span>
                   </button>
-
-                  <button
-                    type="button"
-                    onClick={() => void handleSavePersonaClick()}
-                    disabled={savingPersona || !personaDirty}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#5865F2] px-3.5 text-xs font-semibold text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-elevated-2 disabled:text-[#80848E] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                  >
-                    {savingPersona ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                    ) : savedPersonaFlash ? (
-                      <Check className="h-3.5 w-3.5 text-[#57F287]" aria-hidden="true" />
-                    ) : (
-                      <Save className="h-3.5 w-3.5" aria-hidden="true" />
-                    )}
-                    <span>{savedPersonaFlash ? 'Saved' : 'Save'}</span>
-                  </button>
                 </div>
               </div>
 
-              {/* Behavior Toggles */}
-              <div className="space-y-2.5 rounded-xl border border-hairline bg-[#131417] p-3.5">
+              {/* Unambiguous Memory Controls */}
+              <div className="space-y-3 rounded-xl border border-hairline bg-[#131417] p-3.5">
+                {/* 1. Master Switch: Memory Enabled */}
                 <div className="flex items-center justify-between gap-3">
                   <div className="min-w-0">
-                    <p className="text-xs font-medium text-[#F2F3F5]">Auto-update after calls</p>
+                    <p className="text-xs font-semibold text-[#F2F3F5]">Memory Enabled</p>
                     <p className="mt-0.5 text-[11px] leading-snug text-[#80848E]">
-                      Distills new facts &amp; saves a 1–2 sentence recap automatically on End Call.
+                      Master Read &amp; Learn switch. Turn off for clean stateless calls with{' '}
+                      {persona.name}.
                     </p>
                   </div>
                   <button
                     type="button"
                     role="switch"
-                    aria-checked={personaMemory.autoUpdate}
-                    aria-label="Auto-update memory after calls"
-                    onClick={() => void handleToggleAutoUpdate()}
+                    aria-checked={memoryEnabled}
+                    aria-label="Memory Enabled (Master Read and Learn switch)"
+                    data-testid="toggle-memory-enabled"
+                    onClick={() => void handleToggleMemoryEnabled()}
                     className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
-                      personaMemory.autoUpdate ? 'bg-[#23A55A]' : 'bg-white/[0.12]'
+                      memoryEnabled ? 'bg-[#23A55A]' : 'bg-white/[0.14]'
                     }`}
                   >
                     <span
                       className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                        personaMemory.autoUpdate ? 'translate-x-6' : 'translate-x-1'
+                        memoryEnabled ? 'translate-x-6' : 'translate-x-1'
                       }`}
                     />
                   </button>
@@ -411,26 +751,120 @@ export function MemoryDrawer({
 
                 <div className="h-px bg-elevated-2" />
 
-                <div className="flex items-center justify-between gap-3">
+                {/* 2. Include Global & About You */}
+                <div
+                  className={`flex items-center justify-between gap-3 transition-opacity ${
+                    !memoryEnabled ? 'opacity-45' : ''
+                  }`}
+                >
                   <div className="min-w-0">
-                    <p className="text-xs font-medium text-[#F2F3F5]">Include Global Memory</p>
+                    <p className="text-xs font-medium text-[#F2F3F5]">
+                      Include Global &amp; About You
+                    </p>
                     <p className="mt-0.5 text-[11px] leading-snug text-[#80848E]">
-                      Share your cross-persona profile facts with {persona.name} at Start Call.
+                      Share your About You profile and Global Memory facts with {persona.name} at
+                      Start Call.
                     </p>
                   </div>
                   <button
                     type="button"
                     role="switch"
-                    aria-checked={personaMemory.useGlobalMemory}
-                    aria-label="Include Global Memory for this persona"
+                    disabled={!memoryEnabled}
+                    aria-checked={memoryEnabled && personaMemory.useGlobalMemory}
+                    aria-label="Include Global and About You for this persona"
+                    data-testid="toggle-use-global"
                     onClick={() => void handleToggleUseGlobal()}
-                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
-                      personaMemory.useGlobalMemory ? 'bg-[#5865F2]' : 'bg-white/[0.12]'
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
+                      memoryEnabled && personaMemory.useGlobalMemory
+                        ? 'bg-[#5865F2]'
+                        : 'bg-white/[0.12]'
                     }`}
                   >
                     <span
                       className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                        personaMemory.useGlobalMemory ? 'translate-x-6' : 'translate-x-1'
+                        memoryEnabled && personaMemory.useGlobalMemory
+                          ? 'translate-x-6'
+                          : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="h-px bg-elevated-2" />
+
+                {/* 3. Auto-update after calls */}
+                <div
+                  className={`flex items-center justify-between gap-3 transition-opacity ${
+                    !memoryEnabled ? 'opacity-45' : ''
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-[#F2F3F5]">Auto-update after calls</p>
+                    <p className="mt-0.5 text-[11px] leading-snug text-[#80848E]">
+                      Distills durable facts &amp; saves a 1-sentence recap automatically after
+                      calls.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    disabled={!memoryEnabled}
+                    aria-checked={memoryEnabled && personaMemory.autoUpdate}
+                    aria-label="Auto-update memory after calls"
+                    data-testid="toggle-auto-update"
+                    onClick={() => void handleToggleAutoUpdate()}
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
+                      memoryEnabled && personaMemory.autoUpdate
+                        ? 'bg-[#23A55A]'
+                        : 'bg-white/[0.12]'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                        memoryEnabled && personaMemory.autoUpdate
+                          ? 'translate-x-6'
+                          : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="h-px bg-elevated-2" />
+
+                {/* 4. Include Call Recaps in calls */}
+                <div
+                  className={`flex items-center justify-between gap-3 transition-opacity ${
+                    !memoryEnabled ? 'opacity-45' : ''
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-[#F2F3F5]">
+                      Include Call Recaps in calls
+                    </p>
+                    <p className="mt-0.5 text-[11px] leading-snug text-[#80848E]">
+                      Injects up to {DEFAULT_MAX_INJECTED_SUMMARIES} recent recaps at Start Call
+                      (off by default so recaps stay history-only).
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    disabled={!memoryEnabled}
+                    aria-checked={memoryEnabled && personaMemory.injectRecaps}
+                    aria-label="Include Call Recaps in calls"
+                    data-testid="toggle-inject-recaps"
+                    onClick={() => void handleToggleInjectRecaps()}
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
+                      memoryEnabled && personaMemory.injectRecaps
+                        ? 'bg-[#5865F2]'
+                        : 'bg-white/[0.12]'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                        memoryEnabled && personaMemory.injectRecaps
+                          ? 'translate-x-6'
+                          : 'translate-x-1'
                       }`}
                     />
                   </button>
@@ -439,69 +873,357 @@ export function MemoryDrawer({
             </div>
           ) : activeTab === 'global' ? (
             <div role="tabpanel" className="space-y-4">
-              {!personaMemory.useGlobalMemory && (
+              {!memoryEnabled ? (
                 <div className="rounded-lg border border-[#F0B232]/40 bg-[#262014] px-3 py-2 text-xs text-[#FCE4B3]">
-                  Global Memory is currently toggled <strong>off</strong> for {persona.name}. Enable{' '}
-                  <em>Include Global Memory</em> on the Persona tab to inject it for this persona.
+                  <strong>Memory: Off</strong> for {persona.name}. Enable{' '}
+                  <em>Memory Enabled</em> on the Persona tab to inject Global &amp; About You facts.
                 </div>
-              )}
+              ) : !personaMemory.useGlobalMemory ? (
+                <div className="rounded-lg border border-[#F0B232]/40 bg-[#262014] px-3 py-2 text-xs text-[#FCE4B3]">
+                  <strong>Include Global &amp; About You</strong> is toggled off for {persona.name}.
+                  Enable it on the Persona tab to share these facts in calls.
+                </div>
+              ) : null}
 
-              <div className="space-y-2">
+              {/* Compact About You Structured Profile */}
+              <section
+                aria-label="About You profile"
+                data-testid="about-you-profile"
+                className="space-y-3 rounded-xl border border-hairline bg-[#131417] p-3.5"
+              >
                 <div className="flex items-center justify-between gap-2">
-                  <label
-                    htmlFor="global-memory-textarea"
-                    className="text-xs font-semibold text-[#DBDEE1]"
-                  >
-                    Shared across all personas
+                  <div>
+                    <h3 className="text-xs font-semibold text-[#F2F3F5]">About You</h3>
+                    <p className="text-[11px] text-[#80848E]">
+                      Optional profile shared when <em>Include Global &amp; About You</em> is on.
+                    </p>
+                  </div>
+                  {profileFeedback && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[#23A55A]/15 px-2 py-0.5 text-[10px] font-medium text-[#57F287]">
+                      <Check className="h-3 w-3" aria-hidden="true" />
+                      <span>{profileFeedback}</span>
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="about-you-name"
+                      className="block text-[11px] font-medium text-[#B5BAC1]"
+                    >
+                      Name / Nickname
+                    </label>
+                    <input
+                      id="about-you-name"
+                      type="text"
+                      autoComplete="name"
+                      maxLength={MAX_ABOUT_YOU_FIELD_CHARS}
+                      value={profileDraft.name}
+                      onChange={(e) =>
+                        setProfileDraft((prev) => ({ ...prev, name: e.target.value }))
+                      }
+                      placeholder="e.g. Alex"
+                      className="h-8 w-full rounded-lg border border-hairline bg-canvas px-2.5 text-xs text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="about-you-birthday"
+                      className="block text-[11px] font-medium text-[#B5BAC1]"
+                    >
+                      Birthday / Age
+                    </label>
+                    <input
+                      id="about-you-birthday"
+                      type="text"
+                      autoComplete="bday"
+                      maxLength={MAX_ABOUT_YOU_FIELD_CHARS}
+                      value={profileDraft.birthdayOrAge}
+                      onChange={(e) =>
+                        setProfileDraft((prev) => ({ ...prev, birthdayOrAge: e.target.value }))
+                      }
+                      placeholder="e.g. Oct 12 / 28"
+                      className="h-8 w-full rounded-lg border border-hairline bg-canvas px-2.5 text-xs text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="about-you-gender"
+                      className="block text-[11px] font-medium text-[#B5BAC1]"
+                    >
+                      Gender
+                    </label>
+                    <input
+                      id="about-you-gender"
+                      type="text"
+                      maxLength={MAX_ABOUT_YOU_FIELD_CHARS}
+                      value={profileDraft.gender}
+                      onChange={(e) =>
+                        setProfileDraft((prev) => ({ ...prev, gender: e.target.value }))
+                      }
+                      placeholder="Optional"
+                      className="h-8 w-full rounded-lg border border-hairline bg-canvas px-2.5 text-xs text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="about-you-location"
+                      className="block text-[11px] font-medium text-[#B5BAC1]"
+                    >
+                      Location
+                    </label>
+                    <input
+                      id="about-you-location"
+                      type="text"
+                      autoComplete="address-level2"
+                      maxLength={MAX_ABOUT_YOU_FIELD_CHARS}
+                      value={profileDraft.location}
+                      onChange={(e) =>
+                        setProfileDraft((prev) => ({ ...prev, location: e.target.value }))
+                      }
+                      placeholder="e.g. Toronto, EST"
+                      className="h-8 w-full rounded-lg border border-hairline bg-canvas px-2.5 text-xs text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] text-[#B5BAC1] select-none">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(profileDraft.syncToGlobalMemory)}
+                      onChange={(e) =>
+                        setProfileDraft((prev) => ({
+                          ...prev,
+                          syncToGlobalMemory: e.target.checked,
+                        }))
+                      }
+                      className="h-3.5 w-3.5 rounded border-hairline bg-canvas accent-[#5865F2]"
+                    />
+                    <span>Copy to Global Memory</span>
                   </label>
-                  <span className="font-mono text-[11px] tabular-nums text-[#80848E]">
-                    {globalDraft.length}/{MAX_GLOBAL_MEMORY_CHARS}
-                  </span>
-                </div>
 
-                <textarea
-                  id="global-memory-textarea"
-                  value={globalDraft}
-                  onChange={(e) => setGlobalDraft(e.target.value)}
-                  maxLength={MAX_GLOBAL_MEMORY_CHARS}
-                  rows={11}
-                  placeholder="Durable facts about you shared across personas (e.g. your name, timezone, work, pets, hardware, long-term preferences)..."
-                  className="w-full resize-y rounded-xl border border-hairline bg-canvas px-3.5 py-3 text-sm leading-relaxed text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
-                />
-
-                <div className="flex items-center justify-end pt-0.5">
-                  <button
-                    type="button"
-                    onClick={() => void handleSaveGlobalClick()}
-                    disabled={savingGlobal || !globalDirty}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#5865F2] px-3.5 text-xs font-semibold text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-elevated-2 disabled:text-[#80848E] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                  >
-                    {savingGlobal ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                    ) : savedGlobalFlash ? (
-                      <Check className="h-3.5 w-3.5 text-[#57F287]" aria-hidden="true" />
-                    ) : (
-                      <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                  <div className="flex items-center gap-1.5">
+                    {hasProfileValues && missingProfileCount > 0 && !profileDraft.syncToGlobalMemory && (
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveAboutYouProfile(true)}
+                        disabled={savingProfile}
+                        title="Add missing About You facts to Global Memory without duplicates"
+                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2.5 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white disabled:opacity-45"
+                      >
+                        <Copy className="h-3 w-3" aria-hidden="true" />
+                        <span>Copy to Global</span>
+                      </button>
                     )}
-                    <span>{savedGlobalFlash ? 'Saved' : 'Save Global Memory'}</span>
-                  </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveAboutYouProfile(false)}
+                      disabled={
+                        savingProfile ||
+                        (!profileDirty &&
+                          !(Boolean(profileDraft.syncToGlobalMemory) && missingProfileCount > 0))
+                      }
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#5865F2] px-3 text-xs font-semibold text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-elevated-2 disabled:text-[#80848E] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                    >
+                      {savingProfile ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      <span>
+                        {profileDraft.syncToGlobalMemory && missingProfileCount > 0
+                          ? 'Save & Copy'
+                          : 'Save Profile'}
+                      </span>
+                    </button>
+                  </div>
                 </div>
+              </section>
+
+              {/* Global Memory Bullet Items */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[#DBDEE1]">
+                    Global Memory items
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-[11px] tabular-nums text-[#80848E]">
+                      {(editGlobalRaw ? globalDraft : globalMemory.content).length}/
+                      {MAX_GLOBAL_MEMORY_CHARS}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGlobalDraft(globalMemory.content);
+                        setEditGlobalRaw((v) => !v);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-hairline bg-elevated px-2 py-0.5 text-[11px] font-medium text-[#B5BAC1] transition-colors hover:bg-elevated-2 hover:text-white"
+                    >
+                      <Pencil className="h-2.5 w-2.5" aria-hidden="true" />
+                      <span>{editGlobalRaw ? 'Bullets' : 'Raw'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {editGlobalRaw ? (
+                  <div className="space-y-2">
+                    <textarea
+                      id="global-memory-textarea"
+                      aria-label="Raw Global Memory notes"
+                      value={globalDraft}
+                      onChange={(e) => setGlobalDraft(e.target.value)}
+                      maxLength={MAX_GLOBAL_MEMORY_CHARS}
+                      rows={9}
+                      placeholder="- Durable facts about you shared across personas (e.g. hardware, timezone, work, pets, long-term preferences)..."
+                      className="w-full resize-y rounded-xl border border-hairline bg-canvas px-3.5 py-3 text-sm leading-relaxed text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
+                    />
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setGlobalDraft(globalMemory.content);
+                          setEditGlobalRaw(false);
+                        }}
+                        className="h-8 rounded-lg px-2.5 text-xs font-medium text-[#949BA4] hover:bg-elevated hover:text-white"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveGlobalRawClick()}
+                        disabled={savingGlobal || !globalDirty}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#5865F2] px-3 text-xs font-semibold text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-elevated-2 disabled:text-[#80848E]"
+                      >
+                        {savingGlobal ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        ) : savedGlobalFlash ? (
+                          <Check className="h-3.5 w-3.5 text-[#57F287]" aria-hidden="true" />
+                        ) : (
+                          <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                        <span>{savedGlobalFlash ? 'Saved' : 'Save'}</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {globalItems.length === 0 ? (
+                      <div className="rounded-xl border border-dashed border-hairline bg-[#131417] px-4 py-5 text-center text-xs text-[#80848E]">
+                        No global memory items yet. Add durable cross-persona facts below (e.g.,
+                        hardware, work, pets, preferences).
+                      </div>
+                    ) : (
+                      <ul
+                        className="space-y-1.5"
+                        data-testid="global-memory-items"
+                      >
+                        {globalItems.map((item, idx) => (
+                          <li
+                            key={`${idx}-${item}`}
+                            className="group flex items-start justify-between gap-2 rounded-xl border border-hairline bg-[#131417] px-3 py-2 text-xs leading-relaxed text-[#E3E5E8]"
+                          >
+                            <div className="flex min-w-0 items-start gap-2">
+                              <span
+                                aria-hidden="true"
+                                className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-[#57F287]/75"
+                              />
+                              <span className="break-words">{item}</span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void handleRemoveGlobalItem(idx)}
+                              disabled={savingGlobal}
+                              aria-label={`Delete global memory item: ${item}`}
+                              title="Remove item"
+                              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[#6D717A] transition-colors hover:bg-[#2E1A1C] hover:text-[#F2797D] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                            >
+                              <X className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    <form onSubmit={(e) => void handleAddGlobalItem(e)} className="flex gap-2">
+                      <input
+                        type="text"
+                        value={newGlobalItem}
+                        onChange={(e) => setNewGlobalItem(e.target.value)}
+                        placeholder="+ Add global memory item..."
+                        aria-label="Add global memory item"
+                        maxLength={240}
+                        className="h-9 min-w-0 flex-1 rounded-lg border border-hairline bg-canvas px-3 text-xs text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        disabled={savingGlobal || !newGlobalItem.trim()}
+                        className="inline-flex h-9 shrink-0 items-center gap-1 rounded-lg border border-hairline bg-elevated px-3 text-xs font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                      >
+                        <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Add</span>
+                      </button>
+                    </form>
+                  </div>
+                )}
               </div>
             </div>
           ) : (
             <div role="tabpanel" className="space-y-3">
-              <p className="text-xs leading-relaxed text-[#80848E]">
-                The latest <strong className="text-[#DBDEE1]">{DEFAULT_MAX_INJECTED_SUMMARIES}</strong>{' '}
-                call recaps for {persona.name} are injected automatically when a call starts.
-              </p>
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-hairline bg-[#131417] px-3.5 py-2.5">
+                <p className="text-xs leading-relaxed text-[#949BA4]">
+                  {!memoryEnabled ? (
+                    <>
+                      <strong className="text-[#FCE4B3]">Memory: Off</strong> — recaps are kept as
+                      call history only.
+                    </>
+                  ) : personaMemory.injectRecaps ? (
+                    <>
+                      Up to <strong className="text-[#DBDEE1]">{DEFAULT_MAX_INJECTED_SUMMARIES}</strong>{' '}
+                      latest recaps are injected at Start Call.
+                    </>
+                  ) : (
+                    <>
+                      Saved as call history only. Toggle on to inject recaps into calls alongside
+                      persona facts.
+                    </>
+                  )}
+                </p>
+                <button
+                  type="button"
+                  role="switch"
+                  disabled={!memoryEnabled}
+                  aria-checked={memoryEnabled && personaMemory.injectRecaps}
+                  aria-label="Include Call Recaps in calls"
+                  onClick={() => void handleToggleInjectRecaps()}
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
+                    memoryEnabled && personaMemory.injectRecaps
+                      ? 'bg-[#5865F2]'
+                      : 'bg-white/[0.12]'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                      memoryEnabled && personaMemory.injectRecaps
+                        ? 'translate-x-6'
+                        : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
 
               {summaries.length === 0 ? (
                 <div className="flex min-h-[180px] flex-col items-center justify-center rounded-xl border border-dashed border-hairline bg-[#131417] px-5 py-8 text-center">
                   <Clock className="h-6 w-6 text-[#6D717A]" aria-hidden="true" />
-                  <p className="mt-2.5 text-sm font-medium text-[#B5BAC1]">No call summaries yet</p>
+                  <p className="mt-2.5 text-sm font-medium text-[#B5BAC1]">No call recaps yet</p>
                   <p className="mt-1 max-w-xs text-xs leading-relaxed text-[#80848E]">
                     Finish a call with 2+ turns or click <strong>Consolidate Now</strong> on the
-                    Persona tab to generate a crisp recap.
+                    Persona tab to save a crisp 1-sentence recap.
                   </p>
                 </div>
               ) : (
@@ -540,14 +1262,16 @@ export function MemoryDrawer({
                               <span>{item.messageCount} turns</span>
                             </>
                           )}
-                          {idx < DEFAULT_MAX_INJECTED_SUMMARIES && (
-                            <span
-                              title="Included in next Start Call memory"
-                              className="rounded bg-[#23A55A]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#57F287]"
-                            >
-                              Active
-                            </span>
-                          )}
+                          {memoryEnabled &&
+                            personaMemory.injectRecaps &&
+                            idx < DEFAULT_MAX_INJECTED_SUMMARIES && (
+                              <span
+                                title="Included in next Start Call memory"
+                                className="rounded bg-[#23A55A]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#57F287]"
+                              >
+                                Injected
+                              </span>
+                            )}
                         </div>
 
                         <button

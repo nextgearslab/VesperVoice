@@ -64,7 +64,7 @@ Critical engine invariants to preserve:
 - `src/components/MiniCallOverlay.tsx` — Document Picture-in-Picture mini call overlay.
 - `src/components/PersonaAvatar.tsx` — Color, icon, or image avatar renderer for personas.
 - `src/components/TelemetryStrip.tsx` — Compact Discord-style Signal Pill (default) expanding to full Pro Telemetry strip.
-- `src/components/MemoryDrawer.tsx` — 3-layer Living Memory drawer (`Persona`, `Global`, `Recaps` tabs, `autoUpdate` & `useGlobalMemory` toggles, manual `Consolidate Now`, 1-click recap delete).
+- `src/components/MemoryDrawer.tsx` — 3-layer Living Memory drawer (`Persona`, `Global` with compact `About You` structured profile & `Copy to Global Memory`, `Recaps` tabs; individual pruneable bullet items with `+ Add item` + optional raw edit; unambiguous `Memory Enabled`, `Include Global & About You`, `Auto-update after calls`, and `Include Call Recaps in calls` toggles; manual `Consolidate Now`; 1-click recap delete).
 - `src/components/PersonaModal.tsx` — Persona Customize / Create / AI Generate modal (voice preview, mode, avatar, raw `System Instructions`).
 - `src/components/SettingsDrawer.tsx` — Call Settings drawer (BYOK API key, Live model, Google Search toggle, PTT, audio devices, JSON export/import).
 - `src/components/ActivityLogDrawer.tsx` — Live call & memory event log drawer.
@@ -83,7 +83,7 @@ Critical engine invariants to preserve:
 
 ### Client Storage, API Sync & Pure Utilities (`src/utils/`)
 - `src/utils/syncClient.ts` — Typed REST client for auth, personas, messages (`clearDbMessages`, `deleteDbMessage`, `resetDbPersona`), settings, bulk import, usage/stats, admin, and 3-layer memory endpoints.
-- `src/utils/memoryHelpers.ts` — Pure 3-layer memory types, defaults, `composeSystemInstructionWithMemory`, `parseMemoryConsolidationPayload`, `rewritePersonaNameInMemoryText`, `formatMemoryInjectionLog`, `shouldRunPostCallConsolidation`, and sanitizers.
+- `src/utils/memoryHelpers.ts` — Pure 3-layer memory types (`AboutYouProfile`, `GlobalMemoryState`, `PersonaMemoryState`), defaults (`memoryEnabled: true`, `injectRecaps: false`), `ensurePersonaNameInInstruction`, `systemInstructionMentionsPersonaName`, `composeSystemInstructionWithMemory`, `parseMemoryBulletItems`, `serializeMemoryBulletItems`, `addMemoryBulletItem`, `removeMemoryBulletItem`, `syncAboutYouToGlobalMemory`, `parseMemoryConsolidationPayload`, `rewritePersonaNameInMemoryText`, `formatMemoryInjectionLog`, `shouldRunPostCallConsolidation`, and sanitizers.
 - `src/utils/memoryStorage.ts` — Local-only fallback persistence (`vesper_memory_state_v1`) for global memory, per-persona memory, call summaries, and `resetPersonaMemoryInStore`.
 - `src/utils/personaStorage.ts` — Persona store types, starter creation, CRUD, and `clearPersonaChatInStore`.
 - `src/utils/settingsStorage.ts` — Local settings persistence and `VoiceEngineMode` types.
@@ -93,7 +93,7 @@ Critical engine invariants to preserve:
 - `src/utils/*.test.ts` — DB-free unit tests (`audioCodec`, `backupTransfer`, `duplexClient`, `liveSessionLogic`, `overhaulFeatures`, `personaGenerator`, `personaStorage`, `phase1–4Features`, `telemetry`, `upgradeFeatures`, `voicePreview`; `90/90` passing baseline).
 
 ### Postgres Schema Overview (`src/server/db.ts`)
-- `users`, `sessions` (30-day HTTP-only cookie), `user_settings` (AES-256-GCM encrypted API key), `personas`, `messages`, `usage_sessions`, `user_global_memory`, `persona_memory`, `call_summaries`, `invite_codes`, `app_config`.
+- `users`, `sessions` (30-day HTTP-only cookie), `user_settings` (AES-256-GCM encrypted API key), `personas`, `messages`, `usage_sessions`, `user_global_memory` (`content`, `profile_json` JSONB), `persona_memory` (`content`, `memory_enabled`, `auto_update`, `use_global_memory`, `inject_recaps`), `call_summaries`, `invite_codes`, `app_config`.
 
 ## 5. Persona & Voice Style Baseline
 - Natural spoken English, dynamic pacing, tangents, real pushback/banter (PG-13 / Google ToS compliant).
@@ -111,3 +111,4 @@ Always end every code-editing task with a ready-to-paste `git commit` command (n
 ## 7. Decision & Milestone Log
 - **2026-12-17:** Created `docs/VISION.md` and `GEMINI.md` to lock in the personal-first Discord Workbench vision, define honest session-reset & opt-in/non-harping memory rails, and establish a living codebase map.
 - **2026-12-17:** Replaced `"New Chat"` with explicit `Clear Chat` and `Full Reset` actions (`POST /api/personas/:id/reset`, local fallback reset, and active-call consolidation suppression guards).
+- **2026-12-17:** Implemented Step 2 memory & identity upgrades: persona name self-awareness injection for Live 1 & Duplex 1, strict Persona-bullet vs 1-sentence Recap distiller separation (and legacy-name suppression), master `memory_enabled` & `inject_recaps` columns/toggles with `Memory: Off` UI indicator, structured `About You` profile (`profile_json`) with deduplicated `Copy to Global Memory`, and individual pruneable bullet items with `+ Add item`.

@@ -70,6 +70,7 @@ test('composeSystemInstructionWithMemory composes 3 layers cleanly, respects use
     globalMemory: '- Lives in Toronto\n- Uses Galaxy S25 Ultra',
     personaMemory: '- Building Vesper Voice Phase 3',
     useGlobalMemory: true,
+    injectRecaps: true,
     recentSummaries: summaries,
   });
 
@@ -91,6 +92,7 @@ test('composeSystemInstructionWithMemory composes 3 layers cleanly, respects use
     globalMemory: '- Lives in Toronto',
     personaMemory: '- Prefers dark mode',
     useGlobalMemory: false,
+    injectRecaps: true,
     recentSummaries: summaries.slice(0, 1),
   });
   assert.ok(!withoutGlobal.includes('Lives in Toronto'));

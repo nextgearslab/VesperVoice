@@ -59,12 +59,15 @@ import { imageBlobToVisionFrame } from './utils/imageFrame';
 import {
   composeSystemInstructionWithMemory,
   createDefaultPersonaMemory,
+  createEmptyAboutYouProfile,
   formatMemoryInjectionLog,
+  hasAboutYouProfileContent,
   MAX_CONSOLIDATION_TRANSCRIPT_LINES,
   rewritePersonaNameInMemoryText,
+  sanitizeAboutYouProfile,
   shouldRunPostCallConsolidation,
 } from './utils/memoryHelpers';
-import type { MemoryTranscriptLine } from './utils/memoryHelpers';
+import type { AboutYouProfile, MemoryTranscriptLine } from './utils/memoryHelpers';
 import {
   getPersonaMemoryBundle,
   loadLocalMemoryStore,
@@ -326,7 +329,11 @@ export default function App() {
         const [personasRes, settingsRes, globalMemRes] = await Promise.all([
           fetchDbPersonas(),
           fetchDbSettings(),
-          fetchDbGlobalMemory().catch(() => ({ content: '', updatedAt: null })),
+          fetchDbGlobalMemory().catch(() => ({
+            content: '',
+            profile: createEmptyAboutYouProfile(),
+            updatedAt: null,
+          })),
         ]);
         if (cancelled) return;
 
@@ -495,17 +502,25 @@ export default function App() {
     () =>
       composeSystemInstructionWithMemory({
         baseInstruction: activePersona.systemInstruction,
+        personaName: activePersona.name,
+        memoryEnabled: activeMemoryBundle.memory.memoryEnabled,
         globalMemory: memoryStore.global.content,
+        aboutYouProfile: memoryStore.global.profile,
         personaMemory: activeMemoryBundle.memory.content,
         useGlobalMemory: activeMemoryBundle.memory.useGlobalMemory,
+        injectRecaps: activeMemoryBundle.memory.injectRecaps,
         recentSummaries: activeMemoryBundle.summaries,
       }),
     [
+      activePersona.name,
       activePersona.systemInstruction,
       activeMemoryBundle.memory.content,
+      activeMemoryBundle.memory.memoryEnabled,
       activeMemoryBundle.memory.useGlobalMemory,
+      activeMemoryBundle.memory.injectRecaps,
       activeMemoryBundle.summaries,
       memoryStore.global.content,
+      memoryStore.global.profile,
     ]
   );
 
@@ -585,17 +600,24 @@ export default function App() {
   const rawStartCall = isDuplexMode ? duplexCall.startCall : liveCall.startCall;
   const startCall = useCallback(async () => {
     const bundle = getPersonaMemoryBundle(memoryStoreRef.current, activePersona.id);
-    const injectionMessage = formatMemoryInjectionLog({
-      personaMemory: bundle.memory.content,
-      globalMemory: memoryStoreRef.current.global.content,
-      useGlobalMemory: bundle.memory.useGlobalMemory,
-      recapCount: bundle.summaries.length,
-    });
-    if (injectionMessage) {
-      logActiveActivityEvent('info', injectionMessage);
+    if (!bundle.memory.memoryEnabled) {
+      logActiveActivityEvent('info', `Living Memory is OFF for ${activePersona.name} (stateless call)`);
+    } else {
+      const injectionMessage = formatMemoryInjectionLog({
+        memoryEnabled: bundle.memory.memoryEnabled,
+        personaMemory: bundle.memory.content,
+        globalMemory: memoryStoreRef.current.global.content,
+        aboutYouProfile: memoryStoreRef.current.global.profile,
+        useGlobalMemory: bundle.memory.useGlobalMemory,
+        injectRecaps: bundle.memory.injectRecaps,
+        recapCount: bundle.summaries.length,
+      });
+      if (injectionMessage) {
+        logActiveActivityEvent('info', injectionMessage);
+      }
     }
     return rawStartCall();
-  }, [activePersona.id, logActiveActivityEvent, rawStartCall]);
+  }, [activePersona.id, activePersona.name, logActiveActivityEvent, rawStartCall]);
   const endCall = isDuplexMode ? duplexCall.endCall : liveCall.endCall;
   const reconnectCall = isDuplexMode ? duplexCall.reconnectCall : liveCall.reconnectCall;
   const toggleMute = isDuplexMode ? duplexCall.toggleMute : liveCall.toggleMute;
@@ -651,6 +673,12 @@ export default function App() {
       const currentMemState = memoryStoreRef.current;
       const currentBundle = getPersonaMemoryBundle(currentMemState, personaId);
       const isBackground = options.trigger === 'auto' || options.trigger === 'checkpoint';
+      if (!currentBundle.memory.memoryEnabled) {
+        if (options.trigger === 'manual') {
+          throw new Error('Memory is turned off for this persona. Turn on Memory Enabled first.');
+        }
+        return;
+      }
       if (isBackground && !currentBundle.memory.autoUpdate) {
         return;
       }
@@ -685,8 +713,10 @@ export default function App() {
             ? {
                 existingGlobalMemory: currentMemState.global.content,
                 existingPersonaMemory: currentBundle.memory.content,
+                memoryEnabled: currentBundle.memory.memoryEnabled,
                 autoUpdate: currentBundle.memory.autoUpdate,
                 useGlobalMemory: currentBundle.memory.useGlobalMemory,
+                injectRecaps: currentBundle.memory.injectRecaps,
               }
             : {}),
         });
@@ -709,6 +739,7 @@ export default function App() {
             global: result.globalMemoryUpdated
               ? {
                   content: result.globalMemory.content,
+                  profile: result.globalMemory.profile ?? prev.global.profile,
                   updatedAt: result.globalMemory.updatedAt ?? new Date().toISOString(),
                 }
               : prev.global,
@@ -797,8 +828,9 @@ export default function App() {
             }));
 
           if (
+            getPersonaMemoryBundle(memoryStoreRef.current, snapshot.personaId).memory.memoryEnabled &&
             finalizedNewTurns.length - snapshot.lastCheckpointTurnCount >=
-            MID_CALL_CHECKPOINT_TURNS
+              MID_CALL_CHECKPOINT_TURNS
           ) {
             snapshot.lastCheckpointTurnCount = finalizedNewTurns.length;
             const elapsedSec = Math.max(1, Math.round((Date.now() - snapshot.startedAtMs) / 1000));
@@ -819,9 +851,14 @@ export default function App() {
     callStartSnapshotRef.current = null;
 
     const currentResetGen = resetGenerationByPersonaRef.current.get(snapshot.personaId) ?? 0;
+    const postCallMemoryEnabled = getPersonaMemoryBundle(
+      memoryStoreRef.current,
+      snapshot.personaId
+    ).memory.memoryEnabled;
     if (
       !shouldRunPostCallConsolidation({
         hadConnected: snapshot.hadConnected,
+        memoryEnabled: postCallMemoryEnabled,
         suppressedByReset: snapshot.suppressedByReset,
         resetGenerationAtStart: snapshot.resetGenerationAtStart,
         currentResetGeneration: currentResetGen,
@@ -838,7 +875,8 @@ export default function App() {
       postCallConsolidationTimerRef.current = null;
       if (
         (resetGenerationByPersonaRef.current.get(snapshot.personaId) ?? 0) !==
-        snapshot.resetGenerationAtStart
+          snapshot.resetGenerationAtStart ||
+        !getPersonaMemoryBundle(memoryStoreRef.current, snapshot.personaId).memory.memoryEnabled
       ) {
         return;
       }
@@ -881,7 +919,13 @@ export default function App() {
   }, [activePersona.captions, activePersona.id, activePersona.mode, isCallActive, runMemoryConsolidation, status]);
 
   const handleSavePersonaMemory = useCallback(
-    async (patch: { content?: string; autoUpdate?: boolean; useGlobalMemory?: boolean }) => {
+    async (patch: {
+      content?: string;
+      memoryEnabled?: boolean;
+      autoUpdate?: boolean;
+      useGlobalMemory?: boolean;
+      injectRecaps?: boolean;
+    }) => {
       const personaId = activePersona.id;
       const nowIso = new Date().toISOString();
       if (authEnabled && authUser && dbHydrated) {
@@ -911,9 +955,15 @@ export default function App() {
                 memory: {
                   ...prevBundle.memory,
                   ...(patch.content !== undefined ? { content: patch.content.trim() } : {}),
+                  ...(patch.memoryEnabled !== undefined
+                    ? { memoryEnabled: patch.memoryEnabled }
+                    : {}),
                   ...(patch.autoUpdate !== undefined ? { autoUpdate: patch.autoUpdate } : {}),
                   ...(patch.useGlobalMemory !== undefined
                     ? { useGlobalMemory: patch.useGlobalMemory }
+                    : {}),
+                  ...(patch.injectRecaps !== undefined
+                    ? { injectRecaps: patch.injectRecaps }
                     : {}),
                   updatedAt: nowIso,
                 },
@@ -927,9 +977,9 @@ export default function App() {
   );
 
   const handleSaveGlobalMemory = useCallback(
-    async (content: string) => {
+    async (patch: { content?: string; profile?: AboutYouProfile }) => {
       if (authEnabled && authUser && dbHydrated) {
-        const saved = await saveDbGlobalMemory(content);
+        const saved = await saveDbGlobalMemory(patch);
         setMemoryStore((prev) => ({
           ...prev,
           global: saved,
@@ -938,7 +988,11 @@ export default function App() {
         setMemoryStore((prev) => ({
           ...prev,
           global: {
-            content: content.trim(),
+            content: patch.content !== undefined ? patch.content.trim() : prev.global.content,
+            profile:
+              patch.profile !== undefined
+                ? sanitizeAboutYouProfile(patch.profile)
+                : sanitizeAboutYouProfile(prev.global.profile),
             updatedAt: new Date().toISOString(),
           },
         }));
@@ -997,7 +1051,10 @@ export default function App() {
     setMemoryDrawerOpen(false);
     setStatsOpen(false);
     setAdminOpen(false);
-    setMemoryStore({ global: { content: '', updatedAt: null }, byPersona: {} });
+    setMemoryStore({
+      global: { content: '', profile: createEmptyAboutYouProfile(), updatedAt: null },
+      byPersona: {},
+    });
     setHasSavedServerApiKey(false);
     setSavedApiKeyPreview(null);
     setCustomApiKey('');
@@ -1244,14 +1301,18 @@ export default function App() {
             })
             .catch(() => {});
         }
-        if (isCallActive && !modeChanged && instructionChanged) {
+        if (isCallActive && !modeChanged && (instructionChanged || Boolean(renamedFrom))) {
           const latestBundle = getPersonaMemoryBundle(memoryStoreRef.current, editingId);
           syncLiveSystemInstruction(
             composeSystemInstructionWithMemory({
               baseInstruction: draft.systemInstruction,
+              personaName: trimmedNextName || prevPersona?.name,
+              memoryEnabled: latestBundle.memory.memoryEnabled,
               globalMemory: memoryStoreRef.current.global.content,
+              aboutYouProfile: memoryStoreRef.current.global.profile,
               personaMemory: latestBundle.memory.content,
               useGlobalMemory: latestBundle.memory.useGlobalMemory,
+              injectRecaps: latestBundle.memory.injectRecaps,
               recentSummaries: latestBundle.summaries,
             })
           );
@@ -1717,10 +1778,14 @@ export default function App() {
 
   const hasCustomApiKey = customApiKey.trim().length > 0 || hasSavedServerApiKey;
   const isActivePersonaConsolidating = consolidatingPersonaIds.includes(activePersona.id);
+  const isActivePersonaMemoryEnabled = activeMemoryBundle.memory.memoryEnabled !== false;
   const hasActiveLivingMemory = Boolean(
-    activeMemoryBundle.memory.content.trim() ||
-      (activeMemoryBundle.memory.useGlobalMemory && memoryStore.global.content.trim()) ||
-      activeMemoryBundle.summaries.length > 0
+    isActivePersonaMemoryEnabled &&
+      (activeMemoryBundle.memory.content.trim() ||
+        (activeMemoryBundle.memory.useGlobalMemory &&
+          (memoryStore.global.content.trim() ||
+            hasAboutYouProfileContent(memoryStore.global.profile))) ||
+        (activeMemoryBundle.memory.injectRecaps && activeMemoryBundle.summaries.length > 0))
   );
   const canConsolidateActivePersona =
     extractSpokenCaptions(activePersona.captions, MAX_CONSOLIDATION_TRANSCRIPT_LINES).length >= 2;
@@ -1965,35 +2030,54 @@ export default function App() {
               </button>
             )}
 
-            {/* Living Memory Button */}
+            {/* Living Memory Button (shows clear "Memory: Off" badge when master toggle is disabled) */}
             <button
               type="button"
               onClick={() => setMemoryDrawerOpen(true)}
-              aria-label="Open Living Memory"
+              aria-label={
+                isActivePersonaMemoryEnabled
+                  ? 'Open Living Memory'
+                  : `Living Memory is off for ${activePersona.name} — click to configure`
+              }
               aria-expanded={memoryDrawerOpen}
               data-testid="memory-drawer-button"
               title={
-                isActivePersonaConsolidating
-                  ? `Consolidating ${activePersona.name}'s living memory...`
-                  : hasActiveLivingMemory
-                    ? `Living Memory active for ${activePersona.name}`
-                    : `Open Living Memory for ${activePersona.name}`
+                !isActivePersonaMemoryEnabled
+                  ? `Memory: Off for ${activePersona.name} (click to open Living Memory)`
+                  : isActivePersonaConsolidating
+                    ? `Consolidating ${activePersona.name}'s living memory...`
+                    : hasActiveLivingMemory
+                      ? `Living Memory active for ${activePersona.name}`
+                      : `Open Living Memory for ${activePersona.name}`
               }
-              className={`relative inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
-                memoryDrawerOpen
-                  ? 'bg-[#5865F2]/20 text-[#C5CCFF]'
-                  : 'text-[#8B909A] hover:bg-white/[0.07] hover:text-[#F2F3F5]'
+              className={`relative inline-flex h-9 shrink-0 items-center justify-center rounded-xl transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
+                !isActivePersonaMemoryEnabled
+                  ? 'gap-1.5 border border-[#F0B232]/40 bg-[#262014] px-2.5 text-xs font-medium text-[#FCE4B3] hover:bg-[#312919]'
+                  : memoryDrawerOpen
+                    ? 'w-9 bg-[#5865F2]/20 text-[#C5CCFF]'
+                    : 'w-9 text-[#8B909A] hover:bg-white/[0.07] hover:text-[#F2F3F5]'
               }`}
             >
               {isActivePersonaConsolidating ? (
                 <Loader2 className="h-4 w-4 animate-spin text-[#9BA6FA]" aria-hidden="true" />
               ) : (
                 <Brain
-                  className={`h-4 w-4 ${hasActiveLivingMemory ? 'text-[#9BA6FA]' : ''}`}
+                  className={`h-4 w-4 ${
+                    !isActivePersonaMemoryEnabled
+                      ? 'text-[#F0B232]'
+                      : hasActiveLivingMemory
+                        ? 'text-[#9BA6FA]'
+                        : ''
+                  }`}
                   aria-hidden="true"
                 />
               )}
-              {(hasActiveLivingMemory || isActivePersonaConsolidating) && (
+              {!isActivePersonaMemoryEnabled && (
+                <span data-testid="memory-off-badge" className="whitespace-nowrap">
+                  Memory: Off
+                </span>
+              )}
+              {isActivePersonaMemoryEnabled && (hasActiveLivingMemory || isActivePersonaConsolidating) && (
                 <span
                   aria-hidden="true"
                   className={`absolute top-2 right-2 h-1.5 w-1.5 rounded-full ${

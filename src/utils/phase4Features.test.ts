@@ -142,8 +142,10 @@ test('computeClientFallbackStats aggregates local personas, call summaries, stre
         memory: {
           personaId: personas[0].id,
           content: '',
+          memoryEnabled: true,
           autoUpdate: true,
           useGlobalMemory: true,
+          injectRecaps: false,
           updatedAt: null,
         },
         summaries: [
@@ -162,8 +164,10 @@ test('computeClientFallbackStats aggregates local personas, call summaries, stre
         memory: {
           personaId: personas[1].id,
           content: '',
+          memoryEnabled: true,
           autoUpdate: true,
           useGlobalMemory: true,
+          injectRecaps: false,
           updatedAt: null,
         },
         summaries: [

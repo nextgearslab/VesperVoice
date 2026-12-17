@@ -1,10 +1,22 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildMemoryConsolidationSystemInstruction } from '../server/memoryEngine.ts';
 import {
+  buildMemoryConsolidationSystemInstruction,
+  buildMemoryConsolidationUserPrompt,
+} from '../server/memoryEngine.ts';
+import {
+  addMemoryBulletItem,
+  composeSystemInstructionWithMemory,
+  createDefaultPersonaMemory,
+  ensurePersonaNameInInstruction,
   formatMemoryInjectionLog,
+  parseMemoryBulletItems,
+  removeMemoryBulletItem,
   rewritePersonaNameInMemoryText,
+  serializeMemoryBulletItems,
   shouldRunPostCallConsolidation,
+  syncAboutYouToGlobalMemory,
+  systemInstructionMentionsPersonaName,
 } from './memoryHelpers.ts';
 import {
   loadLocalMemoryStore,
@@ -359,8 +371,10 @@ test('resetPersonaMemoryInStore wipes target persona notes and summaries while p
         memory: {
           personaId: 'persona-a',
           content: '- Building Vesper Voice together',
+          memoryEnabled: false,
           autoUpdate: false,
           useGlobalMemory: false,
+          injectRecaps: true,
           updatedAt: '2026-12-16T12:00:00.000Z',
         },
         summaries: [
@@ -379,8 +393,10 @@ test('resetPersonaMemoryInStore wipes target persona notes and summaries while p
         memory: {
           personaId: 'persona-b',
           content: '- Loves sci-fi movies',
+          memoryEnabled: true,
           autoUpdate: true,
           useGlobalMemory: true,
+          injectRecaps: false,
           updatedAt: '2026-12-15T12:00:00.000Z',
         },
         summaries: [
@@ -403,8 +419,10 @@ test('resetPersonaMemoryInStore wipes target persona notes and summaries while p
   // Target persona's memory notes & recaps wiped, toggle preferences preserved
   assert.equal(reset.byPersona['persona-a'].memory.content, '');
   assert.equal(reset.byPersona['persona-a'].memory.updatedAt, null);
+  assert.equal(reset.byPersona['persona-a'].memory.memoryEnabled, false);
   assert.equal(reset.byPersona['persona-a'].memory.autoUpdate, false);
   assert.equal(reset.byPersona['persona-a'].memory.useGlobalMemory, false);
+  assert.equal(reset.byPersona['persona-a'].memory.injectRecaps, true);
   assert.deepEqual(reset.byPersona['persona-a'].summaries, []);
 
   // Global memory untouched
@@ -426,8 +444,10 @@ test('resetPersonaMemoryInStore wipes target persona notes and summaries while p
   assert.equal(reloaded.global.content, initial.global.content);
   assert.equal(reloaded.byPersona['persona-a'].memory.content, '');
   assert.equal(reloaded.byPersona['persona-a'].summaries.length, 0);
+  assert.equal(reloaded.byPersona['persona-a'].memory.memoryEnabled, false);
   assert.equal(reloaded.byPersona['persona-a'].memory.autoUpdate, false);
   assert.equal(reloaded.byPersona['persona-a'].memory.useGlobalMemory, false);
+  assert.equal(reloaded.byPersona['persona-a'].memory.injectRecaps, true);
   assert.equal(reloaded.byPersona['persona-b'].summaries.length, 1);
 });
 
@@ -504,5 +524,270 @@ test('shouldRunPostCallConsolidation blocks late distillation after Clear Chat o
     }),
     false
   );
+
+  // Blocked if master memoryEnabled toggle is OFF
+  assert.equal(
+    shouldRunPostCallConsolidation({
+      hadConnected: true,
+      memoryEnabled: false,
+      suppressedByReset: false,
+      resetGenerationAtStart: 0,
+      currentResetGeneration: 0,
+    }),
+    false
+  );
+});
+
+test('persona name self-awareness injects identity once when missing and avoids duplicates', () => {
+  const genericBase =
+    'Role & Identity:\nYou are a real person — a sharp, quick-witted friend hanging out on Discord.';
+  const injected = ensurePersonaNameInInstruction(genericBase, 'Maya');
+  assert.ok(injected.startsWith('Your name is "Maya".\n\nRole & Identity:'));
+  // Idempotent: calling again must NOT duplicate
+  assert.equal(ensurePersonaNameInInstruction(injected, 'Maya'), injected);
+
+  // Already explicitly stating the name in custom prompt does not duplicate
+  const explicitYouAre = 'You are Maya, a sharp friend on voice chat.';
+  assert.equal(systemInstructionMentionsPersonaName(explicitYouAre, 'Maya'), true);
+  assert.equal(ensurePersonaNameInInstruction(explicitYouAre, 'Maya'), explicitYouAre);
+
+  const explicitHeader = 'Name: Marcus\nYou love debugging shaders.';
+  assert.equal(systemInstructionMentionsPersonaName(explicitHeader, 'Marcus'), true);
+  assert.equal(ensurePersonaNameInInstruction(explicitHeader, 'Marcus'), explicitHeader);
+
+  // Ordinary word collision ("max" in prose) must still inject identity for persona named "Max"
+  const wordCollision = 'You are a friend. Keep replies to max 2 sentences.';
+  assert.equal(systemInstructionMentionsPersonaName(wordCollision, 'Max'), false);
+  assert.ok(ensurePersonaNameInInstruction(wordCollision, 'Max').startsWith('Your name is "Max".'));
+
+  // Works inside composeSystemInstructionWithMemory even with zero memory
+  const composed = composeSystemInstructionWithMemory({
+    baseInstruction: genericBase,
+    personaName: 'Maya',
+    memoryEnabled: true,
+    personaMemory: '',
+    globalMemory: '',
+  });
+  assert.ok(composed.startsWith('Your name is "Maya".\n\nRole & Identity:'));
+  assert.ok(!composed.includes('[LIVING MEMORY'));
+});
+
+test('memoryEnabled: false skips all memory, About You profile, and recap injection while keeping persona identity', () => {
+  const defaults = createDefaultPersonaMemory('p-maya');
+  assert.equal(defaults.memoryEnabled, true);
+  assert.equal(defaults.injectRecaps, false);
+
+  const composedOff = composeSystemInstructionWithMemory({
+    baseInstruction: 'You are a quick-witted friend.',
+    personaName: 'Maya',
+    memoryEnabled: false,
+    personaMemory: '- Builds Vesper Voice',
+    globalMemory: '- Uses Galaxy S25 Ultra',
+    aboutYouProfile: {
+      name: 'Alex',
+      birthdayOrAge: '28',
+      gender: 'Male',
+      location: 'Toronto',
+      syncToGlobalMemory: true,
+    },
+    useGlobalMemory: true,
+    injectRecaps: true,
+    recentSummaries: [{ summary: 'Debugged audio pipeline.', createdAt: '2026-12-17T12:00:00.000Z' }],
+  });
+
+  assert.equal(composedOff, 'Your name is "Maya".\n\nYou are a quick-witted friend.');
+  assert.ok(!composedOff.includes('Vesper Voice'));
+  assert.ok(!composedOff.includes('Alex'));
+  assert.ok(!composedOff.includes('Galaxy S25 Ultra'));
+  assert.ok(!composedOff.includes('Debugged audio pipeline'));
+
+  assert.equal(
+    formatMemoryInjectionLog({
+      memoryEnabled: false,
+      personaMemory: '- Builds Vesper Voice',
+      globalMemory: '- Lives in Toronto',
+      injectRecaps: true,
+      recapCount: 3,
+    }),
+    null
+  );
+});
+
+test('injectRecaps defaults off (history-only) and only injects recaps when explicitly enabled', () => {
+  const recaps = [
+    { summary: 'Talked through audio routing.', createdAt: '2026-12-16T18:00:00.000Z' },
+    { summary: 'Planned UI polish.', createdAt: '2026-12-17T18:00:00.000Z' },
+  ];
+
+  // Default / false: recaps stay out of prompt while durable persona memory stays in
+  const withoutRecaps = composeSystemInstructionWithMemory({
+    baseInstruction: 'You are Maya.',
+    personaName: 'Maya',
+    memoryEnabled: true,
+    personaMemory: '- Prefers dark mode UI',
+    injectRecaps: false,
+    recentSummaries: recaps,
+  });
+  assert.ok(withoutRecaps.includes('Prefers dark mode UI'));
+  assert.ok(!withoutRecaps.includes('Recent call recaps:'));
+  assert.ok(!withoutRecaps.includes('Talked through audio routing'));
+
+  // Omitting injectRecaps also defaults to off
+  const omittedRecaps = composeSystemInstructionWithMemory({
+    baseInstruction: 'You are Maya.',
+    personaName: 'Maya',
+    personaMemory: '- Prefers dark mode UI',
+    recentSummaries: recaps,
+  });
+  assert.ok(!omittedRecaps.includes('Recent call recaps:'));
+
+  // Turning injectRecaps ON includes recaps cleanly
+  const withRecaps = composeSystemInstructionWithMemory({
+    baseInstruction: 'You are Maya.',
+    personaName: 'Maya',
+    memoryEnabled: true,
+    personaMemory: '- Prefers dark mode UI',
+    injectRecaps: true,
+    recentSummaries: recaps,
+  });
+  assert.ok(withRecaps.includes('Recent call recaps:'));
+  assert.ok(withRecaps.includes('[2026-12-16] Talked through audio routing.'));
+  assert.ok(withRecaps.includes('[2026-12-17] Planned UI polish.'));
+
+  // Activity log counts 0 recaps when injectRecaps is false
+  assert.equal(
+    formatMemoryInjectionLog({
+      memoryEnabled: true,
+      personaMemory: 'Prefers dark mode',
+      globalMemory: '',
+      injectRecaps: false,
+      recapCount: 4,
+    }),
+    'Living Memory injected (Persona: 3w · Global: 0w · 0 recaps)'
+  );
+});
+
+test('About You profile syncs missing structured facts to Global Memory without duplicates and deduplicates prompt injection', () => {
+  const profile = {
+    name: 'Alex',
+    birthdayOrAge: 'Oct 12',
+    gender: 'Non-binary',
+    location: 'Toronto, EST',
+    syncToGlobalMemory: true,
+  };
+
+  // Existing global memory already mentions location and name in different phrasing
+  const existingGlobal = '- User lives in Toronto, EST\n- Name: Alex\n- Uses Galaxy S25 Ultra';
+  const synced = syncAboutYouToGlobalMemory(existingGlobal, profile);
+
+  // Only Birthday / Age and Gender were missing
+  assert.deepEqual(synced.addedItems, ['Birthday / Age: Oct 12', 'Gender: Non-binary']);
+  const items = parseMemoryBulletItems(synced.content);
+  assert.deepEqual(items, [
+    'User lives in Toronto, EST',
+    'Name: Alex',
+    'Uses Galaxy S25 Ultra',
+    'Birthday / Age: Oct 12',
+    'Gender: Non-binary',
+  ]);
+
+  // Running sync again adds zero duplicates
+  const syncedAgain = syncAboutYouToGlobalMemory(synced.content, profile);
+  assert.deepEqual(syncedAgain.addedItems, []);
+  assert.equal(syncedAgain.content, synced.content);
+
+  // Prompt composition includes About You facts without duplicating items already in Global Memory
+  const composed = composeSystemInstructionWithMemory({
+    baseInstruction: 'You are Maya.',
+    personaName: 'Maya',
+    memoryEnabled: true,
+    useGlobalMemory: true,
+    globalMemory: synced.content,
+    aboutYouProfile: profile,
+  });
+  const nameMatches = composed.match(/Name: Alex/g) ?? [];
+  assert.equal(nameMatches.length, 1);
+
+  // Local storage round-trip persists About You profile cleanly
+  const map = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => map.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      map.set(k, v);
+    },
+  };
+  saveLocalMemoryStore(
+    {
+      global: { content: synced.content, profile, updatedAt: '2026-12-17T12:00:00.000Z' },
+      byPersona: {},
+    },
+    storage
+  );
+  const loaded = loadLocalMemoryStore(storage);
+  assert.deepEqual(loaded.global.profile, profile);
+});
+
+test('bullet item parsing, adding, and 1-click pruning stay backwards-compatible with legacy text', () => {
+  // Parses mixed bullets, numbered items, and plain legacy paragraphs cleanly
+  const legacyRaw =
+    'Lives in Toronto and prefers dark mode.\n\n- Uses Windows PC\n* Plays indie roguelikes\n• 3. Drinks espresso';
+  const parsed = parseMemoryBulletItems(legacyRaw);
+  assert.deepEqual(parsed, [
+    'Lives in Toronto and prefers dark mode.',
+    'Uses Windows PC',
+    'Plays indie roguelikes',
+    'Drinks espresso',
+  ]);
+
+  // Serialize produces canonical "- " lines
+  const canonical = serializeMemoryBulletItems(parsed);
+  assert.equal(
+    canonical,
+    '- Lives in Toronto and prefers dark mode.\n- Uses Windows PC\n- Plays indie roguelikes\n- Drinks espresso'
+  );
+
+  // Adding a new item appends it; adding a case-insensitive duplicate is ignored
+  const added = addMemoryBulletItem(canonical, '-  Builds Vesper Voice  ');
+  assert.equal(added.added, true);
+  assert.equal(added.duplicate, false);
+  assert.equal(parseMemoryBulletItems(added.content).length, 5);
+
+  const dup = addMemoryBulletItem(added.content, 'builds vesper voice.');
+  assert.equal(dup.added, false);
+  assert.equal(dup.duplicate, true);
+  assert.equal(parseMemoryBulletItems(dup.content).length, 5);
+
+  // 1-click pruning removes only the target index
+  const pruned = removeMemoryBulletItem(added.content, 1);
+  assert.deepEqual(parseMemoryBulletItems(pruned), [
+    'Lives in Toronto and prefers dark mode.',
+    'Plays indie roguelikes',
+    'Drinks espresso',
+    'Builds Vesper Voice',
+  ]);
+
+  // Pruning the last remaining item returns empty string
+  assert.equal(removeMemoryBulletItem('- Single fact', 0), '');
+});
+
+test('memory distiller prompt separates durable persona bullets from 1-sentence recaps and uses neutral AI transcript labels', () => {
+  const sys = buildMemoryConsolidationSystemInstruction('Maya');
+  assert.match(sys, /durable "- " bullet facts/i);
+  assert.match(sys, /1-sentence chronological recap/i);
+  assert.match(sys, /N2/);
+  assert.match(sys, /NEVER copy or duplicate the "callSummary" sentence/i);
+
+  const userPrompt = buildMemoryConsolidationUserPrompt({
+    personaName: 'Maya',
+    existingGlobalMemory: '',
+    existingPersonaMemory: '',
+    transcript: [
+      { speaker: 'user', text: 'Hey, I switched to Tailwind v4.' },
+      { speaker: 'model', text: 'Nice, how is it feeling?' },
+    ],
+  });
+  assert.ok(userPrompt.includes('User: Hey, I switched to Tailwind v4.'));
+  assert.ok(userPrompt.includes('AI: Nice, how is it feeling?'));
+  assert.ok(!userPrompt.includes('Maya:'));
 });
 

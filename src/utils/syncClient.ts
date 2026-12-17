@@ -2,6 +2,7 @@ import type { LiveModelId } from '../constants/defaultPrompt';
 import type { CaptionEntry } from './captions';
 import { extractSpokenCaptions } from './captions';
 import type {
+  AboutYouProfile,
   CallSummaryEntry,
   GlobalMemoryState,
   MemoryTranscriptLine,
@@ -391,10 +392,13 @@ export async function fetchDbGlobalMemory(): Promise<GlobalMemoryState> {
   return apiJson<GlobalMemoryState>('/api/memory/global', { method: 'GET' });
 }
 
-export async function saveDbGlobalMemory(content: string): Promise<GlobalMemoryState> {
+export async function saveDbGlobalMemory(
+  payload: string | { content?: string; profile?: AboutYouProfile }
+): Promise<GlobalMemoryState> {
+  const body = typeof payload === 'string' ? { content: payload } : payload;
   return apiJson<GlobalMemoryState>('/api/memory/global', {
     method: 'PUT',
-    body: JSON.stringify({ content }),
+    body: JSON.stringify(body),
   });
 }
 
@@ -408,8 +412,10 @@ export async function saveDbPersonaMemory(
   personaId: string,
   patch: Partial<{
     content: string;
+    memoryEnabled: boolean;
     autoUpdate: boolean;
     useGlobalMemory: boolean;
+    injectRecaps: boolean;
   }>
 ): Promise<{ memory: PersonaMemoryState }> {
   return apiJson<{ memory: PersonaMemoryState }>(
@@ -436,8 +442,10 @@ export interface ConsolidateMemoryRequest {
   customApiKey?: string;
   existingGlobalMemory?: string;
   existingPersonaMemory?: string;
+  memoryEnabled?: boolean;
   autoUpdate?: boolean;
   useGlobalMemory?: boolean;
+  injectRecaps?: boolean;
   /** When true (mid-call checkpoint), updates persona/global memory without adding a duplicate call recap. */
   skipCallSummary?: boolean;
 }
@@ -479,10 +487,12 @@ export async function consolidatePersonaMemory(
         ...(payload.existingPersonaMemory !== undefined
           ? { existingPersonaMemory: payload.existingPersonaMemory }
           : {}),
+        ...(payload.memoryEnabled !== undefined ? { memoryEnabled: payload.memoryEnabled } : {}),
         ...(payload.autoUpdate !== undefined ? { autoUpdate: payload.autoUpdate } : {}),
         ...(payload.useGlobalMemory !== undefined
           ? { useGlobalMemory: payload.useGlobalMemory }
           : {}),
+        ...(payload.injectRecaps !== undefined ? { injectRecaps: payload.injectRecaps } : {}),
         ...(payload.skipCallSummary === true ? { skipCallSummary: true } : {}),
       }),
     }

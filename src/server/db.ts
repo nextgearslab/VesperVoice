@@ -135,19 +135,27 @@ CREATE INDEX IF NOT EXISTS idx_personas_user_pinned_activity
 CREATE TABLE IF NOT EXISTS user_global_memory (
   user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   content TEXT NOT NULL DEFAULT '',
+  profile_json JSONB NOT NULL DEFAULT '{}'::jsonb,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE user_global_memory ADD COLUMN IF NOT EXISTS profile_json JSONB NOT NULL DEFAULT '{}'::jsonb;
 
 CREATE TABLE IF NOT EXISTS persona_memory (
   user_id UUID NOT NULL,
   persona_id TEXT NOT NULL,
   content TEXT NOT NULL DEFAULT '',
+  memory_enabled BOOLEAN NOT NULL DEFAULT true,
   auto_update BOOLEAN NOT NULL DEFAULT true,
   use_global_memory BOOLEAN NOT NULL DEFAULT true,
+  inject_recaps BOOLEAN NOT NULL DEFAULT false,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (user_id, persona_id),
   FOREIGN KEY (user_id, persona_id) REFERENCES personas(user_id, id) ON DELETE CASCADE
 );
+
+ALTER TABLE persona_memory ADD COLUMN IF NOT EXISTS memory_enabled BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE persona_memory ADD COLUMN IF NOT EXISTS inject_recaps BOOLEAN NOT NULL DEFAULT false;
 
 CREATE TABLE IF NOT EXISTS call_summaries (
   id UUID PRIMARY KEY,

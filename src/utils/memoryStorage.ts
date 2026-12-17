@@ -1,8 +1,10 @@
 import {
   createDefaultPersonaMemory,
+  createEmptyAboutYouProfile,
   MAX_CALL_SUMMARY_CHARS,
   MAX_GLOBAL_MEMORY_CHARS,
   MAX_PERSONA_MEMORY_CHARS,
+  sanitizeAboutYouProfile,
   sanitizeMemoryText,
 } from './memoryHelpers.ts';
 import type {
@@ -28,7 +30,7 @@ function getTargetStorage(storage?: StorageLike | null): StorageLike | null {
 
 function createEmptyMemoryStore(): LocalMemoryStoreState {
   return {
-    global: { content: '', updatedAt: null },
+    global: { content: '', profile: createEmptyAboutYouProfile(), updatedAt: null },
     byPersona: {},
   };
 }
@@ -74,6 +76,7 @@ export function loadLocalMemoryStore(storage?: StorageLike | null): LocalMemoryS
       parsed.global && typeof parsed.global === 'object' ? parsed.global : { content: '', updatedAt: null };
     const globalState: GlobalMemoryState = {
       content: sanitizeMemoryText(globalObj.content, MAX_GLOBAL_MEMORY_CHARS),
+      profile: sanitizeAboutYouProfile(globalObj.profile),
       updatedAt:
         typeof globalObj.updatedAt === 'string' && Number.isFinite(Date.parse(globalObj.updatedAt))
           ? globalObj.updatedAt
@@ -89,9 +92,11 @@ export function loadLocalMemoryStore(storage?: StorageLike | null): LocalMemoryS
         const memory: PersonaMemoryState = {
           personaId,
           content: sanitizeMemoryText(memObj?.content, MAX_PERSONA_MEMORY_CHARS),
+          memoryEnabled: typeof memObj?.memoryEnabled === 'boolean' ? memObj.memoryEnabled : true,
           autoUpdate: typeof memObj?.autoUpdate === 'boolean' ? memObj.autoUpdate : true,
           useGlobalMemory:
             typeof memObj?.useGlobalMemory === 'boolean' ? memObj.useGlobalMemory : true,
+          injectRecaps: typeof memObj?.injectRecaps === 'boolean' ? memObj.injectRecaps : false,
           updatedAt:
             typeof memObj?.updatedAt === 'string' && Number.isFinite(Date.parse(memObj.updatedAt))
               ? memObj.updatedAt
