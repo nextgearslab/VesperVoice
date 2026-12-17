@@ -26,7 +26,9 @@ import {
   detectClientDeviceType,
   formatDeviceTypeLabel,
   formatModelDisplayName,
+  latchVisionUsageFlags,
   MAX_TELEMETRY_COUNTER,
+  nextUsageAction,
   normalizeDeviceType,
   normalizeUsageEngine,
   normalizeUsageModel,
@@ -309,4 +311,81 @@ test('admin telemetry formatting helpers handle byte sizes, relative recency, sh
   // Local timezone date key handles UTC offset rollover cleanly
   assert.equal(toTimeZoneDateKey(Date.parse('2026-12-18T02:00:00.000Z'), 'America/New_York'), '2026-12-17');
   assert.equal(toTimeZoneDateKey(Date.parse('2026-12-18T02:00:00.000Z'), 'UTC'), '2026-12-18');
+});
+
+test('latchVisionUsageFlags latches mid-call Watch/Camera usage monotonically and preserves across stop/rollover', () => {
+  // Call starts with no vision active
+  let state = { screenWatchUsed: false, cameraUsed: false };
+  const idleCheck = latchVisionUsageFlags(state, {
+    isWatchingScreen: false,
+    isWatchingCamera: false,
+  });
+  assert.deepEqual(idleCheck, {
+    screenWatchUsed: false,
+    cameraUsed: false,
+    newlyLatched: false,
+  });
+
+  // User enables Watch Screen mid-call -> latches & signals immediate flush
+  const watchOn = latchVisionUsageFlags(state, {
+    isWatchingScreen: true,
+    isWatchingCamera: false,
+  });
+  assert.deepEqual(watchOn, {
+    screenWatchUsed: true,
+    cameraUsed: false,
+    newlyLatched: true,
+  });
+  state = { screenWatchUsed: watchOn.screenWatchUsed, cameraUsed: watchOn.cameraUsed };
+
+  // Subsequent renders while still watching do not re-trigger immediate flush
+  const stillWatching = latchVisionUsageFlags(state, {
+    isWatchingScreen: true,
+    isWatchingCamera: false,
+  });
+  assert.equal(stillWatching.newlyLatched, false);
+  assert.equal(stillWatching.screenWatchUsed, true);
+
+  // User stops Watch Screen -> screenWatchUsed remains latched true for next 20s heartbeat & /end
+  const watchOff = latchVisionUsageFlags(state, {
+    isWatchingScreen: false,
+    isWatchingCamera: false,
+  });
+  assert.deepEqual(watchOff, {
+    screenWatchUsed: true,
+    cameraUsed: false,
+    newlyLatched: false,
+  });
+
+  // User later enables Camera in the same call -> latches cameraUsed too & signals immediate flush
+  const camOn = latchVisionUsageFlags(state, {
+    isWatchingScreen: false,
+    isWatchingCamera: true,
+  });
+  assert.deepEqual(camOn, {
+    screenWatchUsed: true,
+    cameraUsed: true,
+    newlyLatched: true,
+  });
+  state = { screenWatchUsed: camOn.screenWatchUsed, cameraUsed: camOn.cameraUsed };
+
+  // Rollover / reconnect keeps session active without ending or resetting vision latches
+  assert.equal(
+    nextUsageAction({
+      hasActiveSession: true,
+      canTrack: true,
+      isCallActive: true,
+      status: 'rolling_over',
+    }),
+    'none'
+  );
+  const afterCamOff = latchVisionUsageFlags(state, {
+    isWatchingScreen: false,
+    isWatchingCamera: false,
+  });
+  assert.deepEqual(afterCamOff, {
+    screenWatchUsed: true,
+    cameraUsed: true,
+    newlyLatched: false,
+  });
 });

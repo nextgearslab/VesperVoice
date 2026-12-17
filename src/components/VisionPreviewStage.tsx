@@ -3,17 +3,32 @@ import {
   ChevronDown,
   ChevronUp,
   Eye,
+  Maximize2,
   Monitor,
   RefreshCw,
   Square,
   SwitchCamera,
   Video,
+  X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
-import { formatByteSizeKb } from '../utils/imageFrame';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from 'react';
+import {
+  clampVisionPan,
+  clampVisionZoom,
+  formatByteSizeKb,
+  formatVisionZoomPercent,
+  stepVisionZoom,
+  VISION_ZOOM_MAX,
+  VISION_ZOOM_MIN,
+  VISION_ZOOM_PRESETS,
+} from '../utils/imageFrame';
 import type {
   CameraFacingMode,
   TransmittedVisionFrame,
+  VisionPanOffset,
   VisionWatchSource,
 } from '../utils/imageFrame';
 import type { VoiceEngineMode } from '../utils/settingsStorage';
@@ -33,6 +48,13 @@ interface VisionPreviewStageProps {
   onStopSharing: () => void;
 }
 
+function getPointerDistance(
+  a: { x: number; y: number },
+  b: { x: number; y: number }
+): number {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
 export function VisionPreviewStage({
   watchSource,
   watchStream,
@@ -47,18 +69,100 @@ export function VisionPreviewStage({
 }: VisionPreviewStageProps) {
   const [viewMode, setViewMode] = useState<PreviewMode>('live');
   const [isMinimized, setIsMinimized] = useState(false);
+  const [isExpanded, setIsExpanded] = useState(false);
   const [framePulseActive, setFramePulseActive] = useState(false);
+  const [zoom, setZoom] = useState<number>(VISION_ZOOM_MIN);
+  const [pan, setPan] = useState<VisionPanOffset>({ x: 0, y: 0 });
+  const [isInteracting, setIsInteracting] = useState(false);
+
+  const modalTitleId = useId();
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const modalVideoRef = useRef<HTMLVideoElement | null>(null);
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const lastSeqRef = useRef<number>(0);
+
+  // Live refs for smooth pointer drag & pinch-to-zoom without re-binding listeners
+  const zoomRef = useRef<number>(zoom);
+  zoomRef.current = zoom;
+  const panRef = useRef<VisionPanOffset>(pan);
+  panRef.current = pan;
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const dragOriginRef = useRef<{ pointerId: number; startX: number; startY: number; basePan: VisionPanOffset } | null>(null);
+  const pinchOriginRef = useRef<{ initialDistance: number; baseZoom: number } | null>(null);
+  const backdropPressedOutsideRef = useRef(false);
 
   const isDuplex = voiceMode === 'duplex1';
   const isCamera = watchSource === 'camera';
   const shouldMirrorLive = isCamera && cameraFacingMode === 'user';
 
-  // Re-attach MediaStream and call play() cleanly whenever switching back to Live Video,
-  // expanding from Minimized, or when watchStream updates (Switch Screen / Flip Camera).
+  const getStageDimensions = useCallback(() => {
+    const el = stageRef.current;
+    if (!el) return { width: 800, height: 500 };
+    const rect = el.getBoundingClientRect();
+    return { width: rect.width || 800, height: rect.height || 500 };
+  }, []);
+
+  const applyZoom = useCallback(
+    (nextScale: number, resetCenterIfFit = true) => {
+      const clampedScale = clampVisionZoom(nextScale);
+      setZoom(clampedScale);
+      if (clampedScale <= VISION_ZOOM_MIN && resetCenterIfFit) {
+        setPan({ x: 0, y: 0 });
+      } else {
+        const dims = getStageDimensions();
+        setPan((prev) => clampVisionPan(prev, clampedScale, dims));
+      }
+    },
+    [getStageDimensions]
+  );
+
+  const resetZoomToFit = useCallback(() => {
+    setZoom(VISION_ZOOM_MIN);
+    setPan({ x: 0, y: 0 });
+  }, []);
+
+  const openFullscreen = useCallback(() => {
+    setIsMinimized(false);
+    setZoom(VISION_ZOOM_MIN);
+    setPan({ x: 0, y: 0 });
+    setIsExpanded(true);
+  }, []);
+
+  const closeFullscreen = useCallback(() => {
+    const dialog = dialogRef.current;
+    if (dialog && dialog.open) {
+      dialog.close();
+    } else {
+      setIsExpanded(false);
+    }
+  }, []);
+
+  // Sync native top-layer <dialog> with React isExpanded state
   useEffect(() => {
-    if (isMinimized || viewMode !== 'live') return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+
+    if (isExpanded) {
+      if (!dialog.open) {
+        try {
+          dialog.showModal();
+        } catch {
+          // Ignore if already open or detached during teardown
+        }
+      }
+    } else if (dialog.open) {
+      try {
+        dialog.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }, [isExpanded]);
+
+  // Attach MediaStream to inline <video> only when inline live view is visible and modal is closed
+  useEffect(() => {
+    if (isMinimized || isExpanded || viewMode !== 'live') return;
     const video = videoRef.current;
     if (!video) return;
 
@@ -74,7 +178,46 @@ export function VisionPreviewStage({
     return () => {
       video.srcObject = null;
     };
-  }, [watchStream, viewMode, isMinimized]);
+  }, [watchStream, viewMode, isMinimized, isExpanded]);
+
+  // Attach MediaStream to fullscreen modal <video> when expanded in live view
+  useEffect(() => {
+    if (!isExpanded || viewMode !== 'live') return;
+    const video = modalVideoRef.current;
+    if (!video) return;
+
+    if (watchStream) {
+      if (video.srcObject !== watchStream) {
+        video.srcObject = watchStream;
+      }
+      void video.play().catch(() => {});
+    } else {
+      video.srcObject = null;
+    }
+
+    return () => {
+      video.srcObject = null;
+    };
+  }, [watchStream, viewMode, isExpanded]);
+
+  // Non-passive mouse-wheel zoom inside fullscreen stage so preventDefault() never warns
+  useEffect(() => {
+    if (!isExpanded) return;
+    const stage = stageRef.current;
+    if (!stage) return;
+
+    const handleWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      if (event.deltaY === 0) return;
+      const direction = event.deltaY < 0 ? 'in' : 'out';
+      applyZoom(stepVisionZoom(zoomRef.current, direction));
+    };
+
+    stage.addEventListener('wheel', handleWheel, { passive: false });
+    return () => {
+      stage.removeEventListener('wheel', handleWheel);
+    };
+  }, [applyZoom, isExpanded]);
 
   // Trigger a brief visual pulse every time a 768px JPEG frame is transmitted
   useEffect(() => {
@@ -86,6 +229,144 @@ export function VisionPreviewStage({
     }, 650);
     return () => window.clearTimeout(timer);
   }, [lastSentFrame]);
+
+  // Re-clamp pan cleanly when switching between Live Video and AI Frame while zoomed
+  useEffect(() => {
+    if (!isExpanded) return;
+    const dims = getStageDimensions();
+    setPan((prev) => clampVisionPan(prev, zoomRef.current, dims));
+  }, [getStageDimensions, isExpanded, viewMode]);
+
+  const handleStagePointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 && event.pointerType === 'mouse') return;
+    const stage = stageRef.current;
+    if (!stage) return;
+
+    try {
+      stage.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore capture errors on synthetic events
+    }
+
+    activePointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+
+    if (activePointersRef.current.size === 2) {
+      const [first, second] = Array.from(activePointersRef.current.values());
+      pinchOriginRef.current = {
+        initialDistance: Math.max(10, getPointerDistance(first, second)),
+        baseZoom: zoomRef.current,
+      };
+      dragOriginRef.current = null;
+      setIsInteracting(true);
+    } else if (activePointersRef.current.size === 1 && zoomRef.current > VISION_ZOOM_MIN) {
+      dragOriginRef.current = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        basePan: panRef.current,
+      };
+      pinchOriginRef.current = null;
+      setIsInteracting(true);
+    }
+  }, []);
+
+  const handleStagePointerMove = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (!activePointersRef.current.has(event.pointerId)) return;
+      activePointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+
+      if (activePointersRef.current.size === 2 && pinchOriginRef.current) {
+        const [first, second] = Array.from(activePointersRef.current.values());
+        const currentDistance = getPointerDistance(first, second);
+        const ratio = currentDistance / pinchOriginRef.current.initialDistance;
+        applyZoom(pinchOriginRef.current.baseZoom * ratio);
+        return;
+      }
+
+      const drag = dragOriginRef.current;
+      if (drag && drag.pointerId === event.pointerId && zoomRef.current > VISION_ZOOM_MIN) {
+        const dx = event.clientX - drag.startX;
+        const dy = event.clientY - drag.startY;
+        const dims = getStageDimensions();
+        setPan(
+          clampVisionPan(
+            { x: drag.basePan.x + dx, y: drag.basePan.y + dy },
+            zoomRef.current,
+            dims
+          )
+        );
+      }
+    },
+    [applyZoom, getStageDimensions]
+  );
+
+  const handleStagePointerUpOrCancel = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    activePointersRef.current.delete(event.pointerId);
+    if (dragOriginRef.current?.pointerId === event.pointerId) {
+      dragOriginRef.current = null;
+    }
+    if (activePointersRef.current.size < 2) {
+      pinchOriginRef.current = null;
+    }
+    if (activePointersRef.current.size === 0) {
+      setIsInteracting(false);
+    }
+  }, []);
+
+  const handleStageDoubleClick = useCallback(() => {
+    if (zoomRef.current > VISION_ZOOM_MIN) {
+      resetZoomToFit();
+    } else {
+      applyZoom(2);
+    }
+  }, [applyZoom, resetZoomToFit]);
+
+  const handleDialogKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDialogElement>) => {
+      if (event.key === '+' || event.key === '=') {
+        event.preventDefault();
+        applyZoom(stepVisionZoom(zoomRef.current, 'in'));
+      } else if (event.key === '-' || event.key === '_') {
+        event.preventDefault();
+        applyZoom(stepVisionZoom(zoomRef.current, 'out'));
+      } else if (event.key === '0') {
+        event.preventDefault();
+        resetZoomToFit();
+      }
+    },
+    [applyZoom, resetZoomToFit]
+  );
+
+  // Fallback light-dismiss when clicking the ::backdrop in browsers lacking native `closedby="any"`
+  const handleDialogPointerDown = useCallback((event: ReactPointerEvent<HTMLDialogElement>) => {
+    const dialog = dialogRef.current;
+    if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return;
+    const rect = dialog.getBoundingClientRect();
+    const isOutside =
+      event.clientX < rect.left ||
+      event.clientX > rect.right ||
+      event.clientY < rect.top ||
+      event.clientY > rect.bottom;
+    backdropPressedOutsideRef.current = isOutside;
+  }, []);
+
+  const handleDialogPointerUp = useCallback(
+    (event: ReactPointerEvent<HTMLDialogElement>) => {
+      const dialog = dialogRef.current;
+      if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return;
+      const rect = dialog.getBoundingClientRect();
+      const isOutside =
+        event.clientX < rect.left ||
+        event.clientX > rect.right ||
+        event.clientY < rect.top ||
+        event.clientY > rect.bottom;
+      if (backdropPressedOutsideRef.current && isOutside) {
+        closeFullscreen();
+      }
+      backdropPressedOutsideRef.current = false;
+    },
+    [closeFullscreen]
+  );
 
   const cadenceLabel = isDuplex
     ? '1 FPS'
@@ -99,228 +380,482 @@ export function VisionPreviewStage({
       : 'Front Camera'
     : 'Screen Share';
 
+  const isAtFit = zoom <= VISION_ZOOM_MIN && pan.x === 0 && pan.y === 0;
+  const dialogExtraProps = { closedby: 'any' } as Record<string, string>;
+
   return (
-    <section
-      aria-label="What Vesper sees preview"
-      data-testid="vision-preview-stage"
-      data-watch-source={watchSource}
-      data-preview-mode={viewMode}
-      className="shrink-0 overflow-hidden rounded-2xl border border-[#23A55A]/40 bg-sidebar shadow-lg"
-    >
-      {/* Compact Header Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline bg-sidebar px-3 py-2 sm:px-4">
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="relative flex h-2.5 w-2.5 shrink-0">
-            {framePulseActive && (
-              <span
-                aria-hidden="true"
-                className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#57F287] opacity-80"
-              />
-            )}
-            <span
-              aria-hidden="true"
-              className={`relative inline-flex h-2.5 w-2.5 rounded-full transition-colors duration-150 ${
-                framePulseActive ? 'bg-[#57F287]' : 'bg-[#23A55A]'
-              }`}
-            />
-          </span>
-
-          <div className="flex min-w-0 items-center gap-1.5 text-xs">
-            <span className="font-semibold text-[#F2F3F5] whitespace-nowrap">What It Sees</span>
-            <span aria-hidden="true" className="text-[#4E5058]">
-              ·
-            </span>
-            <span className="inline-flex items-center gap-1 font-medium text-[#57F287] whitespace-nowrap">
-              {isCamera ? (
-                <Camera className="h-3 w-3 shrink-0" aria-hidden="true" />
-              ) : (
-                <Monitor className="h-3 w-3 shrink-0" aria-hidden="true" />
+    <>
+      <section
+        aria-label="What Vesper sees preview"
+        data-testid="vision-preview-stage"
+        data-watch-source={watchSource}
+        data-preview-mode={viewMode}
+        className="shrink-0 overflow-hidden rounded-2xl border border-[#23A55A]/40 bg-sidebar shadow-lg"
+      >
+        {/* Compact Header Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline bg-sidebar px-3 py-2 sm:px-4">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="relative flex h-2.5 w-2.5 shrink-0">
+              {framePulseActive && (
+                <span
+                  aria-hidden="true"
+                  className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#57F287] opacity-80"
+                />
               )}
-              <span>{sourceTitle}</span>
-            </span>
-            <span className="hidden font-mono text-[11px] tabular-nums text-[#80848E] sm:inline whitespace-nowrap">
-              ({cadenceLabel})
-            </span>
-            {watchTrackLabel && (
-              <span
-                title={watchTrackLabel}
-                className="hidden max-w-[180px] truncate text-[11px] text-[#6D717A] md:inline"
-              >
-                — {watchTrackLabel}
-              </span>
-            )}
-          </div>
-        </div>
-
-        {/* Mode Toggle + Controls */}
-        <div className="flex shrink-0 items-center gap-1.5">
-          {/* Live Video / AI Frame View Segmented Toggle */}
-          <div
-            role="group"
-            aria-label="Preview view mode"
-            className="inline-flex items-center rounded-lg border border-hairline bg-canvas p-0.5 text-[11px] font-medium"
-          >
-            <button
-              type="button"
-              onClick={() => {
-                setViewMode('live');
-                setIsMinimized(false);
-              }}
-              aria-pressed={viewMode === 'live'}
-              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 transition-colors whitespace-nowrap ${
-                viewMode === 'live'
-                  ? 'bg-elevated-2 text-[#F2F3F5]'
-                  : 'text-[#80848E] hover:text-[#DBDEE1]'
-              }`}
-            >
-              <Video className="h-3 w-3" aria-hidden="true" />
-              <span>Live Video</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setViewMode('ai-frame');
-                setIsMinimized(false);
-              }}
-              aria-pressed={viewMode === 'ai-frame'}
-              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 transition-colors whitespace-nowrap ${
-                viewMode === 'ai-frame'
-                  ? 'bg-[#5865F2]/25 text-[#D8DCFF]'
-                  : 'text-[#80848E] hover:text-[#DBDEE1]'
-              }`}
-            >
-              <Eye className="h-3 w-3" aria-hidden="true" />
-              <span>AI Frame</span>
-            </button>
-          </div>
-
-          {/* Switch Screen or Flip Camera */}
-          {isCamera ? (
-            <button
-              type="button"
-              onClick={onFlipCamera}
-              aria-label="Flip front and rear camera"
-              title="Flip between front and rear camera"
-              className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white whitespace-nowrap"
-            >
-              <SwitchCamera className="h-3.5 w-3.5 text-[#949BA4]" aria-hidden="true" />
-              <span className="hidden sm:inline">Flip</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={onSwitchScreen}
-              aria-label="Switch shared screen or window"
-              title="Switch shared screen or window"
-              className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white whitespace-nowrap"
-            >
-              <RefreshCw className="h-3 w-3 text-[#949BA4]" aria-hidden="true" />
-              <span className="hidden sm:inline">Switch</span>
-            </button>
-          )}
-
-          {/* Minimize / Expand */}
-          <button
-            type="button"
-            onClick={() => setIsMinimized((prev) => !prev)}
-            aria-expanded={!isMinimized}
-            aria-label={isMinimized ? 'Expand preview' : 'Minimize preview'}
-            title={isMinimized ? 'Expand preview' : 'Minimize preview'}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-hairline bg-elevated text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-[#F2F3F5]"
-          >
-            {isMinimized ? (
-              <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-            ) : (
-              <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-          </button>
-
-          {/* Stop Sharing */}
-          <button
-            type="button"
-            onClick={onStopSharing}
-            aria-label="Stop sharing"
-            title="Stop sharing"
-            className="inline-flex h-7 items-center gap-1 rounded-lg border border-[#DA373C]/50 bg-[#2E1A1C] px-2 text-[11px] font-medium text-[#F8D0D2] transition-colors hover:bg-[#3A2023] whitespace-nowrap"
-          >
-            <Square className="h-2.5 w-2.5 fill-current" aria-hidden="true" />
-            <span className="hidden sm:inline">Stop</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Minimized compact readout strip */}
-      {isMinimized && lastSentFrame && (
-        <div className="flex items-center justify-between gap-2 bg-[#121316] px-3.5 py-1.5 text-[11px] text-[#949BA4]">
-          <span className="inline-flex items-center gap-1.5 font-mono tabular-nums">
-            <span
-              aria-hidden="true"
-              className={`h-1.5 w-1.5 rounded-full transition-colors ${
-                framePulseActive ? 'bg-[#57F287]' : 'bg-[#4E5058]'
-              }`}
-            />
-            <span>
-              Last AI frame #{lastSentFrame.seq}: {lastSentFrame.width}×{lastSentFrame.height} JPEG ·{' '}
-              {formatByteSizeKb(lastSentFrame.byteSize)}
-            </span>
-          </span>
-          <span className="font-mono tabular-nums text-[#80848E]">{cadenceLabel}</span>
-        </div>
-      )}
-
-      {/* Expanded Preview Body (height capped at <= 240px so Live Captions stays readable) */}
-      {!isMinimized && (
-        <div className="relative flex h-44 sm:h-56 max-h-[240px] w-full items-center justify-center bg-[#0D0E10] p-2">
-          {viewMode === 'live' ? (
-            <video
-              ref={videoRef}
-              autoPlay
-              playsInline
-              muted
-              data-testid="vision-live-video"
-              className={`h-full w-full rounded-lg object-contain ${
-                shouldMirrorLive ? '-scale-x-100' : ''
-              }`}
-            />
-          ) : lastSentFrame ? (
-            <img
-              src={lastSentFrame.dataUrl}
-              alt={`Transmitted ${lastSentFrame.width} by ${lastSentFrame.height} JPEG frame`}
-              data-testid="vision-ai-frame-img"
-              className={`h-full w-full rounded-lg object-contain transition-shadow duration-200 ${
-                framePulseActive ? 'ring-2 ring-[#57F287]/80' : 'ring-1 ring-[#2B2D31]'
-              }`}
-            />
-          ) : (
-            <div className="text-xs text-[#80848E]">Waiting for first transmitted JPEG frame...</div>
-          )}
-
-          {/* Overlay Metadata Pill: Frame-sent pulse + exact dimensions + KB size */}
-          {lastSentFrame && (
-            <div
-              data-testid="vision-frame-meta"
-              className={`pointer-events-none absolute right-3 bottom-2.5 flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] tabular-nums backdrop-blur-md transition-colors duration-200 ${
-                framePulseActive
-                  ? 'border-[#57F287]/70 bg-[#12261A]/90 text-[#B8F5CC]'
-                  : 'border-hairline/90 bg-canvas/85 text-[#DBDEE1]'
-              }`}
-            >
               <span
                 aria-hidden="true"
-                className={`h-1.5 w-1.5 rounded-full ${
+                className={`relative inline-flex h-2.5 w-2.5 rounded-full transition-colors duration-150 ${
                   framePulseActive ? 'bg-[#57F287]' : 'bg-[#23A55A]'
                 }`}
               />
+            </span>
+
+            <div className="flex min-w-0 items-center gap-1.5 text-xs">
+              <span className="font-semibold text-[#F2F3F5] whitespace-nowrap">What It Sees</span>
+              <span aria-hidden="true" className="text-[#4E5058]">
+                ·
+              </span>
+              <span className="inline-flex items-center gap-1 font-medium text-[#57F287] whitespace-nowrap">
+                {isCamera ? (
+                  <Camera className="h-3 w-3 shrink-0" aria-hidden="true" />
+                ) : (
+                  <Monitor className="h-3 w-3 shrink-0" aria-hidden="true" />
+                )}
+                <span>{sourceTitle}</span>
+              </span>
+              <span className="hidden font-mono text-[11px] tabular-nums text-[#80848E] sm:inline whitespace-nowrap">
+                ({cadenceLabel})
+              </span>
+              {watchTrackLabel && (
+                <span
+                  title={watchTrackLabel}
+                  className="hidden max-w-[180px] truncate text-[11px] text-[#6D717A] md:inline"
+                >
+                  — {watchTrackLabel}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* Mode Toggle + Controls */}
+          <div className="flex shrink-0 items-center gap-1.5">
+            {/* Live Video / AI Frame View Segmented Toggle */}
+            <div
+              role="group"
+              aria-label="Preview view mode"
+              className="inline-flex items-center rounded-lg border border-hairline bg-canvas p-0.5 text-[11px] font-medium"
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setViewMode('live');
+                  setIsMinimized(false);
+                }}
+                aria-pressed={viewMode === 'live'}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 transition-colors whitespace-nowrap ${
+                  viewMode === 'live'
+                    ? 'bg-elevated-2 text-[#F2F3F5]'
+                    : 'text-[#80848E] hover:text-[#DBDEE1]'
+                }`}
+              >
+                <Video className="h-3 w-3" aria-hidden="true" />
+                <span>Live Video</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setViewMode('ai-frame');
+                  setIsMinimized(false);
+                }}
+                aria-pressed={viewMode === 'ai-frame'}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 transition-colors whitespace-nowrap ${
+                  viewMode === 'ai-frame'
+                    ? 'bg-[#5865F2]/25 text-[#D8DCFF]'
+                    : 'text-[#80848E] hover:text-[#DBDEE1]'
+                }`}
+              >
+                <Eye className="h-3 w-3" aria-hidden="true" />
+                <span>AI Frame</span>
+              </button>
+            </div>
+
+            {/* Switch Screen or Flip Camera */}
+            {isCamera ? (
+              <button
+                type="button"
+                onClick={onFlipCamera}
+                aria-label="Flip front and rear camera"
+                title="Flip between front and rear camera"
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white whitespace-nowrap"
+              >
+                <SwitchCamera className="h-3.5 w-3.5 text-[#949BA4]" aria-hidden="true" />
+                <span className="hidden sm:inline">Flip</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onSwitchScreen}
+                aria-label="Switch shared screen or window"
+                title="Switch shared screen or window"
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white whitespace-nowrap"
+              >
+                <RefreshCw className="h-3 w-3 text-[#949BA4]" aria-hidden="true" />
+                <span className="hidden sm:inline">Switch</span>
+              </button>
+            )}
+
+            {/* Expand Fullscreen Lightbox */}
+            <button
+              type="button"
+              onClick={openFullscreen}
+              data-testid="vision-expand-button"
+              aria-label="Expand fullscreen viewer"
+              title="Expand fullscreen viewer (zoom & inspect)"
+              className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white whitespace-nowrap"
+            >
+              <Maximize2 className="h-3 w-3 text-[#949BA4]" aria-hidden="true" />
+              <span className="hidden md:inline">Expand</span>
+            </button>
+
+            {/* Collapse / Show inline preview */}
+            <button
+              type="button"
+              onClick={() => setIsMinimized((prev) => !prev)}
+              aria-expanded={!isMinimized}
+              aria-label={isMinimized ? 'Show inline preview' : 'Collapse inline preview'}
+              title={isMinimized ? 'Show inline preview' : 'Collapse inline preview'}
+              className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-hairline bg-elevated text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-[#F2F3F5]"
+            >
+              {isMinimized ? (
+                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+            </button>
+
+            {/* Stop Sharing */}
+            <button
+              type="button"
+              onClick={onStopSharing}
+              aria-label="Stop sharing"
+              title="Stop sharing"
+              className="inline-flex h-7 items-center gap-1 rounded-lg border border-[#DA373C]/50 bg-[#2E1A1C] px-2 text-[11px] font-medium text-[#F8D0D2] transition-colors hover:bg-[#3A2023] whitespace-nowrap"
+            >
+              <Square className="h-2.5 w-2.5 fill-current" aria-hidden="true" />
+              <span className="hidden sm:inline">Stop</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Minimized compact readout strip */}
+        {isMinimized && lastSentFrame && (
+          <div className="flex items-center justify-between gap-2 bg-[#121316] px-3.5 py-1.5 text-[11px] text-[#949BA4]">
+            <span className="inline-flex items-center gap-1.5 font-mono tabular-nums">
+              <span
+                aria-hidden="true"
+                className={`h-1.5 w-1.5 rounded-full transition-colors ${
+                  framePulseActive ? 'bg-[#57F287]' : 'bg-[#4E5058]'
+                }`}
+              />
               <span>
-                {viewMode === 'ai-frame' ? `Sent #${lastSentFrame.seq}` : 'AI Frame'} ·{' '}
-                {lastSentFrame.width}×{lastSentFrame.height} ·{' '}
+                Last AI frame #{lastSentFrame.seq}: {lastSentFrame.width}×{lastSentFrame.height} JPEG ·{' '}
                 {formatByteSizeKb(lastSentFrame.byteSize)}
               </span>
-            </div>
-          )}
+            </span>
+            <span className="font-mono tabular-nums text-[#80848E]">{cadenceLabel}</span>
+          </div>
+        )}
 
-          {/* Top-left Mode Badge inside stage */}
-          <div className="pointer-events-none absolute top-2.5 left-3 rounded-md border border-hairline/80 bg-canvas/80 px-2 py-0.5 text-[10px] font-medium text-[#B5BAC1] backdrop-blur-md">
+        {/* Inline Preview Body (height capped at <= 240px so Live Captions stays readable; click to expand) */}
+        {!isMinimized && (
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={openFullscreen}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                openFullscreen();
+              }
+            }}
+            aria-label="Click to expand fullscreen viewer"
+            data-testid="vision-preview-body"
+            className="group relative flex h-44 sm:h-56 max-h-[240px] w-full cursor-zoom-in items-center justify-center bg-[#0D0E10] p-2 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
+          >
+            {viewMode === 'live' ? (
+              <video
+                ref={videoRef}
+                autoPlay
+                playsInline
+                muted
+                data-testid="vision-live-video"
+                className={`h-full w-full rounded-lg object-contain ${
+                  shouldMirrorLive ? '-scale-x-100' : ''
+                }`}
+              />
+            ) : lastSentFrame ? (
+              <img
+                src={lastSentFrame.dataUrl}
+                alt={`Transmitted ${lastSentFrame.width} by ${lastSentFrame.height} JPEG frame`}
+                data-testid="vision-ai-frame-img"
+                className={`h-full w-full rounded-lg object-contain transition-shadow duration-200 ${
+                  framePulseActive ? 'ring-2 ring-[#57F287]/80' : 'ring-1 ring-[#2B2D31]'
+                }`}
+              />
+            ) : (
+              <div className="text-xs text-[#80848E]">Waiting for first transmitted JPEG frame...</div>
+            )}
+
+            {/* Overlay Metadata Pill: Frame-sent pulse + exact dimensions + KB size */}
+            {lastSentFrame && (
+              <div
+                data-testid="vision-frame-meta"
+                className={`pointer-events-none absolute right-3 bottom-2.5 flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] tabular-nums backdrop-blur-md transition-colors duration-200 ${
+                  framePulseActive
+                    ? 'border-[#57F287]/70 bg-[#12261A]/90 text-[#B8F5CC]'
+                    : 'border-hairline/90 bg-canvas/85 text-[#DBDEE1]'
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    framePulseActive ? 'bg-[#57F287]' : 'bg-[#23A55A]'
+                  }`}
+                />
+                <span>
+                  {viewMode === 'ai-frame' ? `Sent #${lastSentFrame.seq}` : 'AI Frame'} ·{' '}
+                  {lastSentFrame.width}×{lastSentFrame.height} ·{' '}
+                  {formatByteSizeKb(lastSentFrame.byteSize)}
+                </span>
+              </div>
+            )}
+
+            {/* Top-left Mode Badge inside stage */}
+            <div className="pointer-events-none absolute top-2.5 left-3 rounded-md border border-hairline/80 bg-canvas/80 px-2 py-0.5 text-[10px] font-medium text-[#B5BAC1] backdrop-blur-md">
+              {viewMode === 'live'
+                ? isCamera
+                  ? 'Live Camera Feed'
+                  : 'Live Screen Feed'
+                : 'Exact 768px JPEG Sent to AI'}
+            </div>
+
+            {/* Subtle hover affordance pill on desktop */}
+            <div className="pointer-events-none absolute top-2.5 right-3 hidden items-center gap-1 rounded-md border border-hairline/80 bg-canvas/80 px-2 py-0.5 text-[10px] font-medium text-[#DBDEE1] opacity-0 backdrop-blur-md transition-opacity duration-150 group-hover:opacity-100 group-focus-visible:opacity-100 sm:inline-flex">
+              <Maximize2 className="h-2.5 w-2.5 text-[#949BA4]" aria-hidden="true" />
+              <span>Click to expand</span>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Native Top-Layer Fullscreen / Zoomable Viewer (<dialog>) */}
+      <dialog
+        ref={dialogRef}
+        {...dialogExtraProps}
+        aria-labelledby={modalTitleId}
+        data-testid="vision-fullscreen-modal"
+        onClose={() => {
+          setIsExpanded(false);
+          setIsInteracting(false);
+          activePointersRef.current.clear();
+          dragOriginRef.current = null;
+          pinchOriginRef.current = null;
+          resetZoomToFit();
+        }}
+        onKeyDown={handleDialogKeyDown}
+        onPointerDown={handleDialogPointerDown}
+        onPointerUp={handleDialogPointerUp}
+        className="m-auto h-[calc(100dvh-1.25rem)] w-[calc(100vw-1.25rem)] max-h-[96dvh] max-w-[1480px] flex-col overflow-hidden rounded-2xl border border-[#23A55A]/45 bg-[#0D0E10] p-0 text-[#F2F3F5] shadow-2xl backdrop:bg-black/80 backdrop:backdrop-blur-sm open:flex sm:h-[92dvh] sm:w-[94vw]"
+      >
+        {/* Lightbox Header Toolbar */}
+        <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-hairline bg-sidebar px-3.5 py-2.5 sm:px-5">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="relative flex h-2.5 w-2.5 shrink-0">
+              {framePulseActive && (
+                <span
+                  aria-hidden="true"
+                  className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#57F287] opacity-80"
+                />
+              )}
+              <span
+                aria-hidden="true"
+                className={`relative inline-flex h-2.5 w-2.5 rounded-full transition-colors duration-150 ${
+                  framePulseActive ? 'bg-[#57F287]' : 'bg-[#23A55A]'
+                }`}
+              />
+            </span>
+
+            <div className="flex min-w-0 items-center gap-1.5 text-xs sm:text-[13px]">
+              <h1 id={modalTitleId} className="font-semibold text-[#F2F3F5] whitespace-nowrap">
+                What It Sees
+              </h1>
+              <span aria-hidden="true" className="text-[#4E5058]">
+                ·
+              </span>
+              <span className="inline-flex items-center gap-1 font-medium text-[#57F287] whitespace-nowrap">
+                {isCamera ? (
+                  <Camera className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                ) : (
+                  <Monitor className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>{sourceTitle}</span>
+              </span>
+              <span className="font-mono text-[11px] tabular-nums text-[#80848E] whitespace-nowrap">
+                ({cadenceLabel})
+              </span>
+              {watchTrackLabel && (
+                <span
+                  title={watchTrackLabel}
+                  className="hidden max-w-[260px] truncate text-[11px] text-[#6D717A] lg:inline"
+                >
+                  — {watchTrackLabel}
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {/* Live Video | AI Frame Segmented Toggle */}
+            <div
+              role="group"
+              aria-label="Fullscreen preview mode"
+              className="inline-flex items-center rounded-lg border border-hairline bg-canvas p-0.5 text-[11px] font-medium"
+            >
+              <button
+                type="button"
+                onClick={() => setViewMode('live')}
+                aria-pressed={viewMode === 'live'}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors whitespace-nowrap ${
+                  viewMode === 'live'
+                    ? 'bg-elevated-2 text-[#F2F3F5]'
+                    : 'text-[#80848E] hover:text-[#DBDEE1]'
+                }`}
+              >
+                <Video className="h-3 w-3" aria-hidden="true" />
+                <span>Live Video</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('ai-frame')}
+                aria-pressed={viewMode === 'ai-frame'}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors whitespace-nowrap ${
+                  viewMode === 'ai-frame'
+                    ? 'bg-[#5865F2]/25 text-[#D8DCFF]'
+                    : 'text-[#80848E] hover:text-[#DBDEE1]'
+                }`}
+              >
+                <Eye className="h-3 w-3" aria-hidden="true" />
+                <span>AI Frame</span>
+              </button>
+            </div>
+
+            {/* Flip Camera or Switch Screen */}
+            {isCamera ? (
+              <button
+                type="button"
+                onClick={onFlipCamera}
+                aria-label="Flip front and rear camera"
+                title="Flip between front and rear camera"
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2.5 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white whitespace-nowrap"
+              >
+                <SwitchCamera className="h-3.5 w-3.5 text-[#949BA4]" aria-hidden="true" />
+                <span>Flip</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onSwitchScreen}
+                aria-label="Switch shared screen or window"
+                title="Switch shared screen or window"
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2.5 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white whitespace-nowrap"
+              >
+                <RefreshCw className="h-3 w-3 text-[#949BA4]" aria-hidden="true" />
+                <span>Switch</span>
+              </button>
+            )}
+
+            {/* Stop Sharing */}
+            <button
+              type="button"
+              onClick={() => {
+                closeFullscreen();
+                onStopSharing();
+              }}
+              aria-label="Stop sharing"
+              title="Stop sharing"
+              className="inline-flex h-7 items-center gap-1 rounded-lg border border-[#DA373C]/50 bg-[#2E1A1C] px-2.5 text-[11px] font-medium text-[#F8D0D2] transition-colors hover:bg-[#3A2023] whitespace-nowrap"
+            >
+              <Square className="h-2.5 w-2.5 fill-current" aria-hidden="true" />
+              <span>Stop</span>
+            </button>
+
+            {/* Close Modal */}
+            <button
+              type="button"
+              autoFocus
+              onClick={closeFullscreen}
+              data-testid="vision-modal-close"
+              aria-label="Close fullscreen viewer"
+              title="Close (Esc)"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-hairline bg-elevated text-[#B5BAC1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+        </header>
+
+        {/* Zoomable & Pannable Viewport Stage */}
+        <div
+          ref={stageRef}
+          data-testid="vision-modal-stage"
+          onPointerDown={handleStagePointerDown}
+          onPointerMove={handleStagePointerMove}
+          onPointerUp={handleStagePointerUpOrCancel}
+          onPointerCancel={handleStagePointerUpOrCancel}
+          onDoubleClick={handleStageDoubleClick}
+          className={`relative flex flex-1 min-h-0 w-full select-none items-center justify-center overflow-hidden bg-[#08090B] p-3 touch-none sm:p-5 ${
+            zoom > VISION_ZOOM_MIN
+              ? isInteracting
+                ? 'cursor-grabbing'
+                : 'cursor-grab'
+              : 'cursor-zoom-in'
+          }`}
+        >
+          <div
+            className="flex h-full w-full items-center justify-center will-change-transform"
+            style={{
+              transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+              transition: isInteracting ? 'none' : 'transform 140ms cubic-bezier(0.16, 1, 0.3, 1)',
+            }}
+          >
+            {viewMode === 'live' ? (
+              <video
+                ref={modalVideoRef}
+                autoPlay
+                playsInline
+                muted
+                data-testid="vision-modal-live-video"
+                className={`pointer-events-none h-full w-full rounded-lg object-contain ${
+                  shouldMirrorLive ? '-scale-x-100' : ''
+                }`}
+              />
+            ) : lastSentFrame ? (
+              <img
+                src={lastSentFrame.dataUrl}
+                alt={`Transmitted ${lastSentFrame.width} by ${lastSentFrame.height} JPEG frame`}
+                draggable={false}
+                data-testid="vision-modal-ai-frame-img"
+                className={`pointer-events-none h-full w-full rounded-lg object-contain transition-shadow duration-200 ${
+                  framePulseActive ? 'ring-2 ring-[#57F287]/80' : 'ring-1 ring-[#2B2D31]'
+                }`}
+              />
+            ) : (
+              <div className="text-sm text-[#80848E]">Waiting for first transmitted JPEG frame...</div>
+            )}
+          </div>
+
+          {/* Non-blocking Mode Pill */}
+          <div className="pointer-events-none absolute top-3 left-3 rounded-md border border-hairline/90 bg-canvas/85 px-2.5 py-1 text-[11px] font-medium text-[#B5BAC1] backdrop-blur-md">
             {viewMode === 'live'
               ? isCamera
                 ? 'Live Camera Feed'
@@ -328,7 +863,122 @@ export function VisionPreviewStage({
               : 'Exact 768px JPEG Sent to AI'}
           </div>
         </div>
-      )}
-    </section>
+
+        {/* Footer Bar: Exact Transmitted Frame Specs + Zoom Controls */}
+        <footer className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-t border-hairline bg-sidebar px-3.5 py-2.5 sm:px-5">
+          {/* Exact AI Frame Resolution & KB Size */}
+          <div className="flex min-w-0 items-center gap-2">
+            {lastSentFrame ? (
+              <div
+                data-testid="vision-modal-frame-meta"
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] tabular-nums transition-colors duration-200 ${
+                  framePulseActive
+                    ? 'border-[#57F287]/70 bg-[#12261A]/90 text-[#B8F5CC]'
+                    : 'border-hairline bg-canvas text-[#DBDEE1]'
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    framePulseActive ? 'bg-[#57F287]' : 'bg-[#23A55A]'
+                  }`}
+                />
+                <span>
+                  AI Frame #{lastSentFrame.seq} · {lastSentFrame.width}×{lastSentFrame.height} ·{' '}
+                  {formatByteSizeKb(lastSentFrame.byteSize)}
+                </span>
+              </div>
+            ) : (
+              <span className="font-mono text-[11px] text-[#80848E]">
+                Waiting for first AI frame...
+              </span>
+            )}
+            <span className="hidden text-[11px] text-[#6D717A] lg:inline">
+              Scroll or pinch to zoom · Drag to pan · Double-click to toggle 200% · Esc to close
+            </span>
+          </div>
+
+          {/* Zoom Preset & Stepper Controls */}
+          <div
+            data-testid="vision-zoom-controls"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            <button
+              type="button"
+              onClick={resetZoomToFit}
+              aria-pressed={isAtFit}
+              className={`inline-flex h-7 items-center rounded-lg border px-2.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                isAtFit
+                  ? 'border-[#5865F2]/60 bg-[#5865F2]/20 text-[#D8DCFF]'
+                  : 'border-hairline bg-elevated text-[#B5BAC1] hover:bg-elevated-2 hover:text-white'
+              }`}
+            >
+              Fit
+            </button>
+
+            <div
+              role="group"
+              aria-label="Zoom presets"
+              className="inline-flex items-center rounded-lg border border-hairline bg-canvas p-0.5 text-[11px] font-mono tabular-nums"
+            >
+              {VISION_ZOOM_PRESETS.map((preset) => {
+                const isPresetActive = Math.abs(zoom - preset) < 0.01;
+                return (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => applyZoom(preset)}
+                    aria-pressed={isPresetActive}
+                    className={`rounded-md px-2 py-1 font-medium transition-colors whitespace-nowrap ${
+                      isPresetActive
+                        ? 'bg-elevated-2 text-[#F2F3F5]'
+                        : 'text-[#80848E] hover:text-[#DBDEE1]'
+                    }`}
+                  >
+                    {formatVisionZoomPercent(preset)}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div
+              role="group"
+              aria-label="Zoom step controls"
+              className="inline-flex items-center rounded-lg border border-hairline bg-elevated"
+            >
+              <button
+                type="button"
+                onClick={() => applyZoom(stepVisionZoom(zoom, 'out'))}
+                disabled={zoom <= VISION_ZOOM_MIN}
+                aria-label="Zoom out"
+                title="Zoom out (-)"
+                className="inline-flex h-7 w-7 items-center justify-center text-[#B5BAC1] transition-colors hover:bg-elevated-2 hover:text-white disabled:opacity-35"
+              >
+                <ZoomOut className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={resetZoomToFit}
+                title="Click to reset zoom to Fit (100%)"
+                data-testid="vision-zoom-readout"
+                className="min-w-[46px] border-x border-hairline px-1.5 text-center font-mono text-[11px] font-medium tabular-nums text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white"
+              >
+                {formatVisionZoomPercent(zoom)}
+              </button>
+              <button
+                type="button"
+                onClick={() => applyZoom(stepVisionZoom(zoom, 'in'))}
+                disabled={zoom >= VISION_ZOOM_MAX}
+                aria-label="Zoom in"
+                title="Zoom in (+)"
+                className="inline-flex h-7 w-7 items-center justify-center text-[#B5BAC1] transition-colors hover:bg-elevated-2 hover:text-white disabled:opacity-35"
+              >
+                <ZoomIn className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        </footer>
+      </dialog>
+    </>
   );
 }

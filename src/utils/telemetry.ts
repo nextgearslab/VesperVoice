@@ -39,6 +39,113 @@ export interface PlainEnglishError {
   action?: 'settings' | 'reconnect';
 }
 
+export type TelemetryTooltipKey =
+  | 'context'
+  | 'resume_ready'
+  | 'resume_pending'
+  | 'rollover'
+  | 'duplex_engine'
+  | 'duplex_limits'
+  | 'latency'
+  | 'last_packet'
+  | 'model'
+  | 'key_custom'
+  | 'key_default'
+  | 'search'
+  | 'ptt'
+  | 'wakelock'
+  | 'watch_live'
+  | 'camera_live'
+  | 'watch_duplex'
+  | 'camera_duplex';
+
+export const TELEMETRY_TOOLTIPS: Record<TelemetryTooltipKey, string> = {
+  context:
+    'Live 1 conversation buffer; when it hits 14k tokens, Gemini trims older turns down to ~8k so long calls stay responsive.',
+  resume_ready:
+    'A session handle is saved so Vesper can seamlessly roll over your call every ~10 minutes without losing context.',
+  resume_pending:
+    'Waiting for Gemini to issue a session handle for seamless ~10-minute call rollovers.',
+  rollover:
+    'Gemini is rotating the live connection soon; Vesper will reconnect automatically and keep your conversation going.',
+  duplex_engine:
+    'Full-duplex voice and 1 FPS vision engine that lets you and the AI talk naturally over each other.',
+  duplex_limits:
+    'Duplex 1 enforces a 15-minute maximum session cap and disconnects after 60 seconds of silence.',
+  latency:
+    'Time from when you finish speaking until the AI starts playing its first audio response.',
+  last_packet:
+    'Seconds since the last server packet arrived from Gemini; turns amber after 8s if a reply looks stalled.',
+  model:
+    'The exact Gemini real-time model currently powering this live voice session.',
+  key_custom:
+    'This call is authenticated with your personal Gemini API key saved in Settings.',
+  key_default:
+    'This call uses the server default API key; add your own key in Settings for dedicated quota.',
+  search:
+    'Live Google Search grounding is enabled so the AI can check current web info during this call.',
+  ptt:
+    'Push-to-Talk is enabled—hold Space or the mic button to talk so background noise stays muted.',
+  wakelock:
+    'Keeps your screen awake so the call and mic stay active without your device sleeping.',
+  watch_live:
+    'Sends one 768px screen frame to the AI every 8 seconds; the timer shows seconds until the next frame.',
+  camera_live:
+    'Sends one 768px camera frame to the AI every 8 seconds; the timer shows seconds until the next frame.',
+  watch_duplex:
+    'Streams your shared screen to Duplex 1 continuously at 1 frame per second.',
+  camera_duplex:
+    'Streams your camera feed to Duplex 1 continuously at 1 frame per second.',
+};
+
+export interface TelemetryVisionBadgeInfo {
+  kind: 'screen' | 'camera';
+  label: string;
+  tooltipKey: TelemetryTooltipKey;
+}
+
+/**
+ * Formats an unambiguous vision cadence badge for the expanded TelemetryStrip
+ * (e.g., "Camera · Next 2s", "Watch · Next 8s", "Screen · 1 FPS", "Camera · 1 FPS").
+ */
+export function formatTelemetryVisionLabel(options: {
+  isDuplex: boolean;
+  isWatchingScreen: boolean;
+  watchSource: 'screen' | 'camera' | null;
+  watchNextFrameSeconds: number | null;
+}): TelemetryVisionBadgeInfo | null {
+  const { isDuplex, isWatchingScreen, watchSource, watchNextFrameSeconds } = options;
+  const isCamera = watchSource === 'camera';
+  const isScreen = !isCamera && (isWatchingScreen || watchSource === 'screen');
+  if (!isCamera && !isScreen) {
+    return null;
+  }
+
+  if (isDuplex) {
+    return isCamera
+      ? { kind: 'camera', label: 'Camera · 1 FPS', tooltipKey: 'camera_duplex' }
+      : { kind: 'screen', label: 'Screen · 1 FPS', tooltipKey: 'watch_duplex' };
+  }
+
+  const hasCountdown =
+    watchNextFrameSeconds !== null && Number.isFinite(watchNextFrameSeconds);
+  const secs = hasCountdown ? Math.max(0, Math.round(watchNextFrameSeconds)) : null;
+
+  if (isCamera) {
+    return {
+      kind: 'camera',
+      label: secs !== null ? `Camera · Next ${secs}s` : 'Camera · 1f/8s',
+      tooltipKey: 'camera_live',
+    };
+  }
+
+  return {
+    kind: 'screen',
+    label: secs !== null ? `Watch · Next ${secs}s` : 'Watch · 1f/8s',
+    tooltipKey: 'watch_live',
+  };
+}
+
 /**
  * Formats a token count compactly (e.g. 9200 -> "9.2k", 14000 -> "14k", 840 -> "840").
  */

@@ -9,6 +9,14 @@ import {
 import type { ActivityEvent } from './activityLog';
 import { formatShortMicName } from './audioDevices';
 import {
+  clampVisionPan,
+  clampVisionZoom,
+  formatVisionZoomPercent,
+  stepVisionZoom,
+  VISION_ZOOM_MAX,
+  VISION_ZOOM_MIN,
+} from './imageFrame';
+import {
   classifyMicMeterZone,
   detectTokenCompressionDrop,
   evaluateLastServerPacketState,
@@ -16,8 +24,10 @@ import {
   formatContextGaugeLabel,
   formatLatencyMs,
   formatPlainEnglishError,
+  formatTelemetryVisionLabel,
   getContextUsagePercent,
   isContextNearCompression,
+  TELEMETRY_TOOLTIPS,
 } from './telemetry';
 
 test('context gauge formats labels, percentage, amber threshold (>12k), and compression drop', () => {
@@ -191,5 +201,101 @@ test('evaluateLastServerPacketState stays dim under 3s and turns amber over 8s d
   assert.deepEqual(evaluateLastServerPacketState(1_000, 10_000, false), {
     secondsAgo: 9,
     tone: 'normal',
+  });
+});
+
+test('formatTelemetryVisionLabel produces unambiguous Live 1 and Duplex 1 cadence badges and tooltips exist', () => {
+  assert.equal(
+    formatTelemetryVisionLabel({
+      isDuplex: false,
+      isWatchingScreen: false,
+      watchSource: null,
+      watchNextFrameSeconds: null,
+    }),
+    null
+  );
+
+  assert.deepEqual(
+    formatTelemetryVisionLabel({
+      isDuplex: false,
+      isWatchingScreen: false,
+      watchSource: 'camera',
+      watchNextFrameSeconds: 2,
+    }),
+    { kind: 'camera', label: 'Camera · Next 2s', tooltipKey: 'camera_live' }
+  );
+
+  assert.deepEqual(
+    formatTelemetryVisionLabel({
+      isDuplex: false,
+      isWatchingScreen: true,
+      watchSource: 'screen',
+      watchNextFrameSeconds: 8,
+    }),
+    { kind: 'screen', label: 'Watch · Next 8s', tooltipKey: 'watch_live' }
+  );
+
+  assert.deepEqual(
+    formatTelemetryVisionLabel({
+      isDuplex: false,
+      isWatchingScreen: true,
+      watchSource: 'screen',
+      watchNextFrameSeconds: null,
+    }),
+    { kind: 'screen', label: 'Watch · 1f/8s', tooltipKey: 'watch_live' }
+  );
+
+  assert.deepEqual(
+    formatTelemetryVisionLabel({
+      isDuplex: true,
+      isWatchingScreen: true,
+      watchSource: 'screen',
+      watchNextFrameSeconds: null,
+    }),
+    { kind: 'screen', label: 'Screen · 1 FPS', tooltipKey: 'watch_duplex' }
+  );
+
+  assert.deepEqual(
+    formatTelemetryVisionLabel({
+      isDuplex: true,
+      isWatchingScreen: false,
+      watchSource: 'camera',
+      watchNextFrameSeconds: null,
+    }),
+    { kind: 'camera', label: 'Camera · 1 FPS', tooltipKey: 'camera_duplex' }
+  );
+
+  // Every telemetry tooltip is a non-empty plain-English sentence
+  for (const [key, copy] of Object.entries(TELEMETRY_TOOLTIPS)) {
+    assert.ok(copy.trim().length >= 25, `Tooltip "${key}" should be descriptive`);
+    assert.ok(copy.trim().endsWith('.'), `Tooltip "${key}" should be a complete sentence`);
+  }
+});
+
+test('fullscreen vision zoom and pan helpers clamp smoothly across Fit/100%..400%', () => {
+  assert.equal(clampVisionZoom(Number.NaN), VISION_ZOOM_MIN);
+  assert.equal(clampVisionZoom(0.4), VISION_ZOOM_MIN);
+  assert.equal(clampVisionZoom(6), VISION_ZOOM_MAX);
+  assert.equal(stepVisionZoom(1, 'in'), 1.25);
+  assert.equal(stepVisionZoom(1.5, 'out'), 1.25);
+  assert.equal(stepVisionZoom(4, 'in'), 4);
+  assert.equal(formatVisionZoomPercent(1), '100%');
+  assert.equal(formatVisionZoomPercent(1.5), '150%');
+  assert.equal(formatVisionZoomPercent(2), '200%');
+
+  // Fit (1x) always re-centers pan to (0, 0)
+  assert.deepEqual(clampVisionPan({ x: 120, y: -90 }, 1, { width: 1000, height: 600 }), {
+    x: 0,
+    y: 0,
+  });
+
+  // At 2x zoom inside 1000x600 viewport, max pan is +/-500 horizontally and +/-300 vertically
+  assert.deepEqual(clampVisionPan({ x: 900, y: -500 }, 2, { width: 1000, height: 600 }), {
+    x: 500,
+    y: -300,
+  });
+  assert.deepEqual(clampVisionPan({ x: -120, y: 80 }, 2, { width: 1000, height: 600 }), {
+    x: -120,
+    y: 80,
   });
 });

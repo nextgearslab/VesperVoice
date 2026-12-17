@@ -3,6 +3,62 @@ export const VISION_JPEG_QUALITY = 0.75;
 export const THUMBNAIL_MAX_DIMENSION = 180;
 export const WATCH_SCREEN_INTERVAL_MS = 8000; // 0.125 FPS (1 frame every 8 seconds)
 
+export const VISION_ZOOM_MIN = 1;
+export const VISION_ZOOM_MAX = 4;
+export const VISION_ZOOM_STEP = 0.25;
+export const VISION_ZOOM_PRESETS = [1, 1.5, 2] as const;
+
+export interface VisionPanOffset {
+  x: number;
+  y: number;
+}
+
+export function clampVisionZoom(scale: number): number {
+  if (!Number.isFinite(scale)) return VISION_ZOOM_MIN;
+  const clamped = Math.max(VISION_ZOOM_MIN, Math.min(VISION_ZOOM_MAX, scale));
+  return Math.round(clamped * 100) / 100;
+}
+
+export function stepVisionZoom(
+  current: number,
+  direction: 'in' | 'out',
+  step = VISION_ZOOM_STEP
+): number {
+  const safeCurrent = clampVisionZoom(current);
+  const safeStep = Number.isFinite(step) && step > 0 ? step : VISION_ZOOM_STEP;
+  return clampVisionZoom(direction === 'in' ? safeCurrent + safeStep : safeCurrent - safeStep);
+}
+
+/**
+ * Clamps pan offsets relative to the fitted lightbox viewport so zoomed media
+ * stays reachable and automatically centers when zoomed back to Fit (1x).
+ */
+export function clampVisionPan(
+  pan: VisionPanOffset,
+  scale: number,
+  viewport: { width: number; height: number }
+): VisionPanOffset {
+  const safeScale = clampVisionZoom(scale);
+  if (
+    safeScale <= VISION_ZOOM_MIN ||
+    !Number.isFinite(viewport.width) ||
+    !Number.isFinite(viewport.height) ||
+    viewport.width <= 0 ||
+    viewport.height <= 0
+  ) {
+    return { x: 0, y: 0 };
+  }
+  const maxX = ((safeScale - 1) * viewport.width) / 2;
+  const maxY = ((safeScale - 1) * viewport.height) / 2;
+  const x = Number.isFinite(pan.x) ? Math.max(-maxX, Math.min(maxX, pan.x)) : 0;
+  const y = Number.isFinite(pan.y) ? Math.max(-maxY, Math.min(maxY, pan.y)) : 0;
+  return { x, y };
+}
+
+export function formatVisionZoomPercent(scale: number): string {
+  return `${Math.round(clampVisionZoom(scale) * 100)}%`;
+}
+
 export type VisionWatchSource = 'screen' | 'camera';
 export type CameraFacingMode = 'user' | 'environment';
 

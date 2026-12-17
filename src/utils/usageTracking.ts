@@ -23,6 +23,36 @@ export interface UsageSessionTelemetryCounters {
   model?: string | null;
 }
 
+export interface VisionLatchState {
+  screenWatchUsed: boolean;
+  cameraUsed: boolean;
+}
+
+export interface VisionLatchResult extends VisionLatchState {
+  /** True only on the first false -> true transition for screenWatchUsed or cameraUsed in a call. */
+  newlyLatched: boolean;
+}
+
+/**
+ * Monotonically latches mid-call Watch Screen / Camera usage flags so disabling
+ * vision mid-call never clears the session's recorded usage, and reports whether
+ * a flag just flipped false -> true (used to trigger an immediate heartbeat flush).
+ */
+export function latchVisionUsageFlags(
+  prev: VisionLatchState,
+  live: { isWatchingScreen: boolean; isWatchingCamera: boolean }
+): VisionLatchResult {
+  const screenWatchUsed = Boolean(prev.screenWatchUsed || live.isWatchingScreen);
+  const cameraUsed = Boolean(prev.cameraUsed || live.isWatchingCamera);
+  const newlyLatched =
+    (screenWatchUsed && !prev.screenWatchUsed) || (cameraUsed && !prev.cameraUsed);
+  return {
+    screenWatchUsed,
+    cameraUsed,
+    newlyLatched,
+  };
+}
+
 export interface UsageSessionStartPayload {
   personaId: string;
   personaNameSnapshot?: string;

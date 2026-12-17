@@ -4,6 +4,7 @@ import {
   ChevronUp,
   Clock,
   Globe,
+  Info,
   KeyRound,
   Lock,
   Monitor,
@@ -12,7 +13,8 @@ import {
   Video,
   Zap,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import type { FocusEvent as ReactFocusEvent, PointerEvent as ReactPointerEvent } from 'react';
 import type { LiveModelId } from '../constants/defaultPrompt';
 import { DUPLEX_MODEL_ID } from '../duplex/duplexClient';
 import type { VisionWatchSource } from '../utils/imageFrame';
@@ -20,8 +22,10 @@ import type { VoiceEngineMode } from '../utils/settingsStorage';
 import {
   formatContextGaugeLabel,
   formatLatencyMs,
+  formatTelemetryVisionLabel,
   getContextUsagePercent,
   isContextNearCompression,
+  TELEMETRY_TOOLTIPS,
 } from '../utils/telemetry';
 
 interface TelemetryStripProps {
@@ -42,6 +46,307 @@ interface TelemetryStripProps {
   watchSource?: VisionWatchSource | null;
   watchNextFrameSeconds: number | null;
   alwaysShowTelemetry?: boolean;
+}
+
+function supportsNativePopover(el: HTMLDivElement | null): boolean {
+  return Boolean(el && typeof el.showPopover === 'function' && typeof el.hidePopover === 'function');
+}
+
+function isPopoverCurrentlyOpen(el: HTMLDivElement | null): boolean {
+  if (!el || !el.isConnected) return false;
+  try {
+    return el.matches(':popover-open');
+  } catch {
+    return false;
+  }
+}
+
+function safeShowPopover(el: HTMLDivElement | null): boolean {
+  if (!el || !el.isConnected || !supportsNativePopover(el)) return false;
+  try {
+    if (!isPopoverCurrentlyOpen(el)) {
+      el.showPopover();
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function safeHidePopover(el: HTMLDivElement | null): void {
+  if (!el || !el.isConnected || !supportsNativePopover(el)) return;
+  try {
+    if (isPopoverCurrentlyOpen(el)) {
+      el.hidePopover();
+    }
+  } catch {
+    // Ignore InvalidStateError during unmount or rapid hover transitions
+  }
+}
+
+interface TelemetryInfoTipProps {
+  label: string;
+  text: string;
+  testId?: string;
+}
+
+/**
+ * Plain-English (i) toggletip supporting hover/focus on desktop and tap on mobile PWA.
+ * Uses native top-layer `popover="auto"` with safely wrapped show/hide calls and
+ * viewport-clamped fixed positioning so tooltips never clip on narrow mobile screens.
+ */
+function TelemetryInfoTip({ label, text, testId }: TelemetryInfoTipProps) {
+  const tipId = useId();
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+  const pinnedRef = useRef(false);
+  const [isOpen, setIsOpen] = useState(false);
+  const [coords, setCoords] = useState<{ top: number; left: number; width: number }>({
+    top: 12,
+    left: 12,
+    width: 248,
+  });
+
+  const clearCloseTimer = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  }, []);
+
+  const updatePosition = useCallback(() => {
+    const trigger = triggerRef.current;
+    if (!trigger || !trigger.isConnected) return;
+
+    const margin = 12;
+    const gap = 8;
+    const viewportW = window.innerWidth || 390;
+    const viewportH = window.innerHeight || 800;
+    const maxWidth = Math.min(264, Math.max(180, viewportW - margin * 2));
+    const rect = trigger.getBoundingClientRect();
+
+    const measuredHeight = popoverRef.current?.offsetHeight || 68;
+    const measuredWidth = popoverRef.current?.offsetWidth || maxWidth;
+    const tipWidth = Math.min(maxWidth, Math.max(160, measuredWidth));
+
+    const idealLeft = rect.left + rect.width / 2 - tipWidth / 2;
+    const left = Math.max(margin, Math.min(viewportW - tipWidth - margin, idealLeft));
+
+    let top = rect.top - measuredHeight - gap;
+    if (top < margin) {
+      top = Math.min(viewportH - measuredHeight - margin, rect.bottom + gap);
+    }
+    top = Math.max(margin, top);
+
+    setCoords({ top, left, width: maxWidth });
+  }, []);
+
+  const openTip = useCallback(
+    (pin = false) => {
+      clearCloseTimer();
+      if (pin) {
+        pinnedRef.current = true;
+      }
+      const pop = popoverRef.current;
+      updatePosition();
+      if (supportsNativePopover(pop)) {
+        const shown = safeShowPopover(pop);
+        if (shown) {
+          setIsOpen(true);
+          window.requestAnimationFrame(() => {
+            updatePosition();
+          });
+        }
+      } else {
+        setIsOpen(true);
+      }
+    },
+    [clearCloseTimer, updatePosition]
+  );
+
+  const closeTip = useCallback(() => {
+    clearCloseTimer();
+    pinnedRef.current = false;
+    const pop = popoverRef.current;
+    if (supportsNativePopover(pop)) {
+      safeHidePopover(pop);
+    }
+    setIsOpen(false);
+  }, [clearCloseTimer]);
+
+  const scheduleHoverClose = useCallback(() => {
+    if (pinnedRef.current) return;
+    clearCloseTimer();
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      if (!pinnedRef.current) {
+        closeTip();
+      }
+    }, 140);
+  }, [clearCloseTimer, closeTip]);
+
+  // Sync aria-expanded from native popover `toggle` event (covers light-dismiss, Esc, and sibling opens)
+  useEffect(() => {
+    const pop = popoverRef.current;
+    if (!pop || !supportsNativePopover(pop)) return;
+
+    const handleToggle = (event: Event) => {
+      const toggleEvent = event as Event & { newState?: string };
+      const open = toggleEvent.newState === 'open' || isPopoverCurrentlyOpen(pop);
+      if (!open) {
+        pinnedRef.current = false;
+        clearCloseTimer();
+      } else {
+        updatePosition();
+      }
+      setIsOpen(open);
+    };
+
+    pop.addEventListener('toggle', handleToggle);
+    return () => {
+      pop.removeEventListener('toggle', handleToggle);
+    };
+  }, [clearCloseTimer, updatePosition]);
+
+  // Reposition on viewport scroll/resize while open, and support outside-click/Esc fallback
+  useEffect(() => {
+    if (!isOpen) return;
+    const onViewportChange = () => updatePosition();
+    window.addEventListener('resize', onViewportChange);
+    window.addEventListener('scroll', onViewportChange, true);
+
+    const native = supportsNativePopover(popoverRef.current);
+    const onFallbackKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeTip();
+    };
+    const onFallbackPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        !triggerRef.current?.contains(target) &&
+        !popoverRef.current?.contains(target)
+      ) {
+        closeTip();
+      }
+    };
+
+    if (!native) {
+      document.addEventListener('keydown', onFallbackKeyDown);
+      document.addEventListener('pointerdown', onFallbackPointerDown);
+    }
+
+    return () => {
+      window.removeEventListener('resize', onViewportChange);
+      window.removeEventListener('scroll', onViewportChange, true);
+      if (!native) {
+        document.removeEventListener('keydown', onFallbackKeyDown);
+        document.removeEventListener('pointerdown', onFallbackPointerDown);
+      }
+    };
+  }, [closeTip, isOpen, updatePosition]);
+
+  // Clean up timer and safely close popover on unmount
+  useEffect(() => {
+    const pop = popoverRef.current;
+    return () => {
+      clearCloseTimer();
+      safeHidePopover(pop);
+    };
+  }, [clearCloseTimer]);
+
+  const handleTriggerPointerEnter = useCallback(
+    (event: ReactPointerEvent<HTMLButtonElement>) => {
+      if (event.pointerType === 'touch') return;
+      openTip(false);
+    },
+    [openTip]
+  );
+
+  const handleTriggerPointerLeave = useCallback(
+    (event: ReactPointerEvent<HTMLButtonElement>) => {
+      if (event.pointerType === 'touch') return;
+      scheduleHoverClose();
+    },
+    [scheduleHoverClose]
+  );
+
+  const handleTriggerClick = useCallback(() => {
+    const pop = popoverRef.current;
+    const currentlyOpen = supportsNativePopover(pop) ? isPopoverCurrentlyOpen(pop) : isOpen;
+    if (currentlyOpen && pinnedRef.current) {
+      closeTip();
+    } else {
+      openTip(true);
+    }
+  }, [closeTip, isOpen, openTip]);
+
+  const handleTriggerFocus = useCallback(
+    (event: ReactFocusEvent<HTMLButtonElement>) => {
+      if (event.currentTarget.matches(':focus-visible')) {
+        openTip(false);
+      }
+    },
+    [openTip]
+  );
+
+  const handleTriggerBlur = useCallback(() => {
+    scheduleHoverClose();
+  }, [scheduleHoverClose]);
+
+  const popoverAttrs = { popover: 'auto' } as Record<string, string>;
+
+  return (
+    <span className="inline-flex shrink-0 items-center">
+      <button
+        ref={triggerRef}
+        type="button"
+        onClick={handleTriggerClick}
+        onPointerEnter={handleTriggerPointerEnter}
+        onPointerLeave={handleTriggerPointerLeave}
+        onFocus={handleTriggerFocus}
+        onBlur={handleTriggerBlur}
+        aria-label={`About ${label}`}
+        aria-expanded={isOpen}
+        aria-controls={tipId}
+        data-testid={testId}
+        className={`inline-flex h-4 w-4 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
+          isOpen
+            ? 'bg-white/[0.12] text-[#F2F3F5]'
+            : 'text-[#6D717A] hover:bg-white/[0.08] hover:text-[#DBDEE1]'
+        }`}
+      >
+        <Info className="h-3 w-3" aria-hidden="true" />
+      </button>
+
+      <div
+        ref={popoverRef}
+        id={tipId}
+        role="tooltip"
+        {...popoverAttrs}
+        onPointerEnter={clearCloseTimer}
+        onPointerLeave={(event) => {
+          if (event.pointerType !== 'touch') {
+            scheduleHoverClose();
+          }
+        }}
+        style={{
+          position: 'fixed',
+          top: `${coords.top}px`,
+          left: `${coords.left}px`,
+          maxWidth: `${coords.width}px`,
+        }}
+        className={`telemetry-tooltip-popover rounded-xl border border-white/[0.12] bg-[#16181F]/98 px-3 py-2 text-left text-[11px] leading-relaxed font-normal text-[#DBDEE1] shadow-2xl backdrop-blur-md ${
+          isOpen ? 'block' : 'hidden'
+        }`}
+      >
+        <div className="mb-0.5 text-[10px] font-semibold tracking-wide text-[#F2F3F5] uppercase">
+          {label}
+        </div>
+        <p className="text-[#B5BAC1]">{text}</p>
+      </div>
+    </span>
+  );
 }
 
 export function TelemetryStrip({
@@ -79,8 +384,8 @@ export function TelemetryStrip({
     lastServerPacketTone === 'amber'
       ? 'font-medium text-[#F0B232]'
       : lastServerPacketTone === 'normal'
-        ? 'text-[#949BA4]'
-        : 'text-[#6D717A]';
+        ? 'text-[#DBDEE1]'
+        : 'text-[#8B909A]';
 
   // Signal health indicator for compact Discord-style Signal Pill
   const isAmberSignal =
@@ -90,6 +395,30 @@ export function TelemetryStrip({
   const activeBars = isAmberSignal ? 2 : 3;
   const barColor = isAmberSignal ? 'bg-[#F0B232]' : 'bg-[#23A55A]';
   const hasActiveVision = isWatchingScreen || watchSource === 'camera';
+
+  const visionBadge = formatTelemetryVisionLabel({
+    isDuplex,
+    isWatchingScreen,
+    watchSource,
+    watchNextFrameSeconds,
+  });
+
+  const visionBadgeTestId = visionBadge
+    ? isDuplex
+      ? visionBadge.kind === 'camera'
+        ? 'duplex-camera-share-badge'
+        : 'duplex-screen-share-badge'
+      : visionBadge.kind === 'camera'
+        ? 'camera-watch-countdown'
+        : 'watch-countdown'
+    : undefined;
+
+  const sessionTooltipKey =
+    goAwaySecondsLeft !== null
+      ? 'rollover'
+      : hasResumptionHandle
+        ? 'resume_ready'
+        : 'resume_pending';
 
   return (
     <div className="space-y-1.5" data-testid="telemetry-container" data-voice-mode={voiceMode}>
@@ -167,234 +496,294 @@ export function TelemetryStrip({
         )}
       </div>
 
-      {/* Expandable Full Pro Telemetry Strip */}
+      {/* Expandable Full Pro Telemetry Strip — Crisp 2-Tier Responsive Layout */}
       {expanded && (
         <section
           aria-label="Live call telemetry"
           data-testid="telemetry-strip"
           data-voice-mode={voiceMode}
-          className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-xl border border-hairline bg-sidebar px-3.5 py-2 text-[11px] text-[#949BA4]"
+          className="divide-y divide-hairline rounded-xl border border-hairline bg-sidebar text-[11px] text-[#949BA4]"
         >
-          {/* Left group: Mode-specific engine status, Latency, Last Server Packet */}
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+          {/* Tier 1: Balanced Live Metrics Grid (2x2 on mobile S25 Ultra, 4-across on desktop) */}
+          <div className="grid grid-cols-2 gap-2 p-2.5 md:grid-cols-4">
             {isDuplex ? (
               <>
-                <span
-                  data-testid="duplex-engine-badge"
-                  className="inline-flex items-center gap-1.5 font-medium text-[#D8DCFF] whitespace-nowrap"
-                >
-                  <Zap className="h-3 w-3 text-[#8E9BFF]" aria-hidden="true" />
-                  <span>Duplex 1 (Full-Duplex)</span>
-                </span>
-
-                <span aria-hidden="true" className="hidden text-[#35373E] sm:inline">
-                  |
-                </span>
-
-                <span
-                  data-testid="duplex-limits-badge"
-                  title="Duplex 1 enforces a 15-minute max session cap and 60-second idle timeout"
-                  className="font-mono tabular-nums text-[#B5BAC1] whitespace-nowrap"
-                >
-                  15m max · 60s idle
-                </span>
-              </>
-            ) : (
-              <>
-                {/* Context & Compression Gauge (Live 1) */}
-                <div
-                  className="flex items-center gap-2"
-                  title="Context window usage before 14k sliding-window compression (compacts to 8k)"
-                >
-                  <div
-                    data-testid="context-progress-bar"
-                    data-near-limit={nearCompression ? 'true' : 'false'}
-                    className="h-1.5 w-14 overflow-hidden rounded-full bg-elevated-2"
-                  >
-                    <div
-                      className={`h-full w-full origin-left rounded-full transition-transform duration-300 ${
-                        nearCompression ? 'bg-[#F0B232]' : 'bg-[#5865F2]'
-                      }`}
-                      style={{ transform: `scaleX(${usagePercent / 100})` }}
+                {/* Duplex Engine */}
+                <div className="flex min-w-0 flex-col justify-between gap-1 rounded-lg border border-white/[0.04] bg-canvas/55 px-2.5 py-1.5">
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-[10px] font-medium tracking-wider text-[#7C818C] uppercase">
+                      Engine
+                    </span>
+                    <TelemetryInfoTip
+                      label="Duplex 1 Engine"
+                      text={TELEMETRY_TOOLTIPS.duplex_engine}
+                      testId="tip-duplex-engine"
                     />
                   </div>
                   <span
-                    data-testid="telemetry-context-label"
-                    className={`font-mono tabular-nums whitespace-nowrap ${
-                      nearCompression ? 'font-medium text-[#F0B232]' : 'text-[#B5BAC1]'
-                    }`}
+                    data-testid="duplex-engine-badge"
+                    className="inline-flex items-center gap-1.5 truncate font-medium text-[#D8DCFF]"
                   >
-                    {contextLabel}
+                    <Zap className="h-3 w-3 shrink-0 text-[#8E9BFF]" aria-hidden="true" />
+                    <span className="truncate">Duplex 1 · Full</span>
                   </span>
-                  {recentlyCompressed && (
-                    <span
-                      data-testid="compressed-badge"
-                      className="inline-flex items-center rounded bg-[#23A55A]/20 px-1.5 py-0.5 font-medium text-[#57F287] whitespace-nowrap"
+                </div>
+
+                {/* Duplex Limits */}
+                <div className="flex min-w-0 flex-col justify-between gap-1 rounded-lg border border-white/[0.04] bg-canvas/55 px-2.5 py-1.5">
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-[10px] font-medium tracking-wider text-[#7C818C] uppercase">
+                      Session Caps
+                    </span>
+                    <TelemetryInfoTip
+                      label="Duplex Session Limits"
+                      text={TELEMETRY_TOOLTIPS.duplex_limits}
+                      testId="tip-duplex-limits"
+                    />
+                  </div>
+                  <span
+                    data-testid="duplex-limits-badge"
+                    className="truncate font-mono tabular-nums text-[#DBDEE1]"
+                  >
+                    15m max · 60s idle
+                  </span>
+                </div>
+              </>
+            ) : (
+              <>
+                {/* Live 1 Context Compression Gauge */}
+                <div className="flex min-w-0 flex-col justify-between gap-1 rounded-lg border border-white/[0.04] bg-canvas/55 px-2.5 py-1.5">
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-[10px] font-medium tracking-wider text-[#7C818C] uppercase">
+                      Context
+                    </span>
+                    <TelemetryInfoTip
+                      label="Context Compression"
+                      text={TELEMETRY_TOOLTIPS.context}
+                      testId="tip-context"
+                    />
+                  </div>
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <div
+                      data-testid="context-progress-bar"
+                      data-near-limit={nearCompression ? 'true' : 'false'}
+                      className="h-1.5 w-11 shrink-0 overflow-hidden rounded-full bg-elevated-2 sm:w-12"
                     >
-                      Compressed ↓
+                      <div
+                        className={`h-full w-full origin-left rounded-full transition-transform duration-300 ${
+                          nearCompression ? 'bg-[#F0B232]' : 'bg-[#5865F2]'
+                        }`}
+                        style={{ transform: `scaleX(${usagePercent / 100})` }}
+                      />
+                    </div>
+                    <span
+                      data-testid="telemetry-context-label"
+                      className={`font-mono tabular-nums whitespace-nowrap ${
+                        nearCompression ? 'font-medium text-[#F0B232]' : 'text-[#DBDEE1]'
+                      }`}
+                    >
+                      {contextLabel}
+                    </span>
+                    {recentlyCompressed && (
+                      <span
+                        data-testid="compressed-badge"
+                        className="inline-flex items-center rounded bg-[#23A55A]/20 px-1 py-0.5 text-[10px] font-medium text-[#57F287] whitespace-nowrap"
+                      >
+                        Compressed ↓
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Live 1 Resumption / Rollover Status */}
+                <div className="flex min-w-0 flex-col justify-between gap-1 rounded-lg border border-white/[0.04] bg-canvas/55 px-2.5 py-1.5">
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-[10px] font-medium tracking-wider text-[#7C818C] uppercase">
+                      Session
+                    </span>
+                    <TelemetryInfoTip
+                      label={
+                        goAwaySecondsLeft !== null
+                          ? 'Session Rollover'
+                          : hasResumptionHandle
+                            ? 'Resume Ready'
+                            : 'Resume Pending'
+                      }
+                      text={TELEMETRY_TOOLTIPS[sessionTooltipKey]}
+                      testId="tip-resume"
+                    />
+                  </div>
+                  {goAwaySecondsLeft !== null ? (
+                    <span
+                      data-testid="rollover-countdown"
+                      className="inline-flex items-center gap-1 font-mono font-medium tabular-nums text-[#F0B232] whitespace-nowrap"
+                    >
+                      <RefreshCw className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />
+                      <span>Rollover in {goAwaySecondsLeft}s</span>
+                    </span>
+                  ) : hasResumptionHandle ? (
+                    <span
+                      data-testid="resume-ready-badge"
+                      className="inline-flex items-center gap-1 font-medium text-[#57F287] whitespace-nowrap"
+                    >
+                      <Check className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      <span>Resume Ready</span>
+                    </span>
+                  ) : (
+                    <span
+                      data-testid="resume-pending-badge"
+                      className="inline-flex items-center gap-1 text-[#80848E] whitespace-nowrap"
+                    >
+                      <span>Resume pending</span>
                     </span>
                   )}
                 </div>
-
-                <span aria-hidden="true" className="hidden text-[#35373E] sm:inline">
-                  |
-                </span>
-
-                {/* Resumption & Rollover Indicator (Live 1) */}
-                {goAwaySecondsLeft !== null ? (
-                  <span
-                    data-testid="rollover-countdown"
-                    className="inline-flex items-center gap-1 font-mono font-medium tabular-nums text-[#F0B232] whitespace-nowrap"
-                  >
-                    <RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />
-                    <span>Rollover in {goAwaySecondsLeft}s</span>
-                  </span>
-                ) : hasResumptionHandle ? (
-                  <span
-                    data-testid="resume-ready-badge"
-                    title="Session resumption handle saved for seamless ~10-minute rollover"
-                    className="inline-flex items-center gap-1 font-medium text-[#57F287] whitespace-nowrap"
-                  >
-                    <Check className="h-3 w-3" aria-hidden="true" />
-                    <span>Resume Ready</span>
-                  </span>
-                ) : (
-                  <span
-                    data-testid="resume-pending-badge"
-                    className="inline-flex items-center gap-1 text-[#6D717A] whitespace-nowrap"
-                  >
-                    <span>Resume pending</span>
-                  </span>
-                )}
               </>
             )}
 
-            <span aria-hidden="true" className="hidden text-[#35373E] sm:inline">
-              |
-            </span>
-
             {/* Response Latency */}
-            <span
-              data-testid="telemetry-latency"
-              title="Last turn Time-to-First-Audio latency"
-              className="inline-flex items-center gap-1 font-mono tabular-nums whitespace-nowrap"
-            >
-              <Clock className="h-3 w-3 text-[#6D717A]" aria-hidden="true" />
-              <span className={latencyLabel ? 'text-[#DBDEE1]' : 'text-[#6D717A]'}>
-                {latencyLabel ?? '—'}
+            <div className="flex min-w-0 flex-col justify-between gap-1 rounded-lg border border-white/[0.04] bg-canvas/55 px-2.5 py-1.5">
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[10px] font-medium tracking-wider text-[#7C818C] uppercase">
+                  Latency
+                </span>
+                <TelemetryInfoTip
+                  label="Response Latency"
+                  text={TELEMETRY_TOOLTIPS.latency}
+                  testId="tip-latency"
+                />
+              </div>
+              <span
+                data-testid="telemetry-latency"
+                className="inline-flex items-center gap-1.5 font-mono tabular-nums whitespace-nowrap"
+              >
+                <Clock className="h-3 w-3 shrink-0 text-[#6D717A]" aria-hidden="true" />
+                <span className={latencyLabel ? 'text-[#DBDEE1]' : 'text-[#6D717A]'}>
+                  {latencyLabel ?? '—'}
+                </span>
               </span>
-            </span>
+            </div>
 
-            <span aria-hidden="true" className="hidden text-[#35373E] sm:inline">
-              |
-            </span>
-
-            {/* Live Last Server Packet Age */}
-            <span
-              data-testid="telemetry-last-packet"
-              data-packet-tone={lastServerPacketTone}
-              title="Time since the last packet arrived from Gemini (turns amber after 8s during an open turn)"
-              className={`font-mono tabular-nums whitespace-nowrap transition-colors ${packetToneClass}`}
-            >
-              Last server packet:{' '}
-              {lastServerPacketAgoSec !== null ? `${lastServerPacketAgoSec}s ago` : '—'}
-            </span>
+            {/* Last Server Packet Age */}
+            <div className="flex min-w-0 flex-col justify-between gap-1 rounded-lg border border-white/[0.04] bg-canvas/55 px-2.5 py-1.5">
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[10px] font-medium tracking-wider text-[#7C818C] uppercase">
+                  Last Packet
+                </span>
+                <TelemetryInfoTip
+                  label="Last Server Packet"
+                  text={TELEMETRY_TOOLTIPS.last_packet}
+                  testId="tip-last-packet"
+                />
+              </div>
+              <span
+                data-testid="telemetry-last-packet"
+                data-packet-tone={lastServerPacketTone}
+                className={`font-mono tabular-nums whitespace-nowrap transition-colors ${packetToneClass}`}
+              >
+                {lastServerPacketAgoSec !== null ? `${lastServerPacketAgoSec}s ago` : '—'}
+              </span>
+            </div>
           </div>
 
-          {/* Right group: Subtle Active Mode Badges */}
-          <div className="flex flex-wrap items-center gap-1.5">
+          {/* Tier 2: Uniform Active Mode & Status Badge Rail */}
+          <div className="flex flex-wrap items-center gap-1.5 px-2.5 py-2">
+            {/* Active Model */}
             <span
               data-testid="telemetry-live-model"
-              title={`Active model: ${isDuplex ? DUPLEX_MODEL_ID : liveModel}`}
-              className="inline-flex items-center rounded bg-[#202227] px-1.5 py-0.5 font-mono text-[11px] text-[#949BA4] whitespace-nowrap"
+              className="inline-flex h-6 items-center gap-1 rounded-md border border-white/[0.05] bg-[#1C1F26] px-2 font-mono text-[11px] text-[#B5BAC1] whitespace-nowrap"
             >
-              {isDuplex ? DUPLEX_MODEL_ID : liveModel}
+              <span>{isDuplex ? DUPLEX_MODEL_ID : liveModel}</span>
+              <TelemetryInfoTip
+                label="Active Model"
+                text={TELEMETRY_TOOLTIPS.model}
+                testId="tip-model"
+              />
             </span>
 
+            {/* API Key Source */}
             <span
               data-testid="telemetry-key-source"
-              title={
-                hasCustomApiKey
-                  ? 'Using your Custom API Key from Settings'
-                  : 'Using Default server API key — set a Custom API Key in Settings for higher quota'
-              }
-              className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium whitespace-nowrap ${
+              className={`inline-flex h-6 items-center gap-1 rounded-md px-2 font-medium whitespace-nowrap ${
                 hasCustomApiKey
                   ? 'bg-[#23A55A]/15 text-[#57F287]'
                   : 'bg-[#F0B232]/15 text-[#F0B232]'
               }`}
             >
-              <KeyRound className="h-2.5 w-2.5" aria-hidden="true" />
+              <KeyRound className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
               <span>{hasCustomApiKey ? 'Custom Key' : 'Default Key'}</span>
+              <TelemetryInfoTip
+                label={hasCustomApiKey ? 'Custom API Key' : 'Default API Key'}
+                text={hasCustomApiKey ? TELEMETRY_TOOLTIPS.key_custom : TELEMETRY_TOOLTIPS.key_default}
+                testId="tip-key-source"
+              />
             </span>
 
+            {/* Google Search Grounding (Live 1) */}
             {!isDuplex && googleSearchEnabled && (
               <span
                 data-testid="telemetry-search-mode"
-                className="inline-flex items-center gap-1 rounded bg-[#232630] px-1.5 py-0.5 font-medium text-[#A6B0FA] whitespace-nowrap"
+                className="inline-flex h-6 items-center gap-1 rounded-md bg-[#232630] px-2 font-medium text-[#A6B0FA] whitespace-nowrap"
               >
-                <Globe className="h-2.5 w-2.5" aria-hidden="true" />
+                <Globe className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
                 <span>Search ON</span>
+                <TelemetryInfoTip
+                  label="Google Search Grounding"
+                  text={TELEMETRY_TOOLTIPS.search}
+                  testId="tip-search"
+                />
               </span>
             )}
 
+            {/* Push-to-Talk */}
             {pushToTalkEnabled && (
               <span
                 data-testid="telemetry-ptt-mode"
-                className="inline-flex items-center gap-1 rounded bg-[#232630] px-1.5 py-0.5 font-medium text-[#DBDEE1] whitespace-nowrap"
+                className="inline-flex h-6 items-center gap-1 rounded-md bg-[#232630] px-2 font-medium text-[#DBDEE1] whitespace-nowrap"
               >
-                <Radio className="h-2.5 w-2.5 text-[#9BA6FA]" aria-hidden="true" />
+                <Radio className="h-2.5 w-2.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
                 <span>PTT</span>
+                <TelemetryInfoTip
+                  label="Push-to-Talk"
+                  text={TELEMETRY_TOOLTIPS.ptt}
+                  testId="tip-ptt"
+                />
               </span>
             )}
 
+            {/* Wake Lock */}
             {isWakeLockActive && (
               <span
                 data-testid="telemetry-wakelock-mode"
-                className="inline-flex items-center gap-1 rounded bg-[#23A55A]/15 px-1.5 py-0.5 font-medium text-[#57F287] whitespace-nowrap"
+                className="inline-flex h-6 items-center gap-1 rounded-md bg-[#23A55A]/15 px-2 font-medium text-[#57F287] whitespace-nowrap"
               >
-                <Lock className="h-2.5 w-2.5" aria-hidden="true" />
+                <Lock className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
                 <span>Wake Lock ✓</span>
+                <TelemetryInfoTip
+                  label="Screen Wake Lock"
+                  text={TELEMETRY_TOOLTIPS.wakelock}
+                  testId="tip-wakelock"
+                />
               </span>
             )}
 
-            {isDuplex && isWatchingScreen && (
+            {/* Clarified Vision Cadence Badge (Live 1 Next Xs or Duplex 1 1 FPS) */}
+            {visionBadge && (
               <span
-                data-testid="duplex-screen-share-badge"
-                className="inline-flex items-center gap-1 rounded bg-[#23A55A]/15 px-1.5 py-0.5 font-medium text-[#57F287] whitespace-nowrap"
+                data-testid={visionBadgeTestId}
+                className="inline-flex h-6 items-center gap-1 rounded-md bg-[#23A55A]/15 px-2 font-mono font-medium tabular-nums text-[#57F287] whitespace-nowrap"
               >
-                <Monitor className="h-2.5 w-2.5" aria-hidden="true" />
-                <span>Sharing Screen (1 FPS)</span>
-              </span>
-            )}
-
-            {isDuplex && watchSource === 'camera' && (
-              <span
-                data-testid="duplex-camera-share-badge"
-                className="inline-flex items-center gap-1 rounded bg-[#23A55A]/15 px-1.5 py-0.5 font-medium text-[#57F287] whitespace-nowrap"
-              >
-                <Video className="h-2.5 w-2.5" aria-hidden="true" />
-                <span>Sharing Camera (1 FPS)</span>
-              </span>
-            )}
-
-            {!isDuplex && isWatchingScreen && watchNextFrameSeconds !== null && (
-              <span
-                data-testid="watch-countdown"
-                className="inline-flex items-center gap-1 rounded bg-[#23A55A]/15 px-1.5 py-0.5 font-mono font-medium tabular-nums text-[#57F287] whitespace-nowrap"
-              >
-                <Monitor className="h-2.5 w-2.5" aria-hidden="true" />
-                <span>Next frame in {watchNextFrameSeconds}s</span>
-              </span>
-            )}
-
-            {!isDuplex && watchSource === 'camera' && watchNextFrameSeconds !== null && (
-              <span
-                data-testid="camera-watch-countdown"
-                className="inline-flex items-center gap-1 rounded bg-[#23A55A]/15 px-1.5 py-0.5 font-mono font-medium tabular-nums text-[#57F287] whitespace-nowrap"
-              >
-                <Video className="h-2.5 w-2.5" aria-hidden="true" />
-                <span>Camera · {watchNextFrameSeconds}s</span>
+                {visionBadge.kind === 'camera' ? (
+                  <Video className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                ) : (
+                  <Monitor className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>{visionBadge.label}</span>
+                <TelemetryInfoTip
+                  label={visionBadge.kind === 'camera' ? 'Camera Frame Cadence' : 'Screen Watch Cadence'}
+                  text={TELEMETRY_TOOLTIPS[visionBadge.tooltipKey]}
+                  testId="tip-vision"
+                />
               </span>
             )}
           </div>

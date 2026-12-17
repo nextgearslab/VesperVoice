@@ -75,3 +75,18 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgb(255 255 255 / 0.22);
 }
+
+/* Native top-layer modal scroll containment (Modern Web Guidance) */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Top-layer telemetry toggletips use viewport-clamped fixed positioning */
+.telemetry-tooltip-popover {
+  margin: 0;
+}
