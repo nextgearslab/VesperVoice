@@ -1,0 +1,112 @@
+# GEMINI.md — Vesper Voice Agent Instructions & Living Repo Map
+
+> **Mandatory First Step:** Read `docs/VISION.md` before planning or implementing any UI, UX, prompt, or backend change.
+
+## 1. Agent Operating Rules
+- **Respect the Vision:** Vesper Voice is a **personal-first Discord Voice & Screen-Share AI Companion Workbench**. Never strip power features (`Live 1 / Duplex 1`, raw `System Instructions`, BYOK API keys, Pro Telemetry, JSON backup) or invent SaaS billing/Stripe flows.
+- **Maintain This Living Map:** Whenever you add, rename, move, or remove files, API routes, DB tables, or major architecture behaviors, **update `GEMINI.md`** in the same task so all agents stay synced.
+- **Be Direct & Practical:** No over-engineering, no corporate fluff, no unrequested abstractions.
+- **Zero Native C++ Addons:** Keep `node:22-alpine` clean. Use pure-JS `pg` and `node:crypto` (AES-256-GCM) only.
+
+## 2. Strict Do-Not-Regress Boundaries
+**DO NOT MODIFY** these files without explicit user instruction:
+- `src/duplex/duplexClient.ts`
+- `src/server/duplexBridge.ts`
+- `src/server/liveConfig.ts`
+
+Critical engine invariants to preserve:
+- **Live 1 (Daily Driver — BidiGenerateContent WS):**
+  - `gemini-live-1` GA default (`gemini-4-live` legacy fallback), `ThinkingLevel.MINIMAL`, `contextWindowCompression` (14k/8k), `sessionResumption` across ~10m `goAway` + 30-line fallback re-seed.
+  - Flush on Mute (`audioStreamEnd: true`), VAD (`START_SENSITIVITY_LOW` / `END_SENSITIVITY_HIGH`, 200ms/500ms), proactive audio (no aggressive 7–12s watchdog).
+  - Google Search Grounding defaulted OFF (HTTP 429 on Free Tier).
+  - Supports mid-call text/Ctrl+V image paste, Snap Screen, Camera, and Watch Screen (1 frame/8s).
+- **Duplex 1 (Full-Duplex + 1 FPS Screen/Camera — `/ws/duplex`):**
+  - `gemini-live-duplex-1` (`v1beta`, 5 RPD / 2 RPM / 1 concurrent, 15m max / 60s idle auto-disconnect).
+  - Upstream URL `wss://generativelanguage.googleapis.com/v1beta/interactions/live` (no `/ws/`), HTTP header `x-goog-api-key` (prefers custom/decrypted DB key).
+  - `interaction.create` top-level `store: false`, `input.audio.append` & `input.video.append` with NO `mime_type`, `input.audio.stop`, `interaction.disconnect`, strict `transcript_id` Map role separation (`user` vs `model`).
+
+## 3. Stack & Infrastructure
+- **Frontend:** React 19, Vite 8, Tailwind v4, installable dark-mode PWA (`manifest.webmanifest`, `100dvh` safe-area layout).
+- **Backend:** Express + `ws` (`tsx server.ts` on port `3000`).
+- **Database:** PostgreSQL 16 (`pg` pure JS with auto-migrations).
+- **Deployment:** Self-hosted Docker (`vesper-voice` + `vesper-db`) behind Cloudflare Tunnel at `https://vesper.nextgearslab.com`. A 1-minute cron (`update.sh`) pulls `main`, sets `BUILD_SHA` & `BUILD_TIME`, and rebuilds automatically on push.
+
+## 4. Living Codebase Map
+*(Agents: keep exact `src/` file paths accurate here whenever adding, renaming, moving, or removing files.)*
+
+### Docs & Server Entry
+- `docs/VISION.md` — Product North Star, anti-goals, memory & session-reset rails.
+- `GEMINI.md` — Agent rules, do-not-regress boundaries, living architecture map.
+- `server.ts` — Express server, Live 1 `/ws/live` bridge (`attachLiveBridge`), WS upgrade routing (`/ws/live` & `/ws/duplex`), `/api/health` (`BUILD_SHA` / `BUILD_TIME`), `/api/personas/generate`, `/api/voices/preview`, and router mounts.
+
+### Backend (`src/server/`)
+- `src/server/liveConfig.ts` *(DO NOT REGRESS)* — Live 1 session config, API key resolution, resumption fallback helpers, and caption seed turns.
+- `src/server/duplexBridge.ts` *(DO NOT REGRESS)* — Duplex 1 upstream WebSocket bridge (`/ws/duplex`).
+- `src/server/db.ts` — PostgreSQL 16 `pg` pool and idempotent auto-migrations (`MIGRATION_SQL`).
+- `src/server/auth.ts` — Auth routes (`/api/auth/me`, `/register`, `/login`, `/logout`), 30-day HTTP-only session cookies, `requireAuth`, `requireAdmin`, `authenticateWsUpgrade`, and `getUserDecryptedApiKey`.
+- `src/server/cryptoUtils.ts` — Pure-JS `node:crypto` AES-256-GCM API key encryption/decryption and `SESSION_SECRET` helpers.
+- `src/server/storageRoutes.ts` — Protected REST API (`/api/personas*`, `/api/personas/:id/messages*`, `/api/settings`, `/api/import`, `/api/memory/global`, `/api/personas/:id/memory`, `/api/personas/:id/memory/consolidate`, `/api/personas/:id/summaries/:summaryId`, `/api/usage/*`, `/api/stats`).
+- `src/server/memoryEngine.ts` — 3-layer memory distiller (`gemini-3.5-flash-lite`) schema & prompt builders; re-exports pure helpers from `src/utils/memoryHelpers.ts`.
+- `src/server/adminRoutes.ts` — Admin-only endpoints (`/api/admin/overview`, `/config`, `/invites`, `/invites/:code`) for `VSP-XXXX-XXXX` invites & public registration toggle (`app_config`).
+- `src/server/usageSessions.ts` — Usage session duration clamping & heartbeat helpers.
+- `src/server/personaGenerator.ts` — Structured JSON persona generator prompt & schema.
+- `src/server/voicePreview.ts` — Gemini TTS voice preview request/response helpers.
+- `src/server/buildInfo.ts` — Resolves `BUILD_SHA` and `BUILD_TIME` for `/api/health`.
+
+### Frontend Shell, Components & Media (`src/`)
+- `src/main.tsx`, `src/index.css` — React 19 entry point and Tailwind v4 dark-mode / `100dvh` safe-area styles.
+- `src/App.tsx` — Root workbench shell, auth/DB hydration, persona & memory state, Start/End Call orchestration, mid-call & post-call memory consolidation, keyboard shortcuts, and modal/drawer wiring.
+- `src/components/VoiceStage.tsx` — Active & idle Discord hangout stage, ambient aura, call controls, screen/camera actions, and `loading_memory` status display.
+- `src/components/LiveCaptions.tsx` — Persistent persona transcript view, search, copy/delete line, mid-call text/image composer, and transcript reset trigger (currently `"New Chat"`).
+- `src/components/PersonaSidebar.tsx` — Persona DM list (pinned + recency sorted), search, quick switch, and new-persona entry.
+- `src/components/VisionPreviewStage.tsx` — Live screen-share / camera preview stage.
+- `src/components/AudioVisualizerCanvas.tsx` — Real-time input/output audio waveform/orb visualizer.
+- `src/components/MiniCallOverlay.tsx` — Document Picture-in-Picture mini call overlay.
+- `src/components/PersonaAvatar.tsx` — Color, icon, or image avatar renderer for personas.
+- `src/components/TelemetryStrip.tsx` — Compact Discord-style Signal Pill (default) expanding to full Pro Telemetry strip.
+- `src/components/MemoryDrawer.tsx` — 3-layer Living Memory drawer (`Persona`, `Global`, `Recaps` tabs, `autoUpdate` & `useGlobalMemory` toggles, manual `Consolidate Now`, 1-click recap delete).
+- `src/components/PersonaModal.tsx` — Persona Customize / Create / AI Generate modal (voice preview, mode, avatar, raw `System Instructions`).
+- `src/components/SettingsDrawer.tsx` — Call Settings drawer (BYOK API key, Live model, Google Search toggle, PTT, audio devices, JSON export/import).
+- `src/components/ActivityLogDrawer.tsx` — Live call & memory event log drawer.
+- `src/components/StatsModal.tsx` — Talk time, mode split, and persona usage analytics modal.
+- `src/components/AdminModal.tsx` — Admin-only invite code manager (`VSP-XXXX-XXXX`), user summary, and public registration toggle.
+- `src/components/AuthScreen.tsx` — Login / invite-gated registration screen.
+
+### Hooks, Transport, Audio & Constants
+- `src/hooks/useLiveVoiceCall.ts` — Live 1 WebSocket (`/ws/live`) lifecycle, VAD/mic/PTT, vision watch, session resumption, and 30-line fallback transcript seeding.
+- `src/hooks/useDuplexVoiceCall.ts` — Duplex 1 (`/ws/duplex`) call lifecycle, 1 FPS vision streaming, and `composedSystemInstruction` handoff.
+- `src/hooks/useUsageSessionTracker.ts` — Tracks active call sessions (`/api/usage/start`, 20s heartbeat, `/end`).
+- `src/hooks/useDocumentPip.ts` — Document Picture-in-Picture window lifecycle for `MiniCallOverlay`.
+- `src/duplex/duplexClient.ts` *(DO NOT REGRESS)* — Duplex 1 client transport and `transcript_id` role separation.
+- `src/audio/voiceAudioEngine.ts`, `src/audio/audioCheckEngine.ts`, `src/audio/callChimes.ts` — WebAudio PCM capture/playback, mic check, and call chimes.
+- `src/constants/defaultPrompt.ts`, `src/constants/personas.ts`, `src/constants/personaTemplates.ts` — Default Live model IDs, voice catalog, starter personas, and prompt templates.
+
+### Client Storage, API Sync & Pure Utilities (`src/utils/`)
+- `src/utils/syncClient.ts` — Typed REST client for auth, personas, messages (`clearDbMessages`, `deleteDbMessage`), settings, bulk import, usage/stats, admin, and 3-layer memory endpoints.
+- `src/utils/memoryHelpers.ts` — Pure 3-layer memory types, defaults, `composeSystemInstructionWithMemory`, `parseMemoryConsolidationPayload`, `rewritePersonaNameInMemoryText`, `formatMemoryInjectionLog`, and sanitizers.
+- `src/utils/memoryStorage.ts` — Local-only fallback persistence (`vesper_memory_state_v1`) for global memory, per-persona memory, and call summaries.
+- `src/utils/personaStorage.ts` — Persona store types, starter creation, CRUD, and `clearPersonaChatInStore`.
+- `src/utils/settingsStorage.ts` — Local settings persistence and `VoiceEngineMode` types.
+- `src/utils/captions.ts` — Caption types, day dividers, `appendCallMemoryDivider`, `extractSpokenCaptions`, and search highlighting.
+- `src/utils/backupTransfer.ts` — JSON export/import and merge helpers (never exports raw API keys).
+- `src/utils/activityLog.ts`, `src/utils/audioCodec.ts`, `src/utils/audioDevices.ts`, `src/utils/imageFrame.ts`, `src/utils/personaAvatar.ts`, `src/utils/personaSorting.ts`, `src/utils/statsHelpers.ts`, `src/utils/telemetry.ts`, `src/utils/usageTracking.ts`, `src/utils/visualizerMath.ts`, `src/utils/voicePreviewCache.ts` — Pure frontend helpers.
+- `src/utils/*.test.ts` — DB-free unit tests (`audioCodec`, `backupTransfer`, `duplexClient`, `liveSessionLogic`, `overhaulFeatures`, `personaGenerator`, `personaStorage`, `phase1–4Features`, `telemetry`, `upgradeFeatures`, `voicePreview`; `87/87` passing baseline).
+
+### Postgres Schema Overview (`src/server/db.ts`)
+- `users`, `sessions` (30-day HTTP-only cookie), `user_settings` (AES-256-GCM encrypted API key), `personas`, `messages`, `usage_sessions`, `user_global_memory`, `persona_memory`, `call_summaries`, `invite_codes`, `app_config`.
+
+## 5. Persona & Voice Style Baseline
+- Natural spoken English, dynamic pacing, tangents, real pushback/banter (PG-13 / Google ToS compliant).
+- No robotic assistant tone, disclaimers, or numbered lists.
+- Preferred voices: `Aoede`, `Callirrhoe`, `Gacrux`, `Zubenelgenubi`, `Despina`, `Umbriel`, `Algenib`, `Enceladus`, `Fenrir`.
+
+## 6. Mandatory Verification & Commit Handoff
+Before concluding ANY code task, run all three checks:
+1. `node --import tsx --test src/utils/*.test.ts`
+2. `npm run lint`
+3. `npm run build`
+
+Always end every code-editing task with a ready-to-paste `git commit` command (note: pushing to `main` triggers auto-deploy via `update.sh`).
+
+## 7. Decision & Milestone Log
+- **2026-12-17:** Created `docs/VISION.md` and `GEMINI.md` to lock in the personal-first Discord Workbench vision, define honest session-reset & opt-in/non-harping memory rails, and establish a living codebase map.
