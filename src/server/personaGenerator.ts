@@ -51,7 +51,9 @@ export const PERSONA_GENERATOR_RESPONSE_SCHEMA: Schema = {
  * is optimized for live Discord-style voice calls with anti-assistant guardrails.
  */
 export function buildPersonaGeneratorSystemInstruction(): string {
-  const voiceCatalog = GEMINI_LIVE_VOICES.map((v) => `- ${v.id}: ${v.note}`).join('\n');
+  const voiceCatalog = GEMINI_LIVE_VOICES.map(
+    (v) => `- ${v.id} (${v.gender}): ${v.style}`
+  ).join('\n');
   const colorCatalog = AVATAR_COLOR_OPTIONS.map((c) => `- ${c.hex} (${c.label})`).join('\n');
 
   return `You design high-craft, human-sounding voice personas for a real-time Discord-style voice call app powered by Gemini Live.

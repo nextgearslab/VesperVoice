@@ -4,6 +4,8 @@ import {
   BookmarkPlus,
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   ImagePlus,
   Layers,
@@ -17,6 +19,8 @@ import {
   Square,
   Trash2,
   Type,
+  Volume2,
+  VolumeX,
   X,
   Zap,
 } from 'lucide-react';
@@ -50,6 +54,17 @@ import type {
   CustomPersonaTemplateInput,
 } from '../utils/personaTemplateStorage';
 import { hexToRgba } from '../utils/visualizerMath';
+import {
+  filterVoicesByGender,
+  formatVoiceGenderLabel,
+  formatVoiceGenderSymbol,
+  formatVoiceOptionLabel,
+  getVoiceById,
+  getVoiceCatalogCounts,
+  getVoicePositionInFilter,
+  stepVoiceInFilter,
+} from '../utils/voiceCatalog';
+import type { VoiceGenderFilter } from '../utils/voiceCatalog';
 import {
   createPlayableAudioBlob,
   getCachedVoicePreview,
@@ -108,6 +123,8 @@ export function PersonaModal({
   const [isProcessingAvatar, setIsProcessingAvatar] = useState(false);
 
   const [voiceName, setVoiceName] = useState<GeminiLiveVoiceName>('Aoede');
+  const [voiceGenderFilter, setVoiceGenderFilter] = useState<VoiceGenderFilter>('all');
+  const [autoPreviewOnStep, setAutoPreviewOnStep] = useState(true);
   const [mode, setMode] = useState<PersonaMode>('live');
   const [systemInstruction, setSystemInstruction] = useState(DEFAULT_SYSTEM_INSTRUCTIONS);
 
@@ -139,8 +156,13 @@ export function PersonaModal({
   const previewAbortRef = useRef<AbortController | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const previewObjectUrlRef = useRef<string | null>(null);
+  const autoPreviewTimerRef = useRef<number | null>(null);
 
   const stopVoicePreview = useCallback(() => {
+    if (autoPreviewTimerRef.current !== null) {
+      window.clearTimeout(autoPreviewTimerRef.current);
+      autoPreviewTimerRef.current = null;
+    }
     previewAbortRef.current?.abort();
     previewAbortRef.current = null;
     if (previewAudioRef.current) {
@@ -176,6 +198,7 @@ export function PersonaModal({
     setIsGenerating(false);
     setGenerateError(null);
     setGenerateSuccess(null);
+    setVoiceGenderFilter('all');
     setPreviewError(null);
     setAvatarUploadError(null);
     setIsProcessingAvatar(false);
@@ -264,6 +287,11 @@ export function PersonaModal({
   const uploadedKb = avatarImageUrl
     ? Math.max(1, Math.round(estimateDataUrlDecodedBytes(avatarImageUrl) / 1024))
     : null;
+  const voiceCounts = getVoiceCatalogCounts();
+  const selectedVoiceMeta = getVoiceById(voiceName) ?? GEMINI_LIVE_VOICES[0];
+  const femaleVoices = filterVoicesByGender('female');
+  const maleVoices = filterVoicesByGender('male');
+  const voicePosition = getVoicePositionInFilter(voiceName, voiceGenderFilter);
 
   const handleAvatarFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -318,6 +346,7 @@ export function PersonaModal({
       setAvatarColor(generated.avatarColor || AVATAR_COLOR_OPTIONS[0].hex);
       if (isValidVoiceName(generated.voiceName)) {
         setVoiceName(generated.voiceName);
+        setVoiceGenderFilter('all');
       }
       setSystemInstruction(generated.systemInstruction);
       setGenerateSuccess(
@@ -364,19 +393,7 @@ export function PersonaModal({
     }
   };
 
-  const handleToggleVoicePreview = async () => {
-    if (isPreviewPlaying || isPreviewLoading) {
-      stopVoicePreview();
-      return;
-    }
-
-    setPreviewError(null);
-    const cached = getCachedVoicePreview(voiceName);
-    if (cached) {
-      await playCachedPreviewAudio(cached.audioBase64, cached.mimeType);
-      return;
-    }
-
+  const fetchAndPlayVoicePreview = async (targetVoice: GeminiLiveVoiceName) => {
     const controller = new AbortController();
     previewAbortRef.current = controller;
     setIsPreviewLoading(true);
@@ -386,7 +403,7 @@ export function PersonaModal({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          voiceName,
+          voiceName: targetVoice,
           customApiKey: customApiKey.trim() || undefined,
         }),
         signal: controller.signal,
@@ -404,14 +421,15 @@ export function PersonaModal({
 
       const mimeType = payload.mimeType || 'audio/wav';
       setCachedVoicePreview({
-        voiceName,
+        voiceName: targetVoice,
         audioBase64: payload.audioBase64,
         mimeType,
       });
 
-      if (previewAbortRef.current === controller) {
-        previewAbortRef.current = null;
+      if (previewAbortRef.current !== controller) {
+        return;
       }
+      previewAbortRef.current = null;
       setIsPreviewLoading(false);
       await playCachedPreviewAudio(payload.audioBase64, mimeType);
     } catch (err) {
@@ -426,6 +444,51 @@ export function PersonaModal({
       setPreviewError(
         err instanceof Error ? err.message : 'Could not preview this voice right now.'
       );
+    }
+  };
+
+  const startVoicePreviewFor = (
+    targetVoice: GeminiLiveVoiceName,
+    options?: { debounceMs?: number }
+  ) => {
+    stopVoicePreview();
+    setPreviewError(null);
+
+    const cached = getCachedVoicePreview(targetVoice);
+    if (cached) {
+      void playCachedPreviewAudio(cached.audioBase64, cached.mimeType);
+      return;
+    }
+
+    const debounceMs = options?.debounceMs ?? 0;
+    if (debounceMs > 0) {
+      autoPreviewTimerRef.current = window.setTimeout(() => {
+        autoPreviewTimerRef.current = null;
+        void fetchAndPlayVoicePreview(targetVoice);
+      }, debounceMs);
+      return;
+    }
+
+    void fetchAndPlayVoicePreview(targetVoice);
+  };
+
+  const handleToggleVoicePreview = () => {
+    if (isPreviewPlaying || isPreviewLoading) {
+      stopVoicePreview();
+      return;
+    }
+    startVoicePreviewFor(voiceName);
+  };
+
+  const handleStepVoice = (direction: -1 | 1) => {
+    const stepped = stepVoiceInFilter(voiceName, direction, voiceGenderFilter);
+    if (!stepped) return;
+    setVoiceName(stepped.voice.id);
+    setPreviewError(null);
+    if (autoPreviewOnStep) {
+      startVoicePreviewFor(stepped.voice.id, { debounceMs: 220 });
+    } else {
+      stopVoicePreview();
     }
   };
 
@@ -460,6 +523,7 @@ export function PersonaModal({
       setAvatarImageUrl(null);
     }
     setVoiceName(draft.voiceName);
+    setVoiceGenderFilter('all');
     if (isCustomPersonaTemplate(template)) {
       setMode(draft.mode ?? 'live');
     }
@@ -496,6 +560,7 @@ export function PersonaModal({
       setAvatarImageUrl(null);
     }
     setVoiceName(template.voiceName);
+    setVoiceGenderFilter('all');
     setMode(template.mode ?? 'live');
     setSystemInstruction(template.systemInstruction);
     setActiveTab('custom');
@@ -674,7 +739,9 @@ export function PersonaModal({
                 </span>
               </div>
               <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-[#949BA4]">
-                <span>{voiceName} voice</span>
+                <span>
+                  {voiceName} ({formatVoiceGenderLabel(selectedVoiceMeta.gender)})
+                </span>
                 <span aria-hidden="true">·</span>
                 <span className={mode === 'duplex' ? 'font-medium text-[#B4BDFF]' : ''}>
                   {mode === 'duplex' ? 'Duplex 1' : 'Live 1'}
@@ -1243,49 +1310,206 @@ export function PersonaModal({
                 </div>
               )}
 
-              {/* Name & Voice Row */}
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <label htmlFor="persona-name" className="text-sm font-medium text-[#F2F3F5]">
-                    {isEditingCustomTemplate ? 'Default Persona Name' : 'Persona Name'}
-                  </label>
-                  <input
-                    ref={nameInputRef}
-                    id="persona-name"
-                    type="text"
-                    required
-                    maxLength={32}
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    placeholder="e.g. Nova"
-                    className="w-full rounded-lg border border-hairline bg-canvas px-3.5 py-2.5 text-sm text-[#F2F3F5] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
-                  />
+              {/* Persona Name */}
+              <div className="space-y-1.5">
+                <label htmlFor="persona-name" className="text-sm font-medium text-[#F2F3F5]">
+                  {isEditingCustomTemplate ? 'Default Persona Name' : 'Persona Name'}
+                </label>
+                <input
+                  ref={nameInputRef}
+                  id="persona-name"
+                  type="text"
+                  required
+                  maxLength={32}
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="e.g. Nova"
+                  className="w-full rounded-lg border border-hairline bg-canvas px-3.5 py-2.5 text-sm text-[#F2F3F5] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
+                />
+              </div>
+
+              {/* Gemini Live Voice Picker, Gender Filter & Rapid Auditioning */}
+              <div
+                data-testid="voice-picker-section"
+                className="space-y-3 rounded-xl border border-hairline bg-sidebar p-3.5 sm:p-4"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label htmlFor="persona-voice" className="text-sm font-medium text-[#F2F3F5]">
+                      Gemini Live Voice
+                    </label>
+                    <span
+                      data-testid="selected-voice-gender-badge"
+                      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium leading-none ${
+                        selectedVoiceMeta.gender === 'female'
+                          ? 'border-[#EC4899]/35 bg-[#EC4899]/12 text-[#F9A8D4]'
+                          : 'border-[#38BDF8]/35 bg-[#38BDF8]/12 text-[#7DD3FC]'
+                      }`}
+                    >
+                      <span aria-hidden="true">
+                        {formatVoiceGenderSymbol(selectedVoiceMeta.gender)}
+                      </span>
+                      <span>{formatVoiceGenderLabel(selectedVoiceMeta.gender)}</span>
+                    </span>
+                    <span
+                      data-testid="voice-filter-position"
+                      className="text-[11px] tabular-nums text-[#80848E]"
+                    >
+                      {voicePosition.inFilter
+                        ? `${voicePosition.index + 1} / ${voicePosition.total}`
+                        : `Outside filter · press ▶ for ${voiceGenderFilter} (${voicePosition.total})`}
+                    </span>
+                  </div>
+
+                  {/* All (30) | Female (14) | Male (16) Segmented Filter */}
+                  <div
+                    role="group"
+                    aria-label="Filter voices by gender"
+                    data-testid="voice-gender-filter"
+                    className="inline-flex h-8 shrink-0 items-center rounded-lg border border-hairline bg-canvas p-0.5"
+                  >
+                    {(
+                      [
+                        { id: 'all', label: `All (${voiceCounts.all})` },
+                        { id: 'female', label: `Female (${voiceCounts.female})` },
+                        { id: 'male', label: `Male (${voiceCounts.male})` },
+                      ] as const
+                    ).map((item) => {
+                      const active = voiceGenderFilter === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => setVoiceGenderFilter(item.id)}
+                          aria-pressed={active}
+                          data-testid={`voice-filter-${item.id}`}
+                          className={`h-full rounded-md px-2.5 text-xs font-medium transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
+                            active
+                              ? 'bg-elevated-2 text-[#F2F3F5] shadow-xs'
+                              : 'text-[#80848E] hover:text-[#DBDEE1]'
+                          }`}
+                        >
+                          {item.label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
-                <div className="space-y-1.5">
-                  <label htmlFor="persona-voice" className="text-sm font-medium text-[#F2F3F5]">
-                    Gemini Live Voice
-                  </label>
-                  <div className="flex items-center gap-2">
-                    <select
-                      id="persona-voice"
-                      value={voiceName}
-                      onChange={(e) => {
-                        stopVoicePreview();
-                        setPreviewError(null);
-                        setVoiceName(e.target.value as GeminiLiveVoiceName);
-                      }}
-                      className="min-w-0 flex-1 rounded-lg border border-hairline bg-canvas px-3 py-2.5 text-sm text-[#F2F3F5] transition-colors focus:border-[#5865F2] focus:outline-none"
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                  <select
+                    id="persona-voice"
+                    value={voiceName}
+                    onChange={(e) => {
+                      stopVoicePreview();
+                      setPreviewError(null);
+                      setVoiceName(e.target.value as GeminiLiveVoiceName);
+                    }}
+                    className="min-w-0 flex-1 rounded-lg border border-hairline bg-canvas px-3 py-2.5 text-sm text-[#F2F3F5] transition-colors focus:border-[#5865F2] focus:outline-none"
+                  >
+                    {voiceGenderFilter === 'all' ? (
+                      <>
+                        <optgroup
+                          label={`♀ Female (${femaleVoices.length})`}
+                          className="bg-elevated text-[#949BA4]"
+                        >
+                          {femaleVoices.map((voice) => (
+                            <option
+                              key={voice.id}
+                              value={voice.id}
+                              className="bg-elevated text-[#F2F3F5]"
+                            >
+                              {formatVoiceOptionLabel(voice)}
+                            </option>
+                          ))}
+                        </optgroup>
+                        <optgroup
+                          label={`♂ Male (${maleVoices.length})`}
+                          className="bg-elevated text-[#949BA4]"
+                        >
+                          {maleVoices.map((voice) => (
+                            <option
+                              key={voice.id}
+                              value={voice.id}
+                              className="bg-elevated text-[#F2F3F5]"
+                            >
+                              {formatVoiceOptionLabel(voice)}
+                            </option>
+                          ))}
+                        </optgroup>
+                      </>
+                    ) : (
+                      <>
+                        {!voicePosition.inFilter && (
+                          <optgroup
+                            label="Current selection (outside filter)"
+                            className="bg-elevated text-[#949BA4]"
+                          >
+                            <option
+                              value={selectedVoiceMeta.id}
+                              className="bg-elevated text-[#F2F3F5]"
+                            >
+                              {formatVoiceOptionLabel(selectedVoiceMeta)}
+                            </option>
+                          </optgroup>
+                        )}
+                        <optgroup
+                          label={
+                            voiceGenderFilter === 'female'
+                              ? `♀ Female (${femaleVoices.length})`
+                              : `♂ Male (${maleVoices.length})`
+                          }
+                          className="bg-elevated text-[#949BA4]"
+                        >
+                          {(voiceGenderFilter === 'female' ? femaleVoices : maleVoices).map(
+                            (voice) => (
+                              <option
+                                key={voice.id}
+                                value={voice.id}
+                                className="bg-elevated text-[#F2F3F5]"
+                              >
+                                {formatVoiceOptionLabel(voice)}
+                              </option>
+                            )
+                          )}
+                        </optgroup>
+                      </>
+                    )}
+                  </select>
+
+                  {/* Rapid Auditioning Controls: Prev/Next Stepper + Preview + Auto-preview */}
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <div
+                      role="group"
+                      aria-label="Step through voices"
+                      className="inline-flex h-[42px] shrink-0 items-center overflow-hidden rounded-lg border border-hairline bg-elevated"
                     >
-                      {GEMINI_LIVE_VOICES.map((voice) => (
-                        <option key={voice.id} value={voice.id} className="bg-elevated text-[#F2F3F5]">
-                          {voice.label} — {voice.note}
-                        </option>
-                      ))}
-                    </select>
+                      <button
+                        type="button"
+                        onClick={() => handleStepVoice(-1)}
+                        data-testid="voice-prev-button"
+                        aria-label={`Previous ${voiceGenderFilter === 'all' ? '' : `${voiceGenderFilter} `}voice`}
+                        title="Previous voice"
+                        className="flex h-full w-9 items-center justify-center text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
+                      >
+                        <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                      <span className="h-5 w-px bg-hairline" aria-hidden="true" />
+                      <button
+                        type="button"
+                        onClick={() => handleStepVoice(1)}
+                        data-testid="voice-next-button"
+                        aria-label={`Next ${voiceGenderFilter === 'all' ? '' : `${voiceGenderFilter} `}voice`}
+                        title="Next voice"
+                        className="flex h-full w-9 items-center justify-center text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
+                      >
+                        <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                    </div>
+
                     <button
                       type="button"
-                      onClick={() => void handleToggleVoicePreview()}
+                      onClick={handleToggleVoicePreview}
                       data-testid="voice-preview-button"
                       aria-label={
                         isPreviewPlaying
@@ -1297,14 +1521,17 @@ export function PersonaModal({
                           ? 'Stop preview'
                           : `Hear a short sample of ${voiceName} (cached after first play)`
                       }
-                      className={`inline-flex h-[42px] shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap ${
+                      className={`inline-flex h-[42px] flex-1 shrink-0 items-center justify-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap sm:flex-none ${
                         isPreviewPlaying
                           ? 'border-[#23A55A]/60 bg-[#1B3324] text-[#B8F5CC] hover:bg-[#23402D]'
                           : 'border-hairline bg-elevated text-[#DBDEE1] hover:bg-elevated-2 hover:text-white'
                       }`}
                     >
                       {isPreviewLoading ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[#9BA6FA]" aria-hidden="true" />
+                        <Loader2
+                          className="h-3.5 w-3.5 animate-spin text-[#9BA6FA]"
+                          aria-hidden="true"
+                        />
                       ) : isPreviewPlaying ? (
                         <Square className="h-3 w-3 fill-current" aria-hidden="true" />
                       ) : (
@@ -1314,18 +1541,52 @@ export function PersonaModal({
                         {isPreviewLoading ? 'Loading' : isPreviewPlaying ? 'Stop' : 'Preview'}
                       </span>
                     </button>
-                  </div>
-                  {previewError && (
-                    <p
-                      role="alert"
-                      data-testid="voice-preview-error"
-                      className="flex items-start gap-1 text-[11px] leading-snug text-[#F2797D]"
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAutoPreviewOnStep((prev) => {
+                          const next = !prev;
+                          if (!next && autoPreviewTimerRef.current !== null) {
+                            window.clearTimeout(autoPreviewTimerRef.current);
+                            autoPreviewTimerRef.current = null;
+                          }
+                          return next;
+                        });
+                      }}
+                      aria-pressed={autoPreviewOnStep}
+                      data-testid="voice-auto-preview-toggle"
+                      title={
+                        autoPreviewOnStep
+                          ? 'Auto-preview ON: stepping ◀ / ▶ plays each voice automatically'
+                          : 'Auto-preview OFF: stepping ◀ / ▶ switches silently until you click Preview'
+                      }
+                      className={`inline-flex h-[42px] shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap ${
+                        autoPreviewOnStep
+                          ? 'border-[#5865F2]/55 bg-[#5865F2]/18 text-[#DCE0FF] hover:bg-[#5865F2]/26'
+                          : 'border-hairline bg-elevated text-[#80848E] hover:bg-elevated-2 hover:text-[#DBDEE1]'
+                      }`}
                     >
-                      <AlertCircle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
-                      <span>{previewError}</span>
-                    </p>
-                  )}
+                      {autoPreviewOnStep ? (
+                        <Volume2 className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
+                      ) : (
+                        <VolumeX className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      <span>Auto</span>
+                    </button>
+                  </div>
                 </div>
+
+                {previewError && (
+                  <p
+                    role="alert"
+                    data-testid="voice-preview-error"
+                    className="flex items-start gap-1 text-[11px] leading-snug text-[#F2797D]"
+                  >
+                    <AlertCircle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+                    <span>{previewError}</span>
+                  </p>
+                )}
               </div>
 
               {/* Avatar Style & Accent Room Theme Card */}

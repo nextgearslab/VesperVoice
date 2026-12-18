@@ -25,7 +25,7 @@ export interface VoicePreviewRequestPayload {
 }
 
 /**
- * Validates the requested voice against the 14 supported Gemini Live voices and
+ * Validates the requested voice against all 30 supported Gemini Live voices and
  * builds the official gemini-3.8-flash-lite-tts generateContent request payload.
  */
 export function buildVoicePreviewRequest(

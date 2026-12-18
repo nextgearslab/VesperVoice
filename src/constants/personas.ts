@@ -1,23 +1,45 @@
 import { DEFAULT_SYSTEM_INSTRUCTIONS } from './defaultPrompt.ts';
 
+export type VoiceGender = 'female' | 'male';
+export type VoiceGenderFilter = 'all' | VoiceGender;
+
 export const GEMINI_LIVE_VOICES = [
-  { id: 'Aoede', label: 'Aoede', note: 'Breezy, expressive' },
-  { id: 'Callirrhoe', label: 'Callirrhoe', note: 'Easy-going, warm' },
-  { id: 'Gacrux', label: 'Gacrux', note: 'Mature, confident' },
-  { id: 'Despina', label: 'Despina', note: 'Smooth, poised' },
-  { id: 'Sulafat', label: 'Sulafat', note: 'Warm, grounded' },
-  { id: 'Leda', label: 'Leda', note: 'Youthful, bright' },
-  { id: 'Zubenelgenubi', label: 'Zubenelgenubi', note: 'Casual, laid-back' },
-  { id: 'Umbriel', label: 'Umbriel', note: 'Easy-going, dry' },
-  { id: 'Algenib', label: 'Algenib', note: 'Gravelly, bold' },
-  { id: 'Enceladus', label: 'Enceladus', note: 'Breathy, relaxed' },
-  { id: 'Fenrir', label: 'Fenrir', note: 'Excitable, punchy' },
-  { id: 'Puck', label: 'Puck', note: 'Upbeat, playful' },
-  { id: 'Charon', label: 'Charon', note: 'Deep, steady' },
-  { id: 'Kore', label: 'Kore', note: 'Firm, clear' },
+  // Female (14)
+  { id: 'Aoede', label: 'Aoede', gender: 'female', style: 'Breezy, expressive', note: 'Breezy, expressive' },
+  { id: 'Callirrhoe', label: 'Callirrhoe', gender: 'female', style: 'Easy-going, warm', note: 'Easy-going, warm' },
+  { id: 'Gacrux', label: 'Gacrux', gender: 'female', style: 'Mature, confident', note: 'Mature, confident' },
+  { id: 'Despina', label: 'Despina', gender: 'female', style: 'Smooth, poised', note: 'Smooth, poised' },
+  { id: 'Sulafat', label: 'Sulafat', gender: 'female', style: 'Warm, grounded', note: 'Warm, grounded' },
+  { id: 'Leda', label: 'Leda', gender: 'female', style: 'Youthful, bright', note: 'Youthful, bright' },
+  { id: 'Kore', label: 'Kore', gender: 'female', style: 'Firm, clear', note: 'Firm, clear' },
+  { id: 'Zephyr', label: 'Zephyr', gender: 'female', style: 'Bright, airy', note: 'Bright, airy' },
+  { id: 'Autonoe', label: 'Autonoe', gender: 'female', style: 'Bright, cheerful', note: 'Bright, cheerful' },
+  { id: 'Erinome', label: 'Erinome', gender: 'female', style: 'Clear, articulate', note: 'Clear, articulate' },
+  { id: 'Laomedeia', label: 'Laomedeia', gender: 'female', style: 'Upbeat, lively', note: 'Upbeat, lively' },
+  { id: 'Achernar', label: 'Achernar', gender: 'female', style: 'Soft, warm', note: 'Soft, warm' },
+  { id: 'Pulcherrima', label: 'Pulcherrima', gender: 'female', style: 'Forward, direct', note: 'Forward, direct' },
+  { id: 'Vindemiatrix', label: 'Vindemiatrix', gender: 'female', style: 'Gentle, calm', note: 'Gentle, calm' },
+  // Male (16)
+  { id: 'Zubenelgenubi', label: 'Zubenelgenubi', gender: 'male', style: 'Casual, laid-back', note: 'Casual, laid-back' },
+  { id: 'Umbriel', label: 'Umbriel', gender: 'male', style: 'Easy-going, dry', note: 'Easy-going, dry' },
+  { id: 'Algenib', label: 'Algenib', gender: 'male', style: 'Gravelly, bold', note: 'Gravelly, bold' },
+  { id: 'Enceladus', label: 'Enceladus', gender: 'male', style: 'Breathy, relaxed', note: 'Breathy, relaxed' },
+  { id: 'Fenrir', label: 'Fenrir', gender: 'male', style: 'Excitable, punchy', note: 'Excitable, punchy' },
+  { id: 'Puck', label: 'Puck', gender: 'male', style: 'Upbeat, playful', note: 'Upbeat, playful' },
+  { id: 'Charon', label: 'Charon', gender: 'male', style: 'Deep, steady', note: 'Deep, steady' },
+  { id: 'Orus', label: 'Orus', gender: 'male', style: 'Firm, calm', note: 'Firm, calm' },
+  { id: 'Iapetus', label: 'Iapetus', gender: 'male', style: 'Clear, clean', note: 'Clear, clean' },
+  { id: 'Algieba', label: 'Algieba', gender: 'male', style: 'Smooth, flowing', note: 'Smooth, flowing' },
+  { id: 'Rasalgethi', label: 'Rasalgethi', gender: 'male', style: 'Informative, steady', note: 'Informative, steady' },
+  { id: 'Alnilam', label: 'Alnilam', gender: 'male', style: 'Firm, confident', note: 'Firm, confident' },
+  { id: 'Schedar', label: 'Schedar', gender: 'male', style: 'Even, balanced', note: 'Even, balanced' },
+  { id: 'Achird', label: 'Achird', gender: 'male', style: 'Friendly, warm', note: 'Friendly, warm' },
+  { id: 'Sadachbia', label: 'Sadachbia', gender: 'male', style: 'Lively, upbeat', note: 'Lively, upbeat' },
+  { id: 'Sadaltager', label: 'Sadaltager', gender: 'male', style: 'Knowledgeable, calm', note: 'Knowledgeable, calm' },
 ] as const;
 
-export type GeminiLiveVoiceName = (typeof GEMINI_LIVE_VOICES)[number]['id'];
+export type GeminiLiveVoiceOption = (typeof GEMINI_LIVE_VOICES)[number];
+export type GeminiLiveVoiceName = GeminiLiveVoiceOption['id'];
 
 export const AVATAR_COLOR_OPTIONS = [
   { hex: '#5865F2', label: 'Blurple' },
