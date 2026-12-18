@@ -34,11 +34,11 @@ import { ActiveCallMiniPanel } from './components/ActiveCallMiniPanel';
 import { ActivityLogDrawer } from './components/ActivityLogDrawer';
 import { AdminModal } from './components/AdminModal';
 import { AuthScreen } from './components/AuthScreen';
+import { CallPopoutPanel } from './components/CallPopoutPanel';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { LiveCaptions } from './components/LiveCaptions';
 import type { JumpHighlightTarget, StagedTextChatImage } from './components/LiveCaptions';
 import { MemoryDrawer } from './components/MemoryDrawer';
-import { MiniCallOverlay } from './components/MiniCallOverlay';
 import { PersonaAvatar } from './components/PersonaAvatar';
 import { PersonaModal } from './components/PersonaModal';
 import { PersonaSidebar } from './components/PersonaSidebar';
@@ -74,6 +74,7 @@ import {
 } from './utils/captions';
 import type { CaptionEntry } from './utils/captions';
 import { computeContextWindowBoundary } from './utils/contextWindow';
+import { formatPipWindowTitle } from './utils/documentPip';
 import { imageBlobToVisionFrame } from './utils/imageFrame';
 import {
   appendVisionHistoryForPersona,
@@ -1046,10 +1047,23 @@ export default function App() {
   const flipWatchCamera = isDuplexMode ? duplexCall.flipWatchCamera : liveCall.flipWatchCamera;
   const stopScreenWatch = isDuplexMode ? duplexCall.stopScreenWatch : liveCall.stopScreenWatch;
   const documentPip = useDocumentPip({
-    width: 340,
-    height: 210,
-    title: `${resolvedCallPersona.name} · Vesper Voice`,
+    title: formatPipWindowTitle(resolvedCallPersona.name, callPhase),
+    hasMicHealthAlert: micHealth !== null,
+    isActive: isCallActive,
   });
+
+  const handleTogglePip = useCallback(async () => {
+    const result = await documentPip.togglePip();
+    if (!result.ok) {
+      pushToast({
+        title: 'Could not open mini pop-out',
+        detail:
+          result.error ||
+          'Allow pop-ups for this site or try clicking Pop-Out again during an active call.',
+        severity: 'warning',
+      });
+    }
+  }, [documentPip, pushToast]);
 
   // Track voice call usage sessions reliably in Postgres — strictly pinned to callPersonaId
   const activeSessionModel = isDuplexMode ? DUPLEX_MODEL_ID : activeLiveModel;
@@ -3971,28 +3985,6 @@ export default function App() {
 
           {/* Right: Clean, Compact Icon-Button Toolbar */}
           <div className="flex shrink-0 items-center gap-1">
-            {/* Pop Out (Document Picture-in-Picture — only shown while call is active or already popped out) */}
-            {documentPip.isSupported && (isCallActive || documentPip.isOpen) && (
-              <button
-                type="button"
-                onClick={() => void documentPip.togglePip()}
-                aria-pressed={documentPip.isOpen}
-                aria-label={documentPip.isOpen ? 'Close mini call overlay' : 'Pop out mini call overlay'}
-                title={
-                  documentPip.isOpen
-                    ? 'Close floating mini call overlay'
-                    : 'Pop out always-on-top mini call overlay'
-                }
-                className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
-                  documentPip.isOpen
-                    ? 'bg-[#5865F2]/20 text-[#C5CCFF] hover:bg-[#5865F2]/30'
-                    : 'text-[#8B909A] hover:bg-white/[0.07] hover:text-[#F2F3F5]'
-                }`}
-              >
-                <PictureInPicture2 className="h-4 w-4" aria-hidden="true" />
-              </button>
-            )}
-
             {/* Living Memory Button (shows clear "Memory: Off" badge when master toggle is disabled) */}
             <button
               type="button"
@@ -4580,6 +4572,39 @@ export default function App() {
                   <span className="hidden xl:inline">Reconnect</span>
                 </button>
 
+                {/* Always-On-Top Mini Pop-Out (Chromium Document PiP — strictly inside active call dock) */}
+                {documentPip.isSupported && (
+                  <button
+                    type="button"
+                    onClick={() => void handleTogglePip()}
+                    aria-pressed={documentPip.isOpen}
+                    aria-label={
+                      documentPip.isOpen
+                        ? 'Close always-on-top mini pop-out'
+                        : 'Pop out always-on-top mini call strip'
+                    }
+                    title={
+                      documentPip.isOpen
+                        ? 'Close always-on-top mini pop-out'
+                        : 'Pop out always-on-top mini call strip'
+                    }
+                    data-testid="dock-popout-button"
+                    className={`inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-full border text-xs font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:w-auto sm:px-3.5 sm:text-sm ${
+                      documentPip.isOpen
+                        ? 'border-[#5865F2]/60 bg-[#5865F2]/20 text-[#C5CCFF] hover:bg-[#5865F2]/30'
+                        : 'border-hairline bg-elevated text-[#F2F3F5] hover:bg-elevated-2'
+                    }`}
+                  >
+                    <PictureInPicture2
+                      className={`h-4 w-4 ${documentPip.isOpen ? 'text-[#9BA6FA]' : 'text-[#B5BAC1]'}`}
+                      aria-hidden="true"
+                    />
+                    <span className="hidden xl:inline">
+                      {documentPip.isOpen ? 'Popped Out' : 'Pop-Out'}
+                    </span>
+                  </button>
+                )}
+
                 {/* Desktop Volume + Primary Red End Call */}
                 <div className="hidden md:block">{compactVolumeControl}</div>
 
@@ -4749,34 +4774,38 @@ export default function App() {
         onNotifyToast={showToast}
       />
 
-      {documentPip.pipContainer &&
+      {isCallActive &&
+        documentPip.pipContainer &&
         createPortal(
-          <MiniCallOverlay
+          <CallPopoutPanel
             persona={resolvedCallPersona}
             voiceMode={voiceMode}
             status={status}
             callPhase={callPhase}
-            isCallActive={isCallActive}
             isMuted={isMuted}
             pushToTalkEnabled={pushToTalkEnabled}
             isPttHolding={isPttHolding}
-            isWatchingScreen={isWatchingScreen}
+            watchSource={watchSource}
             isSnappingScreen={isSnappingScreen}
             userLevel={userLevel}
             userClipping={userClipping}
             modelLevel={modelLevel}
             durationSeconds={durationSeconds}
+            micHealth={micHealth}
+            isReconnectingMic={isReconnectingMic}
+            onReconnectMic={() => void reconnectMic()}
             onToggleMute={toggleMute}
             onSetPttHolding={setPttHolding}
-            onToggleWatchScreen={() => void toggleWatchScreen()}
             onSnapScreen={() => void handleSnapScreenClick()}
-            onToggleCall={handleCallToggle}
-            onReturnToTab={() => {
+            onToggleWatchScreen={() => void toggleWatchScreen()}
+            onStopVision={stopScreenWatch}
+            onFocusMainWindow={() => {
               if (activeCallPersonaId) {
                 handleSelectPersona(activeCallPersonaId);
               }
-              documentPip.returnToTab();
+              documentPip.focusMainWindow();
             }}
+            onEndCall={endCall}
           />,
           documentPip.pipContainer
         )}

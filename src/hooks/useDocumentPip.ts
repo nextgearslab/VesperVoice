@@ -1,102 +1,70 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  buildPipWindowOptions,
+  copyStylesToPipDocument,
+  isDocumentPipSupported,
+  type WindowWithDocumentPip,
+} from '../utils/documentPip';
 
-interface DocumentPictureInPictureRequestOptions {
+export { isDocumentPipSupported };
+
+export interface OpenPipResult {
+  ok: boolean;
+  error?: string;
+}
+
+export interface TogglePipResult {
+  ok: boolean;
+  isOpen: boolean;
+  error?: string;
+}
+
+export interface UseDocumentPipOptions {
+  title?: string;
+  isActive?: boolean;
+  hasMicHealthAlert?: boolean;
   width?: number;
   height?: number;
-  disallowReturnToOpener?: boolean;
-}
-
-interface DocumentPictureInPictureApi {
-  requestWindow: (options?: DocumentPictureInPictureRequestOptions) => Promise<Window>;
-  window?: Window | null;
-}
-
-interface WindowWithDocumentPip {
-  documentPictureInPicture?: DocumentPictureInPictureApi;
-}
-
-/**
- * Pure feature-detection helper for the Document Picture-in-Picture API.
- */
-export function isDocumentPipSupported(
-  targetWindow?: WindowWithDocumentPip | null
-): boolean {
-  const win =
-    targetWindow !== undefined
-      ? targetWindow
-      : typeof window !== 'undefined'
-        ? (window as unknown as WindowWithDocumentPip)
-        : null;
-  if (!win) return false;
-  return (
-    'documentPictureInPicture' in win &&
-    Boolean(win.documentPictureInPicture) &&
-    typeof win.documentPictureInPicture?.requestWindow === 'function'
-  );
-}
-
-function copyStylesToPipWindow(sourceDoc: Document, pipDoc: Document): void {
-  // Base dark surface guarantee so the mini overlay renders dark immediately
-  const baseStyle = pipDoc.createElement('style');
-  baseStyle.textContent = `
-    html, body, #vesper-pip-root {
-      margin: 0;
-      padding: 0;
-      width: 100%;
-      height: 100%;
-      background-color: #111214;
-      color: #f2f3f5;
-      overflow: hidden;
-      font-family: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
-      -webkit-font-smoothing: antialiased;
-    }
-  `;
-  pipDoc.head.appendChild(baseStyle);
-
-  for (const sheet of Array.from(sourceDoc.styleSheets)) {
-    try {
-      const cssRules = Array.from(sheet.cssRules)
-        .map((rule) => rule.cssText)
-        .join('\n');
-      if (cssRules) {
-        const styleEl = pipDoc.createElement('style');
-        styleEl.textContent = cssRules;
-        pipDoc.head.appendChild(styleEl);
-      }
-    } catch {
-      // Cross-origin stylesheets (e.g. Google Fonts) cannot read cssRules; link them directly
-      if (sheet.href) {
-        const linkEl = pipDoc.createElement('link');
-        linkEl.rel = 'stylesheet';
-        linkEl.href = sheet.href;
-        pipDoc.head.appendChild(linkEl);
-      }
-    }
-  }
 }
 
 export interface UseDocumentPipResult {
   isSupported: boolean;
   isOpen: boolean;
   pipContainer: HTMLElement | null;
-  openPip: () => Promise<boolean>;
+  openPip: () => Promise<OpenPipResult>;
   closePip: () => void;
-  togglePip: () => Promise<void>;
-  returnToTab: () => void;
+  togglePip: () => Promise<TogglePipResult>;
+  focusMainWindow: () => void;
+  focusPipWindow: () => void;
+}
+
+function formatPipOpenError(err: unknown): string {
+  if (err instanceof Error && err.message.trim()) {
+    const msg = err.message.trim();
+    if (/user activation|gesture/i.test(msg)) {
+      return 'Click Pop-Out directly to open the always-on-top mini strip.';
+    }
+    if (/blocked|denied|not allowed/i.test(msg)) {
+      return 'Your browser blocked the pop-out window. Allow pop-ups for this site and try again.';
+    }
+    return msg;
+  }
+  return 'Could not open the always-on-top mini pop-out window.';
 }
 
 /**
  * Manages an always-on-top Document Picture-in-Picture window and exposes a DOM mount
- * container for React createPortal so UI state stays live with zero sync lag.
+ * container inside its `document.body` for React `createPortal`.
+ *
+ * All WebSockets, AudioEngine, and Vision timers remain 100% owned by the opener window,
+ * so opening or closing the pop-out never interrupts an active call.
  */
-export function useDocumentPip(options?: {
-  width?: number;
-  height?: number;
-  title?: string;
-}): UseDocumentPipResult {
-  const width = options?.width ?? 340;
-  const height = options?.height ?? 210;
+export function useDocumentPip(options?: UseDocumentPipOptions): UseDocumentPipResult {
   const title = options?.title ?? 'Vesper Voice';
+  const isActive = options?.isActive ?? true;
+  const hasMicHealthAlert = Boolean(options?.hasMicHealthAlert);
+  const customWidth = options?.width;
+  const customHeight = options?.height;
 
   const isSupported = isDocumentPipSupported();
   const [pipContainer, setPipContainer] = useState<HTMLElement | null>(null);
@@ -115,13 +83,38 @@ export function useDocumentPip(options?: {
       try {
         win.close();
       } catch {
-        // Ignore close errors
+        // Ignore close errors if window was already dismissed by the OS/browser
       }
     }
   }, []);
 
-  const openPip = useCallback(async (): Promise<boolean> => {
-    if (!isSupported) return false;
+  const focusPipWindow = useCallback(() => {
+    const win = pipWindowRef.current;
+    if (win && !win.closed) {
+      try {
+        win.focus();
+      } catch {
+        // Ignore focus errors
+      }
+    }
+  }, []);
+
+  const focusMainWindow = useCallback(() => {
+    try {
+      window.focus();
+    } catch {
+      // Ignore focus errors
+    }
+  }, []);
+
+  const openPip = useCallback(async (): Promise<OpenPipResult> => {
+    if (!isSupported) {
+      return {
+        ok: false,
+        error: 'Document Picture-in-Picture is not supported in this browser.',
+      };
+    }
+
     const existing = pipWindowRef.current;
     if (existing && !existing.closed) {
       try {
@@ -129,21 +122,28 @@ export function useDocumentPip(options?: {
       } catch {
         // Ignore focus errors
       }
-      return true;
+      return { ok: true };
     }
 
     const api = (window as unknown as WindowWithDocumentPip).documentPictureInPicture;
-    if (!api) return false;
+    if (!api || typeof api.requestWindow !== 'function') {
+      return {
+        ok: false,
+        error: 'Document Picture-in-Picture is unavailable.',
+      };
+    }
 
     try {
-      const pipWindow = await api.requestWindow({ width, height });
+      const dims = buildPipWindowOptions({
+        hasMicHealthAlert,
+        width: customWidth,
+        height: customHeight,
+      });
+      const pipWindow = await api.requestWindow(dims);
       pipWindowRef.current = pipWindow;
       pipWindow.document.title = title;
-      pipWindow.document.documentElement.className = document.documentElement.className;
-      pipWindow.document.body.style.backgroundColor = '#111214';
-      pipWindow.document.body.style.margin = '0';
 
-      copyStylesToPipWindow(document, pipWindow.document);
+      copyStylesToPipDocument(document, pipWindow.document);
 
       const container = pipWindow.document.createElement('div');
       container.id = 'vesper-pip-root';
@@ -160,32 +160,72 @@ export function useDocumentPip(options?: {
       );
 
       setPipContainer(container);
-      return true;
-    } catch {
+      return { ok: true };
+    } catch (err) {
       cleanupPipState();
-      return false;
+      return {
+        ok: false,
+        error: formatPipOpenError(err),
+      };
     }
-  }, [cleanupPipState, height, isSupported, title, width]);
+  }, [cleanupPipState, customHeight, customWidth, hasMicHealthAlert, isSupported, title]);
 
-  const togglePip = useCallback(async () => {
+  const togglePip = useCallback(async (): Promise<TogglePipResult> => {
     if (pipWindowRef.current && !pipWindowRef.current.closed) {
       closePip();
-    } else {
-      await openPip();
+      return { ok: true, isOpen: false };
     }
+    const result = await openPip();
+    return {
+      ok: result.ok,
+      isOpen: result.ok,
+      error: result.error,
+    };
   }, [closePip, openPip]);
 
-  const returnToTab = useCallback(() => {
-    try {
-      window.focus();
-    } catch {
-      // Ignore focus errors
-    }
-    closePip();
-  }, [closePip]);
-
+  // Keep PiP window title live-synced as persona or call status changes
   useEffect(() => {
+    const win = pipWindowRef.current;
+    if (win && !win.closed && win.document) {
+      win.document.title = title;
+    }
+  }, [pipContainer, title]);
+
+  // Adjust pop-out height gently if micHealth banner appears/clears while already open
+  useEffect(() => {
+    const win = pipWindowRef.current;
+    if (!win || win.closed) return;
+    const target = buildPipWindowOptions({
+      hasMicHealthAlert,
+      width: customWidth,
+      height: customHeight,
+    });
+    try {
+      const chromeWidth = Math.max(0, (win.outerWidth || target.width) - (win.innerWidth || target.width));
+      const chromeHeight = Math.max(0, (win.outerHeight || target.height) - (win.innerHeight || target.height));
+      if (typeof win.resizeTo === 'function') {
+        win.resizeTo(target.width + chromeWidth, target.height + chromeHeight);
+      }
+    } catch {
+      // Ignore if browser disallows programmatic resize
+    }
+  }, [customHeight, customWidth, hasMicHealthAlert, pipContainer]);
+
+  // Automatically close pop-out when the active call ends
+  useEffect(() => {
+    if (!isActive && pipWindowRef.current) {
+      closePip();
+    }
+  }, [closePip, isActive]);
+
+  // Cleanly close pop-out if the main opener window unloads or hook unmounts
+  useEffect(() => {
+    const handleBeforeUnload = () => {
+      closePip();
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
     return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
       closePip();
     };
   }, [closePip]);
@@ -197,6 +237,7 @@ export function useDocumentPip(options?: {
     openPip,
     closePip,
     togglePip,
-    returnToTab,
+    focusMainWindow,
+    focusPipWindow,
   };
 }
