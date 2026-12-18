@@ -301,6 +301,24 @@ CREATE TABLE IF NOT EXISTS ai_token_events (
 
 CREATE INDEX IF NOT EXISTS idx_ai_token_events_user_created
   ON ai_token_events(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS persona_memory_snapshots (
+  id UUID PRIMARY KEY,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  persona_id TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  content TEXT NOT NULL DEFAULT '',
+  items_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  added_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  removed_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  modified_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  word_count INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  FOREIGN KEY (user_id, persona_id) REFERENCES personas(user_id, id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_persona_memory_snapshots_user_persona_created
+  ON persona_memory_snapshots(user_id, persona_id, created_at DESC);
 `;
 
 export async function initDatabase(): Promise<{ configured: boolean; connected: boolean }> {

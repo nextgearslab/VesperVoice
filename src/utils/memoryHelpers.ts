@@ -92,6 +92,7 @@ export interface ComposeMemoryInstructionInput {
 export interface ParsedMemoryConsolidation {
   personaMemory: string;
   personaItems: MemoryItem[];
+  compactedItemIds?: string[];
   globalMemory: string;
   globalMemoryUpdated: boolean;
   callSummary: string;
@@ -833,12 +834,12 @@ export function rewritePersonaNameInMemoryItems(
  *   3) oldest `createdAt`
  * - Surviving items keep their relative order.
  */
-export function enforcePersonaMemoryBudget(
+export function enforcePersonaMemoryBudgetWithDropped(
   items: MemoryItem[],
   maxWords = MAX_PERSONA_MEMORY_WORDS,
   maxChars = MAX_PERSONA_MEMORY_CHARS
-): MemoryItem[] {
-  if (!Array.isArray(items) || items.length === 0) return [];
+): { kept: MemoryItem[]; dropped: MemoryItem[] } {
+  if (!Array.isArray(items) || items.length === 0) return { kept: [], dropped: [] };
   const safeMaxWords = Math.max(1, Math.floor(maxWords));
   const safeMaxChars = Math.max(1, Math.floor(maxChars));
 
@@ -852,7 +853,7 @@ export function enforcePersonaMemoryBudget(
   };
 
   if (isWithinBudget(items)) {
-    return items;
+    return { kept: items, dropped: [] };
   }
 
   const unpinnedOrder = items
@@ -882,12 +883,26 @@ export function enforcePersonaMemoryBudget(
     droppedIndices.add(candidate.index);
     const remaining = items.filter((_, idx) => !droppedIndices.has(idx));
     if (isWithinBudget(remaining)) {
-      return remaining;
+      return {
+        kept: remaining,
+        dropped: items.filter((_, idx) => droppedIndices.has(idx)),
+      };
     }
   }
 
   // All unpinned items pruned; preserve every pinned item safely even if pinned alone > budget.
-  return items.filter((_, idx) => !droppedIndices.has(idx));
+  return {
+    kept: items.filter((_, idx) => !droppedIndices.has(idx)),
+    dropped: items.filter((_, idx) => droppedIndices.has(idx)),
+  };
+}
+
+export function enforcePersonaMemoryBudget(
+  items: MemoryItem[],
+  maxWords = MAX_PERSONA_MEMORY_WORDS,
+  maxChars = MAX_PERSONA_MEMORY_CHARS
+): MemoryItem[] {
+  return enforcePersonaMemoryBudgetWithDropped(items, maxWords, maxChars).kept;
 }
 
 /**
@@ -895,13 +910,13 @@ export function enforcePersonaMemoryBudget(
  * - Hard-protects pinned items (verbatim text preserved; omitted pinned items re-injected).
  * - Reinforces matched items (`mentions + 1`, `lastReinforcedAt = now`) without duplicating.
  * - Matches by `id` first, then by normalized text key (catches dropped IDs cleanly).
- * - Enforces ~400w budget via `enforcePersonaMemoryBudget`.
+ * - Enforces ~400w budget via `enforcePersonaMemoryBudgetWithDropped` and reports evicted items.
  */
-export function mergeConsolidatedMemoryItems(
+export function mergeConsolidatedMemoryItemsWithReport(
   existingItems: MemoryItem[],
   incomingRaw: ConsolidatedMemoryItemInput[],
   now?: Date | string | number | null
-): MemoryItem[] {
+): { items: MemoryItem[]; compactedItems: MemoryItem[] } {
   const nowIso = toValidIsoTimestamp(now, new Date().toISOString());
   const cleanExisting = sanitizeMemoryItems(existingItems, nowIso);
   const existingById = new Map<string, MemoryItem>();
@@ -1016,7 +1031,23 @@ export function mergeConsolidatedMemoryItems(
   );
   const combined = missingPinned.length > 0 ? [...missingPinned, ...merged] : merged;
 
-  return enforcePersonaMemoryBudget(combined, MAX_PERSONA_MEMORY_WORDS, MAX_PERSONA_MEMORY_CHARS);
+  const budgetResult = enforcePersonaMemoryBudgetWithDropped(
+    combined,
+    MAX_PERSONA_MEMORY_WORDS,
+    MAX_PERSONA_MEMORY_CHARS
+  );
+  return {
+    items: budgetResult.kept,
+    compactedItems: budgetResult.dropped,
+  };
+}
+
+export function mergeConsolidatedMemoryItems(
+  existingItems: MemoryItem[],
+  incomingRaw: ConsolidatedMemoryItemInput[],
+  now?: Date | string | number | null
+): MemoryItem[] {
+  return mergeConsolidatedMemoryItemsWithReport(existingItems, incomingRaw, now).items;
 }
 
 /**
@@ -1970,6 +2001,7 @@ export function parseMemoryConsolidationPayload(
 
   let personaItems: MemoryItem[];
   let personaMemory: string;
+  let compactedItemIds: string[] = [];
 
   if (Array.isArray(obj.personaMemoryItems)) {
     const rawItems: ConsolidatedMemoryItemInput[] = [];
@@ -1987,7 +2019,9 @@ export function parseMemoryConsolidationPayload(
         }
       }
     }
-    personaItems = mergeConsolidatedMemoryItems(existingItems, rawItems, nowIso);
+    const mergedReport = mergeConsolidatedMemoryItemsWithReport(existingItems, rawItems, nowIso);
+    personaItems = mergedReport.items;
+    compactedItemIds = mergedReport.compactedItems.map((item) => item.id);
     personaMemory = serializeMemoryItemsToContent(personaItems, MAX_PERSONA_MEMORY_CHARS);
   } else if (typeof obj.personaMemory === 'string') {
     if (existingItems.length > 0) {
@@ -1996,11 +2030,13 @@ export function parseMemoryConsolidationPayload(
       const missingPinned = existingItems.filter(
         (item) => item.pinned && !reconciledIds.has(item.id)
       );
-      personaItems = enforcePersonaMemoryBudget(
+      const budgetResult = enforcePersonaMemoryBudgetWithDropped(
         [...missingPinned, ...reconciled],
         MAX_PERSONA_MEMORY_WORDS,
         MAX_PERSONA_MEMORY_CHARS
       );
+      personaItems = budgetResult.kept;
+      compactedItemIds = budgetResult.dropped.map((item) => item.id);
       personaMemory = serializeMemoryItemsToContent(personaItems, MAX_PERSONA_MEMORY_CHARS);
     } else {
       personaMemory = trimMemoryToWordLimit(obj.personaMemory, MAX_PERSONA_MEMORY_WORDS);
@@ -2028,6 +2064,7 @@ export function parseMemoryConsolidationPayload(
   return {
     personaMemory,
     personaItems,
+    ...(compactedItemIds.length > 0 ? { compactedItemIds } : {}),
     globalMemory,
     globalMemoryUpdated,
     callSummary,

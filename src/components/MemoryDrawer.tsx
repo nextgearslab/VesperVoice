@@ -1,14 +1,19 @@
 import {
+  ArrowLeft,
   Brain,
   Calendar,
   Check,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Copy,
   Globe,
+  History,
   Loader2,
   Pencil,
   Pin,
   Plus,
+  RotateCcw,
   Save,
   Search,
   Sparkles,
@@ -52,6 +57,13 @@ import type {
   MemoryItem,
   PersonaMemoryState,
 } from '../utils/memoryHelpers';
+import {
+  formatSnapshotTimestamp,
+  getLatestSnapshotDropSummary,
+  getSnapshotReasonMeta,
+  MAX_MEMORY_SNAPSHOTS,
+} from '../utils/memoryHistory';
+import type { PersonaMemorySnapshot } from '../utils/memoryHistory';
 import type { Persona } from '../utils/personaStorage';
 
 type MemoryTab = 'persona' | 'global' | 'summaries';
@@ -62,6 +74,9 @@ interface MemoryDrawerProps {
   globalMemory: GlobalMemoryState;
   personaMemory: PersonaMemoryState;
   summaries: CallSummaryEntry[];
+  snapshots?: PersonaMemorySnapshot[];
+  isLoadingHistory?: boolean;
+  isActivePersonaInCall?: boolean;
   isConsolidating: boolean;
   canConsolidate: boolean;
   isLoading?: boolean;
@@ -81,6 +96,7 @@ interface MemoryDrawerProps {
   }) => Promise<void>;
   onDeleteSummary: (summaryId: string) => Promise<void>;
   onConsolidateNow: () => Promise<void>;
+  onRestoreSnapshot?: (snapshotId: string) => Promise<void>;
 }
 
 function renderHighlightedText(text: string, query: string): ReactNode {
@@ -117,6 +133,9 @@ export function MemoryDrawer({
   globalMemory,
   personaMemory,
   summaries,
+  snapshots = [],
+  isLoadingHistory = false,
+  isActivePersonaInCall = false,
   isConsolidating,
   canConsolidate,
   isLoading = false,
@@ -126,6 +145,7 @@ export function MemoryDrawer({
   onSaveGlobalMemory,
   onDeleteSummary,
   onConsolidateNow,
+  onRestoreSnapshot,
 }: MemoryDrawerProps) {
   const [activeTab, setActiveTab] = useState<MemoryTab>('persona');
   const [personaDraft, setPersonaDraft] = useState(personaMemory.content);
@@ -136,6 +156,11 @@ export function MemoryDrawer({
   const [newPersonaItem, setNewPersonaItem] = useState('');
   const [newGlobalItem, setNewGlobalItem] = useState('');
   const [editPersonaRaw, setEditPersonaRaw] = useState(false);
+  const [showPersonaHistory, setShowPersonaHistory] = useState(false);
+  const [expandedSnapshotIds, setExpandedSnapshotIds] = useState<Record<string, boolean>>({});
+  const [previewSnapshotIds, setPreviewSnapshotIds] = useState<Record<string, boolean>>({});
+  const [confirmRestoreId, setConfirmRestoreId] = useState<string | null>(null);
+  const [restoringSnapshotId, setRestoringSnapshotId] = useState<string | null>(null);
   const [editGlobalRaw, setEditGlobalRaw] = useState(false);
   const [savingPersona, setSavingPersona] = useState(false);
   const [savingGlobal, setSavingGlobal] = useState(false);
@@ -167,7 +192,19 @@ export function MemoryDrawer({
 
   useEffect(() => {
     setSearchQuery('');
+    setShowPersonaHistory(false);
+    setExpandedSnapshotIds({});
+    setPreviewSnapshotIds({});
+    setConfirmRestoreId(null);
   }, [persona.id]);
+
+  useEffect(() => {
+    if (!confirmRestoreId) return;
+    const timer = window.setTimeout(() => {
+      setConfirmRestoreId((curr) => (curr === confirmRestoreId ? null : curr));
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [confirmRestoreId]);
 
   useEffect(() => {
     setGlobalDraft(globalMemory.content);
@@ -180,6 +217,10 @@ export function MemoryDrawer({
       setInlineNotice(null);
       setProfileFeedback(null);
       setSearchQuery('');
+      setShowPersonaHistory(false);
+      setExpandedSnapshotIds({});
+      setPreviewSnapshotIds({});
+      setConfirmRestoreId(null);
       return;
     }
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -244,6 +285,10 @@ export function MemoryDrawer({
     () => parseBirthdayInput(profileDraft.birthdayOrAge),
     [profileDraft.birthdayOrAge]
   );
+  const latestDropSummary = useMemo(
+    () => getLatestSnapshotDropSummary(snapshots),
+    [snapshots]
+  );
 
   if (!isOpen) {
     return null;
@@ -262,6 +307,7 @@ export function MemoryDrawer({
   const isFiltering = trimmedSearch.length > 0;
   const isRawEditorActive =
     (activeTab === 'persona' && editPersonaRaw) || (activeTab === 'global' && editGlobalRaw);
+  const isPersonaHistoryActive = activeTab === 'persona' && showPersonaHistory;
 
   const searchPlaceholder =
     activeTab === 'persona'
@@ -513,6 +559,45 @@ export function MemoryDrawer({
     }
   };
 
+  const handleTogglePersonaHistory = () => {
+    setInlineError(null);
+    setConfirmRestoreId(null);
+    setShowPersonaHistory((prev) => {
+      const next = !prev;
+      if (next) {
+        setEditPersonaRaw(false);
+        if (snapshots.length > 0 && snapshots[0].removedCount > 0) {
+          setExpandedSnapshotIds((curr) => ({ ...curr, [snapshots[0].id]: true }));
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleRestoreSnapshotClick = async (snapshotId: string) => {
+    if (!onRestoreSnapshot) return;
+    if (confirmRestoreId !== snapshotId) {
+      setConfirmRestoreId(snapshotId);
+      return;
+    }
+    setConfirmRestoreId(null);
+    setRestoringSnapshotId(snapshotId);
+    setInlineError(null);
+    try {
+      await onRestoreSnapshot(snapshotId);
+      setShowPersonaHistory(false);
+      flashNotice(
+        isActivePersonaInCall
+          ? 'Memory restored (previous state backed up). Applies on next call/reconnect or Text DM.'
+          : 'Memory restored — previous state backed up in History.'
+      );
+    } catch (err) {
+      setInlineError(err instanceof Error ? err.message : 'Failed to restore memory snapshot.');
+    } finally {
+      setRestoringSnapshotId(null);
+    }
+  };
+
   return (
     <div
       data-testid="memory-drawer-backdrop"
@@ -647,8 +732,8 @@ export function MemoryDrawer({
           </button>
         </div>
 
-        {/* Unified Search / Filter Bar (hidden cleanly in Raw editor mode) */}
-        {!isRawEditorActive && (
+        {/* Unified Search / Filter Bar (hidden cleanly in Raw editor or History sub-view) */}
+        {!isRawEditorActive && !isPersonaHistoryActive && (
           <div className="shrink-0 border-b border-hairline bg-sidebar px-4 py-2">
             <div className="flex h-8 w-full items-center gap-1.5 rounded-lg border border-hairline bg-canvas px-2.5 transition-colors focus-within:border-[#5865F2]">
               <Search
@@ -734,7 +819,7 @@ export function MemoryDrawer({
                   <span className="text-xs font-semibold text-[#DBDEE1]">
                     What {persona.name} remembers
                   </span>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5">
                     <span
                       className={`font-mono text-[11px] tabular-nums ${
                         personaWordCount > MAX_PERSONA_MEMORY_WORDS
@@ -746,19 +831,435 @@ export function MemoryDrawer({
                     </span>
                     <button
                       type="button"
-                      onClick={() => {
-                        setPersonaDraft(personaMemory.content);
-                        setEditPersonaRaw((v) => !v);
-                      }}
-                      className="inline-flex items-center gap-1 rounded-md border border-hairline bg-elevated px-2 py-0.5 text-[11px] font-medium text-[#B5BAC1] transition-colors hover:bg-elevated-2 hover:text-white"
+                      data-testid="persona-memory-history-toggle"
+                      onClick={handleTogglePersonaHistory}
+                      aria-pressed={showPersonaHistory}
+                      title={
+                        latestDropSummary.hasRecentDrops
+                          ? `Latest update removed ${latestDropSummary.removedCount} ${latestDropSummary.removedCount === 1 ? 'item' : 'items'} — inspect diff or restore`
+                          : 'View memory change history & 1-click restore'
+                      }
+                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
+                        showPersonaHistory
+                          ? 'border-[#5865F2]/50 bg-[#23263A] text-[#E0E4FF]'
+                          : latestDropSummary.hasRecentDrops
+                            ? 'border-[#F0B232]/45 bg-[#262014] text-[#FCE4B3] hover:bg-[#312817]'
+                            : 'border-hairline bg-elevated text-[#B5BAC1] hover:bg-elevated-2 hover:text-white'
+                      }`}
                     >
-                      <Pencil className="h-2.5 w-2.5" aria-hidden="true" />
-                      <span>{editPersonaRaw ? 'Bullets' : 'Raw'}</span>
+                      {showPersonaHistory ? (
+                        <ArrowLeft className="h-2.5 w-2.5" aria-hidden="true" />
+                      ) : (
+                        <History className="h-2.5 w-2.5" aria-hidden="true" />
+                      )}
+                      <span>{showPersonaHistory ? 'Back' : 'History'}</span>
+                      {!showPersonaHistory && snapshots.length > 0 && (
+                        <span className="rounded-full bg-white/[0.08] px-1 font-mono text-[10px] leading-tight tabular-nums">
+                          {snapshots.length}
+                        </span>
+                      )}
+                      {!showPersonaHistory && latestDropSummary.hasRecentDrops && (
+                        <span
+                          data-testid="persona-memory-history-drop-indicator"
+                          className="rounded-full bg-[#DA373C]/25 px-1 font-mono text-[10px] font-semibold leading-tight tabular-nums text-[#F8B4B7]"
+                        >
+                          −{latestDropSummary.removedCount}
+                        </span>
+                      )}
                     </button>
+                    {!showPersonaHistory && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPersonaDraft(personaMemory.content);
+                          setEditPersonaRaw((v) => !v);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md border border-hairline bg-elevated px-2 py-0.5 text-[11px] font-medium text-[#B5BAC1] transition-colors hover:bg-elevated-2 hover:text-white"
+                      >
+                        <Pencil className="h-2.5 w-2.5" aria-hidden="true" />
+                        <span>{editPersonaRaw ? 'Bullets' : 'Raw'}</span>
+                      </button>
+                    )}
                   </div>
                 </div>
 
-                {editPersonaRaw ? (
+                {showPersonaHistory ? (
+                  <div
+                    data-testid="persona-memory-history-view"
+                    className="space-y-3"
+                  >
+                    <div className="rounded-xl border border-hairline bg-[#131417] px-3 py-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-[#F2F3F5]">
+                          Memory History
+                        </span>
+                        <span className="font-mono text-[10px] tabular-nums text-[#80848E]">
+                          {snapshots.length}/{MAX_MEMORY_SNAPSHOTS} snapshots
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-[11px] leading-snug text-[#80848E]">
+                        Captured automatically before AI updates, compaction, or edits. Restoring
+                        backs up your current memory first so every restore is undoable.
+                      </p>
+                      {isActivePersonaInCall && (
+                        <p className="mt-2 rounded-lg border border-[#5865F2]/35 bg-[#1D2036] px-2.5 py-1.5 text-[11px] leading-snug text-[#D8DCFF]">
+                          Live call active with {persona.name} — restored memory updates
+                          immediately and takes effect on your next call/reconnect (or next Text
+                          DM).
+                        </p>
+                      )}
+                    </div>
+
+                    {isLoadingHistory && snapshots.length === 0 ? (
+                      <div className="flex h-32 items-center justify-center gap-2 text-xs text-[#949BA4]">
+                        <Loader2 className="h-4 w-4 animate-spin text-[#5865F2]" aria-hidden="true" />
+                        <span>Loading memory history...</span>
+                      </div>
+                    ) : snapshots.length === 0 ? (
+                      <div
+                        data-testid="persona-memory-history-empty"
+                        className="rounded-xl border border-dashed border-hairline bg-[#131417] px-4 py-6 text-center text-xs text-[#80848E]"
+                      >
+                        No memory snapshots for {persona.name} yet. Snapshots are saved
+                        automatically whenever memory changes.
+                      </div>
+                    ) : (
+                      <ul
+                        data-testid="persona-memory-history-list"
+                        className="space-y-2"
+                      >
+                        {snapshots.map((snap) => {
+                          const reasonMeta = getSnapshotReasonMeta(snap.reason);
+                          const ts = formatSnapshotTimestamp(snap.createdAt);
+                          const isExpanded = Boolean(expandedSnapshotIds[snap.id]);
+                          const isPreviewOpen = Boolean(previewSnapshotIds[snap.id]);
+                          const isConfirming = confirmRestoreId === snap.id;
+                          const isRestoringThis = restoringSnapshotId === snap.id;
+                          const compactionDropCount = snap.removed.filter(
+                            (r) => r.cause === 'compaction'
+                          ).length;
+                          const hasDiffItems =
+                            snap.addedCount > 0 || snap.removedCount > 0 || snap.modifiedCount > 0;
+
+                          return (
+                            <li
+                              key={snap.id}
+                              data-testid={`persona-memory-snapshot-${snap.id}`}
+                              className="rounded-xl border border-hairline bg-[#131417] p-3 transition-colors"
+                            >
+                              {/* Card top row: Reason badge, Timestamp, Word count, Restore action */}
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span
+                                      title={reasonMeta.description}
+                                      className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold leading-none ${reasonMeta.badgeClass}`}
+                                    >
+                                      {reasonMeta.label}
+                                    </span>
+                                    {ts.compactLabel && (
+                                      <time
+                                        dateTime={snap.createdAt}
+                                        title={ts.fullTooltip}
+                                        className="font-mono text-[10px] tabular-nums text-[#949BA4]"
+                                      >
+                                        {ts.compactLabel}
+                                      </time>
+                                    )}
+                                    <span
+                                      title={`Snapshot size before this update: ${snap.items.length} ${snap.items.length === 1 ? 'item' : 'items'}, ${snap.wordCount} words`}
+                                      className="font-mono text-[10px] tabular-nums text-[#727680]"
+                                    >
+                                      · {snap.wordCount}w
+                                    </span>
+                                  </div>
+                                </div>
+
+                                {onRestoreSnapshot && (
+                                  <div className="flex shrink-0 items-center gap-1">
+                                    {isConfirming ? (
+                                      <>
+                                        <button
+                                          type="button"
+                                          data-testid={`confirm-restore-snapshot-${snap.id}`}
+                                          disabled={isConsolidating || Boolean(restoringSnapshotId)}
+                                          onClick={() => void handleRestoreSnapshotClick(snap.id)}
+                                          className="inline-flex h-6 items-center gap-1 rounded-md border border-[#23A55A]/55 bg-[#1B3325] px-2 text-[11px] font-semibold text-[#7AF4A6] transition-colors hover:bg-[#234530] disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                                        >
+                                          <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                                          <span>Restore?</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          aria-label="Cancel restore"
+                                          onClick={() => setConfirmRestoreId(null)}
+                                          className="flex h-6 w-6 items-center justify-center rounded-md border border-hairline bg-elevated text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                                        >
+                                          <X className="h-3 w-3" aria-hidden="true" />
+                                        </button>
+                                      </>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        data-testid={`restore-snapshot-${snap.id}`}
+                                        disabled={isConsolidating || Boolean(restoringSnapshotId)}
+                                        onClick={() => void handleRestoreSnapshotClick(snap.id)}
+                                        title={
+                                          isConsolidating
+                                            ? 'Wait for memory consolidation to finish'
+                                            : `Restore the ${snap.wordCount}w snapshot from before this update (current memory is backed up first)`
+                                        }
+                                        className="inline-flex h-6 items-center gap-1 rounded-md border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:border-[#5865F2]/50 hover:bg-[#23263A] hover:text-white disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                                      >
+                                        {isRestoringThis ? (
+                                          <Loader2
+                                            className="h-3 w-3 animate-spin"
+                                            aria-hidden="true"
+                                          />
+                                        ) : (
+                                          <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                                        )}
+                                        <span>{isRestoringThis ? 'Restoring...' : 'Restore'}</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+
+                              {/* Diff summary chips + expand toggle */}
+                              <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {snap.addedCount > 0 && (
+                                    <span className="inline-flex items-center rounded-md bg-[#23A55A]/15 px-1.5 py-0.5 font-mono text-[10px] font-medium leading-none text-[#57F287]">
+                                      +{snap.addedCount} added
+                                    </span>
+                                  )}
+                                  {snap.removedCount > 0 && (
+                                    <span className="inline-flex items-center rounded-md bg-[#DA373C]/18 px-1.5 py-0.5 font-mono text-[10px] font-medium leading-none text-[#F2797D]">
+                                      −{snap.removedCount}{' '}
+                                      {compactionDropCount > 0 ? 'pushed out' : 'removed'}
+                                    </span>
+                                  )}
+                                  {snap.modifiedCount > 0 && (
+                                    <span className="inline-flex items-center rounded-md bg-[#F0B232]/15 px-1.5 py-0.5 font-mono text-[10px] font-medium leading-none text-[#FCE4B3]">
+                                      ~{snap.modifiedCount} edited
+                                    </span>
+                                  )}
+                                  {!hasDiffItems && (
+                                    <span className="text-[10px] text-[#727680]">
+                                      Snapshot backup ({snap.items.length}{' '}
+                                      {snap.items.length === 1 ? 'item' : 'items'})
+                                    </span>
+                                  )}
+                                </div>
+
+                                <button
+                                  type="button"
+                                  aria-expanded={isExpanded}
+                                  onClick={() =>
+                                    setExpandedSnapshotIds((prev) => ({
+                                      ...prev,
+                                      [snap.id]: !prev[snap.id],
+                                    }))
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-[#949BA4] transition-colors hover:bg-elevated hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                                >
+                                  <span>{isExpanded ? 'Hide diff' : 'View diff'}</span>
+                                  {isExpanded ? (
+                                    <ChevronUp className="h-3 w-3" aria-hidden="true" />
+                                  ) : (
+                                    <ChevronDown className="h-3 w-3" aria-hidden="true" />
+                                  )}
+                                </button>
+                              </div>
+
+                              {/* Expandable color-coded diff + optional snapshot preview */}
+                              {isExpanded && (
+                                <div className="mt-2.5 space-y-2 border-t border-hairline pt-2.5 text-[11px] leading-relaxed">
+                                  <p className="text-[10px] text-[#7E838F]">
+                                    Restoring reverts to{' '}
+                                    <span className="font-mono text-[#B5BAC1]">
+                                      {snap.items.length}{' '}
+                                      {snap.items.length === 1 ? 'item' : 'items'} · {snap.wordCount}
+                                      w
+                                    </span>{' '}
+                                    from right before this {reasonMeta.label.toLowerCase()} update.
+                                  </p>
+
+                                  {snap.added.length > 0 && (
+                                    <div className="space-y-1">
+                                      {snap.added.map((entry, idx) => (
+                                        <div
+                                          key={`add-${entry.id ?? idx}`}
+                                          className="flex items-start gap-1.5 rounded-lg border-l-2 border-[#23A55A]/75 bg-[#23A55A]/10 px-2.5 py-1.5 text-[#C7F9D7]"
+                                        >
+                                          <span
+                                            aria-hidden="true"
+                                            className="shrink-0 font-mono font-bold text-[#57F287]"
+                                          >
+                                            +
+                                          </span>
+                                          <span className="min-w-0 flex-1 break-words">
+                                            {entry.text}
+                                          </span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+
+                                  {snap.removed.length > 0 && (
+                                    <div className="space-y-1">
+                                      {snap.removed.map((entry, idx) => (
+                                        <div
+                                          key={`rem-${entry.id ?? idx}`}
+                                          className="flex items-start gap-1.5 rounded-lg border-l-2 border-[#DA373C]/75 bg-[#DA373C]/12 px-2.5 py-1.5 text-[#F8D0D2]"
+                                        >
+                                          <span
+                                            aria-hidden="true"
+                                            className="shrink-0 font-mono font-bold text-[#F2797D]"
+                                          >
+                                            −
+                                          </span>
+                                          <div className="min-w-0 flex-1">
+                                            <span className="break-words">{entry.text}</span>
+                                            {entry.cause === 'compaction' ? (
+                                              <span className="ml-1.5 inline-flex items-center rounded bg-[#F0B232]/20 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-[#FCE4B3]">
+                                                pushed out · compaction
+                                              </span>
+                                            ) : entry.cause === 'distiller' ? (
+                                              <span className="ml-1.5 inline-flex items-center rounded bg-[#DA373C]/20 px-1.5 py-0.5 text-[9px] font-medium text-[#F5A8AB]">
+                                                dropped by distiller
+                                              </span>
+                                            ) : null}
+                                          </div>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+
+                                  {snap.modified.length > 0 && (
+                                    <div className="space-y-1">
+                                      {snap.modified.map((entry, idx) => {
+                                        const isPinOnly =
+                                          entry.before === entry.after && Boolean(entry.pinChange);
+                                        return (
+                                          <div
+                                            key={`mod-${entry.id ?? idx}`}
+                                            className="flex items-start gap-1.5 rounded-lg border-l-2 border-[#F0B232]/75 bg-[#F0B232]/10 px-2.5 py-1.5 text-[#FCE4B3]"
+                                          >
+                                            <span
+                                              aria-hidden="true"
+                                              className="shrink-0 font-mono font-bold text-[#F0B232]"
+                                            >
+                                              ~
+                                            </span>
+                                            <div className="min-w-0 flex-1 space-y-0.5 break-words">
+                                              {isPinOnly ? (
+                                                <div className="flex flex-wrap items-center gap-1.5">
+                                                  <span className="rounded bg-[#5865F2]/25 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-[#D8DCFF]">
+                                                    {entry.pinChange === 'pinned'
+                                                      ? 'Pinned'
+                                                      : 'Unpinned'}
+                                                  </span>
+                                                  <span className="text-[#E3E5E8]">
+                                                    {entry.after}
+                                                  </span>
+                                                </div>
+                                              ) : (
+                                                <>
+                                                  <div className="text-[#C8B899] line-through opacity-80">
+                                                    {entry.before}
+                                                  </div>
+                                                  <div className="flex flex-wrap items-center gap-1 text-[#FFF2D4]">
+                                                    <span
+                                                      aria-hidden="true"
+                                                      className="font-mono text-[#F0B232]"
+                                                    >
+                                                      →
+                                                    </span>
+                                                    <span>{entry.after}</span>
+                                                    {entry.pinChange && (
+                                                      <span className="rounded bg-[#5865F2]/25 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-[#D8DCFF]">
+                                                        {entry.pinChange === 'pinned'
+                                                          ? 'Pinned'
+                                                          : 'Unpinned'}
+                                                      </span>
+                                                    )}
+                                                  </div>
+                                                </>
+                                              )}
+                                            </div>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+
+                                  {/* Optional collapsible snapshot bullet preview */}
+                                  <div className="pt-1">
+                                    <button
+                                      type="button"
+                                      aria-expanded={isPreviewOpen}
+                                      onClick={() =>
+                                        setPreviewSnapshotIds((prev) => ({
+                                          ...prev,
+                                          [snap.id]: !prev[snap.id],
+                                        }))
+                                      }
+                                      className="inline-flex items-center gap-1 text-[10px] font-medium text-[#8B909A] transition-colors hover:text-[#DBDEE1]"
+                                    >
+                                      {isPreviewOpen ? (
+                                        <ChevronUp className="h-3 w-3" aria-hidden="true" />
+                                      ) : (
+                                        <ChevronDown className="h-3 w-3" aria-hidden="true" />
+                                      )}
+                                      <span>
+                                        {isPreviewOpen
+                                          ? 'Hide restorable snapshot'
+                                          : `Preview restorable snapshot (${snap.items.length} ${snap.items.length === 1 ? 'item' : 'items'})`}
+                                      </span>
+                                    </button>
+                                    {isPreviewOpen && (
+                                      <div className="mt-1.5 rounded-lg border border-hairline bg-canvas p-2.5 text-[11px] text-[#C5C9D0]">
+                                        {snap.items.length === 0 ? (
+                                          <p className="italic text-[#727680]">
+                                            Empty memory (0 items)
+                                          </p>
+                                        ) : (
+                                          <ul className="space-y-1">
+                                            {snap.items.map((item) => (
+                                              <li
+                                                key={item.id}
+                                                className="flex items-start gap-1.5 break-words"
+                                              >
+                                                <span
+                                                  aria-hidden="true"
+                                                  className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-[#9BA6FA]/70"
+                                                />
+                                                <span className="min-w-0 flex-1">
+                                                  {item.text}
+                                                  {item.pinned && (
+                                                    <span className="ml-1.5 rounded bg-[#5865F2]/20 px-1 py-0.5 text-[9px] font-medium text-[#B4BDFF]">
+                                                      Pinned
+                                                    </span>
+                                                  )}
+                                                </span>
+                                              </li>
+                                            ))}
+                                          </ul>
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                              )}
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </div>
+                ) : editPersonaRaw ? (
                   <div className="space-y-2">
                     <textarea
                       id="persona-memory-textarea"
@@ -947,32 +1448,35 @@ export function MemoryDrawer({
                   </div>
                 )}
 
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                  <button
-                    type="button"
-                    onClick={() => void handleConsolidateClick()}
-                    disabled={isConsolidating || !canConsolidate || !memoryEnabled}
-                    title={
-                      !memoryEnabled
-                        ? 'Turn on Memory Enabled to consolidate calls'
-                        : canConsolidate
-                          ? 'Distill recent spoken captions into durable Persona Memory facts and a 1-sentence Call Recap'
-                          : 'Have at least 2 spoken turns with this persona first'
-                    }
-                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#5865F2]/45 bg-[#202338] px-3 text-xs font-medium text-[#D8DCFF] transition-colors hover:bg-[#282C47] disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                  >
-                    {isConsolidating ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <Sparkles className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
-                    )}
-                    <span>{isConsolidating ? 'Consolidating...' : 'Consolidate Now'}</span>
-                  </button>
-                </div>
+                {!showPersonaHistory && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleConsolidateClick()}
+                      disabled={isConsolidating || !canConsolidate || !memoryEnabled}
+                      title={
+                        !memoryEnabled
+                          ? 'Turn on Memory Enabled to consolidate calls'
+                          : canConsolidate
+                            ? 'Distill recent spoken captions into durable Persona Memory facts and a 1-sentence Call Recap'
+                            : 'Have at least 2 spoken turns with this persona first'
+                      }
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#5865F2]/45 bg-[#202338] px-3 text-xs font-medium text-[#D8DCFF] transition-colors hover:bg-[#282C47] disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                    >
+                      {isConsolidating ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Sparkles className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
+                      )}
+                      <span>{isConsolidating ? 'Consolidating...' : 'Consolidate Now'}</span>
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Unambiguous Memory Controls */}
-              <div className="space-y-3 rounded-xl border border-hairline bg-[#131417] p-3.5">
+              {!showPersonaHistory && (
+                <div className="space-y-3 rounded-xl border border-hairline bg-[#131417] p-3.5">
                 {/* 1. Master Switch: Memory Enabled */}
                 <div className="flex items-center justify-between gap-3">
                   <div className="min-w-0">
@@ -1122,6 +1626,7 @@ export function MemoryDrawer({
                   </button>
                 </div>
               </div>
+              )}
             </div>
           ) : activeTab === 'global' ? (
             <div role="tabpanel" className="space-y-4">

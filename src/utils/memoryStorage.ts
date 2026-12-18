@@ -15,14 +15,24 @@ import type {
   PersonaMemoryBundle,
   PersonaMemoryState,
 } from './memoryHelpers.ts';
+import {
+  MAX_MEMORY_SNAPSHOTS,
+  pruneMemorySnapshots,
+  sanitizeMemorySnapshot,
+} from './memoryHistory.ts';
+import type { PersonaMemorySnapshot } from './memoryHistory.ts';
 import type { StorageLike } from './settingsStorage.ts';
 
 export const MEMORY_STORAGE_KEY = 'vesper_memory_state_v1';
 const MAX_STORED_SUMMARIES_PER_PERSONA = 50;
 
+export interface LocalPersonaMemoryBundle extends PersonaMemoryBundle {
+  snapshots?: PersonaMemorySnapshot[];
+}
+
 export interface LocalMemoryStoreState {
   global: GlobalMemoryState;
-  byPersona: Record<string, PersonaMemoryBundle>;
+  byPersona: Record<string, LocalPersonaMemoryBundle>;
 }
 
 function getTargetStorage(storage?: StorageLike | null): StorageLike | null {
@@ -85,11 +95,11 @@ export function loadLocalMemoryStore(storage?: StorageLike | null): LocalMemoryS
           : null,
     };
 
-    const byPersona: Record<string, PersonaMemoryBundle> = {};
+    const byPersona: Record<string, LocalPersonaMemoryBundle> = {};
     if (parsed.byPersona && typeof parsed.byPersona === 'object' && !Array.isArray(parsed.byPersona)) {
       for (const [personaId, rawBundle] of Object.entries(parsed.byPersona)) {
         if (!personaId || !rawBundle || typeof rawBundle !== 'object') continue;
-        const bundle = rawBundle as Partial<PersonaMemoryBundle>;
+        const bundle = rawBundle as Partial<LocalPersonaMemoryBundle>;
         const memObj = bundle.memory && typeof bundle.memory === 'object' ? bundle.memory : undefined;
         const updatedAt =
           typeof memObj?.updatedAt === 'string' && Number.isFinite(Date.parse(memObj.updatedAt))
@@ -118,7 +128,19 @@ export function loadLocalMemoryStore(storage?: StorageLike | null): LocalMemoryS
               .filter((s): s is CallSummaryEntry => s !== null)
               .slice(0, MAX_STORED_SUMMARIES_PER_PERSONA)
           : [];
-        byPersona[personaId] = { memory, summaries };
+        const snapshots = Array.isArray(bundle.snapshots)
+          ? pruneMemorySnapshots(
+              bundle.snapshots
+                .map((s) => sanitizeMemorySnapshot(s, personaId))
+                .filter((s): s is PersonaMemorySnapshot => s !== null),
+              MAX_MEMORY_SNAPSHOTS
+            )
+          : [];
+        byPersona[personaId] = {
+          memory,
+          summaries,
+          ...(snapshots.length > 0 ? { snapshots } : {}),
+        };
       }
     }
 
@@ -146,19 +168,20 @@ export function saveLocalMemoryStore(
 export function getPersonaMemoryBundle(
   state: LocalMemoryStoreState,
   personaId: string
-): PersonaMemoryBundle {
+): LocalPersonaMemoryBundle {
   return (
     state.byPersona[personaId] ?? {
       memory: createDefaultPersonaMemory(personaId),
       summaries: [],
+      snapshots: [],
     }
   );
 }
 
 /**
- * Pure helper for Full Reset: clears a single persona's accumulated memory notes and
- * call recaps while preserving its toggle preferences (`autoUpdate`, `useGlobalMemory`),
- * all other personas' memories, and `global` memory (`user_global_memory`).
+ * Pure helper for Full Reset: clears a single persona's accumulated memory notes,
+ * call recaps, and memory history snapshots while preserving its toggle preferences
+ * (`autoUpdate`, `useGlobalMemory`), all other personas' memories, and `global` memory.
  */
 export function resetPersonaMemoryInStore(
   state: LocalMemoryStoreState,
@@ -180,6 +203,7 @@ export function resetPersonaMemoryInStore(
           updatedAt: null,
         },
         summaries: [],
+        snapshots: [],
       },
     },
   };

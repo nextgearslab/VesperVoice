@@ -102,6 +102,16 @@ import {
 } from './utils/memoryHelpers';
 import type { AboutYouProfile, MemoryItem, MemoryTranscriptLine } from './utils/memoryHelpers';
 import {
+  buildRestoreSnapshotPlan,
+  createPersonaMemorySnapshot,
+  diffMemoryItems,
+  getSnapshotReasonMeta,
+  MAX_MEMORY_SNAPSHOTS,
+  pruneMemorySnapshots,
+  resolveConsolidationSnapshotReason,
+} from './utils/memoryHistory';
+import type { PersonaMemorySnapshot } from './utils/memoryHistory';
+import {
   getPersonaMemoryBundle,
   loadLocalMemoryStore,
   resetPersonaMemoryInStore,
@@ -174,6 +184,7 @@ import {
   fetchDbGlobalMemory,
   fetchDbMessagesAround,
   fetchDbPersonaMemory,
+  fetchDbPersonaMemoryHistory,
   fetchDbPersonas,
   fetchDbSettings,
   fetchDbStats,
@@ -183,6 +194,7 @@ import {
   logoutAccount,
   markLocalImportAcknowledged,
   resetDbPersona,
+  restoreDbPersonaMemorySnapshot,
   saveDbGlobalMemory,
   saveDbMessage,
   saveDbPersonaMemory,
@@ -318,6 +330,16 @@ export default function App() {
   const callPersonaIdRef = useRef<string | null>(null);
   callPersonaIdRef.current = callPersonaId;
   const [loadingMemoryPersonaId, setLoadingMemoryPersonaId] = useState<string | null>(null);
+  const [memoryHistoryByPersona, setMemoryHistoryByPersona] = useState<
+    Record<string, PersonaMemorySnapshot[]>
+  >({});
+  const memoryHistoryByPersonaRef = useRef<Record<string, PersonaMemorySnapshot[]>>(
+    memoryHistoryByPersona
+  );
+  memoryHistoryByPersonaRef.current = memoryHistoryByPersona;
+  const [loadingMemoryHistoryPersonaId, setLoadingMemoryHistoryPersonaId] = useState<string | null>(
+    null
+  );
   const [consolidatingPersonaIds, setConsolidatingPersonaIds] = useState<string[]>([]);
   const consolidatingIdsRef = useRef<Set<string>>(new Set());
   const [sendingTextChatPersonaIds, setSendingTextChatPersonaIds] = useState<string[]>([]);
@@ -683,6 +705,41 @@ export default function App() {
   const activeMemoryBundle = getPersonaMemoryBundle(memoryStore, activePersona.id);
   const callMemoryBundle = getPersonaMemoryBundle(memoryStore, callPersona.id);
 
+  // Hydrate active persona's Memory History when Living Memory drawer is open or after memory updates
+  useEffect(() => {
+    if (!memoryDrawerOpen || !authEnabled || !authUser || !dbHydrated) return;
+    const personaId = activePersona.id;
+    let cancelled = false;
+    const alreadyCached = Boolean(memoryHistoryByPersonaRef.current[personaId]);
+    if (!alreadyCached) {
+      setLoadingMemoryHistoryPersonaId(personaId);
+    }
+    void fetchDbPersonaMemoryHistory(personaId)
+      .then((res) => {
+        if (cancelled) return;
+        setMemoryHistoryByPersona((prev) => ({
+          ...prev,
+          [personaId]: Array.isArray(res.snapshots) ? res.snapshots : [],
+        }));
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingMemoryHistoryPersonaId((curr) => (curr === personaId ? null : curr));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeMemoryBundle.memory.updatedAt,
+    activePersona.id,
+    authEnabled,
+    authUser,
+    dbHydrated,
+    memoryDrawerOpen,
+  ]);
+
   const buildSystemInstructionForPersona = useCallback((personaId?: string) => {
     const store = personaStoreRef.current;
     const targetId = personaId ?? callPersonaIdRef.current ?? store.activePersonaId;
@@ -1031,6 +1088,47 @@ export default function App() {
               ].slice(0, 50)
             : prevBundle.summaries;
 
+          let nextLocalSnapshots = prevBundle.snapshots;
+          if (!isDbMode) {
+            const prevItems = resolveMemoryItems(
+              prevBundle.memory.items,
+              prevBundle.memory.content,
+              prevBundle.memory.updatedAt
+            );
+            const nextItems = resolveMemoryItems(
+              result.memory.items,
+              result.memory.content,
+              result.memory.updatedAt
+            );
+            const diff = diffMemoryItems(prevItems, nextItems, {
+              compactedIds: result.compactedItemIds,
+              source: 'consolidation',
+            });
+            if (diff.hasChanges) {
+              const snapReason = resolveConsolidationSnapshotReason(options.trigger, diff);
+              const snapId =
+                typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+                  ? crypto.randomUUID()
+                  : `snap-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+              const snap = createPersonaMemorySnapshot({
+                id: snapId,
+                personaId,
+                reason: snapReason,
+                prevContent: prevBundle.memory.content,
+                prevItems,
+                nextItems,
+                compactedIds: result.compactedItemIds,
+                source: 'consolidation',
+              });
+              if (snap) {
+                nextLocalSnapshots = pruneMemorySnapshots(
+                  [snap, ...(prevBundle.snapshots ?? [])],
+                  MAX_MEMORY_SNAPSHOTS
+                );
+              }
+            }
+          }
+
           return {
             global: result.globalMemoryUpdated
               ? {
@@ -1047,6 +1145,7 @@ export default function App() {
                   ...result.memory,
                 },
                 summaries: nextSummaries,
+                ...(nextLocalSnapshots ? { snapshots: nextLocalSnapshots } : {}),
               },
             },
           };
@@ -1293,6 +1392,7 @@ export default function App() {
           );
           let nextItems = existingItems;
           let nextContent = prevBundle.memory.content;
+          const hasContentMutation = Array.isArray(patch.items) || patch.content !== undefined;
           if (Array.isArray(patch.items)) {
             nextItems = sanitizeMemoryItems(patch.items, nowIso);
             nextContent = serializeMemoryItemsToContent(nextItems);
@@ -1300,12 +1400,36 @@ export default function App() {
             nextItems = reconcileMemoryItemsWithRawText(existingItems, patch.content, nowIso);
             nextContent = serializeMemoryItemsToContent(nextItems);
           }
+          let nextLocalSnapshots = prevBundle.snapshots;
+          if (hasContentMutation) {
+            const snapId =
+              typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+                ? crypto.randomUUID()
+                : `snap-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+            const snap = createPersonaMemorySnapshot({
+              id: snapId,
+              personaId,
+              reason: 'edit',
+              prevContent: prevBundle.memory.content,
+              prevItems: existingItems,
+              nextItems,
+              createdAt: nowIso,
+              source: 'manual',
+            });
+            if (snap) {
+              nextLocalSnapshots = pruneMemorySnapshots(
+                [snap, ...(prevBundle.snapshots ?? [])],
+                MAX_MEMORY_SNAPSHOTS
+              );
+            }
+          }
           return {
             ...prev,
             byPersona: {
               ...prev.byPersona,
               [personaId]: {
                 ...prevBundle,
+                ...(nextLocalSnapshots ? { snapshots: nextLocalSnapshots } : {}),
                 memory: {
                   ...prevBundle.memory,
                   content: nextContent,
@@ -1386,6 +1510,109 @@ export default function App() {
     });
   }, [activePersona.id, activePersona.mode, runMemoryConsolidation]);
 
+  const handleRestorePersonaMemorySnapshot = useCallback(
+    async (snapshotId: string) => {
+      const personaId = activePersona.id;
+      const personaName = activePersona.name;
+      const isViewingActiveCall = Boolean(isCallActive && activeCallPersonaId === personaId);
+      const isDbMode = Boolean(authEnabled && authUser && dbHydrated);
+
+      const currentSnapshots = isDbMode
+        ? (memoryHistoryByPersonaRef.current[personaId] ?? [])
+        : (getPersonaMemoryBundle(memoryStoreRef.current, personaId).snapshots ?? []);
+      const targetSnapshot = currentSnapshots.find((s) => s.id === snapshotId) ?? null;
+      const reasonLabel = targetSnapshot ? getSnapshotReasonMeta(targetSnapshot.reason).label : null;
+
+      if (isDbMode) {
+        const res = await restoreDbPersonaMemorySnapshot(personaId, snapshotId);
+        setMemoryStore((prev) => {
+          const prevBundle = getPersonaMemoryBundle(prev, personaId);
+          return {
+            ...prev,
+            byPersona: {
+              ...prev.byPersona,
+              [personaId]: {
+                ...prevBundle,
+                memory: res.memory,
+              },
+            },
+          };
+        });
+        setMemoryHistoryByPersona((prev) => ({
+          ...prev,
+          [personaId]: Array.isArray(res.snapshots) ? res.snapshots : [],
+        }));
+      } else {
+        if (!targetSnapshot) {
+          throw new Error('Memory snapshot not found.');
+        }
+        const nowIso = new Date().toISOString();
+        const backupId =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `snap-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        setMemoryStore((prev) => {
+          const prevBundle = getPersonaMemoryBundle(prev, personaId);
+          const plan = buildRestoreSnapshotPlan({
+            personaId,
+            currentContent: prevBundle.memory.content,
+            currentItems: resolveMemoryItems(
+              prevBundle.memory.items,
+              prevBundle.memory.content,
+              prevBundle.memory.updatedAt
+            ),
+            targetSnapshot,
+            existingSnapshots: prevBundle.snapshots ?? [],
+            backupSnapshotId: backupId,
+            now: nowIso,
+            maxSnapshots: MAX_MEMORY_SNAPSHOTS,
+          });
+          return {
+            ...prev,
+            byPersona: {
+              ...prev.byPersona,
+              [personaId]: {
+                ...prevBundle,
+                memory: {
+                  ...prevBundle.memory,
+                  content: plan.restoredContent,
+                  items: plan.restoredItems,
+                  updatedAt: nowIso,
+                },
+                snapshots: plan.nextSnapshots,
+              },
+            },
+          };
+        });
+      }
+
+      logActiveActivityEvent(
+        'memory',
+        `Restored ${personaName}'s memory`,
+        reasonLabel
+          ? `Reverted ${reasonLabel} snapshot (previous state backed up in History)`
+          : 'Previous state backed up in History'
+      );
+
+      showToast(
+        isViewingActiveCall
+          ? `Restored ${personaName}'s memory (current state backed up). Applies on your next call/reconnect or Text DM.`
+          : `Restored ${personaName}'s memory (previous state backed up in History).`
+      );
+    },
+    [
+      activeCallPersonaId,
+      activePersona.id,
+      activePersona.name,
+      authEnabled,
+      authUser,
+      dbHydrated,
+      isCallActive,
+      logActiveActivityEvent,
+      showToast,
+    ]
+  );
+
   const handleAuthenticated = useCallback((user: AuthUser) => {
     setDbHydrationState('loading');
     setDbHydrationError(null);
@@ -1435,6 +1662,8 @@ export default function App() {
       global: { content: '', profile: createEmptyAboutYouProfile(), updatedAt: null },
       byPersona: {},
     });
+    setMemoryHistoryByPersona({});
+    setLoadingMemoryHistoryPersonaId(null);
     setCustomTemplates([]);
     setHasSavedServerApiKey(false);
     setSavedApiKeyPreview(null);
@@ -2137,6 +2366,10 @@ export default function App() {
     setVisionHistoryByPersona((prev) => clearVisionHistoryForPersona(prev, personaId));
     setVisionTimelineOpen(false);
     setMemoryStore((prev) => resetPersonaMemoryInStore(prev, personaId));
+    setMemoryHistoryByPersona((prev) => ({
+      ...prev,
+      [personaId]: [],
+    }));
     if (authEnabled && authUser && dbHydrated) {
       void resetDbPersona(personaId, 'full')
         .then((res) => {
@@ -4043,6 +4276,13 @@ export default function App() {
         globalMemory={memoryStore.global}
         personaMemory={activeMemoryBundle.memory}
         summaries={activeMemoryBundle.summaries}
+        snapshots={
+          isSyncedDbMode
+            ? (memoryHistoryByPersona[activePersona.id] ?? [])
+            : (activeMemoryBundle.snapshots ?? [])
+        }
+        isLoadingHistory={loadingMemoryHistoryPersonaId === activePersona.id}
+        isActivePersonaInCall={Boolean(isCallActive && activeCallPersonaId === activePersona.id)}
         isConsolidating={isActivePersonaConsolidating}
         canConsolidate={canConsolidateActivePersona}
         isLoading={loadingMemoryPersonaId === activePersona.id}
@@ -4052,6 +4292,7 @@ export default function App() {
         onSaveGlobalMemory={handleSaveGlobalMemory}
         onDeleteSummary={handleDeleteCallSummary}
         onConsolidateNow={handleConsolidateNow}
+        onRestoreSnapshot={handleRestorePersonaMemorySnapshot}
       />
 
       <PersonaModal

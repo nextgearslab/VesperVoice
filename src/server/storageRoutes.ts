@@ -37,6 +37,7 @@ import type { CaptionEntry, CaptionInputMode, CaptionSpeaker } from '../utils/ca
 import { estimatePaidApiCost } from '../utils/costEstimator.ts';
 import type { CallSummaryEntry, MemoryItem } from '../utils/memoryHelpers.ts';
 import {
+  countWords,
   MAX_GLOBAL_MEMORY_CHARS,
   MAX_PERSONA_MEMORY_CHARS,
   reconcileMemoryItemsWithRawText,
@@ -47,6 +48,13 @@ import {
   sanitizeMemoryItems,
   serializeMemoryItemsToContent,
 } from '../utils/memoryHelpers.ts';
+import {
+  diffMemoryItems,
+  MAX_MEMORY_SNAPSHOTS,
+  resolveConsolidationSnapshotReason,
+  sanitizeMemorySnapshot,
+} from '../utils/memoryHistory.ts';
+import type { MemorySnapshotReason, PersonaMemorySnapshot } from '../utils/memoryHistory.ts';
 import { sanitizeAvatarIcon, sanitizeAvatarImageUrl } from '../utils/personaAvatar.ts';
 import {
   clampAroundWindowCount,
@@ -155,6 +163,21 @@ interface CallSummaryRow {
   message_count: number;
   created_at: Date | string;
 }
+
+interface PersonaMemorySnapshotRow {
+  id: string;
+  persona_id: string;
+  reason: string;
+  content: string;
+  items_json: unknown;
+  added_json: unknown;
+  removed_json: unknown;
+  modified_json: unknown;
+  word_count: number;
+  created_at: Date | string;
+}
+
+type SqlExecutor = Pick<ReturnType<typeof getPool>, 'query'>;
 
 interface MessageRow {
   id: string;
@@ -426,6 +449,110 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         ? createdAtDate.toISOString()
         : new Date().toISOString(),
     };
+  }
+
+  function mapPersonaMemorySnapshotRow(row: PersonaMemorySnapshotRow): PersonaMemorySnapshot | null {
+    return sanitizeMemorySnapshot(
+      {
+        id: row.id,
+        persona_id: row.persona_id,
+        reason: row.reason,
+        content: row.content,
+        items_json: row.items_json,
+        added_json: row.added_json,
+        removed_json: row.removed_json,
+        modified_json: row.modified_json,
+        word_count: row.word_count,
+        created_at: toIsoOrNull(row.created_at) ?? new Date().toISOString(),
+      },
+      row.persona_id
+    );
+  }
+
+  async function fetchPersonaMemorySnapshots(
+    executor: SqlExecutor,
+    userId: string,
+    personaId: string
+  ): Promise<PersonaMemorySnapshot[]> {
+    const res = await executor.query<PersonaMemorySnapshotRow>(
+      `SELECT id, persona_id, reason, content, items_json, added_json, removed_json, modified_json, word_count, created_at
+       FROM persona_memory_snapshots
+       WHERE user_id = $1 AND persona_id = $2
+       ORDER BY created_at DESC, id DESC
+       LIMIT $3`,
+      [userId, personaId, MAX_MEMORY_SNAPSHOTS]
+    );
+    return res.rows
+      .map(mapPersonaMemorySnapshotRow)
+      .filter((snap): snap is PersonaMemorySnapshot => snap !== null);
+  }
+
+  async function recordPersonaMemorySnapshot(
+    executor: SqlExecutor,
+    params: {
+      userId: string;
+      personaId: string;
+      reason: MemorySnapshotReason;
+      prevContent: string;
+      prevItems: MemoryItem[];
+      nextItems: MemoryItem[];
+      compactedIds?: Iterable<string>;
+      source?: 'consolidation' | 'manual' | 'restore';
+      forceRecord?: boolean;
+    }
+  ): Promise<string | null> {
+    const diff = diffMemoryItems(params.prevItems, params.nextItems, {
+      compactedIds: params.compactedIds,
+      source: params.source,
+    });
+    if (!diff.hasChanges && !params.forceRecord) {
+      return null;
+    }
+
+    const storedItems = sanitizeMemoryItems(params.prevItems);
+    const storedContent =
+      typeof params.prevContent === 'string' && params.prevContent.trim().length > 0
+        ? params.prevContent
+        : serializeMemoryItemsToContent(storedItems, MAX_PERSONA_MEMORY_CHARS);
+    const wordCount = countWords(storedContent);
+    const snapshotId = crypto.randomUUID();
+
+    await executor.query(
+      `INSERT INTO persona_memory_snapshots (
+         id, user_id, persona_id, reason, content, items_json,
+         added_json, removed_json, modified_json, word_count, created_at
+       )
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb, $10, NOW())`,
+      [
+        snapshotId,
+        params.userId,
+        params.personaId,
+        params.reason,
+        storedContent,
+        JSON.stringify(storedItems),
+        JSON.stringify(diff.added),
+        JSON.stringify(diff.removed),
+        JSON.stringify(diff.modified),
+        wordCount,
+      ]
+    );
+
+    // Keep strictly the latest MAX_MEMORY_SNAPSHOTS (15) snapshots per persona — zero table bloat
+    await executor.query(
+      `DELETE FROM persona_memory_snapshots
+       WHERE user_id = $1
+         AND persona_id = $2
+         AND id NOT IN (
+           SELECT id
+           FROM persona_memory_snapshots
+           WHERE user_id = $1 AND persona_id = $2
+           ORDER BY created_at DESC, id DESC
+           LIMIT $3
+         )`,
+      [params.userId, params.personaId, MAX_MEMORY_SNAPSHOTS]
+    );
+
+    return snapshotId;
   }
 
   // ---- Personas CRUD ----
@@ -770,6 +897,15 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
               ? rewrittenItemsRes.content
               : rewritePersonaNameInMemoryText(memRow.content, existing.name, nextName);
           if (rewrittenItemsRes.changed || rewrittenMem !== memRow.content) {
+            await recordPersonaMemorySnapshot(pool, {
+              userId: auth.userId,
+              personaId,
+              reason: 'edit',
+              prevContent: memRow.content,
+              prevItems: resolvedItems,
+              nextItems: rewrittenItemsRes.items,
+              source: 'manual',
+            });
             const savedMemRes = await pool.query<{ updated_at: Date | string }>(
               `UPDATE persona_memory
                SET content = $3, items_json = $4::jsonb, updated_at = NOW()
@@ -1960,6 +2096,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           'DELETE FROM call_summaries WHERE user_id = $1 AND persona_id = $2',
           [auth.userId, personaId]
         );
+        await client.query(
+          'DELETE FROM persona_memory_snapshots WHERE user_id = $1 AND persona_id = $2',
+          [auth.userId, personaId]
+        );
         await client.query('COMMIT');
 
         const existingPrefs = memRes.rows[0];
@@ -2490,6 +2630,23 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             ? Boolean(existing.inject_recaps)
             : false;
 
+      const hasContentMutation = Array.isArray(body.items) || typeof body.content === 'string';
+      if (hasContentMutation) {
+        const existingContent =
+          existing?.content && existing.content.trim().length > 0
+            ? existing.content
+            : serializeMemoryItemsToContent(existingItems, MAX_PERSONA_MEMORY_CHARS);
+        await recordPersonaMemorySnapshot(pool, {
+          userId: auth.userId,
+          personaId,
+          reason: 'edit',
+          prevContent: existingContent,
+          prevItems: existingItems,
+          nextItems,
+          source: 'manual',
+        });
+      }
+
       const savedRes = await pool.query<{
         content: string;
         items_json: unknown;
@@ -2547,6 +2704,200 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       res.status(500).json({ error: 'Failed to save persona memory.' });
     }
   });
+
+  router.get('/personas/:id/memory/history', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    const personaId = String(req.params.id ?? '').trim().slice(0, 120);
+    if (!personaId) {
+      res.status(400).json({ error: 'Invalid persona ID.' });
+      return;
+    }
+
+    try {
+      const pool = getPool();
+      const ownerCheck = await pool.query<{ id: string }>(
+        'SELECT id FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1',
+        [auth.userId, personaId]
+      );
+      if (ownerCheck.rows.length === 0) {
+        res.status(404).json({ error: 'Persona not found.' });
+        return;
+      }
+
+      const snapshots = await fetchPersonaMemorySnapshots(pool, auth.userId, personaId);
+      res.json({ snapshots });
+    } catch {
+      res.status(500).json({ error: 'Failed to load persona memory history.' });
+    }
+  });
+
+  router.post(
+    '/personas/:id/memory/history/:snapshotId/restore',
+    async (req: RequestWithAuth, res: Response) => {
+      const auth = requireAuthedDbUser(req, res);
+      if (!auth) return;
+
+      const personaId = String(req.params.id ?? '').trim().slice(0, 120);
+      const snapshotId = String(req.params.snapshotId ?? '').trim();
+      if (!personaId || !UUID_PATTERN.test(snapshotId)) {
+        res.status(400).json({ error: 'Invalid persona or snapshot ID.' });
+        return;
+      }
+
+      const lockKey = `${auth.userId}::${personaId}`;
+      if (inFlightConsolidations.has(lockKey)) {
+        res.status(409).json({
+          error: 'Memory consolidation is currently running — wait a moment before restoring.',
+          code: 'already_consolidating',
+        });
+        return;
+      }
+
+      const pool = getPool();
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+
+        const ownerCheck = await client.query<{ id: string }>(
+          'SELECT id FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1',
+          [auth.userId, personaId]
+        );
+        if (ownerCheck.rows.length === 0) {
+          await client.query('ROLLBACK');
+          res.status(404).json({ error: 'Persona not found.' });
+          return;
+        }
+
+        const snapRes = await client.query<PersonaMemorySnapshotRow>(
+          `SELECT id, persona_id, reason, content, items_json, added_json, removed_json, modified_json, word_count, created_at
+           FROM persona_memory_snapshots
+           WHERE id = $1 AND user_id = $2 AND persona_id = $3
+           LIMIT 1`,
+          [snapshotId, auth.userId, personaId]
+        );
+        const snapRow = snapRes.rows[0];
+        if (!snapRow) {
+          await client.query('ROLLBACK');
+          res.status(404).json({ error: 'Memory snapshot not found.' });
+          return;
+        }
+
+        const currentMemRes = await client.query<{
+          content: string;
+          items_json: unknown;
+          memory_enabled: boolean;
+          auto_update: boolean;
+          use_global_memory: boolean;
+          inject_recaps: boolean;
+          updated_at: Date | string;
+        }>(
+          `SELECT content, items_json, memory_enabled, auto_update, use_global_memory, inject_recaps, updated_at
+           FROM persona_memory
+           WHERE user_id = $1 AND persona_id = $2
+           LIMIT 1`,
+          [auth.userId, personaId]
+        );
+        const currentMem = currentMemRes.rows[0];
+        const currentUpdatedIso = toIsoOrNull(currentMem?.updated_at);
+        const currentItems = resolveMemoryItems(
+          currentMem?.items_json,
+          currentMem?.content,
+          currentUpdatedIso
+        );
+        const currentContent = currentMem?.content ?? '';
+
+        const snapCreatedIso = toIsoOrNull(snapRow.created_at) ?? new Date().toISOString();
+        const targetContent = typeof snapRow.content === 'string' ? snapRow.content : '';
+        const targetItems =
+          Array.isArray(snapRow.items_json) && snapRow.items_json.length > 0
+            ? sanitizeMemoryItems(snapRow.items_json, snapCreatedIso)
+            : targetContent.trim().length > 0
+              ? resolveMemoryItems([], targetContent, snapCreatedIso)
+              : [];
+
+        const restoreDiff = diffMemoryItems(currentItems, targetItems, { source: 'restore' });
+        let backupSnapshotId: string | null = null;
+        if (restoreDiff.hasChanges || currentContent.trim() !== targetContent.trim()) {
+          backupSnapshotId = await recordPersonaMemorySnapshot(client, {
+            userId: auth.userId,
+            personaId,
+            reason: 'restore',
+            prevContent: currentContent,
+            prevItems: currentItems,
+            nextItems: targetItems,
+            source: 'restore',
+            forceRecord: true,
+          });
+        }
+
+        const nextMemoryEnabled = currentMem ? currentMem.memory_enabled !== false : true;
+        const nextAutoUpdate = currentMem ? Boolean(currentMem.auto_update) : true;
+        const nextUseGlobal = currentMem ? Boolean(currentMem.use_global_memory) : true;
+        const nextInjectRecaps = currentMem ? Boolean(currentMem.inject_recaps) : false;
+
+        const savedRes = await client.query<{
+          content: string;
+          items_json: unknown;
+          memory_enabled: boolean;
+          auto_update: boolean;
+          use_global_memory: boolean;
+          inject_recaps: boolean;
+          updated_at: Date | string;
+        }>(
+          `INSERT INTO persona_memory (user_id, persona_id, content, items_json, memory_enabled, auto_update, use_global_memory, inject_recaps, updated_at)
+           VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, NOW())
+           ON CONFLICT (user_id, persona_id) DO UPDATE SET
+             content = EXCLUDED.content,
+             items_json = EXCLUDED.items_json,
+             updated_at = NOW()
+           RETURNING content, items_json, memory_enabled, auto_update, use_global_memory, inject_recaps, updated_at`,
+          [
+            auth.userId,
+            personaId,
+            targetContent,
+            JSON.stringify(targetItems),
+            nextMemoryEnabled,
+            nextAutoUpdate,
+            nextUseGlobal,
+            nextInjectRecaps,
+          ]
+        );
+
+        const refreshedSnapshots = await fetchPersonaMemorySnapshots(
+          client,
+          auth.userId,
+          personaId
+        );
+        await client.query('COMMIT');
+
+        const saved = savedRes.rows[0];
+        const savedUpdatedAt = toIsoOrNull(saved?.updated_at) ?? new Date().toISOString();
+        res.json({
+          ok: true,
+          restoredFromSnapshotId: snapshotId,
+          backupSnapshotId,
+          memory: {
+            personaId,
+            content: saved?.content ?? targetContent,
+            items: targetItems,
+            memoryEnabled: saved ? saved.memory_enabled !== false : nextMemoryEnabled,
+            autoUpdate: saved ? Boolean(saved.auto_update) : nextAutoUpdate,
+            useGlobalMemory: saved ? Boolean(saved.use_global_memory) : nextUseGlobal,
+            injectRecaps: saved ? Boolean(saved.inject_recaps) : nextInjectRecaps,
+            updatedAt: savedUpdatedAt,
+          },
+          snapshots: refreshedSnapshots,
+        });
+      } catch {
+        await client.query('ROLLBACK').catch(() => {});
+        res.status(500).json({ error: 'Failed to restore persona memory snapshot.' });
+      } finally {
+        client.release();
+      }
+    }
+  );
 
   router.delete(
     '/personas/:id/summaries/:summaryId',
@@ -2850,6 +3201,27 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
         if (dbEnabled && userId) {
           const pool = getPool();
+          const consolidationDiff = diffMemoryItems(existingPersonaItems, parsed.personaItems, {
+            compactedIds: parsed.compactedItemIds,
+            source: 'consolidation',
+          });
+          if (consolidationDiff.hasChanges) {
+            const snapshotReason = resolveConsolidationSnapshotReason(
+              rawTrigger || (skipCallSummary ? 'checkpoint' : 'auto'),
+              consolidationDiff
+            );
+            await recordPersonaMemorySnapshot(pool, {
+              userId,
+              personaId,
+              reason: snapshotReason,
+              prevContent: existingPersonaMemory,
+              prevItems: existingPersonaItems,
+              nextItems: parsed.personaItems,
+              compactedIds: parsed.compactedItemIds,
+              source: 'consolidation',
+            });
+          }
+
           const memSaveRes = await pool.query<{ updated_at: Date | string }>(
             `INSERT INTO persona_memory (user_id, persona_id, content, items_json, memory_enabled, auto_update, use_global_memory, inject_recaps, updated_at)
              VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, NOW())
@@ -2926,6 +3298,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             updatedAt: savedGlobalUpdatedAt,
           },
           globalMemoryUpdated: parsed.globalMemoryUpdated,
+          ...(parsed.compactedItemIds && parsed.compactedItemIds.length > 0
+            ? { compactedItemIds: parsed.compactedItemIds }
+            : {}),
           callSummary: savedSummary,
           model: MEMORY_CONSOLIDATION_MODEL,
           tokenUsage,

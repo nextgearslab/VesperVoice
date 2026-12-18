@@ -10,6 +10,7 @@ import type {
   PersonaMemoryBundle,
   PersonaMemoryState,
 } from './memoryHelpers';
+import type { PersonaMemorySnapshot } from './memoryHistory';
 import type { PersonaAvatarIconId } from './personaAvatar';
 import {
   createStarterPersonas,
@@ -709,6 +710,37 @@ export async function deleteDbCallSummary(personaId: string, summaryId: string):
   );
 }
 
+export interface PersonaMemoryHistoryResponse {
+  snapshots: PersonaMemorySnapshot[];
+}
+
+export interface RestorePersonaMemoryResponse {
+  ok: boolean;
+  restoredFromSnapshotId: string;
+  backupSnapshotId: string | null;
+  memory: PersonaMemoryState;
+  snapshots: PersonaMemorySnapshot[];
+}
+
+export async function fetchDbPersonaMemoryHistory(
+  personaId: string
+): Promise<PersonaMemoryHistoryResponse> {
+  return apiJson<PersonaMemoryHistoryResponse>(
+    `/api/personas/${encodeURIComponent(personaId)}/memory/history`,
+    { method: 'GET' }
+  );
+}
+
+export async function restoreDbPersonaMemorySnapshot(
+  personaId: string,
+  snapshotId: string
+): Promise<RestorePersonaMemoryResponse> {
+  return apiJson<RestorePersonaMemoryResponse>(
+    `/api/personas/${encodeURIComponent(personaId)}/memory/history/${encodeURIComponent(snapshotId)}/restore`,
+    { method: 'POST' }
+  );
+}
+
 export interface ConsolidateMemoryRequest {
   personaName: string;
   transcript: MemoryTranscriptLine[];
@@ -732,6 +764,7 @@ export interface ConsolidateMemoryResponse {
   memory: PersonaMemoryState;
   globalMemory: GlobalMemoryState;
   globalMemoryUpdated: boolean;
+  compactedItemIds?: string[];
   callSummary: CallSummaryEntry | null;
   model: string;
   tokenUsage?: {
