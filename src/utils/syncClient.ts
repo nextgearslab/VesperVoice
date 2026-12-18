@@ -24,6 +24,7 @@ import type {
 } from './personaTemplateStorage';
 import type { StorageLike } from './settingsStorage';
 import type { FlashLiteUsageStats, PaidApiCostBreakdown } from './costEstimator';
+import type { LinkPreviewData } from './linkPreview';
 import type {
   MessageSearchResponse,
   MessageSearchRoleFilter,
@@ -459,8 +460,50 @@ export async function saveDbMessage(personaId: string, entry: CaptionEntry): Pro
       interrupted: Boolean(entry.interrupted),
       grounded: Boolean(entry.grounded),
       transcriptId: entry.transcriptId,
+      ...(entry.linkPreview ? { linkPreview: entry.linkPreview } : {}),
     }),
   });
+}
+
+export type LinkPreviewApiResponse =
+  | { ok: true; preview: LinkPreviewData }
+  | { ok: false; error: string };
+
+export async function fetchLinkPreview(
+  url: string,
+  options: { signal?: AbortSignal } = {}
+): Promise<LinkPreviewApiResponse> {
+  try {
+    const res = await fetch('/api/links/preview', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ url }),
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      preview?: LinkPreviewData;
+      error?: string;
+    };
+    if (res.ok && data.ok === true && data.preview) {
+      return { ok: true, preview: data.preview };
+    }
+    return {
+      ok: false,
+      error:
+        typeof data.error === 'string' && data.error.trim()
+          ? data.error
+          : `Link preview unavailable (${res.status})`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Link preview request failed.',
+    };
+  }
 }
 
 export interface TextChatRequest {

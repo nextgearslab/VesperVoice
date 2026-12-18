@@ -240,6 +240,8 @@ interface ClientAudioStreamEndMessage {
 interface ClientTextMessage {
   type: 'text';
   text: string;
+  /** Optional compact user-visible text stored in the 30-line fallback rolling transcript. */
+  seedText?: string;
 }
 
 interface ClientVideoFrameMessage {
@@ -1047,9 +1049,13 @@ function attachLiveBridge(
     if (parsed.type === 'text') {
       const text = typeof parsed.text === 'string' ? parsed.text.trim() : '';
       if (userEnded || !text || !activeSession || isReconnecting) return;
+      const seedText =
+        typeof parsed.seedText === 'string' && parsed.seedText.trim().length > 0
+          ? parsed.seedText.trim()
+          : text;
       try {
         activeSession.sendRealtimeInput({ text });
-        rollingTranscript.appendUserText(text);
+        rollingTranscript.appendUserText(seedText);
       } catch {
         // Ignore transient write errors
       }

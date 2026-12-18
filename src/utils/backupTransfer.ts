@@ -3,6 +3,7 @@ import { AVATAR_COLOR_OPTIONS, isValidVoiceName } from '../constants/personas.ts
 import type { GeminiLiveVoiceName } from '../constants/personas.ts';
 import { extractSpokenCaptions } from './captions.ts';
 import type { CaptionEntry } from './captions.ts';
+import { sanitizeCaptionLinkPreview } from './linkPreview.ts';
 import { sanitizeAvatarIcon, sanitizeAvatarImageUrl } from './personaAvatar.ts';
 import type { PersonaAvatarIconId } from './personaAvatar.ts';
 import { normalizePersonaMode } from './personaStorage.ts';
@@ -85,22 +86,26 @@ export function serializePersonaForExport(persona: Persona): ExportedPersona {
     mode: normalizePersonaMode(persona.mode),
     ...(persona.pinned === true ? { pinned: true } : {}),
     systemInstruction: persona.systemInstruction,
-    captions: persona.captions.map((entry) => ({
-      id: entry.id,
-      speaker: entry.speaker,
-      text: entry.text,
-      timestamp: entry.timestamp,
-      createdAt: entry.createdAt ?? new Date(entry.timestamp).toISOString(),
-      isFinal: true,
-      ...(entry.interrupted ? { interrupted: true } : {}),
-      ...(entry.grounded ? { grounded: true } : {}),
-      ...(typeof entry.imageThumbnail === 'string' &&
-      entry.imageThumbnail.startsWith('data:image/') &&
-      entry.imageThumbnail.length < 60_000
-        ? { imageThumbnail: entry.imageThumbnail }
-        : {}),
-      kind: entry.kind === 'divider' || entry.speaker === 'system' ? 'divider' : 'message',
-    })),
+    captions: persona.captions.map((entry) => {
+      const linkPreview = sanitizeCaptionLinkPreview(entry.linkPreview);
+      return {
+        id: entry.id,
+        speaker: entry.speaker,
+        text: entry.text,
+        timestamp: entry.timestamp,
+        createdAt: entry.createdAt ?? new Date(entry.timestamp).toISOString(),
+        isFinal: true,
+        ...(entry.interrupted ? { interrupted: true } : {}),
+        ...(entry.grounded ? { grounded: true } : {}),
+        ...(typeof entry.imageThumbnail === 'string' &&
+        entry.imageThumbnail.startsWith('data:image/') &&
+        entry.imageThumbnail.length < 60_000
+          ? { imageThumbnail: entry.imageThumbnail }
+          : {}),
+        ...(linkPreview ? { linkPreview } : {}),
+        kind: entry.kind === 'divider' || entry.speaker === 'system' ? 'divider' : 'message',
+      };
+    }),
   };
 }
 
@@ -187,6 +192,7 @@ function sanitizeImportedCaptions(raw: unknown): CaptionEntry[] | null {
         ? candidate.id.trim()
         : `imported-${candidate.speaker}-${timestamp}-${i + 1}`;
 
+    const linkPreview = sanitizeCaptionLinkPreview(candidate.linkPreview);
     valid.push({
       id,
       speaker: candidate.speaker,
@@ -201,6 +207,7 @@ function sanitizeImportedCaptions(raw: unknown): CaptionEntry[] | null {
       candidate.imageThumbnail.length < 60_000
         ? { imageThumbnail: candidate.imageThumbnail }
         : {}),
+      ...(linkPreview ? { linkPreview } : {}),
       kind: candidate.kind === 'divider' || candidate.speaker === 'system' ? 'divider' : 'message',
     });
   }

@@ -18,6 +18,7 @@ import {
   appendCaptionDelta,
   appendUserImageCaption,
   appendUserTextCaption,
+  attachLinkPreviewToCaption,
   extractSpokenCaptions,
   finalizeModelCaption,
   isDividerEntry,
@@ -25,6 +26,12 @@ import {
   setInterimUserCaption,
 } from '../utils/captions';
 import type { CaptionEntry, SpokenCaptionLine } from '../utils/captions';
+import {
+  extractFirstHttpUrl,
+  formatLinkPreviewForModel,
+  toCaptionLinkPreview,
+} from '../utils/linkPreview';
+import { fetchLinkPreview } from '../utils/syncClient';
 import {
   advanceLiveContextOnCompression,
   createEmptyLiveContextState,
@@ -1612,15 +1619,92 @@ export function useLiveVoiceCall({
         return false;
       }
       const targetPersonaId = callPersonaIdRef.current ?? activePersonaRef.current.id;
-      try {
-        ws.send(JSON.stringify({ type: 'text', text }));
-        onUpdateCaptionsRef.current(targetPersonaId, (prev) => appendUserTextCaption(prev, text));
-        startThinkingTimer();
-        logActivityEvent('info', 'Sent text message', text.length > 48 ? `${text.slice(0, 48)}…` : text);
-        return true;
-      } catch {
-        return false;
+      const detectedUrl = extractFirstHttpUrl(text);
+
+      // Fast synchronous path when message has no http/https URL
+      if (!detectedUrl) {
+        try {
+          ws.send(JSON.stringify({ type: 'text', text }));
+          onUpdateCaptionsRef.current(targetPersonaId, (prev) => appendUserTextCaption(prev, text));
+          startThinkingTimer();
+          logActivityEvent('info', 'Sent text message', text.length > 48 ? `${text.slice(0, 48)}…` : text);
+          return true;
+        } catch {
+          return false;
+        }
       }
+
+      // Non-blocking URL path: append clean user bubble right away, fetch SSRF-safe preview,
+      // attach compact card + send enriched text turn to Live 1 (never disrupting the call on error).
+      const nowMs = Date.now();
+      const captionId = `user-${nowMs}-${Math.random().toString(36).slice(2, 7)}`;
+      onUpdateCaptionsRef.current(targetPersonaId, (prev) =>
+        appendUserTextCaption(prev, text, nowMs, { id: captionId })
+      );
+      startThinkingTimer();
+      logActivityEvent('info', 'Reading shared link...', detectedUrl);
+
+      void (async () => {
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), 6_800);
+        try {
+          const result = await fetchLinkPreview(detectedUrl, { signal: controller.signal });
+          if (
+            !callActiveRef.current ||
+            userEndedRef.current ||
+            callPersonaIdRef.current !== targetPersonaId
+          ) {
+            return;
+          }
+
+          const liveWs = wsRef.current;
+          if (!liveWs || liveWs.readyState !== WebSocket.OPEN) {
+            return;
+          }
+
+          if (result.ok) {
+            const cardPreview = toCaptionLinkPreview(result.preview);
+            onUpdateCaptionsRef.current(targetPersonaId, (prev) =>
+              attachLinkPreviewToCaption(prev, captionId, cardPreview)
+            );
+            const enrichedText = `${text}\n\n${formatLinkPreviewForModel(result.preview)}`;
+            const compactSeedText = `${text} [Link: ${result.preview.title} (${result.preview.domain})]`;
+            liveWs.send(
+              JSON.stringify({
+                type: 'text',
+                text: enrichedText,
+                seedText: compactSeedText,
+              })
+            );
+            logActivityEvent(
+              'info',
+              `Read link: ${result.preview.title.slice(0, 64)}`,
+              result.preview.domain
+            );
+          } else {
+            liveWs.send(JSON.stringify({ type: 'text', text }));
+            logActivityEvent('info', 'Link preview unavailable — sent URL as text', result.error);
+          }
+        } catch {
+          if (
+            callActiveRef.current &&
+            !userEndedRef.current &&
+            callPersonaIdRef.current === targetPersonaId &&
+            wsRef.current &&
+            wsRef.current.readyState === WebSocket.OPEN
+          ) {
+            try {
+              wsRef.current.send(JSON.stringify({ type: 'text', text }));
+            } catch {
+              // Ignore transient send error
+            }
+          }
+        } finally {
+          window.clearTimeout(timeoutId);
+        }
+      })();
+
+      return true;
     },
     [logActivityEvent, startThinkingTimer]
   );

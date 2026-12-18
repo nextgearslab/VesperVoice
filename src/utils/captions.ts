@@ -1,3 +1,5 @@
+import type { CaptionLinkPreview } from './linkPreview.ts';
+
 export type CaptionSpeaker = 'user' | 'model' | 'system';
 
 export type CaptionInputMode = 'voice' | 'text';
@@ -14,6 +16,7 @@ export interface CaptionEntry {
   grounded?: boolean;
   imageThumbnail?: string;
   imageFullUrl?: string;
+  linkPreview?: CaptionLinkPreview;
   inputMode?: CaptionInputMode;
   kind?: 'message' | 'divider';
 }
@@ -256,7 +259,8 @@ export function markLatestModelCaptionGrounded(entries: CaptionEntry[]): Caption
 export function appendUserTextCaption(
   entries: CaptionEntry[],
   text: string,
-  now = Date.now()
+  now = Date.now(),
+  options?: { id?: string; linkPreview?: CaptionLinkPreview }
 ): CaptionEntry[] {
   const cleaned = text.trim();
   if (!cleaned) return entries;
@@ -264,15 +268,47 @@ export function appendUserTextCaption(
   return [
     ...finalized,
     {
-      id: createCaptionId('user', now),
+      id: options?.id?.trim() || createCaptionId('user', now),
       speaker: 'user',
       text: cleaned,
       timestamp: now,
       createdAt: new Date(now).toISOString(),
       isFinal: true,
+      ...(options?.linkPreview ? { linkPreview: options.linkPreview } : {}),
       inputMode: 'text',
       kind: 'message',
     },
+  ];
+}
+
+/**
+ * Attaches a fetched `CaptionLinkPreview` card to an existing caption entry by ID
+ * (used when an active Live 1 call finishes fetching a URL preview asynchronously).
+ * Returns the original array unchanged if the entry no longer exists.
+ */
+export function attachLinkPreviewToCaption(
+  entries: CaptionEntry[],
+  captionId: string,
+  linkPreview: CaptionLinkPreview
+): CaptionEntry[] {
+  if (!captionId) return entries;
+  const index = entries.findIndex((entry) => entry.id === captionId);
+  if (index < 0) return entries;
+  const existing = entries[index];
+  if (
+    existing.linkPreview &&
+    existing.linkPreview.finalUrl === linkPreview.finalUrl &&
+    existing.linkPreview.title === linkPreview.title
+  ) {
+    return entries;
+  }
+  return [
+    ...entries.slice(0, index),
+    {
+      ...existing,
+      linkPreview,
+    },
+    ...entries.slice(index + 1),
   ];
 }
 

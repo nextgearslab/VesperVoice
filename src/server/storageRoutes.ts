@@ -17,6 +17,14 @@ import {
   maskApiKeyPreview,
   resolveSessionSecret,
 } from './cryptoUtils.ts';
+import { fetchSafeLinkPreview } from './linkReader.ts';
+import {
+  extractFirstHttpUrl,
+  formatLinkPreviewForModel,
+  sanitizeCaptionLinkPreview,
+  toCaptionLinkPreview,
+} from '../utils/linkPreview.ts';
+import type { CaptionLinkPreview } from '../utils/linkPreview.ts';
 import { getPool, isDbConfigured, isDbConnected } from './db.ts';
 import {
   buildMemoryConsolidationSystemInstruction,
@@ -352,6 +360,10 @@ function sanitizeMessageInput(raw: unknown, fallbackIndex = 0) {
   if (typeof obj.transcriptId === 'string' && obj.transcriptId.trim()) {
     metaJson.transcriptId = obj.transcriptId.trim().slice(0, 140);
   }
+  const linkPreview = sanitizeCaptionLinkPreview(obj.linkPreview);
+  if (linkPreview) {
+    metaJson.linkPreview = linkPreview;
+  }
 
   return {
     id,
@@ -377,6 +389,7 @@ function mapMessageRowToCaption(row: MessageRow): CaptionEntry {
     rawInputMode === 'voice' || rawInputMode === 'text' ? rawInputMode : undefined;
   const kind: 'message' | 'divider' =
     meta.kind === 'divider' || speaker === 'system' ? 'divider' : 'message';
+  const linkPreview = sanitizeCaptionLinkPreview(meta.linkPreview);
 
   return {
     id: row.id,
@@ -389,6 +402,7 @@ function mapMessageRowToCaption(row: MessageRow): CaptionEntry {
     ...(meta.interrupted === true ? { interrupted: true } : {}),
     ...(meta.grounded === true ? { grounded: true } : {}),
     ...(row.image_data_url ? { imageThumbnail: row.image_data_url } : {}),
+    ...(linkPreview ? { linkPreview } : {}),
     ...(inputMode ? { inputMode } : {}),
     kind,
   };
@@ -596,6 +610,33 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
     return snapshotId;
   }
+
+  // ---- SSRF-Safe Link Preview Reader ----
+
+  router.post('/links/preview', async (req: RequestWithAuth, res: Response) => {
+    const body =
+      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
+    if (!rawUrl) {
+      res.status(400).json({ ok: false, error: 'A valid http or https URL is required.' });
+      return;
+    }
+
+    const rateLimitKey = req.authUser?.id ?? req.ip ?? 'local';
+    try {
+      const result = await fetchSafeLinkPreview(rawUrl, { rateLimitKey });
+      if (!result.ok) {
+        res.status(result.status).json({ ok: false, error: result.error });
+        return;
+      }
+      res.json({
+        ok: true,
+        preview: result.preview,
+      });
+    } catch {
+      res.status(502).json({ ok: false, error: 'Could not read link preview.' });
+    }
+  });
 
   // ---- Personas CRUD ----
 
@@ -1576,7 +1617,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              input_mode = COALESCE(EXCLUDED.input_mode, messages.input_mode),
              has_image = messages.has_image OR EXCLUDED.has_image,
              attachment_count = GREATEST(messages.attachment_count, EXCLUDED.attachment_count),
-             meta_json = EXCLUDED.meta_json`,
+             meta_json = COALESCE(messages.meta_json, '{}'::jsonb) || EXCLUDED.meta_json`,
           [
             msg.id,
             personaId,
@@ -1855,6 +1896,14 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     const lockKey = `${userId ?? 'local'}::${personaId}`;
     const startResetEpoch = resetEpochByKey.get(lockKey) ?? 0;
 
+    // Kick off SSRF-safe server-side link preview in parallel with DB lookups (never blocks/fails DM)
+    const detectedUrl = extractFirstHttpUrl(cleanedText);
+    const linkPreviewPromise = detectedUrl
+      ? fetchSafeLinkPreview(detectedUrl, {
+          rateLimitKey: userId ?? req.ip ?? 'local',
+        }).catch(() => null)
+      : Promise.resolve(null);
+
     try {
       const rawCustomApiKey =
         clientCustomApiKey || (userId ? await getUserDecryptedApiKey(userId) : null) || '';
@@ -2019,11 +2068,20 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         recentSummaries,
       });
 
+      const resolvedLinkResult = await linkPreviewPromise;
+      let linkContext: string | null = null;
+      let storedLinkPreview: CaptionLinkPreview | null = null;
+      if (resolvedLinkResult && resolvedLinkResult.ok) {
+        linkContext = formatLinkPreviewForModel(resolvedLinkResult.preview);
+        storedLinkPreview = toCaptionLinkPreview(resolvedLinkResult.preview);
+      }
+
       const contents = buildTextChatContents(
         historyItems,
         {
           text: cleanedText,
           imageDataUrl: parsedImage?.dataUrl ?? null,
+          linkContext,
         },
         { maxMessages: DEFAULT_TEXT_CHAT_CONTEXT_WINDOW }
       );
@@ -2104,6 +2162,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         kind: 'message',
         inputMode: 'text',
         channel: 'text_dm',
+        ...(storedLinkPreview ? { linkPreview: storedLinkPreview } : {}),
       };
       const modelMetaJson: Record<string, unknown> = {
         kind: 'message',
@@ -2123,7 +2182,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              input_mode = 'text',
              has_image = messages.has_image OR EXCLUDED.has_image,
              attachment_count = GREATEST(messages.attachment_count, EXCLUDED.attachment_count),
-             meta_json = EXCLUDED.meta_json`,
+             meta_json = COALESCE(messages.meta_json, '{}'::jsonb) || EXCLUDED.meta_json`,
           [
             userMessageId,
             personaId,

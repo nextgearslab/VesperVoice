@@ -242,7 +242,7 @@ function isTypingTarget(target: EventTarget | null): boolean {
 }
 
 function buildSyncedMessageFingerprint(entry: CaptionEntry): string {
-  return `${entry.text}|${entry.interrupted ? 1 : 0}|${entry.grounded ? 1 : 0}|${entry.imageThumbnail ? entry.imageThumbnail.length : 0}`;
+  return `${entry.text}|${entry.interrupted ? 1 : 0}|${entry.grounded ? 1 : 0}|${entry.imageThumbnail ? entry.imageThumbnail.length : 0}|${entry.linkPreview ? `${entry.linkPreview.finalUrl}::${entry.linkPreview.title}` : ''}`;
 }
 
 function resolveBrowserTimeZone(): string {

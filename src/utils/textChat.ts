@@ -160,6 +160,7 @@ export function buildTextChatContents(
   currentTurn: {
     text?: string | null;
     imageDataUrl?: string | null;
+    linkContext?: string | null;
   },
   options: { maxMessages?: number } = {}
 ): GeminiTextChatContent[] {
@@ -197,6 +198,8 @@ export function buildTextChatContents(
     typeof currentTurn.text === 'string'
       ? currentTurn.text.trim().slice(0, MAX_TEXT_CHAT_MESSAGE_CHARS)
       : '';
+  const cleanedLinkContext =
+    typeof currentTurn.linkContext === 'string' ? currentTurn.linkContext.trim() : '';
   const parsedImage = parseImageDataUrl(currentTurn.imageDataUrl);
   if (!cleanedText && !parsedImage) {
     return contents;
@@ -204,7 +207,9 @@ export function buildTextChatContents(
 
   const currentParts: GeminiTextChatPart[] = [];
   if (cleanedText) {
-    currentParts.push({ text: cleanedText });
+    currentParts.push({
+      text: cleanedLinkContext ? `${cleanedText}\n\n${cleanedLinkContext}` : cleanedText,
+    });
   } else if (parsedImage) {
     currentParts.push({ text: 'Take a look at this image.' });
   }

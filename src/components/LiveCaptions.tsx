@@ -6,6 +6,7 @@ import {
   Copy,
   CornerDownRight,
   Eraser,
+  ExternalLink,
   Eye,
   Globe,
   History,
@@ -20,6 +21,7 @@ import {
   PhoneForwarded,
   Pin,
   PinOff,
+  Play,
   RotateCcw,
   Search,
   SendHorizontal,
@@ -54,12 +56,14 @@ import {
   shouldPauseAutoScrollOnScroll,
   shouldResumeAutoScrollOnScroll,
   shouldToggleCaptionActionsOnBubbleTap,
+  splitTextByHighlightQuery,
   stripInlineFormatting,
   toggleCaptionActionReveal,
   tokenizeInlineFormattingWithHighlight,
 } from '../utils/captions';
 import type { CaptionActionState, CaptionEntry, HighlightedInlineToken } from '../utils/captions';
 import type { ContextWindowBoundaryResult } from '../utils/contextWindow';
+import { sanitizeCaptionLinkPreview } from '../utils/linkPreview';
 import {
   buildSearchSnippet,
   DEFAULT_SEARCH_LIMIT,
@@ -700,7 +704,10 @@ export function LiveCaptions({
       (entry) =>
         !isDividerEntry(entry) &&
         (entry.text.toLowerCase().includes(needle) ||
-          stripInlineFormatting(entry.text).toLowerCase().includes(needle))
+          stripInlineFormatting(entry.text).toLowerCase().includes(needle) ||
+          Boolean(entry.linkPreview?.title.toLowerCase().includes(needle)) ||
+          Boolean(entry.linkPreview?.description.toLowerCase().includes(needle)) ||
+          Boolean(entry.linkPreview?.domain.toLowerCase().includes(needle)))
     );
   }, [displayedCaptions, isFiltering, trimmedSearch]);
 
@@ -2143,6 +2150,9 @@ export function LiveCaptions({
               const isActionsRevealed = isCaptionActionsRevealed(captionActionState, entry.id);
               const isConfirmingDelete = captionActionState.confirmingDeleteCaptionId === entry.id;
               const isCopied = copiedCaptionId === entry.id;
+              const safeLinkPreview = entry.linkPreview
+                ? sanitizeCaptionLinkPreview(entry.linkPreview)
+                : null;
               return (
                 <Fragment key={entry.id}>
                   {showContextBoundaryBefore && (
@@ -2226,6 +2236,80 @@ export function LiveCaptions({
                           />
                         )}
                       </p>
+                      {safeLinkPreview && (
+                        <a
+                          href={safeLinkPreview.finalUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          data-testid={`caption-link-preview-${entry.id}`}
+                          className={`group/link mt-2 block max-w-md overflow-hidden rounded-lg border border-white/[0.08] border-l-2 bg-[#16171C]/90 px-3 py-2 text-left transition-colors hover:border-white/[0.16] hover:bg-[#1C1E25] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
+                            safeLinkPreview.kind === 'youtube'
+                              ? 'border-l-[#FF4E45]/80'
+                              : 'border-l-[#5865F2]/80'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[11px] text-[#949BA4]">
+                            <span className="inline-flex min-w-0 items-center gap-1.5 font-medium">
+                              {safeLinkPreview.kind === 'youtube' ? (
+                                <span
+                                  aria-hidden="true"
+                                  className="inline-flex h-4 w-5 shrink-0 items-center justify-center rounded-[4px] bg-[#FF4E45]/90 text-white"
+                                >
+                                  <Play className="h-2.5 w-2.5 fill-current" />
+                                </span>
+                              ) : (
+                                <Globe
+                                  className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]"
+                                  aria-hidden="true"
+                                />
+                              )}
+                              <span className="truncate">
+                                {safeLinkPreview.siteName || safeLinkPreview.domain}
+                              </span>
+                            </span>
+                            <ExternalLink
+                              className="h-3 w-3 shrink-0 text-[#6D717A] transition-colors group-hover/link:text-[#DBDEE1]"
+                              aria-hidden="true"
+                            />
+                          </div>
+                          <div className="mt-1 line-clamp-2 break-words text-[13px] font-semibold leading-snug text-[#F2F3F5] group-hover/link:text-white">
+                            {splitTextByHighlightQuery(
+                              safeLinkPreview.title,
+                              isFiltering ? trimmedSearch : ''
+                            ).map((seg, idx) =>
+                              seg.matched ? (
+                                <mark
+                                  key={idx}
+                                  className="rounded bg-[#5865F2]/40 px-0.5 text-white"
+                                >
+                                  {seg.text}
+                                </mark>
+                              ) : (
+                                <span key={idx}>{seg.text}</span>
+                              )
+                            )}
+                          </div>
+                          {safeLinkPreview.description && (
+                            <p className="mt-0.5 line-clamp-2 break-words text-xs leading-relaxed text-[#949BA4]">
+                              {splitTextByHighlightQuery(
+                                safeLinkPreview.description,
+                                isFiltering ? trimmedSearch : ''
+                              ).map((seg, idx) =>
+                                seg.matched ? (
+                                  <mark
+                                    key={idx}
+                                    className="rounded bg-[#5865F2]/40 px-0.5 text-white"
+                                  >
+                                    {seg.text}
+                                  </mark>
+                                ) : (
+                                  <span key={idx}>{seg.text}</span>
+                                )
+                              )}
+                            </p>
+                          )}
+                        </a>
+                      )}
                       {(entry.imageThumbnail || entry.imageFullUrl) && (
                         <div className="mt-2">
                           <button
