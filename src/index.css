@@ -57,6 +57,33 @@
   }
 }
 
+@keyframes jump-highlight-pulse {
+  0% {
+    background-color: rgb(88 101 242 / 0.34);
+    box-shadow: 0 0 0 1px rgb(155 166 250 / 0.72), 0 0 20px rgb(88 101 242 / 0.25);
+  }
+  45% {
+    background-color: rgb(88 101 242 / 0.2);
+    box-shadow: 0 0 0 1px rgb(155 166 250 / 0.55), 0 0 14px rgb(88 101 242 / 0.16);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 1px transparent;
+  }
+}
+
+.animate-jump-highlight {
+  animation: jump-highlight-pulse 2.2s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-jump-highlight {
+    animation: none;
+    background-color: rgb(88 101 242 / 0.22);
+    box-shadow: 0 0 0 1px rgb(155 166 250 / 0.55);
+  }
+}
+
 /* Minimal custom scrollbar matching layered dark surfaces */
 ::-webkit-scrollbar {
   width: 6px;

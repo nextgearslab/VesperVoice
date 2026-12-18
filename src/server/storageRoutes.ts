@@ -49,6 +49,13 @@ import {
 } from '../utils/memoryHelpers.ts';
 import { sanitizeAvatarIcon, sanitizeAvatarImageUrl } from '../utils/personaAvatar.ts';
 import {
+  clampAroundWindowCount,
+  escapeSqlLikePattern,
+  MIN_SEARCH_QUERY_LENGTH,
+  validateMessageSearchFilters,
+} from '../utils/messageSearch.ts';
+import type { MessageSearchResultItem } from '../utils/messageSearch.ts';
+import {
   MAX_CUSTOM_PERSONA_TEMPLATES,
   sanitizeCustomTemplateInput,
 } from '../utils/personaTemplateStorage.ts';
@@ -1112,6 +1119,229 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       res.status(500).json({ error: 'Failed to load messages.' });
     }
   });
+
+  // ---- Full-History Indexed Search & Context-Window Jump ----
+
+  router.get('/search/messages', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    const validated = validateMessageSearchFilters({
+      q: req.query.q,
+      personaId: req.query.personaId,
+      role: req.query.role,
+      hasImage: req.query.hasImage,
+      limit: req.query.limit,
+      offset: req.query.offset,
+    });
+
+    if (!validated.valid) {
+      res.status(400).json({ error: validated.error ?? 'Invalid search parameters.' });
+      return;
+    }
+
+    const whereClauses: string[] = [
+      'm.user_id = $1',
+      `m.role IN ('user', 'model')`,
+      `COALESCE(m.meta_json->>'kind', 'message') <> 'divider'`,
+    ];
+    const queryParams: unknown[] = [auth.userId];
+
+    if (validated.personaId) {
+      queryParams.push(validated.personaId);
+      whereClauses.push(`m.persona_id = $${queryParams.length}`);
+    }
+    if (validated.role === 'user' || validated.role === 'model') {
+      queryParams.push(validated.role);
+      whereClauses.push(`m.role = $${queryParams.length}`);
+    }
+    if (validated.hasImage) {
+      whereClauses.push(`(m.has_image = true OR m.image_data_url IS NOT NULL)`);
+    }
+    if (validated.q.length >= MIN_SEARCH_QUERY_LENGTH) {
+      queryParams.push(`%${escapeSqlLikePattern(validated.q)}%`);
+      whereClauses.push(`m.text ILIKE $${queryParams.length} ESCAPE '\\'`);
+    }
+
+    const whereSql = whereClauses.join(' AND ');
+    const limitParamIdx = queryParams.length + 1;
+    const offsetParamIdx = queryParams.length + 2;
+
+    try {
+      const pool = getPool();
+      const [rowsRes, countRes] = await Promise.all([
+        pool.query<{
+          id: string;
+          persona_id: string;
+          persona_name: string;
+          avatar_color: string;
+          avatar_icon: string | null;
+          avatar_image_url: string | null;
+          role: string;
+          text: string;
+          has_image: boolean;
+          created_at: Date | string;
+        }>(
+          `SELECT
+             m.id,
+             m.persona_id,
+             p.name AS persona_name,
+             p.avatar_color,
+             p.avatar_icon,
+             p.avatar_image_url,
+             m.role,
+             m.text,
+             (m.has_image OR m.image_data_url IS NOT NULL) AS has_image,
+             m.created_at
+           FROM messages m
+           INNER JOIN personas p
+             ON p.user_id = m.user_id AND p.id = m.persona_id
+           WHERE ${whereSql}
+           ORDER BY m.created_at DESC, m.id DESC
+           LIMIT $${limitParamIdx} OFFSET $${offsetParamIdx}`,
+          [...queryParams, validated.limit, validated.offset]
+        ),
+        pool.query<{ total_matches: number }>(
+          `SELECT COUNT(*)::int AS total_matches
+           FROM messages m
+           INNER JOIN personas p
+             ON p.user_id = m.user_id AND p.id = m.persona_id
+           WHERE ${whereSql}`,
+          queryParams
+        ),
+      ]);
+
+      const results: MessageSearchResultItem[] = rowsRes.rows.map((row) => {
+        const avatarIcon = sanitizeAvatarIcon(row.avatar_icon);
+        const avatarImageUrl = sanitizeAvatarImageUrl(row.avatar_image_url);
+        const createdAtDate = new Date(row.created_at);
+        return {
+          id: row.id,
+          personaId: row.persona_id,
+          personaName: row.persona_name,
+          personaAvatar: {
+            color: row.avatar_color,
+            ...(avatarIcon ? { icon: avatarIcon } : {}),
+            ...(avatarImageUrl ? { imageUrl: avatarImageUrl } : {}),
+          },
+          role: row.role === 'user' ? 'user' : 'model',
+          text: row.text,
+          hasImage: Boolean(row.has_image),
+          createdAt: Number.isFinite(createdAtDate.getTime())
+            ? createdAtDate.toISOString()
+            : new Date().toISOString(),
+        };
+      });
+
+      const totalMatches = Math.max(
+        results.length,
+        Number(countRes.rows[0]?.total_matches) || 0
+      );
+      const hasMore = validated.offset + results.length < totalMatches;
+
+      res.json({
+        results,
+        totalMatches,
+        hasMore,
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to search messages.' });
+    }
+  });
+
+  router.get(
+    '/personas/:id/messages/around/:messageId',
+    async (req: RequestWithAuth, res: Response) => {
+      const auth = requireAuthedDbUser(req, res);
+      if (!auth) return;
+
+      const personaId = String(req.params.id ?? '').trim().slice(0, 120);
+      const messageId = String(req.params.messageId ?? '').trim().slice(0, 140);
+      if (!personaId || !messageId) {
+        res.status(400).json({ error: 'Invalid persona ID or message ID.' });
+        return;
+      }
+
+      const beforeCount = clampAroundWindowCount(req.query.before, 25);
+      const afterCount = clampAroundWindowCount(req.query.after, 25);
+
+      try {
+        const pool = getPool();
+        const anchorRes = await pool.query<MessageRow>(
+          `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, created_at
+           FROM messages
+           WHERE user_id = $1
+             AND persona_id = $2
+             AND id = $3
+             AND role IN ('user', 'model')
+             AND COALESCE(meta_json->>'kind', 'message') <> 'divider'
+           LIMIT 1`,
+          [auth.userId, personaId, messageId]
+        );
+        const anchorRow = anchorRes.rows[0];
+        if (!anchorRow) {
+          res.status(404).json({ error: 'Message not found.' });
+          return;
+        }
+
+        const [olderRes, newerRes, countRes] = await Promise.all([
+          pool.query<MessageRow>(
+            `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, created_at
+             FROM messages
+             WHERE user_id = $1
+               AND persona_id = $2
+               AND role IN ('user', 'model')
+               AND COALESCE(meta_json->>'kind', 'message') <> 'divider'
+               AND (created_at, id) < ($3::timestamptz, $4::text)
+             ORDER BY created_at DESC, id DESC
+             LIMIT $5`,
+            [auth.userId, personaId, anchorRow.created_at, anchorRow.id, beforeCount + 1]
+          ),
+          pool.query<MessageRow>(
+            `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, created_at
+             FROM messages
+             WHERE user_id = $1
+               AND persona_id = $2
+               AND role IN ('user', 'model')
+               AND COALESCE(meta_json->>'kind', 'message') <> 'divider'
+               AND (created_at, id) > ($3::timestamptz, $4::text)
+             ORDER BY created_at ASC, id ASC
+             LIMIT $5`,
+            [auth.userId, personaId, anchorRow.created_at, anchorRow.id, afterCount + 1]
+          ),
+          pool.query<{ non_divider_count: number }>(
+            `SELECT COUNT(*) FILTER (
+               WHERE role IN ('user', 'model')
+                 AND COALESCE(meta_json->>'kind', 'message') <> 'divider'
+             )::int AS non_divider_count
+             FROM messages
+             WHERE user_id = $1 AND persona_id = $2`,
+            [auth.userId, personaId]
+          ),
+        ]);
+
+        const hasOlder = olderRes.rows.length > beforeCount;
+        const hasNewer = newerRes.rows.length > afterCount;
+        const olderRows = olderRes.rows.slice(0, beforeCount).reverse();
+        const newerRows = newerRes.rows.slice(0, afterCount);
+        const combinedRows = [...olderRows, anchorRow, ...newerRows];
+        const totalCount = Math.max(
+          combinedRows.length,
+          Number(countRes.rows[0]?.non_divider_count) || 0
+        );
+
+        res.json({
+          anchorMessageId: anchorRow.id,
+          messages: combinedRows.map(mapMessageRowToCaption),
+          hasOlder,
+          hasNewer,
+          totalCount,
+        });
+      } catch {
+        res.status(500).json({ error: 'Failed to load surrounding messages.' });
+      }
+    }
+  );
 
   router.post('/personas/:id/messages', async (req: RequestWithAuth, res: Response) => {
     const auth = requireAuthedDbUser(req, res);

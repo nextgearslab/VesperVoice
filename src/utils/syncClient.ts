@@ -23,6 +23,11 @@ import type {
 } from './personaTemplateStorage';
 import type { StorageLike } from './settingsStorage';
 import type { FlashLiteUsageStats, PaidApiCostBreakdown } from './costEstimator';
+import type {
+  MessageSearchResponse,
+  MessageSearchRoleFilter,
+  MessagesAroundResponse,
+} from './messageSearch';
 import type { StatsTimeframe, UserStatsResponse } from './statsHelpers';
 import type {
   UsageEngineType,
@@ -332,6 +337,69 @@ export async function fetchOlderDbMessages(
   const baseUrl = `/api/personas/${encodeURIComponent(personaId)}/messages`;
   return apiJson<OlderMessagesResponse>(qs ? `${baseUrl}?${qs}` : baseUrl, {
     method: 'GET',
+  });
+}
+
+export interface SearchDbMessagesParams {
+  q?: string;
+  personaId?: string | null;
+  role?: MessageSearchRoleFilter;
+  hasImage?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export async function searchDbMessages(
+  options: SearchDbMessagesParams,
+  requestOptions: { signal?: AbortSignal } = {}
+): Promise<MessageSearchResponse> {
+  const params = new URLSearchParams();
+  if (typeof options.q === 'string' && options.q.trim().length > 0) {
+    params.set('q', options.q.trim());
+  }
+  if (typeof options.personaId === 'string' && options.personaId.trim().length > 0) {
+    params.set('personaId', options.personaId.trim());
+  }
+  if (options.role && options.role !== 'all') {
+    params.set('role', options.role);
+  }
+  if (options.hasImage === true) {
+    params.set('hasImage', 'true');
+  }
+  if (typeof options.limit === 'number' && Number.isFinite(options.limit)) {
+    params.set('limit', String(Math.max(1, Math.min(100, Math.floor(options.limit)))));
+  }
+  if (typeof options.offset === 'number' && Number.isFinite(options.offset) && options.offset > 0) {
+    params.set('offset', String(Math.floor(options.offset)));
+  }
+  const qs = params.toString();
+  return apiJson<MessageSearchResponse>(qs ? `/api/search/messages?${qs}` : '/api/search/messages', {
+    method: 'GET',
+    ...(requestOptions.signal ? { signal: requestOptions.signal } : {}),
+  });
+}
+
+export async function fetchDbMessagesAround(
+  personaId: string,
+  messageId: string,
+  options: {
+    before?: number;
+    after?: number;
+    signal?: AbortSignal;
+  } = {}
+): Promise<MessagesAroundResponse> {
+  const params = new URLSearchParams();
+  if (typeof options.before === 'number' && Number.isFinite(options.before)) {
+    params.set('before', String(Math.max(0, Math.min(100, Math.floor(options.before)))));
+  }
+  if (typeof options.after === 'number' && Number.isFinite(options.after)) {
+    params.set('after', String(Math.max(0, Math.min(100, Math.floor(options.after)))));
+  }
+  const qs = params.toString();
+  const baseUrl = `/api/personas/${encodeURIComponent(personaId)}/messages/around/${encodeURIComponent(messageId)}`;
+  return apiJson<MessagesAroundResponse>(qs ? `${baseUrl}?${qs}` : baseUrl, {
+    method: 'GET',
+    ...(options.signal ? { signal: options.signal } : {}),
   });
 }
 

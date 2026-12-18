@@ -341,6 +341,18 @@ export async function initDatabase(): Promise<{ configured: boolean; connected: 
   try {
     await nextPool.query('SELECT 1');
     await nextPool.query(MIGRATION_SQL);
+    // Optional fast substring trigram index — never block startup if extension permissions are restricted
+    try {
+      await nextPool.query('CREATE EXTENSION IF NOT EXISTS pg_trgm');
+      await nextPool.query(
+        'CREATE INDEX IF NOT EXISTS idx_messages_text_trgm ON messages USING GIN (text gin_trgm_ops)'
+      );
+    } catch (trgmErr) {
+      const trgmMsg = trgmErr instanceof Error ? trgmErr.message : String(trgmErr);
+      console.warn(
+        `[Vesper DB] Optional pg_trgm search index skipped (falling back to standard scan): ${trgmMsg}`
+      );
+    }
     await nextPool.query('DELETE FROM sessions WHERE expires_at <= NOW()');
     pool = nextPool;
     dbConnected = true;

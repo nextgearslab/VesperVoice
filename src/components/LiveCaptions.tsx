@@ -4,10 +4,12 @@ import {
   Check,
   ChevronDown,
   Copy,
+  CornerDownRight,
   Eraser,
   Eye,
   Globe,
   History,
+  Image as ImageIcon,
   ImagePlus,
   Info,
   Loader2,
@@ -46,9 +48,21 @@ import {
 } from '../utils/captions';
 import type { CaptionEntry, HighlightedInlineToken } from '../utils/captions';
 import type { ContextWindowBoundaryResult } from '../utils/contextWindow';
+import {
+  buildSearchSnippet,
+  DEFAULT_SEARCH_LIMIT,
+  formatJumpBannerDate,
+  formatSearchResultTimestamp,
+  MIN_SEARCH_QUERY_LENGTH,
+} from '../utils/messageSearch';
+import type {
+  HistoricalJumpViewState,
+  MessageSearchResultItem,
+} from '../utils/messageSearch';
 import { resolveCallSwitchPrompt } from '../utils/persistentCall';
 import type { Persona } from '../utils/personaStorage';
 import type { VoiceEngineMode } from '../utils/settingsStorage';
+import { searchDbMessages } from '../utils/syncClient';
 import type { ComposerChannelMode } from '../utils/textChat';
 import { hexToRgba } from '../utils/visualizerMath';
 import { PersonaAvatar } from './PersonaAvatar';
@@ -419,6 +433,12 @@ export interface StagedTextChatImage {
   height: number;
 }
 
+export interface JumpHighlightTarget {
+  personaId: string;
+  messageId: string;
+  seq: number;
+}
+
 interface LiveCaptionsProps {
   persona: Persona;
   captions: CaptionEntry[];
@@ -426,6 +446,12 @@ interface LiveCaptionsProps {
   hasOlderMessages?: boolean;
   isLoadingOlderMessages?: boolean;
   onLoadOlderMessages?: () => Promise<boolean> | void;
+  isSyncedMode?: boolean;
+  historicalJumpView?: HistoricalJumpViewState | null;
+  isLoadingJumpView?: boolean;
+  jumpHighlight?: JumpHighlightTarget | null;
+  onJumpToMessage?: (personaId: string, messageId: string) => Promise<void> | void;
+  onExitHistoricalJumpView?: () => void;
   status: CallStatus;
   voiceMode?: VoiceEngineMode;
   composerMode?: ComposerChannelMode;
@@ -459,6 +485,12 @@ export function LiveCaptions({
   hasOlderMessages,
   isLoadingOlderMessages = false,
   onLoadOlderMessages,
+  isSyncedMode = false,
+  historicalJumpView = null,
+  isLoadingJumpView = false,
+  jumpHighlight = null,
+  onJumpToMessage,
+  onExitHistoricalJumpView,
   status,
   voiceMode = 'live1',
   composerMode,
@@ -522,6 +554,31 @@ export function LiveCaptions({
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [copiedCaptionId, setCopiedCaptionId] = useState<string | null>(null);
+  const [remoteSearchActive, setRemoteSearchActive] = useState(false);
+  const [remoteSearchQuery, setRemoteSearchQuery] = useState('');
+  const [remoteSearchResults, setRemoteSearchResults] = useState<MessageSearchResultItem[]>([]);
+  const [remoteSearchTotal, setRemoteSearchTotal] = useState(0);
+  const [remoteSearchHasMore, setRemoteSearchHasMore] = useState(false);
+  const [remoteSearchLoading, setRemoteSearchLoading] = useState(false);
+  const [remoteSearchLoadingMore, setRemoteSearchLoadingMore] = useState(false);
+  const [remoteSearchError, setRemoteSearchError] = useState<string | null>(null);
+  const remoteSearchAbortRef = useRef<AbortController | null>(null);
+  const [pulsingCaptionId, setPulsingCaptionId] = useState<string | null>(null);
+  const pulseTimerRef = useRef<number | null>(null);
+  const handledJumpSeqRef = useRef<number>(0);
+
+  const isViewingHistoricalJump = Boolean(
+    historicalJumpView && historicalJumpView.personaId === persona.id
+  );
+  const isViewingHistoricalJumpRef = useRef(isViewingHistoricalJump);
+  isViewingHistoricalJumpRef.current = isViewingHistoricalJump;
+  const activeJumpTargetForPersona =
+    jumpHighlight && jumpHighlight.personaId === persona.id ? jumpHighlight : null;
+  const hasPendingJumpForPersonaRef = useRef(Boolean(activeJumpTargetForPersona));
+  hasPendingJumpForPersonaRef.current = Boolean(
+    activeJumpTargetForPersona && activeJumpTargetForPersona.seq !== handledJumpSeqRef.current
+  );
+  const displayedCaptions = isViewingHistoricalJump ? historicalJumpView!.messages : captions;
 
   const {
     loadedCount: spokenCount,
@@ -537,8 +594,8 @@ export function LiveCaptions({
       }),
     [captions, hasOlderMessages, totalMessageCount]
   );
-  const hasTranscript = captions.length > 0;
-  const canResetAny = hasTranscript || hasPersonaMemory;
+  const hasTranscript = displayedCaptions.length > 0 || captions.length > 0;
+  const canResetAny = captions.length > 0 || hasPersonaMemory;
   const isCallActive = status !== 'idle';
   const isBrowsingOtherDuringCall = Boolean(otherCallPersonaName && onConfirmSwitchCall);
   const effectiveComposerMode: ComposerChannelMode =
@@ -569,17 +626,98 @@ export function LiveCaptions({
   const isFiltering = trimmedSearch.length > 0;
   const isFilteringRef = useRef(isFiltering);
   isFilteringRef.current = isFiltering;
+  const canRunFullHistorySearch =
+    isSyncedMode && hasOlderToLoad && trimmedSearch.length >= MIN_SEARCH_QUERY_LENGTH;
+  const showRemoteSearchResults = remoteSearchActive && remoteSearchQuery === trimmedSearch;
 
   const filteredCaptions = useMemo(() => {
-    if (!isFiltering) return captions;
+    if (!isFiltering) return displayedCaptions;
     const needle = trimmedSearch.toLowerCase();
-    return captions.filter(
+    return displayedCaptions.filter(
       (entry) =>
         !isDividerEntry(entry) &&
         (entry.text.toLowerCase().includes(needle) ||
           stripInlineFormatting(entry.text).toLowerCase().includes(needle))
     );
-  }, [captions, isFiltering, trimmedSearch]);
+  }, [displayedCaptions, isFiltering, trimmedSearch]);
+
+  const clearRemoteSearch = useCallback(() => {
+    remoteSearchAbortRef.current?.abort();
+    remoteSearchAbortRef.current = null;
+    setRemoteSearchActive(false);
+    setRemoteSearchQuery('');
+    setRemoteSearchResults([]);
+    setRemoteSearchTotal(0);
+    setRemoteSearchHasMore(false);
+    setRemoteSearchLoading(false);
+    setRemoteSearchLoadingMore(false);
+    setRemoteSearchError(null);
+  }, []);
+
+  const runRemotePersonaSearch = useCallback(
+    async (offset: number, append: boolean) => {
+      const q = searchQuery.trim();
+      if (!isSyncedMode || q.length < MIN_SEARCH_QUERY_LENGTH) return;
+
+      remoteSearchAbortRef.current?.abort();
+      const controller = new AbortController();
+      remoteSearchAbortRef.current = controller;
+
+      setRemoteSearchActive(true);
+      setRemoteSearchQuery(q);
+      setRemoteSearchError(null);
+      if (append) {
+        setRemoteSearchLoadingMore(true);
+      } else {
+        setRemoteSearchLoading(true);
+      }
+
+      try {
+        const res = await searchDbMessages(
+          {
+            q,
+            personaId: persona.id,
+            limit: DEFAULT_SEARCH_LIMIT,
+            offset,
+          },
+          { signal: controller.signal }
+        );
+        if (controller.signal.aborted) return;
+
+        setRemoteSearchResults((prev) => {
+          if (!append) return res.results;
+          const seen = new Set(prev.map((r) => r.id));
+          const next = [...prev];
+          for (const item of res.results) {
+            if (!seen.has(item.id)) {
+              seen.add(item.id);
+              next.push(item);
+            }
+          }
+          return next;
+        });
+        setRemoteSearchTotal(res.totalMatches);
+        setRemoteSearchHasMore(res.hasMore);
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        setRemoteSearchError(
+          err instanceof Error ? err.message : 'Full-history search failed. Please try again.'
+        );
+      } finally {
+        if (!controller.signal.aborted) {
+          setRemoteSearchLoading(false);
+          setRemoteSearchLoadingMore(false);
+        }
+      }
+    },
+    [isSyncedMode, persona.id, searchQuery]
+  );
+
+  const closeSearch = useCallback(() => {
+    setSearchQuery('');
+    setSearchOpen(false);
+    clearRemoteSearch();
+  }, [clearRemoteSearch]);
 
   const timelineItems = useMemo(
     () => groupCaptionsWithDayDividers(filteredCaptions),
@@ -611,7 +749,7 @@ export function LiveCaptions({
       }
       scrollRafRef.current = window.requestAnimationFrame(() => {
         scrollRafRef.current = null;
-        if (!followEnabledRef.current || isFilteringRef.current) return;
+        if (!followEnabledRef.current || isFilteringRef.current || isViewingHistoricalJumpRef.current) return;
         scrollToBottomNow(behavior);
       });
     },
@@ -624,8 +762,12 @@ export function LiveCaptions({
     setConfirmingSwitchCall(false);
     setLightboxImage(null);
     pendingPrependAnchorRef.current = null;
-    // When switching personas, snap cleanly to the latest captions if Follow wasn't manually disabled
-    if (pauseReasonRef.current !== 'manual_off') {
+    // When switching personas (without an active jump target), snap cleanly to latest captions
+    if (
+      !isViewingHistoricalJumpRef.current &&
+      !hasPendingJumpForPersonaRef.current &&
+      pauseReasonRef.current !== 'manual_off'
+    ) {
       setFollowEnabled(true);
       setPauseReason('none');
       followEnabledRef.current = true;
@@ -677,7 +819,89 @@ export function LiveCaptions({
   useEffect(() => {
     setSearchOpen(false);
     setSearchQuery('');
-  }, [personaName]);
+    clearRemoteSearch();
+  }, [clearRemoteSearch, persona.id, personaName]);
+
+  useEffect(() => {
+    if (remoteSearchActive && trimmedSearch !== remoteSearchQuery) {
+      clearRemoteSearch();
+    }
+  }, [clearRemoteSearch, remoteSearchActive, remoteSearchQuery, trimmedSearch]);
+
+  // Pause auto-scroll cleanly while inspecting a read-only historical jump slice
+  useEffect(() => {
+    if (isViewingHistoricalJump && followEnabledRef.current) {
+      followEnabledRef.current = false;
+      pauseReasonRef.current = 'user_scroll';
+      setFollowEnabled(false);
+      setPauseReason('user_scroll');
+    }
+  }, [isViewingHistoricalJump]);
+
+  // Scroll to jumped message & briefly pulse-highlight (~2.2s)
+  useEffect(() => {
+    if (!activeJumpTargetForPersona) return;
+    if (activeJumpTargetForPersona.seq === handledJumpSeqRef.current) return;
+    const targetId = activeJumpTargetForPersona.messageId;
+    const existsInDisplayed = displayedCaptions.some((entry) => entry.id === targetId);
+    if (!existsInDisplayed) return;
+
+    handledJumpSeqRef.current = activeJumpTargetForPersona.seq;
+
+    // Ensure any active in-chat search filter is cleared so the target caption is in the DOM
+    setSearchOpen(false);
+    setSearchQuery('');
+    clearRemoteSearch();
+
+    // Pause Follow so live auto-scroll doesn't immediately yank the viewport back to the bottom
+    followEnabledRef.current = false;
+    pauseReasonRef.current = 'user_scroll';
+    setFollowEnabled(false);
+    setPauseReason('user_scroll');
+
+    let rafId2: number | null = null;
+    const rafId1 = window.requestAnimationFrame(() => {
+      rafId2 = window.requestAnimationFrame(() => {
+        const container = scrollContainerRef.current;
+        if (!container) return;
+        const rows = container.querySelectorAll<HTMLElement>('[data-caption-id]');
+        let targetEl: HTMLElement | null = null;
+        for (const el of Array.from(rows)) {
+          if (el.dataset.captionId === targetId) {
+            targetEl = el;
+            break;
+          }
+        }
+        if (!targetEl) return;
+
+        programmaticScrollUntilRef.current = performance.now() + 700;
+        targetEl.scrollIntoView({
+          block: 'center',
+          behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+        });
+        lastScrollTopRef.current = container.scrollTop;
+
+        setPulsingCaptionId(null);
+        window.requestAnimationFrame(() => {
+          setPulsingCaptionId(targetId);
+          if (pulseTimerRef.current !== null) {
+            window.clearTimeout(pulseTimerRef.current);
+          }
+          pulseTimerRef.current = window.setTimeout(() => {
+            setPulsingCaptionId((curr) => (curr === targetId ? null : curr));
+            pulseTimerRef.current = null;
+          }, 2300);
+        });
+      });
+    });
+
+    return () => {
+      window.cancelAnimationFrame(rafId1);
+      if (rafId2 !== null) {
+        window.cancelAnimationFrame(rafId2);
+      }
+    };
+  }, [activeJumpTargetForPersona, clearRemoteSearch, displayedCaptions]);
 
   useEffect(() => {
     if (searchOpen) {
@@ -693,6 +917,10 @@ export function LiveCaptions({
       if (scrollRafRef.current !== null) {
         window.cancelAnimationFrame(scrollRafRef.current);
       }
+      if (pulseTimerRef.current !== null) {
+        window.clearTimeout(pulseTimerRef.current);
+      }
+      remoteSearchAbortRef.current?.abort();
     };
   }, []);
 
@@ -857,7 +1085,7 @@ export function LiveCaptions({
 
   // Continuously follow new turns, streaming deltas, typing indicator, and call dividers when Follow is ON
   useEffect(() => {
-    if (!followEnabled || isFiltering) return;
+    if (!followEnabled || isFiltering || isViewingHistoricalJump || isLoadingJumpView) return;
     const el = scrollContainerRef.current;
     if (!el) return;
     const now = performance.now();
@@ -871,7 +1099,15 @@ export function LiveCaptions({
     const rapidStream = now - lastAutoScrollAtRef.current < 180;
     const useSmooth = !rapidStream && distance > 0 && distance < 420;
     scheduleScrollToBottom(useSmooth ? 'smooth' : 'auto');
-  }, [captions, isTextChatSending, followEnabled, isFiltering, scheduleScrollToBottom]);
+  }, [
+    captions,
+    isTextChatSending,
+    followEnabled,
+    isFiltering,
+    isLoadingJumpView,
+    isViewingHistoricalJump,
+    scheduleScrollToBottom,
+  ]);
 
   // ResizeObserver on scroll container + transcript content wrapper so VoiceStage / Vision /
   // Telemetry / image thumbnail layout shifts never break bottom lock
@@ -882,7 +1118,7 @@ export function LiveCaptions({
     if (!scrollEl && !contentEl) return;
 
     const observer = new ResizeObserver(() => {
-      if (followEnabledRef.current && !isFilteringRef.current) {
+      if (followEnabledRef.current && !isFilteringRef.current && !isViewingHistoricalJumpRef.current) {
         scheduleScrollToBottom('auto');
       }
     });
@@ -892,21 +1128,26 @@ export function LiveCaptions({
     return () => {
       observer.disconnect();
     };
-  }, [hasTranscript, isFiltering, scheduleScrollToBottom]);
+  }, [hasTranscript, isFiltering, isViewingHistoricalJump, scheduleScrollToBottom]);
 
   const handleThumbnailLoad = useCallback(() => {
-    if (followEnabledRef.current && !isFilteringRef.current) {
+    if (followEnabledRef.current && !isFilteringRef.current && !isViewingHistoricalJumpRef.current) {
       scheduleScrollToBottom('auto');
     }
   }, [scheduleScrollToBottom]);
 
   const jumpToLatest = useCallback(() => {
+    if (isViewingHistoricalJumpRef.current && onExitHistoricalJumpView) {
+      onExitHistoricalJumpView();
+    }
     followEnabledRef.current = true;
     pauseReasonRef.current = 'none';
     setFollowEnabled(true);
     setPauseReason('none');
-    scrollToBottomNow('smooth');
-  }, [scrollToBottomNow]);
+    window.requestAnimationFrame(() => {
+      scrollToBottomNow('smooth');
+    });
+  }, [onExitHistoricalJumpView, scrollToBottomNow]);
 
   const handleToggleFollow = useCallback(() => {
     if (followEnabledRef.current) {
@@ -1033,42 +1274,65 @@ export function LiveCaptions({
             )}
 
             {searchOpen ? (
-              <div className="flex items-center gap-1 rounded-full border border-hairline bg-elevated px-2.5 py-0.5">
-                <Search className="h-3.5 w-3.5 shrink-0 text-[#6E737E]" aria-hidden="true" />
-                <input
-                  ref={searchInputRef}
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Escape') {
-                      setSearchQuery('');
-                      setSearchOpen(false);
-                    }
-                  }}
-                  placeholder="Search transcript..."
-                  aria-label="Search captions"
-                  className="w-28 bg-transparent py-0.5 text-xs text-[#F2F3F5] placeholder-[#6E737E] focus:outline-none sm:w-44"
-                />
-                {isFiltering && (
-                  <span
-                    data-testid="caption-search-count"
-                    className="shrink-0 font-mono text-[11px] tabular-nums text-[#9BA6FA]"
+              <div className="flex flex-wrap items-center gap-1">
+                <div className="flex items-center gap-1 rounded-full border border-hairline bg-elevated px-2.5 py-0.5">
+                  <Search className="h-3.5 w-3.5 shrink-0 text-[#6E737E]" aria-hidden="true" />
+                  <input
+                    ref={searchInputRef}
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        closeSearch();
+                      } else if (e.key === 'Enter' && canRunFullHistorySearch) {
+                        e.preventDefault();
+                        void runRemotePersonaSearch(0, false);
+                      }
+                    }}
+                    placeholder="Search transcript..."
+                    aria-label="Search captions"
+                    className="w-28 bg-transparent py-0.5 text-xs text-[#F2F3F5] placeholder-[#6E737E] focus:outline-none sm:w-44"
+                  />
+                  {isFiltering && (
+                    <span
+                      data-testid="caption-search-count"
+                      className="shrink-0 font-mono text-[11px] tabular-nums text-[#9BA6FA]"
+                    >
+                      {showRemoteSearchResults ? remoteSearchTotal : filteredCaptions.length}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={closeSearch}
+                    aria-label="Close caption search"
+                    className="flex h-5 w-5 items-center justify-center rounded-full text-[#8B909A] hover:bg-white/[0.08] hover:text-white"
                   >
-                    {filteredCaptions.length}
-                  </span>
+                    <X className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                </div>
+
+                {canRunFullHistorySearch && (
+                  <button
+                    type="button"
+                    onClick={() => void runRemotePersonaSearch(0, false)}
+                    disabled={remoteSearchLoading}
+                    data-testid="search-all-history-button"
+                    title={`Search all ${formatMessageCount(totalSpokenCount)} messages in ${personaName}'s full Postgres history`}
+                    className={`inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
+                      showRemoteSearchResults
+                        ? 'border-[#5865F2]/55 bg-[#5865F2]/25 text-[#E5E8FF]'
+                        : 'border-[#5865F2]/40 bg-[#5865F2]/15 text-[#C5CCFF] hover:bg-[#5865F2]/25 hover:text-white'
+                    }`}
+                  >
+                    {remoteSearchLoading ? (
+                      <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <History className="h-3 w-3" aria-hidden="true" />
+                    )}
+                    <span>Search all {formatMessageCount(totalSpokenCount)}</span>
+                  </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSearchQuery('');
-                    setSearchOpen(false);
-                  }}
-                  aria-label="Close caption search"
-                  className="flex h-5 w-5 items-center justify-center rounded-full text-[#8B909A] hover:bg-white/[0.08] hover:text-white"
-                >
-                  <X className="h-3 w-3" aria-hidden="true" />
-                </button>
               </div>
             ) : (
               <button
@@ -1236,7 +1500,155 @@ export function LiveCaptions({
           aria-relevant="additions text"
           className="relative min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-1 py-4 [overflow-anchor:none] sm:px-2"
         >
-        {captions.length === 0 ? (
+        {isLoadingJumpView && (
+          <div
+            data-testid="jump-view-loading-banner"
+            className="mb-3 flex items-center justify-center gap-2 rounded-xl border border-[#5865F2]/35 bg-[#161926]/90 px-3 py-2 text-xs text-[#C5CCFF]"
+          >
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#9BA6FA]" aria-hidden="true" />
+            <span>Loading message context from history...</span>
+          </div>
+        )}
+
+        {showRemoteSearchResults ? (
+          <div data-testid="full-history-search-results" className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#5865F2]/30 bg-[#141724]/90 px-3 py-2 text-xs">
+              <div className="flex min-w-0 items-center gap-2 text-[#C5CCFF]">
+                <History className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                <span className="truncate">
+                  {remoteSearchLoading
+                    ? `Searching all ${formatMessageCount(totalSpokenCount)} messages for "${trimmedSearch}"...`
+                    : `Full history: ${formatMessageCount(remoteSearchTotal)} ${remoteSearchTotal === 1 ? 'match' : 'matches'} for "${trimmedSearch}"`}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={clearRemoteSearch}
+                className="shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium text-[#949BA4] transition-colors hover:bg-white/[0.07] hover:text-white"
+              >
+                Back to loaded filter
+              </button>
+            </div>
+
+            {remoteSearchError && (
+              <div
+                role="alert"
+                className="rounded-xl border border-[#DA373C]/45 bg-[#2A1719] px-3 py-2 text-xs text-[#F8D0D2]"
+              >
+                {remoteSearchError}
+              </div>
+            )}
+
+            {!remoteSearchLoading && !remoteSearchError && remoteSearchResults.length === 0 ? (
+              <div className="flex min-h-[140px] flex-col items-center justify-center gap-2 text-center">
+                <p className="text-sm text-[#80848E]">
+                  No messages in {personaName}&rsquo;s full history match &ldquo;{trimmedSearch}&rdquo;
+                </p>
+                <button
+                  type="button"
+                  onClick={closeSearch}
+                  className="rounded-md px-2.5 py-1 text-xs font-medium text-[#9BA6FA] transition-colors hover:bg-[#232428] hover:text-white"
+                >
+                  Clear search
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {remoteSearchResults.map((item) => {
+                  const snippet = buildSearchSnippet(item.text, trimmedSearch, {
+                    maxLength: 185,
+                    contextBefore: 60,
+                  });
+                  const isModel = item.role === 'model';
+                  const speakerLabel = isModel ? personaName : 'You';
+                  const timeLabel = formatSearchResultTimestamp(item.createdAt);
+
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        closeSearch();
+                        void onJumpToMessage?.(persona.id, item.id);
+                      }}
+                      data-testid={`inchat-history-result-${item.id}`}
+                      className="group flex w-full items-start justify-between gap-3 rounded-xl border border-hairline bg-elevated/70 px-3 py-2.5 text-left transition-colors hover:border-[#5865F2]/40 hover:bg-elevated focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                          <span
+                            className={`font-semibold ${
+                              isModel ? 'text-[#9BA6FA]' : 'text-[#F2F3F5]'
+                            }`}
+                          >
+                            {speakerLabel}
+                          </span>
+                          {item.hasImage && (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-[#5865F2]/30 bg-[#5865F2]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#C5CCFF]">
+                              <ImageIcon className="h-2.5 w-2.5" aria-hidden="true" />
+                              <span>Image</span>
+                            </span>
+                          )}
+                          {timeLabel && (
+                            <time
+                              dateTime={item.createdAt}
+                              title={new Date(item.createdAt).toLocaleString()}
+                              className="font-mono text-[11px] tabular-nums text-[#6D717A]"
+                            >
+                              {timeLabel}
+                            </time>
+                          )}
+                        </div>
+                        <p className="mt-1 line-clamp-2 break-words text-[13px] leading-relaxed text-[#DBDEE1]">
+                          {snippet.segments.map((seg, idx) =>
+                            seg.matched ? (
+                              <mark
+                                key={idx}
+                                className="rounded bg-[#5865F2]/40 px-0.5 text-white"
+                              >
+                                {seg.text}
+                              </mark>
+                            ) : (
+                              <span key={idx}>{seg.text}</span>
+                            )
+                          )}
+                        </p>
+                      </div>
+
+                      <span className="mt-0.5 inline-flex shrink-0 items-center gap-1 rounded-lg border border-hairline bg-sidebar px-2 py-1 text-[11px] font-medium text-[#B5BAC1] transition-colors group-hover:border-[#5865F2]/50 group-hover:bg-[#5865F2]/20 group-hover:text-white whitespace-nowrap">
+                        <CornerDownRight className="h-3 w-3" aria-hidden="true" />
+                        <span>Jump</span>
+                      </span>
+                    </button>
+                  );
+                })}
+
+                {remoteSearchHasMore && (
+                  <div className="flex justify-center pt-1.5 pb-1">
+                    <button
+                      type="button"
+                      onClick={() => void runRemotePersonaSearch(remoteSearchResults.length, true)}
+                      disabled={remoteSearchLoadingMore}
+                      data-testid="inchat-history-load-more"
+                      className="inline-flex h-8 items-center gap-2 rounded-full border border-hairline bg-elevated px-3.5 text-xs font-medium text-[#C5CCFF] transition-colors hover:border-[#5865F2]/45 hover:bg-[#5865F2]/15 hover:text-white disabled:cursor-wait disabled:opacity-65 whitespace-nowrap"
+                    >
+                      {remoteSearchLoadingMore ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#9BA6FA]" aria-hidden="true" />
+                          <span>Loading more...</span>
+                        </>
+                      ) : (
+                        <span>
+                          Load more results ({formatMessageCount(Math.max(0, remoteSearchTotal - remoteSearchResults.length))} remaining)
+                        </span>
+                      )}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        ) : displayedCaptions.length === 0 ? (
           <div className="flex min-h-full items-center justify-center py-4">
             <div
               data-testid="persona-welcome-card"
@@ -1368,21 +1780,50 @@ export function LiveCaptions({
             </div>
           </div>
         ) : timelineItems.length === 0 ? (
-          <div className="flex h-full min-h-[140px] flex-col items-center justify-center gap-2 text-center">
+          <div className="flex h-full min-h-[140px] flex-col items-center justify-center gap-2.5 text-center">
             <p className="text-sm text-[#80848E]">
-              No captions match &ldquo;{trimmedSearch}&rdquo;
+              No loaded captions match &ldquo;{trimmedSearch}&rdquo;
             </p>
-            <button
-              type="button"
-              onClick={() => setSearchQuery('')}
-              className="rounded-md px-2.5 py-1 text-xs font-medium text-[#9BA6FA] transition-colors hover:bg-[#232428] hover:text-white"
-            >
-              Clear search
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              {canRunFullHistorySearch && (
+                <button
+                  type="button"
+                  onClick={() => void runRemotePersonaSearch(0, false)}
+                  disabled={remoteSearchLoading}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[#5865F2]/45 bg-[#5865F2]/20 px-3 py-1 text-xs font-medium text-[#D8DCFF] transition-colors hover:bg-[#5865F2]/30 hover:text-white"
+                >
+                  <History className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Search all {formatMessageCount(totalSpokenCount)} messages</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                className="rounded-md px-2.5 py-1 text-xs font-medium text-[#9BA6FA] transition-colors hover:bg-[#232428] hover:text-white"
+              >
+                Clear search
+              </button>
+            </div>
           </div>
         ) : (
           <div ref={contentWrapperRef} className="space-y-4">
-            {hasOlderToLoad && onLoadOlderMessages && !isFiltering && (
+            {isViewingHistoricalJump && (
+              <div
+                data-testid="historical-jump-context-header"
+                className="flex items-center justify-center gap-2 py-0.5 text-[11px] text-[#949BA4]"
+              >
+                <span className="h-px flex-1 bg-white/[0.06]" aria-hidden="true" />
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-[#5865F2]/30 bg-[#141724]/90 px-3 py-0.5 text-[#C5CCFF] whitespace-nowrap">
+                  <History className="h-3 w-3 text-[#9BA6FA]" aria-hidden="true" />
+                  <span>
+                    Read-only history slice ({displayedCaptions.length} messages around{' '}
+                    {formatJumpBannerDate(historicalJumpView!.anchorCreatedAt)})
+                  </span>
+                </span>
+                <span className="h-px flex-1 bg-white/[0.06]" aria-hidden="true" />
+              </div>
+            )}
+            {!isViewingHistoricalJump && hasOlderToLoad && onLoadOlderMessages && !isFiltering && (
               <div className="flex justify-center pt-0.5 pb-1">
                 <button
                   type="button"
@@ -1461,16 +1902,21 @@ export function LiveCaptions({
               const speakerLabel = isModel ? personaName : 'You';
               const showContextBoundaryBefore =
                 !isFiltering &&
+                !isViewingHistoricalJump &&
                 contextBoundary !== null &&
                 contextBoundary.beforeCaptionId === entry.id;
+              const isPulsing = pulsingCaptionId === entry.id;
               return (
                 <Fragment key={entry.id}>
                   {showContextBoundaryBefore && (
                     <ContextWindowBoundaryDivider boundary={contextBoundary} />
                   )}
                   <article
+                    data-caption-id={entry.id}
                     data-testid={`caption-entry-${entry.id}`}
-                    className="group relative min-w-0 rounded-xl px-2.5 py-1.5 transition-colors hover:bg-white/[0.03]"
+                    className={`group relative min-w-0 rounded-xl px-2.5 py-1.5 transition-colors hover:bg-white/[0.03] ${
+                      isPulsing ? 'animate-jump-highlight' : ''
+                    }`}
                   >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
@@ -1587,23 +2033,25 @@ export function LiveCaptions({
                         </button>
                       )}
 
-                      <button
-                        type="button"
-                        onClick={() => onDeleteCaption(entry.id)}
-                        data-testid={`delete-caption-${entry.id}`}
-                        aria-label={`Delete caption from ${speakerLabel}: ${entry.text.slice(0, 40)}`}
-                        title="Delete this caption line from saved memory"
-                        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[#6D717A] opacity-0 transition-all hover:bg-[#2E1A1C] hover:text-[#F2797D] group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
+                      {!isViewingHistoricalJump && (
+                        <button
+                          type="button"
+                          onClick={() => onDeleteCaption(entry.id)}
+                          data-testid={`delete-caption-${entry.id}`}
+                          aria-label={`Delete caption from ${speakerLabel}: ${entry.text.slice(0, 40)}`}
+                          title="Delete this caption line from saved memory"
+                          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[#6D717A] opacity-0 transition-all hover:bg-[#2E1A1C] hover:text-[#F2797D] group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      )}
                     </div>
                   </div>
                 </article>
                 </Fragment>
               );
             })}
-            {isTextChatSending && !isFiltering && (
+            {isTextChatSending && !isFiltering && !isViewingHistoricalJump && (
               <div
                 data-testid="text-dm-typing-indicator"
                 role="status"
@@ -1631,18 +2079,52 @@ export function LiveCaptions({
         )}
         </div>
 
-        {!followEnabled && captions.length > 0 && !isFiltering && (
-          <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center">
-            <button
-              type="button"
-              onClick={jumpToLatest}
-              data-testid="latest-captions-button"
-              className="animate-stage-reveal pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-[#5865F2]/45 bg-elevated-2/95 px-3.5 py-1.5 text-xs font-medium text-[#F2F3F5] shadow-[0_8px_24px_rgba(0,0,0,0.5)] backdrop-blur-md transition-colors hover:bg-[#2A2F3A] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
+        {isViewingHistoricalJump ? (
+          <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center px-3">
+            <div
+              data-testid="historical-jump-banner"
+              className="animate-stage-reveal pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-2 rounded-full border border-[#5865F2]/50 bg-[#161926]/95 px-3.5 py-1.5 text-xs text-[#E5E8FF] shadow-[0_10px_28px_rgba(0,0,0,0.6)] backdrop-blur-md"
             >
-              <ArrowDown className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
-              <span>Latest captions</span>
-            </button>
+              <span className="inline-flex items-center gap-1.5 text-[#C5CCFF]">
+                <History className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                <span>
+                  Viewing history from{' '}
+                  <strong className="font-semibold text-white">
+                    {formatJumpBannerDate(historicalJumpView!.anchorCreatedAt)}
+                  </strong>
+                </span>
+              </span>
+              <span aria-hidden="true" className="hidden text-white/20 sm:inline">
+                ·
+              </span>
+              <button
+                type="button"
+                onClick={jumpToLatest}
+                data-testid="jump-back-to-present-button"
+                className="inline-flex items-center gap-1 rounded-full bg-[#5865F2] px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-[#4752C4] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap"
+              >
+                <ArrowDown className="h-3 w-3" aria-hidden="true" />
+                <span>Jump back to present</span>
+              </button>
+            </div>
           </div>
+        ) : (
+          !followEnabled &&
+          displayedCaptions.length > 0 &&
+          !isFiltering &&
+          !showRemoteSearchResults && (
+            <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center">
+              <button
+                type="button"
+                onClick={jumpToLatest}
+                data-testid="latest-captions-button"
+                className="animate-stage-reveal pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-[#5865F2]/45 bg-elevated-2/95 px-3.5 py-1.5 text-xs font-medium text-[#F2F3F5] shadow-[0_8px_24px_rgba(0,0,0,0.5)] backdrop-blur-md transition-colors hover:bg-[#2A2F3A] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
+              >
+                <ArrowDown className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
+                <span>Latest captions</span>
+              </button>
+            </div>
+          )
         )}
       </div>
 

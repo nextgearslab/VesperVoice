@@ -34,8 +34,9 @@ import { ActiveCallMiniPanel } from './components/ActiveCallMiniPanel';
 import { ActivityLogDrawer } from './components/ActivityLogDrawer';
 import { AdminModal } from './components/AdminModal';
 import { AuthScreen } from './components/AuthScreen';
+import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { LiveCaptions } from './components/LiveCaptions';
-import type { StagedTextChatImage } from './components/LiveCaptions';
+import type { JumpHighlightTarget, StagedTextChatImage } from './components/LiveCaptions';
 import { MemoryDrawer } from './components/MemoryDrawer';
 import { MiniCallOverlay } from './components/MiniCallOverlay';
 import { PersonaAvatar } from './components/PersonaAvatar';
@@ -107,6 +108,12 @@ import {
 } from './utils/memoryStorage';
 import type { LocalMemoryStoreState } from './utils/memoryStorage';
 import {
+  enterHistoricalJumpView,
+  resolveJumpTargetMode,
+  shouldExitHistoricalJumpViewOnEvent,
+} from './utils/messageSearch';
+import type { HistoricalJumpViewState } from './utils/messageSearch';
+import {
   resolveCallOwnership,
   shouldAllowMidCallMessaging,
   shouldAllowQuickModeSwitch,
@@ -164,6 +171,7 @@ import {
   fetchAuthMe,
   fetchDbCustomTemplates,
   fetchDbGlobalMemory,
+  fetchDbMessagesAround,
   fetchDbPersonaMemory,
   fetchDbPersonas,
   fetchDbSettings,
@@ -261,6 +269,14 @@ export default function App() {
   const [activityLogOpen, setActivityLogOpen] = useState(false);
   const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
   const [statsOpen, setStatsOpen] = useState(false);
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
+  const [historicalJumpView, setHistoricalJumpView] = useState<HistoricalJumpViewState | null>(null);
+  const historicalJumpViewRef = useRef<HistoricalJumpViewState | null>(null);
+  historicalJumpViewRef.current = historicalJumpView;
+  const [isLoadingJumpView, setIsLoadingJumpView] = useState(false);
+  const [jumpHighlight, setJumpHighlight] = useState<JumpHighlightTarget | null>(null);
+  const jumpRequestIdRef = useRef(0);
+  const jumpAbortRef = useRef<AbortController | null>(null);
   const [personaStatsOpen, setPersonaStatsOpen] = useState(false);
   const [personaStatsTargetId, setPersonaStatsTargetId] = useState<string | null>(null);
   const [loadingOlderPersonaIds, setLoadingOlderPersonaIds] = useState<string[]>([]);
@@ -375,6 +391,7 @@ export default function App() {
         window.clearTimeout(timer);
       }
       consolidationTimers.clear();
+      jumpAbortRef.current?.abort();
     };
   }, []);
 
@@ -1362,6 +1379,13 @@ export default function App() {
     setDbHydrated(false);
     setMemoryDrawerOpen(false);
     setStatsOpen(false);
+    setGlobalSearchOpen(false);
+    jumpRequestIdRef.current += 1;
+    jumpAbortRef.current?.abort();
+    jumpAbortRef.current = null;
+    setIsLoadingJumpView(false);
+    setHistoricalJumpView(null);
+    setJumpHighlight(null);
     setPersonaStatsOpen(false);
     setPersonaStatsTargetId(null);
     loadingOlderIdsRef.current.clear();
@@ -1538,9 +1562,17 @@ export default function App() {
     ]
   );
 
-  const handleSelectPersona = useCallback(
+  const exitHistoricalJumpView = useCallback(() => {
+    jumpRequestIdRef.current += 1;
+    jumpAbortRef.current?.abort();
+    jumpAbortRef.current = null;
+    setIsLoadingJumpView(false);
+    setHistoricalJumpView(null);
+  }, []);
+
+  const switchViewedPersonaOnly = useCallback(
     (id: string) => {
-      if (id === personaStore.activePersonaId) return;
+      if (id === personaStoreRef.current.activePersonaId) return;
       // Discord-style persistent calls: switching the viewed persona never drops an active call
       setPersonaStore((prev) => ({
         ...prev,
@@ -1550,7 +1582,115 @@ export default function App() {
         void saveDbSettings({ settings: { activePersonaId: id } }).catch(() => {});
       }
     },
-    [authEnabled, authUser, dbHydrated, personaStore.activePersonaId]
+    [authEnabled, authUser, dbHydrated]
+  );
+
+  const handleSelectPersona = useCallback(
+    (id: string) => {
+      if (
+        shouldExitHistoricalJumpViewOnEvent(historicalJumpViewRef.current, {
+          type: 'persona_switch',
+          nextPersonaId: id,
+        })
+      ) {
+        exitHistoricalJumpView();
+      } else if (id !== personaStoreRef.current.activePersonaId) {
+        jumpRequestIdRef.current += 1;
+        jumpAbortRef.current?.abort();
+        jumpAbortRef.current = null;
+        setIsLoadingJumpView(false);
+      }
+      switchViewedPersonaOnly(id);
+    },
+    [exitHistoricalJumpView, switchViewedPersonaOnly]
+  );
+
+  const handleJumpToMessage = useCallback(
+    async (targetPersonaId: string, targetMessageId: string) => {
+      setGlobalSearchOpen(false);
+
+      const resolution = resolveJumpTargetMode({
+        personas: personaStoreRef.current.personas,
+        targetPersonaId,
+        targetMessageId,
+      });
+      if (resolution.kind === 'missing_persona') {
+        pushToast({
+          title: 'Persona no longer exists',
+          severity: 'warning',
+        });
+        return;
+      }
+
+      if (resolution.kind === 'loaded_in_memory') {
+        // Fast path: message is already loaded in memory — switch persona (call-safe) & scroll
+        exitHistoricalJumpView();
+        switchViewedPersonaOnly(resolution.personaId);
+        setJumpHighlight({
+          personaId: resolution.personaId,
+          messageId: resolution.messageId,
+          seq: Date.now(),
+        });
+        return;
+      }
+
+      // Deep history path: fetch a 50-message non-destructive read-only slice around the anchor
+      if (!authEnabled || !authUser || !dbHydrated) {
+        pushToast({
+          title: 'Message is outside local history',
+          severity: 'warning',
+        });
+        return;
+      }
+
+      const reqId = jumpRequestIdRef.current + 1;
+      jumpRequestIdRef.current = reqId;
+      jumpAbortRef.current?.abort();
+      const controller = new AbortController();
+      jumpAbortRef.current = controller;
+
+      const startResetGen = resetGenerationByPersonaRef.current.get(targetPersonaId) ?? 0;
+      setIsLoadingJumpView(true);
+      switchViewedPersonaOnly(targetPersonaId);
+
+      try {
+        const aroundRes = await fetchDbMessagesAround(targetPersonaId, targetMessageId, {
+          before: 25,
+          after: 25,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted || reqId !== jumpRequestIdRef.current) {
+          return;
+        }
+        if ((resetGenerationByPersonaRef.current.get(targetPersonaId) ?? 0) !== startResetGen) {
+          return;
+        }
+
+        // Store strictly in read-only historicalJumpView — NEVER mutates personaStore captions,
+        // auto-sync fingerprints, active-call turn counts, or memory checkpoints.
+        const nextJumpView = enterHistoricalJumpView(targetPersonaId, aroundRes);
+        setHistoricalJumpView(nextJumpView);
+        setJumpHighlight({
+          personaId: targetPersonaId,
+          messageId: aroundRes.anchorMessageId,
+          seq: Date.now(),
+        });
+      } catch (err) {
+        if (controller.signal.aborted || reqId !== jumpRequestIdRef.current) {
+          return;
+        }
+        pushToast({
+          title: 'Could not jump to message',
+          detail: err instanceof Error ? err.message : 'Message may have been deleted.',
+          severity: 'error',
+        });
+      } finally {
+        if (reqId === jumpRequestIdRef.current) {
+          setIsLoadingJumpView(false);
+        }
+      }
+    },
+    [authEnabled, authUser, dbHydrated, exitHistoricalJumpView, pushToast, switchViewedPersonaOnly]
   );
 
   const handleSavePersonaModal = useCallback(
@@ -1729,6 +1869,15 @@ export default function App() {
       const deleted = next !== current;
       setPersonaStore(next);
       if (deleted) {
+        if (
+          shouldExitHistoricalJumpViewOnEvent(historicalJumpViewRef.current, {
+            type: 'delete_persona',
+            personaId: id,
+          })
+        ) {
+          exitHistoricalJumpView();
+          setJumpHighlight(null);
+        }
         textDmTurnsSinceConsolidationRef.current.delete(id);
         setVisionHistoryByPersona((prev) => clearVisionHistoryForPersona(prev, id));
         setStagedTextChatImageByPersona((prev) => {
@@ -1749,7 +1898,15 @@ export default function App() {
         void saveDbSettings({ settings: { activePersonaId: next.activePersonaId } }).catch(() => {});
       }
     },
-    [activeCallPersonaId, authEnabled, authUser, dbHydrated, endCall, isCallActive]
+    [
+      activeCallPersonaId,
+      authEnabled,
+      authUser,
+      dbHydrated,
+      endCall,
+      exitHistoricalJumpView,
+      isCallActive,
+    ]
   );
 
   const handleTogglePinPersona = useCallback(
@@ -1889,6 +2046,15 @@ export default function App() {
   const handleClearChat = useCallback(() => {
     const personaId = activePersona.id;
     const personaName = activePersona.name;
+    if (
+      shouldExitHistoricalJumpViewOnEvent(historicalJumpViewRef.current, {
+        type: 'reset_or_clear',
+        personaId,
+      })
+    ) {
+      exitHistoricalJumpView();
+      setJumpHighlight(null);
+    }
     suppressConsolidationAndEndCallForReset(personaId);
     textDmTurnsSinceConsolidationRef.current.delete(personaId);
     setStagedTextChatImageByPersona((prev) =>
@@ -1907,6 +2073,7 @@ export default function App() {
     authUser,
     clearSyncedFingerprintsForPersona,
     dbHydrated,
+    exitHistoricalJumpView,
     showToast,
     suppressConsolidationAndEndCallForReset,
   ]);
@@ -1914,6 +2081,15 @@ export default function App() {
   const handleFullReset = useCallback(() => {
     const personaId = activePersona.id;
     const personaName = activePersona.name;
+    if (
+      shouldExitHistoricalJumpViewOnEvent(historicalJumpViewRef.current, {
+        type: 'reset_or_clear',
+        personaId,
+      })
+    ) {
+      exitHistoricalJumpView();
+      setJumpHighlight(null);
+    }
     const resetGen = suppressConsolidationAndEndCallForReset(personaId);
     textDmTurnsSinceConsolidationRef.current.delete(personaId);
     setStagedTextChatImageByPersona((prev) =>
@@ -1953,6 +2129,7 @@ export default function App() {
     authUser,
     clearSyncedFingerprintsForPersona,
     dbHydrated,
+    exitHistoricalJumpView,
     showToast,
     suppressConsolidationAndEndCallForReset,
   ]);
@@ -2376,10 +2553,30 @@ export default function App() {
         ) {
           return false;
         }
-        return isDuplexMode ? false : liveCall.sendTextMessage(text);
+        const sent = isDuplexMode ? false : liveCall.sendTextMessage(text);
+        if (
+          sent &&
+          shouldExitHistoricalJumpViewOnEvent(historicalJumpViewRef.current, {
+            type: 'send_message',
+            personaId: activePersona.id,
+          })
+        ) {
+          exitHistoricalJumpView();
+        }
+        return sent;
       }
       if (composerMode === 'text_dm') {
-        return sendOffCallTextChat(activePersona.id, text);
+        const sent = sendOffCallTextChat(activePersona.id, text);
+        if (
+          sent &&
+          shouldExitHistoricalJumpViewOnEvent(historicalJumpViewRef.current, {
+            type: 'send_message',
+            personaId: activePersona.id,
+          })
+        ) {
+          exitHistoricalJumpView();
+        }
+        return sent;
       }
       return false;
     },
@@ -2387,6 +2584,7 @@ export default function App() {
       activeCallPersonaId,
       activePersona.id,
       composerMode,
+      exitHistoricalJumpView,
       isCallActive,
       isDuplexMode,
       liveCall,
@@ -2417,6 +2615,14 @@ export default function App() {
             dimensionsLabel: `${frame.width}×${frame.height} JPEG`,
           });
           if (sent) {
+            if (
+              shouldExitHistoricalJumpViewOnEvent(historicalJumpViewRef.current, {
+                type: 'send_message',
+                personaId: activePersona.id,
+              })
+            ) {
+              exitHistoricalJumpView();
+            }
             setCallImagesSentSeq((n) => n + 1);
             showToast(`Sent image (${frame.width}×${frame.height} JPEG)`);
           }
@@ -2458,6 +2664,7 @@ export default function App() {
       activeCallPersonaId,
       activePersona.id,
       composerMode,
+      exitHistoricalJumpView,
       isCallActive,
       pushToast,
       sendImageFrame,
@@ -2489,6 +2696,7 @@ export default function App() {
         activityLogOpen ||
         memoryDrawerOpen ||
         statsOpen ||
+        globalSearchOpen ||
         personaStatsOpen ||
         visionTimelineOpen ||
         adminOpen ||
@@ -2515,7 +2723,63 @@ export default function App() {
     activityLogOpen,
     adminOpen,
     composerMode,
+    globalSearchOpen,
     handleImageBlobSend,
+    memoryDrawerOpen,
+    personaModalState.open,
+    personaStatsOpen,
+    settingsOpen,
+    statsOpen,
+    visionTimelineOpen,
+  ]);
+
+  // Global Ctrl+K / Cmd+K shortcut for Discord-style Global Message Search
+  useEffect(() => {
+    const handleGlobalSearchShortcut = (event: KeyboardEvent) => {
+      if (
+        !(event.ctrlKey || event.metaKey) ||
+        event.altKey ||
+        event.key.toLowerCase() !== 'k'
+      ) {
+        return;
+      }
+
+      // Never steal Ctrl+K when another modal, drawer, or native lightbox <dialog> is open
+      if (
+        settingsOpen ||
+        activityLogOpen ||
+        memoryDrawerOpen ||
+        statsOpen ||
+        personaStatsOpen ||
+        visionTimelineOpen ||
+        adminOpen ||
+        personaModalState.open
+      ) {
+        return;
+      }
+
+      const otherOpenDialog = document.querySelector(
+        'dialog[open]:not([data-testid="global-search-modal"])'
+      );
+      if (otherOpenDialog) {
+        return;
+      }
+
+      const targetEl = event.target as HTMLElement | null;
+      if (!globalSearchOpen && targetEl?.closest('[role="dialog"], dialog')) {
+        return;
+      }
+
+      event.preventDefault();
+      setGlobalSearchOpen((open) => !open);
+    };
+
+    window.addEventListener('keydown', handleGlobalSearchShortcut);
+    return () => window.removeEventListener('keydown', handleGlobalSearchShortcut);
+  }, [
+    activityLogOpen,
+    adminOpen,
+    globalSearchOpen,
     memoryDrawerOpen,
     personaModalState.open,
     personaStatsOpen,
@@ -2527,7 +2791,19 @@ export default function App() {
   // Global keyboard shortcuts: M to toggle mute, Space for Push-to-Talk
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (settingsOpen || activityLogOpen || memoryDrawerOpen || statsOpen || personaStatsOpen || visionTimelineOpen || adminOpen || personaModalState.open) return;
+      if (
+        settingsOpen ||
+        activityLogOpen ||
+        memoryDrawerOpen ||
+        statsOpen ||
+        globalSearchOpen ||
+        personaStatsOpen ||
+        visionTimelineOpen ||
+        adminOpen ||
+        personaModalState.open
+      ) {
+        return;
+      }
       if (isTypingTarget(event.target)) return;
 
       // Push-to-Talk: Hold Space to talk (ignore button focus so Space doesn't double-click)
@@ -2576,6 +2852,7 @@ export default function App() {
   }, [
     activityLogOpen,
     adminOpen,
+    globalSearchOpen,
     isCallActive,
     memoryDrawerOpen,
     personaModalState.open,
@@ -2865,6 +3142,7 @@ export default function App() {
         mobileOpen={mobilePersonasOpen}
         authUser={authEnabled ? authUser : null}
         onLogout={authEnabled ? () => void handleLogout() : undefined}
+        onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
         onOpenStats={() => setStatsOpen(true)}
         onOpenAdmin={
           authEnabled && authUser?.role === 'admin' ? () => setAdminOpen(true) : undefined
@@ -3255,6 +3533,12 @@ export default function App() {
             onLoadOlderMessages={
               isSyncedDbMode ? () => handleLoadOlderMessages(activePersona.id) : undefined
             }
+            isSyncedMode={isSyncedDbMode}
+            historicalJumpView={historicalJumpView}
+            isLoadingJumpView={isLoadingJumpView}
+            jumpHighlight={jumpHighlight}
+            onJumpToMessage={handleJumpToMessage}
+            onExitHistoricalJumpView={exitHistoricalJumpView}
             status={isViewingCallPersona ? status : 'idle'}
             voiceMode={isViewingCallPersona ? voiceMode : viewedVoiceMode}
             composerMode={composerMode}
@@ -3646,6 +3930,16 @@ export default function App() {
         memoryStore={memoryStore}
         onStatsLoaded={handleStatsSnapshotLoaded}
         onClose={() => setStatsOpen(false)}
+      />
+
+      <GlobalSearchModal
+        isOpen={globalSearchOpen}
+        isSyncedMode={isSyncedDbMode}
+        personas={personaStore.personas}
+        onJumpToMessage={(personaId, messageId) => {
+          void handleJumpToMessage(personaId, messageId);
+        }}
+        onClose={() => setGlobalSearchOpen(false)}
       />
 
       <PersonaStatsModal

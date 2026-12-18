@@ -35,6 +35,7 @@ interface PersonaSidebarProps {
   mobileOpen: boolean;
   authUser?: AuthUser | null;
   onLogout?: () => void;
+  onOpenGlobalSearch?: () => void;
   onOpenStats?: () => void;
   onOpenAdmin?: () => void;
   onCloseMobile: () => void;
@@ -55,6 +56,7 @@ export function PersonaSidebar({
   mobileOpen,
   authUser = null,
   onLogout,
+  onOpenGlobalSearch,
   onOpenStats,
   onOpenAdmin,
   onCloseMobile,
@@ -217,6 +219,31 @@ export function PersonaSidebar({
           </button>
         </div>
       </div>
+
+      {/* Discord-style Global Message Search trigger (Ctrl+K) */}
+      {onOpenGlobalSearch && (
+        <div className="shrink-0 px-3 pb-2">
+          <button
+            type="button"
+            onClick={() => {
+              onCloseMobile();
+              onOpenGlobalSearch();
+            }}
+            data-testid="sidebar-global-search-button"
+            aria-label="Search all chats (Ctrl+K)"
+            title="Search full history across all personas (Ctrl+K)"
+            className="flex h-8 w-full items-center justify-between gap-2 rounded-xl border border-hairline bg-elevated/85 px-2.5 text-xs text-[#949BA4] transition-colors hover:border-[#5865F2]/45 hover:bg-elevated hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <Search className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+              <span className="truncate font-medium">Search chats</span>
+            </span>
+            <kbd className="hidden shrink-0 rounded border border-white/10 bg-canvas/90 px-1.5 py-0.5 font-mono text-[10px] leading-none text-[#8B909A] sm:inline-block">
+              Ctrl+K
+            </kbd>
+          </button>
+        </div>
+      )}
 
       {showSearch && (
         <div className="shrink-0 px-3 pb-2">
