@@ -169,9 +169,9 @@ export function VoiceStage({
   return (
     <section
       aria-label="Voice channel participants"
-      className="animate-stage-reveal flex flex-col gap-2.5"
+      className="@container animate-stage-reveal flex flex-col gap-2.5"
     >
-      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 sm:gap-3.5">
+      <div className="grid grid-cols-1 gap-2.5 @[480px]:grid-cols-2 @[480px]:gap-3.5">
       {/* Active AI Persona Card */}
       <div
         data-testid="participant-persona"

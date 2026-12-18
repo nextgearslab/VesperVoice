@@ -525,6 +525,7 @@ interface LiveCaptionsProps {
   onTogglePinMessage?: (entry: CaptionEntry) => void;
   onOpenPinsDialog?: () => void;
   contextBoundary?: ContextWindowBoundaryResult | null;
+  layoutPinKey?: string;
   onClearChat: () => void;
   onFullReset: () => void;
   onDeleteCaption: (captionId: string) => void;
@@ -568,6 +569,7 @@ export function LiveCaptions({
   onTogglePinMessage,
   onOpenPinsDialog,
   contextBoundary = null,
+  layoutPinKey,
   onClearChat,
   onFullReset,
   onDeleteCaption,
@@ -1314,6 +1316,20 @@ export function LiveCaptions({
     isViewingHistoricalJump,
     scheduleScrollToBottom,
   ]);
+
+  // Keep Follow pinned synchronously before paint across split layout toggles and divider drags
+  useLayoutEffect(() => {
+    if (
+      layoutPinKey === undefined ||
+      !followEnabledRef.current ||
+      isFilteringRef.current ||
+      isViewingHistoricalJumpRef.current ||
+      isLoadingJumpView
+    ) {
+      return;
+    }
+    scrollToBottomNow('auto');
+  }, [isLoadingJumpView, layoutPinKey, scrollToBottomNow]);
 
   // ResizeObserver on scroll container + transcript content wrapper so VoiceStage / Vision /
   // Telemetry / image thumbnail layout shifts never break bottom lock

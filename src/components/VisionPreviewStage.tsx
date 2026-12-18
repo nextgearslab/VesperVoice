@@ -7,7 +7,9 @@ import {
   Eye,
   Maximize2,
   Monitor,
+  PanelRight,
   RefreshCw,
+  Rows2,
   Square,
   SwitchCamera,
   Video,
@@ -60,6 +62,8 @@ interface VisionPreviewStageProps {
   onFlipCamera: () => void;
   onStopSharing: () => void;
   onClearVisionHistory?: () => void;
+  isDockedRight?: boolean;
+  onToggleDockRight?: () => void;
 }
 
 function getPointerDistance(
@@ -83,9 +87,12 @@ export function VisionPreviewStage({
   onFlipCamera,
   onStopSharing,
   onClearVisionHistory,
+  isDockedRight = false,
+  onToggleDockRight,
 }: VisionPreviewStageProps) {
   const [viewMode, setViewMode] = useState<PreviewMode>('live');
   const [isMinimized, setIsMinimized] = useState(false);
+  const effectiveMinimized = !isDockedRight && isMinimized;
   const [isExpanded, setIsExpanded] = useState(false);
   const [filmstripExpanded, setFilmstripExpanded] = useState(true);
   const [selectedFrameId, setSelectedFrameId] = useState<string | null>(null);
@@ -134,6 +141,13 @@ export function VisionPreviewStage({
       ? `#${lastSentFrame.seq} · ${isCamera ? 'Camera' : 'Screen'} · ${formatVisionFrameTime(lastSentFrame.sentAt)} · ${lastSentFrame.width}×${lastSentFrame.height} · ${formatByteSizeKb(lastSentFrame.byteSize)}`
       : null;
 
+  // Auto-unminimize when docking to the right pane so the dedicated split column never collapses empty
+  useEffect(() => {
+    if (isDockedRight) {
+      setIsMinimized(false);
+    }
+  }, [isDockedRight]);
+
   // Auto-keep newest frame scrolled into view when pinned to Live; keep inspected tile visible when scrubbing
   useEffect(() => {
     const scrollStrip = (strip: HTMLDivElement | null) => {
@@ -149,13 +163,13 @@ export function VisionPreviewStage({
         }
       }
     };
-    if (!isMinimized && viewMode === 'ai-frame' && filmstripExpanded) {
+    if (!effectiveMinimized && viewMode === 'ai-frame' && filmstripExpanded) {
       scrollStrip(inlineFilmstripRef.current);
     }
     if (isExpanded && viewMode === 'ai-frame') {
       scrollStrip(modalFilmstripRef.current);
     }
-  }, [activeHistoryFrame, filmstripExpanded, isExpanded, isMinimized, selectedFrameId, viewMode, visionFrames.length]);
+  }, [activeHistoryFrame, effectiveMinimized, filmstripExpanded, isExpanded, selectedFrameId, viewMode, visionFrames.length]);
 
   const getStageDimensions = useCallback(() => {
     const el = stageRef.current;
@@ -223,7 +237,7 @@ export function VisionPreviewStage({
 
   // Attach MediaStream to inline <video> only when inline live view is visible and modal is closed
   useEffect(() => {
-    if (isMinimized || isExpanded || viewMode !== 'live') return;
+    if (effectiveMinimized || isExpanded || viewMode !== 'live') return;
     const video = videoRef.current;
     if (!video) return;
 
@@ -239,7 +253,7 @@ export function VisionPreviewStage({
     return () => {
       video.srcObject = null;
     };
-  }, [watchStream, viewMode, isMinimized, isExpanded]);
+  }, [watchStream, viewMode, effectiveMinimized, isExpanded]);
 
   // Attach MediaStream to fullscreen modal <video> when expanded in live view
   useEffect(() => {
@@ -479,10 +493,15 @@ export function VisionPreviewStage({
         data-testid="vision-preview-stage"
         data-watch-source={watchSource}
         data-preview-mode={viewMode}
-        className="shrink-0 overflow-hidden rounded-2xl border border-[#23A55A]/40 bg-sidebar shadow-lg"
+        data-docked-right={isDockedRight ? 'true' : 'false'}
+        className={
+          isDockedRight
+            ? 'flex h-full min-h-0 w-full flex-col overflow-hidden rounded-2xl border border-[#23A55A]/40 bg-sidebar shadow-lg'
+            : 'shrink-0 overflow-hidden rounded-2xl border border-[#23A55A]/40 bg-sidebar shadow-lg'
+        }
       >
         {/* Compact Header Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline bg-sidebar px-3 py-2 sm:px-4">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-hairline bg-sidebar px-3 py-2 sm:px-4">
           <div className="flex min-w-0 items-center gap-2">
             <span className="relative flex h-2.5 w-2.5 shrink-0">
               {framePulseActive && (
@@ -524,7 +543,7 @@ export function VisionPreviewStage({
                   {skippedSummary}
                 </span>
               )}
-              {watchTrackLabel && (
+              {!isDockedRight && watchTrackLabel && (
                 <span
                   title={watchTrackLabel}
                   className="hidden max-w-[180px] truncate text-[11px] text-[#6D717A] md:inline"
@@ -536,7 +555,7 @@ export function VisionPreviewStage({
           </div>
 
           {/* Mode Toggle + Controls */}
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             {/* Live Video / AI Frame View Segmented Toggle */}
             <div
               role="group"
@@ -616,21 +635,60 @@ export function VisionPreviewStage({
               <span className="hidden md:inline">Expand</span>
             </button>
 
-            {/* Collapse / Show inline preview */}
-            <button
-              type="button"
-              onClick={() => setIsMinimized((prev) => !prev)}
-              aria-expanded={!isMinimized}
-              aria-label={isMinimized ? 'Show inline preview' : 'Collapse inline preview'}
-              title={isMinimized ? 'Show inline preview' : 'Collapse inline preview'}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-hairline bg-elevated text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-[#F2F3F5]"
-            >
-              {isMinimized ? (
-                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-              ) : (
-                <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
-              )}
-            </button>
+            {/* Desktop-Only Dock Right / Stack Layout Toggle (>= 1280px / xl:) */}
+            {onToggleDockRight && (
+              <button
+                type="button"
+                onClick={onToggleDockRight}
+                data-testid="vision-dock-toggle"
+                aria-pressed={isDockedRight}
+                aria-label={
+                  isDockedRight
+                    ? 'Return preview to vertical stack'
+                    : 'Dock preview to the right'
+                }
+                title={
+                  isDockedRight
+                    ? 'Return What It Sees to vertical stack above transcript'
+                    : 'Dock What It Sees to the right side of the transcript'
+                }
+                className={`hidden h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] xl:inline-flex ${
+                  isDockedRight
+                    ? 'border-[#5865F2]/45 bg-[#5865F2]/15 text-[#D8DCFF] hover:bg-[#5865F2]/25 hover:text-white'
+                    : 'border-hairline bg-elevated text-[#DBDEE1] hover:bg-elevated-2 hover:text-white'
+                }`}
+              >
+                {isDockedRight ? (
+                  <>
+                    <Rows2 className="h-3 w-3 text-[#9BA6FA]" aria-hidden="true" />
+                    <span>Stack</span>
+                  </>
+                ) : (
+                  <>
+                    <PanelRight className="h-3 w-3 text-[#949BA4]" aria-hidden="true" />
+                    <span>Dock Right</span>
+                  </>
+                )}
+              </button>
+            )}
+
+            {/* Collapse / Show inline preview (stacked mode only) */}
+            {!isDockedRight && (
+              <button
+                type="button"
+                onClick={() => setIsMinimized((prev) => !prev)}
+                aria-expanded={!isMinimized}
+                aria-label={isMinimized ? 'Show inline preview' : 'Collapse inline preview'}
+                title={isMinimized ? 'Show inline preview' : 'Collapse inline preview'}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-hairline bg-elevated text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-[#F2F3F5]"
+              >
+                {isMinimized ? (
+                  <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+              </button>
+            )}
 
             {/* Stop Sharing */}
             <button
@@ -647,7 +705,7 @@ export function VisionPreviewStage({
         </div>
 
         {/* Minimized compact readout strip */}
-        {isMinimized && lastSentFrame && (
+        {effectiveMinimized && lastSentFrame && (
           <div className="flex items-center justify-between gap-2 bg-[#121316] px-3.5 py-1.5 text-[11px] text-[#949BA4]">
             <span className="inline-flex items-center gap-1.5 font-mono tabular-nums">
               <span
@@ -665,8 +723,8 @@ export function VisionPreviewStage({
           </div>
         )}
 
-        {/* Inline Preview Body (height capped at <= 240px so Live Captions stays readable; click to expand) */}
-        {!isMinimized && (
+        {/* Inline Preview Body (stacked caps height <= 240px; docked right fills full vertical pane) */}
+        {!effectiveMinimized && (
           <>
             <div
               role="button"
@@ -680,7 +738,11 @@ export function VisionPreviewStage({
               }}
               aria-label="Click to expand fullscreen viewer"
               data-testid="vision-preview-body"
-              className="group relative flex h-44 sm:h-56 max-h-[240px] w-full cursor-zoom-in items-center justify-center bg-[#0D0E10] p-2 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
+              className={
+                isDockedRight
+                  ? 'group relative flex min-h-0 w-full flex-1 cursor-zoom-in items-center justify-center overflow-hidden bg-[#0D0E10] p-3 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]'
+                  : 'group relative flex h-44 sm:h-56 max-h-[240px] w-full cursor-zoom-in items-center justify-center bg-[#0D0E10] p-2 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]'
+              }
             >
               {viewMode === 'live' ? (
                 <video
@@ -689,7 +751,7 @@ export function VisionPreviewStage({
                   playsInline
                   muted
                   data-testid="vision-live-video"
-                  className={`h-full w-full rounded-lg object-contain ${
+                  className={`block h-full w-full rounded-lg object-contain ${
                     shouldMirrorLive ? '-scale-x-100' : ''
                   }`}
                 />
@@ -698,7 +760,7 @@ export function VisionPreviewStage({
                   src={displayedFrameDataUrl}
                   alt={displayedFrameAlt}
                   data-testid="vision-ai-frame-img"
-                  className={`h-full w-full rounded-lg object-contain transition-shadow duration-200 ${
+                  className={`block h-full w-full rounded-lg object-contain transition-shadow duration-200 ${
                     isInspectingHistory
                       ? 'ring-2 ring-[#5865F2]/80'
                       : framePulseActive
@@ -778,7 +840,7 @@ export function VisionPreviewStage({
             {viewMode === 'ai-frame' && visionFrames.length > 0 && (
               <div
                 data-testid="vision-inline-filmstrip"
-                className="border-t border-hairline bg-[#111216]"
+                className="shrink-0 border-t border-hairline bg-[#111216]"
               >
                 <div className="flex items-center justify-between gap-2 px-3 py-1.5 text-[11px]">
                   <button

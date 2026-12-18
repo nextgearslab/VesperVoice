@@ -29,6 +29,10 @@ import {
   Zap,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  KeyboardEvent as ReactKeyboardEvent,
+  PointerEvent as ReactPointerEvent,
+} from 'react';
 import { createPortal } from 'react-dom';
 import { ActiveCallMiniPanel } from './components/ActiveCallMiniPanel';
 import { ActivityLogDrawer } from './components/ActivityLogDrawer';
@@ -85,6 +89,20 @@ import type {
   VisionFrameCaptureInput,
   VisionHistoryByPersona,
 } from './utils/visionHistory';
+import {
+  computeSplitWidthFromPointer,
+  DEFAULT_VISION_RIGHT_WIDTH_PCT,
+  isVisionSplitActive as resolveVisionSplitActive,
+  loadVisionLayout,
+  MAX_VISION_RIGHT_WIDTH_PCT,
+  MIN_VISION_RIGHT_WIDTH_PCT,
+  saveVisionLayout,
+  stepSplitWidthByKeyboard,
+  VISION_SPLIT_KEYBOARD_LARGE_STEP_PCT,
+  VISION_SPLIT_KEYBOARD_STEP_PCT,
+  VISION_SPLIT_MIN_VIEWPORT_PX,
+} from './utils/visionLayout';
+import type { VisionLayoutState } from './utils/visionLayout';
 import {
   addMemoryBulletItem,
   addMemoryItem,
@@ -345,6 +363,17 @@ export default function App() {
   const loadingOlderIdsRef = useRef<Set<string>>(new Set());
   const [visionTimelineOpen, setVisionTimelineOpen] = useState(false);
   const [visionHistoryByPersona, setVisionHistoryByPersona] = useState<VisionHistoryByPersona>({});
+  const [visionLayout, setVisionLayout] = useState<VisionLayoutState>(() => loadVisionLayout());
+  const visionLayoutMountedRef = useRef(false);
+  const [isWideDesktop, setIsWideDesktop] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return false;
+    }
+    return window.matchMedia(`(min-width: ${VISION_SPLIT_MIN_VIEWPORT_PX}px)`).matches;
+  });
+  const [isDraggingVisionSplit, setIsDraggingVisionSplit] = useState(false);
+  const isDraggingVisionSplitRef = useRef(false);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const [pinsDialogOpen, setPinsDialogOpen] = useState(false);
   const [pinnedMessagesByPersona, setPinnedMessagesByPersona] = useState<PinnedMessagesByPersona>(
     () => loadLocalPinnedMessages()
@@ -4050,6 +4079,123 @@ export default function App() {
     return formatHeaderPersonaStatsLabel(stats.totalDurationSeconds);
   }, [cachedAllTimeStats, isSyncedDbMode, localAllTimeStats, personaModalState.editing]);
 
+  // Track wide-desktop (>= 1280px / xl:) media query safely for Dock Right split vision mode
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mql = window.matchMedia(`(min-width: ${VISION_SPLIT_MIN_VIEWPORT_PX}px)`);
+    const updateMatches = (matches: boolean) => {
+      setIsWideDesktop(matches);
+    };
+    updateMatches(mql.matches);
+
+    const handleChange = (event: MediaQueryListEvent) => {
+      updateMatches(event.matches);
+    };
+
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', handleChange);
+      return () => mql.removeEventListener('change', handleChange);
+    }
+    if (typeof mql.addListener === 'function') {
+      mql.addListener(handleChange);
+      return () => mql.removeListener(handleChange);
+    }
+  }, []);
+
+  // Persist vision layout preference once finalized (skip per-frame writes while actively dragging)
+  useEffect(() => {
+    if (!visionLayoutMountedRef.current) {
+      visionLayoutMountedRef.current = true;
+      return;
+    }
+    if (isDraggingVisionSplit) return;
+    saveVisionLayout(visionLayout);
+  }, [isDraggingVisionSplit, visionLayout]);
+
+  const handleToggleVisionDock = useCallback(() => {
+    setVisionLayout((prev) => ({
+      ...prev,
+      mode: prev.mode === 'dock-right' ? 'stack' : 'dock-right',
+    }));
+  }, []);
+
+  const handleVisionSplitPointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 && event.pointerType === 'mouse') return;
+    event.preventDefault();
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore capture errors on synthetic pointer events
+    }
+    isDraggingVisionSplitRef.current = true;
+    setIsDraggingVisionSplit(true);
+  }, []);
+
+  const handleVisionSplitPointerMove = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!isDraggingVisionSplitRef.current) return;
+    const container = splitContainerRef.current;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    const nextPct = computeSplitWidthFromPointer({
+      clientX: event.clientX,
+      containerLeft: rect.left,
+      containerWidth: rect.width,
+    });
+    setVisionLayout((prev) =>
+      prev.rightWidthPct === nextPct ? prev : { ...prev, rightWidthPct: nextPct }
+    );
+  }, []);
+
+  const handleVisionSplitPointerEnd = useCallback(() => {
+    if (!isDraggingVisionSplitRef.current) return;
+    isDraggingVisionSplitRef.current = false;
+    setIsDraggingVisionSplit(false);
+  }, []);
+
+  const handleVisionSplitDoubleClick = useCallback(() => {
+    setVisionLayout((prev) =>
+      prev.rightWidthPct === DEFAULT_VISION_RIGHT_WIDTH_PCT
+        ? prev
+        : { ...prev, rightWidthPct: DEFAULT_VISION_RIGHT_WIDTH_PCT }
+    );
+  }, []);
+
+  const handleVisionSplitKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (
+      event.key !== 'ArrowLeft' &&
+      event.key !== 'ArrowRight' &&
+      event.key !== 'Home' &&
+      event.key !== 'End'
+    ) {
+      return;
+    }
+    event.preventDefault();
+    const step = event.shiftKey
+      ? VISION_SPLIT_KEYBOARD_LARGE_STEP_PCT
+      : VISION_SPLIT_KEYBOARD_STEP_PCT;
+    setVisionLayout((prev) => {
+      const nextPct = stepSplitWidthByKeyboard(prev.rightWidthPct, event.key, step);
+      if (nextPct === null || nextPct === prev.rightWidthPct) return prev;
+      return { ...prev, rightWidthPct: nextPct };
+    });
+  }, []);
+
+  const isVisionStageActive = isViewingCallPersona && watchSource !== null;
+  const isVisionSplitActive = resolveVisionSplitActive({
+    isVisionStageActive,
+    mode: visionLayout.mode,
+    isWideDesktop,
+  });
+
+  useEffect(() => {
+    if (!isVisionSplitActive && isDraggingVisionSplitRef.current) {
+      isDraggingVisionSplitRef.current = false;
+      setIsDraggingVisionSplit(false);
+    }
+  }, [isVisionSplitActive]);
+
   const activePersonaVisionFrames = getVisionHistoryForPersona(
     visionHistoryByPersona,
     activePersona.id
@@ -4457,7 +4603,14 @@ export default function App() {
         </header>
 
         {/* Main Content Workspace */}
-        <main className="relative z-10 mx-auto flex min-h-0 min-w-0 w-full max-w-4xl flex-1 flex-col gap-3 px-3 pt-3 pb-3 sm:gap-3.5 sm:px-6 sm:pt-4 sm:pb-4">
+        <main
+          data-vision-split={isVisionSplitActive ? 'dock-right' : 'stack'}
+          className={
+            isVisionSplitActive
+              ? 'relative z-10 flex min-h-0 min-w-0 w-full max-w-none flex-1 flex-col gap-3 px-4 pt-3 pb-3 sm:gap-3.5 sm:pt-4 sm:pb-4'
+              : 'relative z-10 mx-auto flex min-h-0 min-w-0 w-full max-w-4xl flex-1 flex-col gap-3 px-3 pt-3 pb-3 sm:gap-3.5 sm:px-6 sm:pt-4 sm:pb-4'
+          }
+        >
           {/* 1-Click Legacy LocalStorage Migration Banner */}
           {legacyImportBanner && (
             <div
@@ -4513,126 +4666,214 @@ export default function App() {
             </div>
           )}
 
-          {/* Voice Stage, Telemetry & Vision Preview: revealed ONLY when viewing the active call persona */}
-          {isViewingCallPersona && (
-            <VoiceStage
-              persona={resolvedCallPersona}
-              status={status}
-              callPhase={callPhase}
-              isMuted={isMuted}
-              pushToTalkEnabled={pushToTalkEnabled}
-              isModelSpeaking={isModelSpeaking}
-              userLevel={userLevel}
-              userClipping={userClipping}
-              modelLevel={modelLevel}
-              inputAnalyser={inputAnalyser}
-              outputAnalyser={outputAnalyser}
-              activeMicName={activeMicName}
-              noMicSignalWarning={noMicSignalWarning}
-              micHealth={micHealth}
-              isReconnectingMic={isReconnectingMic}
-              onReconnectMic={() => void reconnectMic()}
-              loadingMemoryLines={loadingMemoryLines}
-              thinkingElapsedSec={thinkingElapsedSec}
-              waitingOnGoogleSec={waitingOnGoogleSec}
-              lastResponseLatencyMs={lastResponseLatencyMs}
-            />
-          )}
+          {/* Zero-remount stage container: vertical stack (< 1280px or Stack mode) vs. 3-col resizable CSS Grid (Dock Right on xl+) */}
+          <div
+            ref={splitContainerRef}
+            data-testid="workspace-split-stage"
+            className={
+              isVisionSplitActive
+                ? `grid min-h-0 min-w-0 flex-1 gap-y-3 sm:gap-y-3.5 ${
+                    isDraggingVisionSplit ? 'cursor-col-resize select-none' : ''
+                  }`
+                : 'flex min-h-0 min-w-0 flex-1 flex-col gap-3 sm:gap-3.5'
+            }
+            style={
+              isVisionSplitActive
+                ? {
+                    gridTemplateColumns: `minmax(0, ${100 - visionLayout.rightWidthPct}fr) 14px minmax(0, ${visionLayout.rightWidthPct}fr)`,
+                    gridTemplateRows: 'auto auto minmax(0, 1fr)',
+                  }
+                : undefined
+            }
+          >
+            {/* Voice Stage, Telemetry & Vision Preview: revealed ONLY when viewing the active call persona */}
+            {isViewingCallPersona && (
+              <div className={isVisionSplitActive ? 'col-start-1 row-start-1 min-w-0' : 'shrink-0'}>
+                <VoiceStage
+                  persona={resolvedCallPersona}
+                  status={status}
+                  callPhase={callPhase}
+                  isMuted={isMuted}
+                  pushToTalkEnabled={pushToTalkEnabled}
+                  isModelSpeaking={isModelSpeaking}
+                  userLevel={userLevel}
+                  userClipping={userClipping}
+                  modelLevel={modelLevel}
+                  inputAnalyser={inputAnalyser}
+                  outputAnalyser={outputAnalyser}
+                  activeMicName={activeMicName}
+                  noMicSignalWarning={noMicSignalWarning}
+                  micHealth={micHealth}
+                  isReconnectingMic={isReconnectingMic}
+                  onReconnectMic={() => void reconnectMic()}
+                  loadingMemoryLines={loadingMemoryLines}
+                  thinkingElapsedSec={thinkingElapsedSec}
+                  waitingOnGoogleSec={waitingOnGoogleSec}
+                  lastResponseLatencyMs={lastResponseLatencyMs}
+                />
+              </div>
+            )}
 
-          {isViewingCallPersona && (
-            <TelemetryStrip
-              voiceMode={voiceMode}
-              liveModel={activeLiveModel}
-              tokenCount={tokenCount}
-              recentlyCompressed={recentlyCompressed}
-              hasResumptionHandle={hasResumptionHandle}
-              goAwaySecondsLeft={goAwaySecondsLeft}
-              lastResponseLatencyMs={lastResponseLatencyMs}
-              lastServerPacketAgoSec={lastServerPacketAgoSec}
-              lastServerPacketTone={lastServerPacketTone}
-              hasCustomApiKey={hasCustomApiKey}
-              googleSearchEnabled={googleSearchEnabled}
-              pushToTalkEnabled={pushToTalkEnabled}
-              isWakeLockActive={isWakeLockActive}
-              isWatchingScreen={isWatchingScreen}
-              watchSource={watchSource}
-              watchNextFrameSeconds={watchNextFrameSeconds}
-              alwaysShowTelemetry={alwaysShowTelemetry}
-            />
-          )}
+            {isViewingCallPersona && (
+              <div className={isVisionSplitActive ? 'col-start-1 row-start-2 min-w-0' : 'shrink-0'}>
+                <TelemetryStrip
+                  voiceMode={voiceMode}
+                  liveModel={activeLiveModel}
+                  tokenCount={tokenCount}
+                  recentlyCompressed={recentlyCompressed}
+                  hasResumptionHandle={hasResumptionHandle}
+                  goAwaySecondsLeft={goAwaySecondsLeft}
+                  lastResponseLatencyMs={lastResponseLatencyMs}
+                  lastServerPacketAgoSec={lastServerPacketAgoSec}
+                  lastServerPacketTone={lastServerPacketTone}
+                  hasCustomApiKey={hasCustomApiKey}
+                  googleSearchEnabled={googleSearchEnabled}
+                  pushToTalkEnabled={pushToTalkEnabled}
+                  isWakeLockActive={isWakeLockActive}
+                  isWatchingScreen={isWatchingScreen}
+                  watchSource={watchSource}
+                  watchNextFrameSeconds={watchNextFrameSeconds}
+                  alwaysShowTelemetry={alwaysShowTelemetry}
+                />
+              </div>
+            )}
 
-          {isViewingCallPersona && watchSource !== null && (
-            <VisionPreviewStage
-              watchSource={watchSource}
-              watchStream={watchStream}
-              watchTrackLabel={watchTrackLabel}
-              cameraFacingMode={cameraFacingMode}
-              lastSentFrame={lastSentFrame}
-              skippedFrameCount={skippedVisionFrames}
-              visionFrames={callPersonaVisionFrames}
-              voiceMode={voiceMode}
-              watchNextFrameSeconds={watchNextFrameSeconds}
-              onSwitchScreen={() => void switchWatchScreen()}
-              onFlipCamera={() => void flipWatchCamera()}
-              onStopSharing={stopScreenWatch}
-              onClearVisionHistory={() =>
-                handleClearVisionHistory(resolvedCallPersona.id, resolvedCallPersona.name)
+            {isVisionStageActive && (
+              <div
+                className={
+                  isVisionSplitActive
+                    ? 'col-start-3 row-start-1 row-span-3 flex min-h-0 min-w-0 flex-col'
+                    : 'shrink-0'
+                }
+              >
+                <VisionPreviewStage
+                  watchSource={watchSource}
+                  watchStream={watchStream}
+                  watchTrackLabel={watchTrackLabel}
+                  cameraFacingMode={cameraFacingMode}
+                  lastSentFrame={lastSentFrame}
+                  skippedFrameCount={skippedVisionFrames}
+                  visionFrames={callPersonaVisionFrames}
+                  voiceMode={voiceMode}
+                  watchNextFrameSeconds={watchNextFrameSeconds}
+                  isDockedRight={isVisionSplitActive}
+                  onToggleDockRight={handleToggleVisionDock}
+                  onSwitchScreen={() => void switchWatchScreen()}
+                  onFlipCamera={() => void flipWatchCamera()}
+                  onStopSharing={stopScreenWatch}
+                  onClearVisionHistory={() =>
+                    handleClearVisionHistory(resolvedCallPersona.id, resolvedCallPersona.name)
+                  }
+                />
+              </div>
+            )}
+
+            {isVisionSplitActive && (
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize transcript and vision preview split"
+                aria-valuemin={MIN_VISION_RIGHT_WIDTH_PCT}
+                aria-valuemax={MAX_VISION_RIGHT_WIDTH_PCT}
+                aria-valuenow={Math.round(visionLayout.rightWidthPct)}
+                aria-valuetext={`${Math.round(visionLayout.rightWidthPct)}% vision preview width`}
+                tabIndex={0}
+                data-testid="vision-split-divider"
+                title="Drag to resize · Arrow keys to adjust · Double-click to reset to 44%"
+                onPointerDown={handleVisionSplitPointerDown}
+                onPointerMove={handleVisionSplitPointerMove}
+                onPointerUp={handleVisionSplitPointerEnd}
+                onPointerCancel={handleVisionSplitPointerEnd}
+                onLostPointerCapture={handleVisionSplitPointerEnd}
+                onDoubleClick={handleVisionSplitDoubleClick}
+                onKeyDown={handleVisionSplitKeyDown}
+                className="group col-start-2 row-start-1 row-span-3 flex cursor-col-resize touch-none select-none items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
+              >
+                <span
+                  aria-hidden="true"
+                  className={`relative flex h-full w-[2px] items-center justify-center rounded-full transition-colors ${
+                    isDraggingVisionSplit
+                      ? 'bg-[#5865F2]'
+                      : 'bg-white/[0.06] group-hover:bg-[#5865F2]/60 group-focus-visible:bg-[#5865F2]'
+                  }`}
+                >
+                  <span
+                    className={`h-10 w-1 rounded-full transition-colors ${
+                      isDraggingVisionSplit
+                        ? 'bg-[#C5CCFF]'
+                        : 'bg-white/15 group-hover:bg-[#9BA6FA] group-focus-visible:bg-[#C5CCFF]'
+                    }`}
+                  />
+                </span>
+              </div>
+            )}
+
+            <div
+              className={
+                isVisionSplitActive
+                  ? 'col-start-1 row-start-3 flex min-h-0 min-w-0 flex-col'
+                  : 'flex min-h-0 min-w-0 flex-1 flex-col'
               }
-            />
-          )}
-
-          <LiveCaptions
-            persona={activePersona}
-            captions={activePersona.captions}
-            totalMessageCount={activePersona.totalMessageCount}
-            hasOlderMessages={activePersona.hasOlderMessages}
-            isLoadingOlderMessages={loadingOlderPersonaIds.includes(activePersona.id)}
-            onLoadOlderMessages={
-              isSyncedDbMode ? () => handleLoadOlderMessages(activePersona.id) : undefined
-            }
-            isSyncedMode={isSyncedDbMode}
-            historicalJumpView={historicalJumpView}
-            isLoadingJumpView={isLoadingJumpView}
-            jumpHighlight={jumpHighlight}
-            onJumpToMessage={handleJumpToMessage}
-            onExitHistoricalJumpView={exitHistoricalJumpView}
-            status={isViewingCallPersona ? status : 'idle'}
-            voiceMode={isViewingCallPersona ? voiceMode : viewedVoiceMode}
-            composerMode={composerMode}
-            isTextChatSending={sendingTextChatPersonaIds.includes(activePersona.id)}
-            stagedImage={stagedTextChatImageByPersona[activePersona.id] ?? null}
-            onClearStagedImage={() =>
-              setStagedTextChatImageByPersona((prev) => ({
-                ...prev,
-                [activePersona.id]: null,
-              }))
-            }
-            showComposerSwitchCall={!isEmptyChat}
-            failedDraftRestore={failedDraftRestore}
-            otherCallPersonaName={isBrowsingOtherDuringCall ? resolvedCallPersona.name : null}
-            onStartCall={() => void startCall()}
-            onConfirmSwitchCall={() => void handleConfirmSwitchCall(activePersona)}
-            onCustomize={openCustomizeActivePersona}
-            modeSwitcher={!isViewingCallPersona ? modeSwitcherControl : undefined}
-            composerAccessory={isEmptyChat ? null : idleComposerAccessory}
-            hideComposer={false}
-            hasPersonaMemory={
-              activeMemoryBundle.memory.content.trim().length > 0 ||
-              activeMemoryBundle.summaries.length > 0
-            }
-            visionFrameCount={activePersonaVisionFrames.length}
-            onOpenVisionTimeline={() => setVisionTimelineOpen(true)}
-            pinnedMessages={activePersonaPinnedMessages}
-            pinningMessageIds={pinningMessageIdSet}
-            onTogglePinMessage={(entry) => void handleTogglePinMessage(activePersona.id, entry)}
-            onOpenPinsDialog={() => setPinsDialogOpen(true)}
-            contextBoundary={activeContextBoundary}
-            onClearChat={handleClearChat}
-            onFullReset={handleFullReset}
-            onDeleteCaption={handleDeleteCaption}
-            onSendText={sendTextMessage}
-            onUploadImage={(file) => void handleImageBlobSend(file, 'Shared an image')}
-          />
+            >
+              <LiveCaptions
+                persona={activePersona}
+                captions={activePersona.captions}
+                totalMessageCount={activePersona.totalMessageCount}
+                hasOlderMessages={activePersona.hasOlderMessages}
+                isLoadingOlderMessages={loadingOlderPersonaIds.includes(activePersona.id)}
+                onLoadOlderMessages={
+                  isSyncedDbMode ? () => handleLoadOlderMessages(activePersona.id) : undefined
+                }
+                isSyncedMode={isSyncedDbMode}
+                historicalJumpView={historicalJumpView}
+                isLoadingJumpView={isLoadingJumpView}
+                jumpHighlight={jumpHighlight}
+                onJumpToMessage={handleJumpToMessage}
+                onExitHistoricalJumpView={exitHistoricalJumpView}
+                status={isViewingCallPersona ? status : 'idle'}
+                voiceMode={isViewingCallPersona ? voiceMode : viewedVoiceMode}
+                composerMode={composerMode}
+                isTextChatSending={sendingTextChatPersonaIds.includes(activePersona.id)}
+                stagedImage={stagedTextChatImageByPersona[activePersona.id] ?? null}
+                onClearStagedImage={() =>
+                  setStagedTextChatImageByPersona((prev) => ({
+                    ...prev,
+                    [activePersona.id]: null,
+                  }))
+                }
+                showComposerSwitchCall={!isEmptyChat}
+                failedDraftRestore={failedDraftRestore}
+                otherCallPersonaName={isBrowsingOtherDuringCall ? resolvedCallPersona.name : null}
+                onStartCall={() => void startCall()}
+                onConfirmSwitchCall={() => void handleConfirmSwitchCall(activePersona)}
+                onCustomize={openCustomizeActivePersona}
+                modeSwitcher={!isViewingCallPersona ? modeSwitcherControl : undefined}
+                composerAccessory={isEmptyChat ? null : idleComposerAccessory}
+                hideComposer={false}
+                hasPersonaMemory={
+                  activeMemoryBundle.memory.content.trim().length > 0 ||
+                  activeMemoryBundle.summaries.length > 0
+                }
+                visionFrameCount={activePersonaVisionFrames.length}
+                onOpenVisionTimeline={() => setVisionTimelineOpen(true)}
+                pinnedMessages={activePersonaPinnedMessages}
+                pinningMessageIds={pinningMessageIdSet}
+                onTogglePinMessage={(entry) => void handleTogglePinMessage(activePersona.id, entry)}
+                onOpenPinsDialog={() => setPinsDialogOpen(true)}
+                contextBoundary={activeContextBoundary}
+                layoutPinKey={
+                  isVisionSplitActive
+                    ? `dock-right:${visionLayout.rightWidthPct}`
+                    : 'stack'
+                }
+                onClearChat={handleClearChat}
+                onFullReset={handleFullReset}
+                onDeleteCaption={handleDeleteCaption}
+                onSendText={sendTextMessage}
+                onUploadImage={(file) => void handleImageBlobSend(file, 'Shared an image')}
+              />
+            </div>
+          </div>
         </main>
 
         {/* Discord-Style Mini Active Call Panel — shown ONLY when browsing another persona mid-call */}
@@ -4663,7 +4904,11 @@ export default function App() {
             data-testid="active-call-dock"
             className="vesper-frost-dock animate-stage-reveal safe-area-bottom relative z-10 shrink-0 border-t border-hairline bg-sidebar/95 px-3 pt-2.5 backdrop-blur-md sm:px-6 sm:pt-3"
           >
-            <div className="mx-auto flex w-full max-w-4xl flex-col gap-2 md:flex-row md:items-center md:justify-between md:gap-3">
+            <div
+              className={`mx-auto flex w-full flex-col gap-2 md:flex-row md:items-center md:justify-between md:gap-3 ${
+                isVisionSplitActive ? 'max-w-none' : 'max-w-4xl'
+              }`}
+            >
               {/* Mobile Row 1 / Desktop Left: Live Status Chip (+ mobile Volume) */}
               <div className="flex items-center justify-between gap-2 md:justify-start">
                 <div
