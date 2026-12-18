@@ -110,9 +110,22 @@ import {
   DEFAULT_TEXT_CHAT_CONTEXT_WINDOW,
   MAX_TEXT_CHAT_MESSAGE_CHARS,
   parseImageDataUrl,
-  resolveTextChatModel,
 } from '../utils/textChat.ts';
 import type { TextChatHistoryItem } from '../utils/textChat.ts';
+import {
+  buildOllamaChatMessages,
+  buildOllamaRequestBody,
+  classifyCascadeError,
+  extractOllamaReplyText,
+  isThinkingConfigUnsupportedError,
+  ModelCooldownTracker,
+  OLLAMA_FALLBACK_TIMEOUT_MS,
+  parseTextChatModelChain,
+  resolveOllamaFallbackConfig,
+  resolveThinkingLevelForModel,
+  TRANSIENT_ERROR_COOLDOWN_MS,
+} from '../utils/textChatCascade.ts';
+import type { TextChatFallbackKind } from '../utils/textChatCascade.ts';
 import {
   formatDeviceTypeLabel,
   formatModelDisplayName,
@@ -371,6 +384,12 @@ function sanitizeMessageInput(raw: unknown, fallbackIndex = 0) {
   if (linkPreview) {
     metaJson.linkPreview = linkPreview;
   }
+  if (typeof obj.model === 'string' && obj.model.trim()) {
+    metaJson.model = obj.model.trim().slice(0, 120);
+  }
+  if (obj.fallback === 'ollama') {
+    metaJson.fallback = 'ollama';
+  }
 
   return {
     id,
@@ -397,6 +416,10 @@ function mapMessageRowToCaption(row: MessageRow): CaptionEntry {
   const kind: 'message' | 'divider' =
     meta.kind === 'divider' || speaker === 'system' ? 'divider' : 'message';
   const linkPreview = sanitizeCaptionLinkPreview(meta.linkPreview);
+  const model =
+    typeof meta.model === 'string' && meta.model.trim() ? meta.model.trim().slice(0, 120) : undefined;
+  const fallback: TextChatFallbackKind | undefined =
+    meta.fallback === 'ollama' ? 'ollama' : undefined;
 
   return {
     id: row.id,
@@ -411,6 +434,8 @@ function mapMessageRowToCaption(row: MessageRow): CaptionEntry {
     ...(row.image_data_url ? { imageThumbnail: row.image_data_url } : {}),
     ...(linkPreview ? { linkPreview } : {}),
     ...(inputMode ? { inputMode } : {}),
+    ...(model ? { model } : {}),
+    ...(fallback ? { fallback } : {}),
     kind,
   };
 }
@@ -449,6 +474,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
   const router = express.Router();
   const inFlightConsolidations = new Set<string>();
   const resetEpochByKey = new Map<string, number>();
+  const textChatCooldowns = new ModelCooldownTracker();
 
   function mapPersonaTemplateRow(row: PersonaTemplateRow): CustomPersonaTemplate {
     const avatarIcon = sanitizeAvatarIcon(row.avatar_icon);
@@ -2084,8 +2110,17 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
     const clientCustomApiKey =
       typeof body.customApiKey === 'string' ? body.customApiKey.trim().slice(0, 256) : '';
-    const textModel = resolveTextChatModel(body.model, process.env.TEXT_CHAT_MODEL);
+    const modelChain = parseTextChatModelChain({
+      envChain: process.env.TEXT_CHAT_MODEL_CHAIN,
+      requestedModel: body.model,
+      legacyEnvModel: process.env.TEXT_CHAT_MODEL,
+    });
+    const ollamaConfig = resolveOllamaFallbackConfig(
+      process.env.OLLAMA_FALLBACK_URL,
+      process.env.OLLAMA_FALLBACK_MODEL
+    );
     const userId = req.authUser?.id ?? null;
+    const cooldownScope = userId ?? 'local';
     const lockKey = `${userId ?? 'local'}::${personaId}`;
     const startResetEpoch = resetEpochByKey.get(lockKey) ?? 0;
 
@@ -2101,12 +2136,12 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const rawCustomApiKey =
         clientCustomApiKey || (userId ? await getUserDecryptedApiKey(userId) : null) || '';
       const resolver = options.getTextClient;
-      if (!resolver) {
+      if (!resolver && !ollamaConfig) {
         res.status(500).json({ error: 'Text chat client is not configured.' });
         return;
       }
-      const { client } = resolver(rawCustomApiKey);
-      if (!client) {
+      const { client } = resolver ? resolver(rawCustomApiKey) : { client: null };
+      if (!client && !ollamaConfig) {
         res.status(400).json({
           error: 'No Gemini API key configured. Open Settings to paste your Custom API Key.',
         });
@@ -2279,21 +2314,171 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         { maxMessages: DEFAULT_TEXT_CHAT_CONTEXT_WINDOW }
       );
 
-      const response = await client.models.generateContent({
-        model: textModel,
-        contents,
-        config: {
-          systemInstruction,
-          thinkingConfig: {
-            thinkingLevel: ThinkingLevel.MINIMAL,
-          },
-        },
-      });
+      let replyText = '';
+      let usedModel = modelChain[0];
+      let usedFallback: TextChatFallbackKind = null;
+      let imageOmittedByFallback = false;
+      let tokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+      let sawRateLimit = false;
+      let lastCascadeErrorMsg = '';
 
-      const tokenUsage = extractGeminiUsageMetadata(response.usageMetadata);
-      const replyText = (response.text ?? '').trim().slice(0, 32_000);
+      if (client) {
+        const { active: activeModels, skippedCoolingDown } = textChatCooldowns.selectCandidates(
+          modelChain,
+          cooldownScope
+        );
+        if (skippedCoolingDown.length > 0) {
+          sawRateLimit = skippedCoolingDown.some((entry) => entry.reason.includes('429'));
+        }
 
+        const runGeminiModel = async (candidateModel: string, includeThinking: boolean) => {
+          const level = includeThinking ? resolveThinkingLevelForModel(candidateModel) : null;
+          const thinkingLevel =
+            level === 'LOW'
+              ? ThinkingLevel.LOW
+              : level === 'MINIMAL'
+                ? ThinkingLevel.MINIMAL
+                : undefined;
+          return client.models.generateContent({
+            model: candidateModel,
+            contents,
+            config: {
+              systemInstruction,
+              ...(thinkingLevel
+                ? {
+                    thinkingConfig: {
+                      thinkingLevel,
+                    },
+                  }
+                : {}),
+            },
+          });
+        };
+
+        for (const candidateModel of activeModels) {
+          try {
+            let response;
+            try {
+              response = await runGeminiModel(candidateModel, true);
+            } catch (firstErr) {
+              if (
+                resolveThinkingLevelForModel(candidateModel) !== null &&
+                isThinkingConfigUnsupportedError(firstErr)
+              ) {
+                console.warn(
+                  `[Vesper TextDM] ${candidateModel} rejected thinkingConfig — retrying without thinkingConfig`
+                );
+                response = await runGeminiModel(candidateModel, false);
+              } else {
+                throw firstErr;
+              }
+            }
+
+            const candidateText = (response.text ?? '').trim().slice(0, 32_000);
+            if (!candidateText) {
+              textChatCooldowns.markCooldown(
+                cooldownScope,
+                candidateModel,
+                TRANSIENT_ERROR_COOLDOWN_MS,
+                'Empty reply (502)',
+                'transient'
+              );
+              lastCascadeErrorMsg = `${candidateModel} returned an empty reply.`;
+              continue;
+            }
+
+            textChatCooldowns.clearCooldown(cooldownScope, candidateModel);
+            replyText = candidateText;
+            usedModel = candidateModel;
+            usedFallback = null;
+            tokenUsage = extractGeminiUsageMetadata(response.usageMetadata);
+            break;
+          } catch (modelErr) {
+            const classified = classifyCascadeError(modelErr);
+            if (classified.category === 'auth') {
+              res.status(401).json({
+                error: 'API key rejected — check your Custom API Key in Settings.',
+              });
+              return;
+            }
+            if (classified.category === 'bad_request') {
+              res.status(400).json({
+                error: classified.rawMessage || 'Invalid request payload.',
+              });
+              return;
+            }
+            if (
+              classified.category === 'rate_limit_daily' ||
+              classified.category === 'rate_limit_burst'
+            ) {
+              sawRateLimit = true;
+            }
+            lastCascadeErrorMsg = classified.rawMessage;
+            textChatCooldowns.markCooldown(
+              cooldownScope,
+              candidateModel,
+              classified.cooldownMs,
+              classified.reason,
+              classified.category
+            );
+            console.warn(
+              `[Vesper TextDM] ${candidateModel} failed (${classified.reason}); cooling down ${Math.round(classified.cooldownMs / 1000)}s and falling through`
+            );
+          }
+        }
+      }
+
+      // Strictly opt-in local Ollama last-resort fallback when ALL Gemini models failed/cooled down
+      if (!replyText && ollamaConfig) {
+        try {
+          const ollamaBuilt = buildOllamaChatMessages({
+            systemInstruction,
+            history: historyItems,
+            currentText: cleanedText,
+            linkContext,
+            hasImage: Boolean(parsedImage),
+          });
+          const runOllamaRequest = async (disableThinking: boolean) =>
+            fetch(ollamaConfig.url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(
+                buildOllamaRequestBody({
+                  model: ollamaConfig.model,
+                  messages: ollamaBuilt.messages,
+                  disableThinking,
+                })
+              ),
+              signal: AbortSignal.timeout(OLLAMA_FALLBACK_TIMEOUT_MS),
+            });
+
+          let ollamaRes = await runOllamaRequest(true);
+          if (ollamaRes.status === 400) {
+            ollamaRes = await runOllamaRequest(false);
+          }
+          if (!ollamaRes.ok) {
+            throw new Error(`Ollama fallback returned HTTP ${ollamaRes.status}`);
+          }
+          const ollamaJson = (await ollamaRes.json().catch(() => null)) as unknown;
+          const ollamaText = extractOllamaReplyText(ollamaJson);
+          if (!ollamaText) {
+            throw new Error('Ollama fallback returned an empty reply.');
+          }
+          replyText = ollamaText;
+          usedModel = ollamaConfig.model;
+          usedFallback = 'ollama';
+          imageOmittedByFallback = ollamaBuilt.imageOmitted;
+          tokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+        } catch (ollamaErr) {
+          const msg = ollamaErr instanceof Error ? ollamaErr.message : String(ollamaErr);
+          console.warn(`[Vesper TextDM] Local Ollama fallback failed (${ollamaConfig.model}):`, msg);
+          lastCascadeErrorMsg = lastCascadeErrorMsg || msg;
+        }
+      }
+
+      // Log exact Gemini token usage only when a Gemini model answered (never inflate Paid-API Value with local Ollama)
       if (
+        usedFallback === null &&
         dbEnabled &&
         userId &&
         (tokenUsage.inputTokens > 0 ||
@@ -2312,7 +2497,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
               crypto.randomUUID(),
               userId,
               personaId,
-              textModel,
+              usedModel,
               tokenUsage.inputTokens,
               tokenUsage.outputTokens,
               tokenUsage.totalTokens,
@@ -2325,7 +2510,18 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       }
 
       if (!replyText) {
-        res.status(502).json({ error: 'No reply was returned. Please try again.' });
+        if (sawRateLimit) {
+          const retrySec = textChatCooldowns.getSoonestRetrySeconds(modelChain, cooldownScope);
+          const retryHint =
+            retrySec && retrySec > 0 ? ` Try again in ~${retrySec}s` : ' Wait briefly';
+          res.status(429).json({
+            error: `All Gemini text models are currently rate-limited (429).${retryHint} or check your Custom API Key in Settings.`,
+          });
+          return;
+        }
+        res.status(502).json({
+          error: lastCascadeErrorMsg || 'No reply was returned. Please try again.',
+        });
         return;
       }
 
@@ -2361,7 +2557,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         kind: 'message',
         inputMode: 'text',
         channel: 'text_dm',
-        model: textModel,
+        model: usedModel,
+        ...(usedFallback ? { fallback: usedFallback } : {}),
       };
 
       if (dbEnabled && userId) {
@@ -2444,7 +2641,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       res.status(201).json({
         userMessage,
         modelMessage,
-        model: textModel,
+        model: usedModel,
+        fallback: usedFallback,
+        ...(imageOmittedByFallback ? { imageOmittedByFallback: true } : {}),
         tokenUsage,
         lastMessageAt: modelCreatedAt.toISOString(),
       });

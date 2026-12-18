@@ -507,6 +507,8 @@ export async function saveDbMessage(personaId: string, entry: CaptionEntry): Pro
       grounded: Boolean(entry.grounded),
       transcriptId: entry.transcriptId,
       ...(entry.linkPreview ? { linkPreview: entry.linkPreview } : {}),
+      ...(entry.model ? { model: entry.model } : {}),
+      ...(entry.fallback ? { fallback: entry.fallback } : {}),
     }),
   });
 }
@@ -583,6 +585,8 @@ export interface TextChatResponse {
   userMessage: CaptionEntry;
   modelMessage: CaptionEntry;
   model: string;
+  fallback?: 'ollama' | null;
+  imageOmittedByFallback?: boolean;
   tokenUsage?: {
     inputTokens: number;
     outputTokens: number;

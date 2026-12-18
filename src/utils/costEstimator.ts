@@ -118,6 +118,17 @@ function roundUsd(amount: number): number {
   return Math.round(amount * 1_000_000) / 1_000_000;
 }
 
+export const TEXT_MODEL_REFERENCE_RATES: Record<
+  string,
+  { inputPerMillionUsd: number; outputPerMillionUsd: number }
+> = {
+  'gemini-4-hydrogen': { inputPerMillionUsd: 0.5, outputPerMillionUsd: 3.0 },
+  'gemini-3.8-flash': { inputPerMillionUsd: 0.3, outputPerMillionUsd: 2.5 },
+  'gemini-3.6-flash': { inputPerMillionUsd: 0.3, outputPerMillionUsd: 2.5 },
+  'gemini-3.5-flash-lite': { inputPerMillionUsd: 0.3, outputPerMillionUsd: 2.5 },
+  'gemini-3.1-flash-lite': { inputPerMillionUsd: 0.1, outputPerMillionUsd: 0.4 },
+};
+
 /**
  * Exact billed math for gemini-3.5-flash-lite from logged token counts
  * ($0.30 / 1M input, $2.50 / 1M output).
@@ -129,6 +140,31 @@ export function calculateFlashLiteCost(inputTokens: number, outputTokens: number
 
   const inputUsd = (safeIn / 1_000_000) * PAID_TIER_REFERENCE_RATES.flashLite.inputPerMillionUsd;
   const outputUsd = (safeOut / 1_000_000) * PAID_TIER_REFERENCE_RATES.flashLite.outputPerMillionUsd;
+  return roundUsd(inputUsd + outputUsd);
+}
+
+/**
+ * Reference Paid-Tier cost estimator for any logged Text DM or consolidation model.
+ * Local Ollama fallback models always return $0.
+ */
+export function calculateTextModelCost(
+  model: string | null | undefined,
+  inputTokens: number,
+  outputTokens: number
+): number {
+  const normalized = typeof model === 'string' ? model.trim().toLowerCase() : '';
+  if (normalized && !normalized.startsWith('gemini-')) {
+    return 0;
+  }
+  const safeIn = clampNonNegative(inputTokens);
+  const safeOut = clampNonNegative(outputTokens);
+  if (safeIn === 0 && safeOut === 0) return 0;
+
+  const rate =
+    (normalized ? TEXT_MODEL_REFERENCE_RATES[normalized] : undefined) ??
+    PAID_TIER_REFERENCE_RATES.flashLite;
+  const inputUsd = (safeIn / 1_000_000) * rate.inputPerMillionUsd;
+  const outputUsd = (safeOut / 1_000_000) * rate.outputPerMillionUsd;
   return roundUsd(inputUsd + outputUsd);
 }
 

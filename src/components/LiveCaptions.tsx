@@ -82,6 +82,8 @@ import type { PinnedMessageEntry } from '../utils/pinnedMessages';
 import type { VoiceEngineMode } from '../utils/settingsStorage';
 import { searchDbMessages } from '../utils/syncClient';
 import type { ComposerChannelMode } from '../utils/textChat';
+import { formatTextChatModelLabel } from '../utils/textChatCascade';
+import { getComposerSlashCommandHints } from '../utils/composerCommands';
 import { hexToRgba } from '../utils/visualizerMath';
 import { PersonaAvatar } from './PersonaAvatar';
 import { TranscriptImageLightbox } from './TranscriptImageLightbox';
@@ -678,9 +680,13 @@ export function LiveCaptions({
   const isDuplexLocked = effectiveComposerMode === 'duplex_locked';
   const canCompose =
     effectiveComposerMode === 'live_call' || effectiveComposerMode === 'text_dm';
+  const slashHints = useMemo(
+    () => (canCompose ? getComposerSlashCommandHints(draftText, personaName) : []),
+    [canCompose, draftText, personaName]
+  );
   const canSubmit =
     canCompose &&
-    !isTextChatSending &&
+    (!isTextChatSending || slashHints.length > 0) &&
     (draftText.trim().length > 0 || (isTextDmMode && Boolean(stagedImage)));
   const switchPrompt = resolveCallSwitchPrompt({
     isCallActive: isBrowsingOtherDuringCall,
@@ -2159,6 +2165,10 @@ export function LiveCaptions({
               const safeLinkPreview = entry.linkPreview
                 ? sanitizeCaptionLinkPreview(entry.linkPreview)
                 : null;
+              const modelBadgeLabel =
+                isModel && entry.model
+                  ? formatTextChatModelLabel(entry.model, entry.fallback ?? null)
+                  : '';
               return (
                 <Fragment key={entry.id}>
                   {showContextBoundaryBefore && (
@@ -2214,6 +2224,25 @@ export function LiveCaptions({
                           >
                             <Globe className="h-2.5 w-2.5" aria-hidden="true" />
                             <span>Searched web</span>
+                          </span>
+                        )}
+                        {modelBadgeLabel && (
+                          <span
+                            data-testid={`caption-model-tag-${entry.id}`}
+                            title={
+                              entry.fallback === 'ollama'
+                                ? `Local Ollama fallback (${entry.model})`
+                                : `Text DM model: ${entry.model}`
+                            }
+                            className={`inline-flex items-center rounded-full border px-1.5 py-0.5 font-mono text-[10px] leading-none transition-opacity ${
+                              entry.fallback === 'ollama'
+                                ? 'border-[#F0B232]/30 bg-[#262014]/80 text-[#E5C787]'
+                                : 'border-white/[0.06] bg-white/[0.03] text-[#7D828C] opacity-70 group-hover:opacity-100'
+                            }`}
+                          >
+                            {entry.fallback === 'ollama'
+                              ? `${modelBadgeLabel} · local`
+                              : modelBadgeLabel}
                           </span>
                         )}
                         {isPinned && (
@@ -2603,6 +2632,40 @@ export function LiveCaptions({
             </div>
           ) : (
             <div className="vesper-frost-surface flex flex-col rounded-2xl border border-hairline bg-elevated/90 p-2 shadow-[0_8px_28px_rgba(0,0,0,0.28)] backdrop-blur-md sm:px-3 sm:py-2">
+              {slashHints.length > 0 && (
+                <div
+                  data-testid="composer-slash-hints"
+                  className="mb-1.5 flex flex-wrap items-center gap-1.5 border-b border-hairline pb-1.5"
+                >
+                  {slashHints.map((hint) => (
+                    <button
+                      key={hint.command}
+                      type="button"
+                      onClick={() => {
+                        if (hint.command === '/help') {
+                          if (onSendText('/help')) {
+                            setDraftText('');
+                          }
+                        } else {
+                          setDraftText((curr) =>
+                            curr.trimStart().toLowerCase().startsWith(`${hint.command} `)
+                              ? curr
+                              : hint.insertText
+                          );
+                        }
+                        composerInputRef.current?.focus();
+                      }}
+                      className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-[#5865F2]/30 bg-[#5865F2]/10 px-2.5 py-0.5 text-[11px] text-[#B5BAC1] transition-colors hover:border-[#5865F2]/55 hover:bg-[#5865F2]/20 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                    >
+                      <code className="shrink-0 font-mono text-[11px] font-semibold text-[#C5CCFF]">
+                        {hint.usage}
+                      </code>
+                      <span className="truncate text-[#8B909A]">{hint.description}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
               {isTextDmMode && stagedImage && (
                 <div
                   data-testid="staged-dm-image-chip"
@@ -2682,6 +2745,16 @@ export function LiveCaptions({
                       type="text"
                       value={draftText}
                       onChange={(e) => setDraftText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (
+                          e.key === 'Tab' &&
+                          slashHints.length > 0 &&
+                          !draftText.trimStart().includes(' ')
+                        ) {
+                          e.preventDefault();
+                          setDraftText(slashHints[0].insertText);
+                        }
+                      }}
                       disabled={!canCompose}
                       placeholder={
                         effectiveComposerMode === 'live_call'

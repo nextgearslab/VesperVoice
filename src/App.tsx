@@ -86,12 +86,15 @@ import type {
   VisionHistoryByPersona,
 } from './utils/visionHistory';
 import {
+  addMemoryBulletItem,
+  addMemoryItem,
   composeSystemInstructionWithMemory,
   createDefaultPersonaMemory,
   createEmptyAboutYouProfile,
   formatMemoryInjectionLog,
   hasAboutYouProfileContent,
   MAX_CONSOLIDATION_TRANSCRIPT_LINES,
+  MAX_GLOBAL_MEMORY_CHARS,
   reconcileMemoryItemsWithRawText,
   resolveClientTimeZone,
   resolveMemoryItems,
@@ -101,6 +104,7 @@ import {
   sanitizeMemoryItems,
   serializeMemoryItemsToContent,
   shouldRunPostCallConsolidation,
+  togglePinMemoryItemById,
 } from './utils/memoryHelpers';
 import type { AboutYouProfile, MemoryItem, MemoryTranscriptLine } from './utils/memoryHelpers';
 import {
@@ -138,6 +142,8 @@ import {
   TEXT_DM_AUTO_CONSOLIDATE_TURNS,
   trimTextChatHistory,
 } from './utils/textChat';
+import { formatTextChatModelLabel } from './utils/textChatCascade';
+import { parseComposerSlashCommand } from './utils/composerCommands';
 import {
   formatPersonaMarkdownExport,
   sanitizeMarkdownExportFilename,
@@ -248,7 +254,7 @@ function isTypingTarget(target: EventTarget | null): boolean {
 }
 
 function buildSyncedMessageFingerprint(entry: CaptionEntry): string {
-  return `${entry.text}|${entry.interrupted ? 1 : 0}|${entry.grounded ? 1 : 0}|${entry.imageThumbnail ? entry.imageThumbnail.length : 0}|${entry.linkPreview ? `${entry.linkPreview.finalUrl}::${entry.linkPreview.title}` : ''}`;
+  return `${entry.text}|${entry.interrupted ? 1 : 0}|${entry.grounded ? 1 : 0}|${entry.imageThumbnail ? entry.imageThumbnail.length : 0}|${entry.linkPreview ? `${entry.linkPreview.finalUrl}::${entry.linkPreview.title}` : ''}|${entry.model ?? ''}|${entry.fallback ?? ''}`;
 }
 
 function resolveBrowserTimeZone(): string {
@@ -1451,16 +1457,18 @@ export default function App() {
     ]
   );
 
-  const handleSavePersonaMemory = useCallback(
-    async (patch: {
-      content?: string;
-      items?: MemoryItem[];
-      memoryEnabled?: boolean;
-      autoUpdate?: boolean;
-      useGlobalMemory?: boolean;
-      injectRecaps?: boolean;
-    }) => {
-      const personaId = activePersona.id;
+  const savePersonaMemoryForId = useCallback(
+    async (
+      personaId: string,
+      patch: {
+        content?: string;
+        items?: MemoryItem[];
+        memoryEnabled?: boolean;
+        autoUpdate?: boolean;
+        useGlobalMemory?: boolean;
+        injectRecaps?: boolean;
+      }
+    ) => {
       const nowIso = new Date().toISOString();
       if (authEnabled && authUser && dbHydrated) {
         const res = await saveDbPersonaMemory(personaId, patch);
@@ -1547,7 +1555,21 @@ export default function App() {
         });
       }
     },
-    [activePersona.id, authEnabled, authUser, dbHydrated]
+    [authEnabled, authUser, dbHydrated]
+  );
+
+  const handleSavePersonaMemory = useCallback(
+    async (patch: {
+      content?: string;
+      items?: MemoryItem[];
+      memoryEnabled?: boolean;
+      autoUpdate?: boolean;
+      useGlobalMemory?: boolean;
+      injectRecaps?: boolean;
+    }) => {
+      await savePersonaMemoryForId(activePersona.id, patch);
+    },
+    [activePersona.id, savePersonaMemoryForId]
   );
 
   const handleSaveGlobalMemory = useCallback(
@@ -3156,6 +3178,25 @@ export default function App() {
             });
           });
 
+          const modelLabel = formatTextChatModelLabel(result.model, result.fallback ?? null);
+          if (modelLabel) {
+            logActiveActivityEvent(
+              result.fallback === 'ollama' ? 'warning' : 'info',
+              `Text DM · ${modelLabel}`,
+              result.fallback === 'ollama'
+                ? `Local Ollama fallback (${result.model}) — Gemini models busy`
+                : `${targetPersona.name} · ${result.model}`
+            );
+          }
+          if (result.fallback === 'ollama' && result.imageOmittedByFallback) {
+            pushToast({
+              title: `Replied via local ${modelLabel} (text-only fallback)`,
+              detail:
+                'Gemini models were unavailable, so the local fallback replied to your text without viewing the attached image.',
+              severity: 'warning',
+            });
+          }
+
           // Silent background Living Memory checkpoint every 12 off-call DM turns (6 exchanges)
           const nextTurnCount =
             (textDmTurnsSinceConsolidationRef.current.get(targetPersonaId) ?? 0) + 2;
@@ -3211,11 +3252,184 @@ export default function App() {
 
       return true;
     },
-    [authEnabled, authUser, customApiKey, dbHydrated, pushToast, runMemoryConsolidation]
+    [
+      authEnabled,
+      authUser,
+      customApiKey,
+      dbHydrated,
+      logActiveActivityEvent,
+      pushToast,
+      runMemoryConsolidation,
+    ]
+  );
+
+  const handleComposerSlashCommand = useCallback(
+    (rawText: string): boolean | null => {
+      const parsed = parseComposerSlashCommand(rawText);
+      if (!parsed) return null;
+
+      if (parsed.type === 'help') {
+        showToast(
+          'Slash commands: /mem <fact> (pin to persona memory) · /global <fact> (add to Global Memory) · /help'
+        );
+        return true;
+      }
+
+      if (parsed.type === 'mem_empty') {
+        pushToast({
+          title: `Usage: ${parsed.command} <fact>`,
+          detail: `Pins a bullet directly to ${activePersona.name}'s memory (no API call).`,
+          severity: 'info',
+        });
+        return false;
+      }
+
+      if (parsed.type === 'global_empty') {
+        pushToast({
+          title: 'Usage: /global <fact>',
+          detail: 'Adds a bullet directly to Global Memory (no API call).',
+          severity: 'info',
+        });
+        return false;
+      }
+
+      if (parsed.type === 'mem') {
+        const targetPersonaId = activePersona.id;
+        const targetPersonaName = activePersona.name;
+        const fact = parsed.fact;
+        const preview = fact.length > 72 ? `${fact.slice(0, 71)}…` : fact;
+
+        void (async () => {
+          try {
+            let bundle = getPersonaMemoryBundle(memoryStoreRef.current, targetPersonaId);
+            if (
+              authEnabled &&
+              authUser &&
+              dbHydrated &&
+              !memoryStoreRef.current.byPersona[targetPersonaId]
+            ) {
+              const hydrated = await fetchDbPersonaMemory(targetPersonaId);
+              bundle = hydrated;
+              setMemoryStore((prev) => ({
+                ...prev,
+                byPersona: {
+                  ...prev.byPersona,
+                  [targetPersonaId]: hydrated,
+                },
+              }));
+            }
+
+            const existingItems = resolveMemoryItems(
+              bundle.memory.items,
+              bundle.memory.content,
+              bundle.memory.updatedAt
+            );
+            const addedRes = addMemoryItem(existingItems, fact);
+            if (addedRes.added) {
+              const pinnedItems = addedRes.items.map((item, idx) =>
+                idx === addedRes.items.length - 1 ? { ...item, pinned: true } : item
+              );
+              const nextContent = serializeMemoryItemsToContent(pinnedItems);
+              await savePersonaMemoryForId(targetPersonaId, {
+                items: pinnedItems,
+                content: nextContent,
+              });
+              showToast(`Pinned to ${targetPersonaName}'s memory: "${preview}"`);
+              logActiveActivityEvent(
+                'memory',
+                `Pinned via ${parsed.command} to ${targetPersonaName}`,
+                fact
+              );
+            } else if (addedRes.duplicate) {
+              const normalizedFact = fact.replace(/\s+/g, ' ').trim().replace(/[.!]+$/, '').toLowerCase();
+              const matching = existingItems.find(
+                (item) =>
+                  item.text.replace(/\s+/g, ' ').trim().replace(/[.!]+$/, '').toLowerCase() ===
+                  normalizedFact
+              );
+              if (matching && !matching.pinned) {
+                const pinnedRes = togglePinMemoryItemById(existingItems, matching.id);
+                await savePersonaMemoryForId(targetPersonaId, {
+                  items: pinnedRes.items,
+                  content: pinnedRes.content,
+                });
+                showToast(`Pinned existing memory for ${targetPersonaName}: "${preview}"`);
+                logActiveActivityEvent(
+                  'memory',
+                  `Pinned existing fact via ${parsed.command} for ${targetPersonaName}`,
+                  fact
+                );
+              } else {
+                showToast(`Already pinned in ${targetPersonaName}'s memory.`);
+              }
+            }
+          } catch (err) {
+            pushToast({
+              title: `Could not save to ${targetPersonaName}'s memory`,
+              detail: err instanceof Error ? err.message : 'Please try again.',
+              severity: 'error',
+            });
+          }
+        })();
+
+        return true;
+      }
+
+      if (parsed.type === 'global') {
+        const fact = parsed.fact;
+        const preview = fact.length > 72 ? `${fact.slice(0, 71)}…` : fact;
+
+        void (async () => {
+          try {
+            const currentGlobalContent = memoryStoreRef.current.global.content;
+            const addedRes = addMemoryBulletItem(
+              currentGlobalContent,
+              fact,
+              MAX_GLOBAL_MEMORY_CHARS
+            );
+            if (addedRes.duplicate) {
+              showToast('Already saved in Global Memory.');
+              return;
+            }
+            if (addedRes.added) {
+              await handleSaveGlobalMemory({ content: addedRes.content });
+              showToast(`Saved to Global Memory: "${preview}"`);
+              logActiveActivityEvent('memory', 'Added via /global', fact);
+            }
+          } catch (err) {
+            pushToast({
+              title: 'Could not save to Global Memory',
+              detail: err instanceof Error ? err.message : 'Please try again.',
+              severity: 'error',
+            });
+          }
+        })();
+
+        return true;
+      }
+
+      return null;
+    },
+    [
+      activePersona.id,
+      activePersona.name,
+      authEnabled,
+      authUser,
+      dbHydrated,
+      handleSaveGlobalMemory,
+      logActiveActivityEvent,
+      pushToast,
+      savePersonaMemoryForId,
+      showToast,
+    ]
   );
 
   const sendTextMessage = useCallback(
     (text: string) => {
+      const slashHandled = handleComposerSlashCommand(text);
+      if (slashHandled !== null) {
+        return slashHandled;
+      }
       if (composerMode === 'live_call') {
         if (
           !shouldAllowMidCallMessaging({
@@ -3259,6 +3473,7 @@ export default function App() {
       activePersona.id,
       composerMode,
       exitHistoricalJumpView,
+      handleComposerSlashCommand,
       isCallActive,
       isDuplexMode,
       liveCall,

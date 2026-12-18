@@ -18,6 +18,8 @@ export interface CaptionEntry {
   imageFullUrl?: string;
   linkPreview?: CaptionLinkPreview;
   inputMode?: CaptionInputMode;
+  model?: string;
+  fallback?: 'ollama' | null;
   kind?: 'message' | 'divider';
 }
 
