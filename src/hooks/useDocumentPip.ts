@@ -133,28 +133,33 @@ export function useDocumentPip(options?: UseDocumentPipOptions): UseDocumentPipR
       };
     }
 
+    let pipWindow: Window | null = null;
     try {
       const dims = buildPipWindowOptions({
         hasMicHealthAlert,
         width: customWidth,
         height: customHeight,
       });
-      const pipWindow = await api.requestWindow(dims);
-      pipWindowRef.current = pipWindow;
-      pipWindow.document.title = title;
+      const openedWindow = await api.requestWindow(dims);
+      pipWindow = openedWindow;
+      pipWindowRef.current = openedWindow;
+      openedWindow.document.title = title;
 
-      copyStylesToPipDocument(document, pipWindow.document);
+      copyStylesToPipDocument(document, openedWindow.document);
 
-      const container = pipWindow.document.createElement('div');
+      const container = openedWindow.document.createElement('div');
       container.id = 'vesper-pip-root';
       container.style.width = '100%';
       container.style.height = '100%';
-      pipWindow.document.body.appendChild(container);
+      openedWindow.document.body.appendChild(container);
 
-      pipWindow.addEventListener(
+      openedWindow.addEventListener(
         'pagehide',
         () => {
-          cleanupPipState();
+          // Only clear state if this window is still the tracked one (avoid clobbering a newer pop-out)
+          if (pipWindowRef.current === openedWindow) {
+            cleanupPipState();
+          }
         },
         { once: true }
       );
@@ -162,6 +167,13 @@ export function useDocumentPip(options?: UseDocumentPipOptions): UseDocumentPipR
       setPipContainer(container);
       return { ok: true };
     } catch (err) {
+      if (pipWindow && !pipWindow.closed) {
+        try {
+          pipWindow.close();
+        } catch {
+          // Ignore close errors on a half-initialized pop-out
+        }
+      }
       cleanupPipState();
       return {
         ok: false,

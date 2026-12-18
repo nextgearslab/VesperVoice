@@ -1941,6 +1941,15 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
       let latestSpokenAt: Date | null = null;
       for (const msg of sanitized) {
+        // Drop any semantic embedding whose source text is about to change so re-index stays honest
+        await pool.query(
+          `DELETE FROM message_embeddings e
+           USING messages m
+           WHERE e.user_id = $1 AND e.persona_id = $2 AND e.message_id = $3
+             AND m.user_id = e.user_id AND m.persona_id = e.persona_id AND m.id = e.message_id
+             AND m.text IS DISTINCT FROM $4`,
+          [auth.userId, personaId, msg.id, msg.text]
+        );
         await pool.query(
           `INSERT INTO messages (id, persona_id, user_id, role, text, image_data_url, input_mode, has_image, attachment_count, meta_json, created_at)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11)

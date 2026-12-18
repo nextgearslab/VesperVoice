@@ -2504,6 +2504,12 @@ export default function App() {
           delete nextMap[id];
           return nextMap;
         });
+        setMemoryHistoryByPersona((prev) => {
+          if (!(id in prev)) return prev;
+          const nextMap = { ...prev };
+          delete nextMap[id];
+          return nextMap;
+        });
       }
       if (deleted && authEnabled && authUser && dbHydrated) {
         void deleteDbPersona(id).catch(() => {});
