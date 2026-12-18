@@ -47,6 +47,7 @@ import { SnowfallOverlay } from './components/SnowfallOverlay';
 import { StatsModal } from './components/StatsModal';
 import { TelemetryStrip } from './components/TelemetryStrip';
 import { VisionPreviewStage } from './components/VisionPreviewStage';
+import { VisionTimelineDialog } from './components/VisionTimelineDialog';
 import { VoiceStage } from './components/VoiceStage';
 import { DEFAULT_LIVE_MODEL_ID } from './constants/defaultPrompt';
 import type { LiveModelId } from './constants/defaultPrompt';
@@ -61,7 +62,17 @@ import { formatImportToastMessage } from './utils/backupTransfer';
 import type { MergeImportResult } from './utils/backupTransfer';
 import { deleteCaptionById, extractSpokenCaptions, formatCallDuration, isDividerEntry } from './utils/captions';
 import type { CaptionEntry } from './utils/captions';
+import { computeContextWindowBoundary } from './utils/contextWindow';
 import { imageBlobToVisionFrame } from './utils/imageFrame';
+import {
+  appendVisionHistoryForPersona,
+  clearVisionHistoryForPersona,
+  getVisionHistoryForPersona,
+} from './utils/visionHistory';
+import type {
+  VisionFrameCaptureInput,
+  VisionHistoryByPersona,
+} from './utils/visionHistory';
 import {
   composeSystemInstructionWithMemory,
   createDefaultPersonaMemory,
@@ -242,6 +253,8 @@ export default function App() {
   const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
   const [statsOpen, setStatsOpen] = useState(false);
   const [personaStatsOpen, setPersonaStatsOpen] = useState(false);
+  const [visionTimelineOpen, setVisionTimelineOpen] = useState(false);
+  const [visionHistoryByPersona, setVisionHistoryByPersona] = useState<VisionHistoryByPersona>({});
   const [cachedAllTimeStats, setCachedAllTimeStats] = useState<UserStatsResponse | null>(null);
   const [adminOpen, setAdminOpen] = useState(false);
   const [memoryStore, setMemoryStore] = useState<LocalMemoryStoreState>(() =>
@@ -595,6 +608,24 @@ export default function App() {
     []
   );
 
+  const handleVisionFrameSent = useCallback(
+    (personaId: string, frame: VisionFrameCaptureInput) => {
+      setVisionHistoryByPersona((prev) => appendVisionHistoryForPersona(prev, personaId, frame));
+    },
+    []
+  );
+
+  const handleClearVisionHistory = useCallback(
+    (personaId: string, personaName?: string) => {
+      setVisionHistoryByPersona((prev) => clearVisionHistoryForPersona(prev, personaId));
+      setVisionTimelineOpen(false);
+      if (personaName) {
+        showToast(`Cleared vision frame history for ${personaName}.`);
+      }
+    },
+    [showToast]
+  );
+
   const activeMemoryBundle = getPersonaMemoryBundle(memoryStore, activePersona.id);
   const callMemoryBundle = getPersonaMemoryBundle(memoryStore, callPersona.id);
 
@@ -661,6 +692,7 @@ export default function App() {
     aiVolume,
     onUpdatePersonaCaptions: handleUpdatePersonaCaptions,
     onUpdatePersonaHandle: handleUpdatePersonaHandle,
+    onVisionFrameSent: handleVisionFrameSent,
     onNotice: pushToast,
   });
 
@@ -674,6 +706,7 @@ export default function App() {
     callChimesEnabled,
     aiVolume,
     onUpdatePersonaCaptions: handleUpdatePersonaCaptions,
+    onVisionFrameSent: handleVisionFrameSent,
     onNotice: pushToast,
   });
 
@@ -1318,6 +1351,8 @@ export default function App() {
     setMemoryDrawerOpen(false);
     setStatsOpen(false);
     setPersonaStatsOpen(false);
+    setVisionTimelineOpen(false);
+    setVisionHistoryByPersona({});
     setCachedAllTimeStats(null);
     setAdminOpen(false);
     setMemoryStore({
@@ -1680,6 +1715,7 @@ export default function App() {
       setPersonaStore(next);
       if (deleted) {
         textDmTurnsSinceConsolidationRef.current.delete(id);
+        setVisionHistoryByPersona((prev) => clearVisionHistoryForPersona(prev, id));
         setStagedTextChatImageByPersona((prev) => {
           if (!(id in prev)) return prev;
           const nextMap = { ...prev };
@@ -1870,6 +1906,8 @@ export default function App() {
     );
     setPersonaStore((prev) => clearPersonaChatInStore(prev, personaId));
     clearSyncedFingerprintsForPersona(personaId);
+    setVisionHistoryByPersona((prev) => clearVisionHistoryForPersona(prev, personaId));
+    setVisionTimelineOpen(false);
     setMemoryStore((prev) => resetPersonaMemoryInStore(prev, personaId));
     if (authEnabled && authUser && dbHydrated) {
       void resetDbPersona(personaId, 'full')
@@ -2356,6 +2394,7 @@ export default function App() {
         memoryDrawerOpen ||
         statsOpen ||
         personaStatsOpen ||
+        visionTimelineOpen ||
         adminOpen ||
         personaModalState.open
       ) {
@@ -2386,12 +2425,13 @@ export default function App() {
     personaStatsOpen,
     settingsOpen,
     statsOpen,
+    visionTimelineOpen,
   ]);
 
   // Global keyboard shortcuts: M to toggle mute, Space for Push-to-Talk
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (settingsOpen || activityLogOpen || memoryDrawerOpen || statsOpen || personaStatsOpen || adminOpen || personaModalState.open) return;
+      if (settingsOpen || activityLogOpen || memoryDrawerOpen || statsOpen || personaStatsOpen || visionTimelineOpen || adminOpen || personaModalState.open) return;
       if (isTypingTarget(event.target)) return;
 
       // Push-to-Talk: Hold Space to talk (ignore button focus so Space doesn't double-click)
@@ -2449,6 +2489,7 @@ export default function App() {
     settingsOpen,
     statsOpen,
     toggleMute,
+    visionTimelineOpen,
   ]);
 
   const handleCallToggle = () => {
@@ -2557,6 +2598,34 @@ export default function App() {
 
   const headerPersonaStatsLabel = formatHeaderPersonaStatsLabel(
     activePersonaHeaderStats.totalDurationSeconds
+  );
+
+  const activePersonaVisionFrames = getVisionHistoryForPersona(
+    visionHistoryByPersona,
+    activePersona.id
+  );
+  const callPersonaVisionFrames = getVisionHistoryForPersona(
+    visionHistoryByPersona,
+    resolvedCallPersona.id
+  );
+  const activeContextBoundary = useMemo(
+    () =>
+      computeContextWindowBoundary({
+        captions: activePersona.captions,
+        composerMode,
+        isViewingActiveLive1: isViewingCallPersona && !isDuplexMode && status !== 'idle',
+        viewedPersonaId: activePersona.id,
+        liveContextState: liveCall.liveContextState,
+      }),
+    [
+      activePersona.captions,
+      activePersona.id,
+      composerMode,
+      isDuplexMode,
+      isViewingCallPersona,
+      liveCall.liveContextState,
+      status,
+    ]
   );
 
   if (!authChecked) {
@@ -3051,11 +3120,15 @@ export default function App() {
               watchTrackLabel={watchTrackLabel}
               cameraFacingMode={cameraFacingMode}
               lastSentFrame={lastSentFrame}
+              visionFrames={callPersonaVisionFrames}
               voiceMode={voiceMode}
               watchNextFrameSeconds={watchNextFrameSeconds}
               onSwitchScreen={() => void switchWatchScreen()}
               onFlipCamera={() => void flipWatchCamera()}
               onStopSharing={stopScreenWatch}
+              onClearVisionHistory={() =>
+                handleClearVisionHistory(resolvedCallPersona.id, resolvedCallPersona.name)
+              }
             />
           )}
 
@@ -3086,6 +3159,9 @@ export default function App() {
               activeMemoryBundle.memory.content.trim().length > 0 ||
               activeMemoryBundle.summaries.length > 0
             }
+            visionFrameCount={activePersonaVisionFrames.length}
+            onOpenVisionTimeline={() => setVisionTimelineOpen(true)}
+            contextBoundary={activeContextBoundary}
             onClearChat={handleClearChat}
             onFullReset={handleFullReset}
             onDeleteCaption={handleDeleteCaption}
@@ -3462,6 +3538,14 @@ export default function App() {
         onStatsLoaded={handleStatsSnapshotLoaded}
         onOpenFullStats={() => setStatsOpen(true)}
         onClose={() => setPersonaStatsOpen(false)}
+      />
+
+      <VisionTimelineDialog
+        isOpen={visionTimelineOpen}
+        personaName={activePersona.name}
+        frames={activePersonaVisionFrames}
+        onClearHistory={() => handleClearVisionHistory(activePersona.id, activePersona.name)}
+        onClose={() => setVisionTimelineOpen(false)}
       />
 
       {authEnabled && authUser?.role === 'admin' && (

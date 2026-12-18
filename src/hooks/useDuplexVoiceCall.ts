@@ -35,6 +35,7 @@ import type {
   TransmittedVisionFrame,
   VisionWatchSource,
 } from '../utils/imageFrame';
+import type { VisionFrameCaptureInput } from '../utils/visionHistory';
 import type { Persona } from '../utils/personaStorage';
 import {
   evaluateLastServerPacketState,
@@ -63,6 +64,7 @@ export interface UseDuplexVoiceCallParams {
     personaId: string,
     updater: (prev: CaptionEntry[]) => CaptionEntry[]
   ) => void;
+  onVisionFrameSent?: (personaId: string, frame: VisionFrameCaptureInput) => void;
   onNotice?: (notice: CallNotice) => void;
 }
 
@@ -137,6 +139,7 @@ export function useDuplexVoiceCall({
   callChimesEnabled,
   aiVolume,
   onUpdatePersonaCaptions,
+  onVisionFrameSent,
   onNotice,
 }: UseDuplexVoiceCallParams): UseDuplexVoiceCallResult {
   const [status, setStatus] = useState<CallStatus>('idle');
@@ -191,6 +194,9 @@ export function useDuplexVoiceCall({
 
   const onUpdateCaptionsRef = useRef(onUpdatePersonaCaptions);
   onUpdateCaptionsRef.current = onUpdatePersonaCaptions;
+
+  const onVisionFrameSentRef = useRef(onVisionFrameSent);
+  onVisionFrameSentRef.current = onVisionFrameSent;
 
   const onNoticeRef = useRef(onNotice);
   onNoticeRef.current = onNotice;
@@ -920,14 +926,24 @@ export function useDuplexVoiceCall({
                   }
             );
             if (sent) {
+              const sentAt = Date.now();
               frameSeqRef.current += 1;
               setLastSentFrame({
                 dataUrl: frame.dataUrl,
                 width: frame.width,
                 height: frame.height,
                 byteSize: frame.byteSize,
-                sentAt: Date.now(),
+                sentAt,
                 seq: frameSeqRef.current,
+              });
+              const targetPersonaId = callPersonaIdRef.current ?? activePersonaRef.current.id;
+              onVisionFrameSentRef.current?.(targetPersonaId, {
+                source,
+                dataUrl: frame.dataUrl,
+                width: frame.width,
+                height: frame.height,
+                byteLength: frame.byteSize,
+                timestamp: sentAt,
               });
             }
           },

@@ -1,0 +1,639 @@
+import {
+  Camera,
+  ChevronLeft,
+  ChevronRight,
+  Eye,
+  Monitor,
+  Trash2,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import type {
+  KeyboardEvent as ReactKeyboardEvent,
+  PointerEvent as ReactPointerEvent,
+} from 'react';
+import {
+  clampVisionPan,
+  clampVisionZoom,
+  formatVisionZoomPercent,
+  stepVisionZoom,
+  VISION_ZOOM_MAX,
+  VISION_ZOOM_MIN,
+  VISION_ZOOM_PRESETS,
+} from '../utils/imageFrame';
+import type { VisionPanOffset } from '../utils/imageFrame';
+import {
+  formatVisionFrameMeta,
+  formatVisionFrameTime,
+  MAX_VISION_HISTORY,
+  resolveSelectedVisionFrame,
+  stepVisionFrameScrub,
+} from '../utils/visionHistory';
+import type { VisionHistoryFrame } from '../utils/visionHistory';
+
+interface VisionTimelineDialogProps {
+  isOpen: boolean;
+  personaName: string;
+  frames: readonly VisionHistoryFrame[];
+  onClearHistory: () => void;
+  onClose: () => void;
+}
+
+function getPointerDistance(
+  a: { x: number; y: number },
+  b: { x: number; y: number }
+): number {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+export function VisionTimelineDialog({
+  isOpen,
+  personaName,
+  frames,
+  onClearHistory,
+  onClose,
+}: VisionTimelineDialogProps) {
+  const [selectedFrameId, setSelectedFrameId] = useState<string | null>(null);
+  const [zoom, setZoom] = useState<number>(VISION_ZOOM_MIN);
+  const [pan, setPan] = useState<VisionPanOffset>({ x: 0, y: 0 });
+  const [isInteracting, setIsInteracting] = useState(false);
+
+  const modalTitleId = useId();
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const filmstripRef = useRef<HTMLDivElement | null>(null);
+  const prevOpenRef = useRef(false);
+
+  const zoomRef = useRef<number>(zoom);
+  zoomRef.current = zoom;
+  const panRef = useRef<VisionPanOffset>(pan);
+  panRef.current = pan;
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const dragOriginRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    basePan: VisionPanOffset;
+  } | null>(null);
+  const pinchOriginRef = useRef<{ initialDistance: number; baseZoom: number } | null>(null);
+  const backdropPressedOutsideRef = useRef(false);
+
+  const resolved = resolveSelectedVisionFrame(frames, selectedFrameId);
+  const activeFrame = resolved.frame;
+  const activeIndex = resolved.index;
+
+  const getStageDimensions = useCallback(() => {
+    const el = stageRef.current;
+    if (!el) return { width: 800, height: 500 };
+    const rect = el.getBoundingClientRect();
+    return { width: rect.width || 800, height: rect.height || 500 };
+  }, []);
+
+  const resetZoomToFit = useCallback(() => {
+    setZoom(VISION_ZOOM_MIN);
+    setPan({ x: 0, y: 0 });
+  }, []);
+
+  const applyZoom = useCallback(
+    (nextScale: number, resetCenterIfFit = true) => {
+      const clampedScale = clampVisionZoom(nextScale);
+      setZoom(clampedScale);
+      if (clampedScale <= VISION_ZOOM_MIN && resetCenterIfFit) {
+        setPan({ x: 0, y: 0 });
+      } else {
+        const dims = getStageDimensions();
+        setPan((prev) => clampVisionPan(prev, clampedScale, dims));
+      }
+    },
+    [getStageDimensions]
+  );
+
+  const requestClose = useCallback(() => {
+    const dialog = dialogRef.current;
+    if (dialog && dialog.open) {
+      dialog.close();
+    } else {
+      onClose();
+    }
+  }, [onClose]);
+
+  // Default to newest frame each time the timeline dialog opens
+  useEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = isOpen;
+    if (isOpen && !wasOpen) {
+      setSelectedFrameId(frames.length > 0 ? frames[frames.length - 1].id : null);
+      resetZoomToFit();
+    }
+  }, [frames, isOpen, resetZoomToFit]);
+
+  // Close cleanly if frames become empty while open
+  useEffect(() => {
+    if (isOpen && frames.length === 0) {
+      requestClose();
+    }
+  }, [frames.length, isOpen, requestClose]);
+
+  // Sync native top-layer <dialog>
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+
+    if (isOpen && frames.length > 0) {
+      if (!dialog.open) {
+        try {
+          dialog.showModal();
+        } catch {
+          // Ignore if already open or detached
+        }
+      }
+    } else if (dialog.open) {
+      try {
+        dialog.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }, [frames.length, isOpen]);
+
+  // Keep selected thumbnail scrolled into view inside the filmstrip
+  useEffect(() => {
+    if (!isOpen || !activeFrame) return;
+    const strip = filmstripRef.current;
+    if (!strip) return;
+    const tile = strip.querySelector<HTMLElement>(`[data-vision-tile-id="${activeFrame.id}"]`);
+    if (tile && typeof tile.scrollIntoView === 'function') {
+      tile.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }, [activeFrame, isOpen]);
+
+  // Non-passive mouse-wheel zoom inside stage
+  useEffect(() => {
+    if (!isOpen) return;
+    const stage = stageRef.current;
+    if (!stage) return;
+
+    const handleWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      if (event.deltaY === 0) return;
+      const direction = event.deltaY < 0 ? 'in' : 'out';
+      applyZoom(stepVisionZoom(zoomRef.current, direction));
+    };
+
+    stage.addEventListener('wheel', handleWheel, { passive: false });
+    return () => {
+      stage.removeEventListener('wheel', handleWheel);
+    };
+  }, [applyZoom, isOpen]);
+
+  const scrubFrame = useCallback(
+    (direction: 'prev' | 'next') => {
+      if (frames.length === 0) return;
+      const nextId = stepVisionFrameScrub({
+        frames,
+        selectedFrameId: activeFrame?.id ?? null,
+        direction,
+        allowReturnToLive: false,
+      });
+      if (nextId) {
+        setSelectedFrameId(nextId);
+        const dims = getStageDimensions();
+        setPan((prev) => clampVisionPan(prev, zoomRef.current, dims));
+      }
+    },
+    [activeFrame?.id, frames, getStageDimensions]
+  );
+
+  const handleStagePointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 && event.pointerType === 'mouse') return;
+    const stage = stageRef.current;
+    if (!stage) return;
+
+    try {
+      stage.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic event errors
+    }
+
+    activePointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+
+    if (activePointersRef.current.size === 2) {
+      const [first, second] = Array.from(activePointersRef.current.values());
+      pinchOriginRef.current = {
+        initialDistance: Math.max(10, getPointerDistance(first, second)),
+        baseZoom: zoomRef.current,
+      };
+      dragOriginRef.current = null;
+      setIsInteracting(true);
+    } else if (activePointersRef.current.size === 1 && zoomRef.current > VISION_ZOOM_MIN) {
+      dragOriginRef.current = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        basePan: panRef.current,
+      };
+      pinchOriginRef.current = null;
+      setIsInteracting(true);
+    }
+  }, []);
+
+  const handleStagePointerMove = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (!activePointersRef.current.has(event.pointerId)) return;
+      activePointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+
+      if (activePointersRef.current.size === 2 && pinchOriginRef.current) {
+        const [first, second] = Array.from(activePointersRef.current.values());
+        const currentDistance = getPointerDistance(first, second);
+        const ratio = currentDistance / pinchOriginRef.current.initialDistance;
+        applyZoom(pinchOriginRef.current.baseZoom * ratio);
+        return;
+      }
+
+      const drag = dragOriginRef.current;
+      if (drag && drag.pointerId === event.pointerId && zoomRef.current > VISION_ZOOM_MIN) {
+        const dx = event.clientX - drag.startX;
+        const dy = event.clientY - drag.startY;
+        const dims = getStageDimensions();
+        setPan(
+          clampVisionPan(
+            { x: drag.basePan.x + dx, y: drag.basePan.y + dy },
+            zoomRef.current,
+            dims
+          )
+        );
+      }
+    },
+    [applyZoom, getStageDimensions]
+  );
+
+  const handleStagePointerUpOrCancel = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    activePointersRef.current.delete(event.pointerId);
+    if (dragOriginRef.current?.pointerId === event.pointerId) {
+      dragOriginRef.current = null;
+    }
+    if (activePointersRef.current.size < 2) {
+      pinchOriginRef.current = null;
+    }
+    if (activePointersRef.current.size === 0) {
+      setIsInteracting(false);
+    }
+  }, []);
+
+  const handleStageDoubleClick = useCallback(() => {
+    if (zoomRef.current > VISION_ZOOM_MIN) {
+      resetZoomToFit();
+    } else {
+      applyZoom(2);
+    }
+  }, [applyZoom, resetZoomToFit]);
+
+  const handleDialogKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDialogElement>) => {
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        scrubFrame('prev');
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        scrubFrame('next');
+      } else if (event.key === '+' || event.key === '=') {
+        event.preventDefault();
+        applyZoom(stepVisionZoom(zoomRef.current, 'in'));
+      } else if (event.key === '-' || event.key === '_') {
+        event.preventDefault();
+        applyZoom(stepVisionZoom(zoomRef.current, 'out'));
+      } else if (event.key === '0') {
+        event.preventDefault();
+        resetZoomToFit();
+      }
+    },
+    [applyZoom, resetZoomToFit, scrubFrame]
+  );
+
+  // Fallback light-dismiss for browsers without native `closedby="any"`
+  const handleDialogPointerDown = useCallback((event: ReactPointerEvent<HTMLDialogElement>) => {
+    const dialog = dialogRef.current;
+    if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return;
+    const rect = dialog.getBoundingClientRect();
+    backdropPressedOutsideRef.current =
+      event.clientX < rect.left ||
+      event.clientX > rect.right ||
+      event.clientY < rect.top ||
+      event.clientY > rect.bottom;
+  }, []);
+
+  const handleDialogPointerUp = useCallback(
+    (event: ReactPointerEvent<HTMLDialogElement>) => {
+      const dialog = dialogRef.current;
+      if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return;
+      const rect = dialog.getBoundingClientRect();
+      const isOutside =
+        event.clientX < rect.left ||
+        event.clientX > rect.right ||
+        event.clientY < rect.top ||
+        event.clientY > rect.bottom;
+      if (backdropPressedOutsideRef.current && isOutside) {
+        requestClose();
+      }
+      backdropPressedOutsideRef.current = false;
+    },
+    [requestClose]
+  );
+
+  const isAtFit = zoom <= VISION_ZOOM_MIN && pan.x === 0 && pan.y === 0;
+  const canStepPrev = activeIndex > 0;
+  const canStepNext = activeIndex >= 0 && activeIndex < frames.length - 1;
+  const dialogExtraProps = { closedby: 'any' } as Record<string, string>;
+
+  return (
+    <dialog
+      ref={dialogRef}
+      {...dialogExtraProps}
+      aria-labelledby={modalTitleId}
+      data-testid="vision-timeline-dialog"
+      onClose={() => {
+        setIsInteracting(false);
+        activePointersRef.current.clear();
+        dragOriginRef.current = null;
+        pinchOriginRef.current = null;
+        resetZoomToFit();
+        onClose();
+      }}
+      onKeyDown={handleDialogKeyDown}
+      onPointerDown={handleDialogPointerDown}
+      onPointerUp={handleDialogPointerUp}
+      className="m-auto h-[calc(100dvh-1.25rem)] w-[calc(100vw-1.25rem)] max-h-[95dvh] max-w-[1440px] flex-col overflow-hidden rounded-2xl border border-[#2F3340] bg-[#0D0E10] p-0 text-[#F2F3F5] shadow-2xl backdrop:bg-black/80 backdrop:backdrop-blur-sm open:flex sm:h-[90dvh] sm:w-[92vw]"
+    >
+      {activeFrame && (
+        <>
+          <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-hairline bg-sidebar px-3.5 py-2.5 sm:px-5">
+            <div className="flex min-w-0 items-center gap-2 text-xs sm:text-[13px]">
+              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[#5865F2]/35 bg-[#5865F2]/15 text-[#9BA6FA]">
+                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+              </span>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <h1 id={modalTitleId} className="truncate font-semibold text-[#F2F3F5]">
+                    What It Saw · {personaName}
+                  </h1>
+                  <span className="shrink-0 rounded-full border border-hairline bg-canvas px-2 py-0.5 font-mono text-[10px] tabular-nums text-[#B5BAC1]">
+                    {activeIndex + 1} / {frames.length}
+                  </span>
+                </div>
+                <p className="hidden truncate text-[11px] text-[#80848E] sm:block">
+                  In-memory ring buffer (last {MAX_VISION_HISTORY} sent Watch / Camera frames · never saved to DB)
+                </p>
+              </div>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  onClearHistory();
+                  requestClose();
+                }}
+                data-testid="vision-timeline-clear"
+                aria-label={`Clear vision frame history for ${personaName}`}
+                title="Clear captured vision frames from memory"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#DA373C]/45 bg-[#2E1A1C] px-2.5 text-xs font-medium text-[#F8D0D2] transition-colors hover:bg-[#3A2023] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#DA373C] whitespace-nowrap"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Clear</span>
+              </button>
+
+              <button
+                type="button"
+                autoFocus
+                onClick={requestClose}
+                data-testid="vision-timeline-close"
+                aria-label="Close Vision Timeline"
+                title="Close (Esc)"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-hairline bg-elevated text-[#B5BAC1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+          </header>
+
+          {/* Zoomable Stage with Prev / Next Scrub Buttons */}
+          <div
+            ref={stageRef}
+            data-testid="vision-timeline-stage"
+            onPointerDown={handleStagePointerDown}
+            onPointerMove={handleStagePointerMove}
+            onPointerUp={handleStagePointerUpOrCancel}
+            onPointerCancel={handleStagePointerUpOrCancel}
+            onDoubleClick={handleStageDoubleClick}
+            className={`relative flex min-h-0 w-full flex-1 select-none items-center justify-center overflow-hidden bg-[#08090B] p-3 touch-none sm:p-5 ${
+              zoom > VISION_ZOOM_MIN
+                ? isInteracting
+                  ? 'cursor-grabbing'
+                  : 'cursor-grab'
+                : 'cursor-zoom-in'
+            }`}
+          >
+            <div
+              className="flex h-full w-full items-center justify-center will-change-transform"
+              style={{
+                transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+                transition: isInteracting
+                  ? 'none'
+                  : 'transform 140ms cubic-bezier(0.16, 1, 0.3, 1)',
+              }}
+            >
+              <img
+                src={activeFrame.dataUrl}
+                alt={`Vision frame ${formatVisionFrameMeta(activeFrame)}`}
+                draggable={false}
+                data-testid="vision-timeline-active-img"
+                className="pointer-events-none max-h-full max-w-full rounded-lg object-contain ring-1 ring-[#2B2D31]"
+              />
+            </div>
+
+            {frames.length > 1 && (
+              <>
+                <button
+                  type="button"
+                  disabled={!canStepPrev}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    scrubFrame('prev');
+                  }}
+                  aria-label="Previous frame (Left Arrow)"
+                  title="Previous frame (←)"
+                  className="absolute top-1/2 left-3 z-10 inline-flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full border border-white/10 bg-canvas/85 text-[#F2F3F5] backdrop-blur-md transition-colors hover:bg-elevated-2 disabled:pointer-events-none disabled:opacity-25 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                >
+                  <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  disabled={!canStepNext}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    scrubFrame('next');
+                  }}
+                  aria-label="Next frame (Right Arrow)"
+                  title="Next frame (→)"
+                  className="absolute top-1/2 right-3 z-10 inline-flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full border border-white/10 bg-canvas/85 text-[#F2F3F5] backdrop-blur-md transition-colors hover:bg-elevated-2 disabled:pointer-events-none disabled:opacity-25 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                >
+                  <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </>
+            )}
+          </div>
+
+          {/* Horizontal Thumbnail Filmstrip */}
+          <div
+            ref={filmstripRef}
+            data-testid="vision-timeline-filmstrip"
+            aria-label="Captured vision frames"
+            className="flex shrink-0 items-center gap-2 overflow-x-auto border-t border-hairline bg-[#111216] px-3.5 py-2.5 sm:px-5"
+          >
+            {frames.map((frame) => {
+              const isSelected = frame.id === activeFrame.id;
+              return (
+                <button
+                  key={frame.id}
+                  type="button"
+                  data-vision-tile-id={frame.id}
+                  onClick={() => {
+                    setSelectedFrameId(frame.id);
+                    const dims = getStageDimensions();
+                    setPan((prev) => clampVisionPan(prev, zoomRef.current, dims));
+                  }}
+                  aria-pressed={isSelected}
+                  title={formatVisionFrameMeta(frame)}
+                  className={`group relative flex h-14 w-[84px] shrink-0 overflow-hidden rounded-lg border bg-[#08090B] transition-all focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
+                    isSelected
+                      ? 'border-[#5865F2] ring-2 ring-[#5865F2]/55'
+                      : 'border-white/10 opacity-75 hover:border-white/25 hover:opacity-100'
+                  }`}
+                >
+                  <img
+                    src={frame.dataUrl}
+                    alt={`Frame #${frame.frameNumber}`}
+                    className="h-full w-full object-cover"
+                    loading="lazy"
+                  />
+                  <span className="pointer-events-none absolute top-1 right-1 inline-flex h-4 w-4 items-center justify-center rounded bg-black/70 text-[#DBDEE1]">
+                    {frame.source === 'camera' ? (
+                      <Camera className="h-2.5 w-2.5" aria-hidden="true" />
+                    ) : (
+                      <Monitor className="h-2.5 w-2.5" aria-hidden="true" />
+                    )}
+                  </span>
+                  <span className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between bg-gradient-to-t from-black/85 via-black/60 to-transparent px-1.5 pt-2 pb-0.5 font-mono text-[10px] tabular-nums text-[#F2F3F5]">
+                    <span>#{frame.frameNumber}</span>
+                    <span className="text-[9px] text-[#B5BAC1]">
+                      {formatVisionFrameTime(frame.timestamp).slice(0, 5)}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Footer: Exact Frame Metadata + Zoom Controls */}
+          <footer className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-t border-hairline bg-sidebar px-3.5 py-2.5 sm:px-5">
+            <div className="flex min-w-0 items-center gap-2">
+              <div
+                data-testid="vision-timeline-meta"
+                className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-canvas px-2.5 py-1 font-mono text-[11px] tabular-nums text-[#DBDEE1]"
+              >
+                {activeFrame.source === 'camera' ? (
+                  <Camera className="h-3 w-3 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                ) : (
+                  <Monitor className="h-3 w-3 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                )}
+                <span>{formatVisionFrameMeta(activeFrame)}</span>
+              </div>
+              <span className="hidden text-[11px] text-[#6D717A] lg:inline">
+                ←/→ scrub · Scroll or pinch to zoom · Drag to pan · Esc to close
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={resetZoomToFit}
+                aria-pressed={isAtFit}
+                className={`inline-flex h-7 items-center rounded-lg border px-2.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  isAtFit
+                    ? 'border-[#5865F2]/60 bg-[#5865F2]/20 text-[#D8DCFF]'
+                    : 'border-hairline bg-elevated text-[#B5BAC1] hover:bg-elevated-2 hover:text-white'
+                }`}
+              >
+                Fit
+              </button>
+
+              <div
+                role="group"
+                aria-label="Zoom presets"
+                className="inline-flex items-center rounded-lg border border-hairline bg-canvas p-0.5 font-mono text-[11px] tabular-nums"
+              >
+                {VISION_ZOOM_PRESETS.map((preset) => {
+                  const isPresetActive = Math.abs(zoom - preset) < 0.01;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => applyZoom(preset)}
+                      aria-pressed={isPresetActive}
+                      className={`rounded-md px-2 py-1 font-medium transition-colors whitespace-nowrap ${
+                        isPresetActive
+                          ? 'bg-elevated-2 text-[#F2F3F5]'
+                          : 'text-[#80848E] hover:text-[#DBDEE1]'
+                      }`}
+                    >
+                      {formatVisionZoomPercent(preset)}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div
+                role="group"
+                aria-label="Zoom step controls"
+                className="inline-flex items-center rounded-lg border border-hairline bg-elevated"
+              >
+                <button
+                  type="button"
+                  onClick={() => applyZoom(stepVisionZoom(zoom, 'out'))}
+                  disabled={zoom <= VISION_ZOOM_MIN}
+                  aria-label="Zoom out"
+                  title="Zoom out (-)"
+                  className="inline-flex h-7 w-7 items-center justify-center text-[#B5BAC1] transition-colors hover:bg-elevated-2 hover:text-white disabled:opacity-35"
+                >
+                  <ZoomOut className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={resetZoomToFit}
+                  title="Click to reset zoom to Fit (100%)"
+                  className="min-w-[46px] border-x border-hairline px-1.5 text-center font-mono text-[11px] font-medium tabular-nums text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white"
+                >
+                  {formatVisionZoomPercent(zoom)}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyZoom(stepVisionZoom(zoom, 'in'))}
+                  disabled={zoom >= VISION_ZOOM_MAX}
+                  aria-label="Zoom in"
+                  title="Zoom in (+)"
+                  className="inline-flex h-7 w-7 items-center justify-center text-[#B5BAC1] transition-colors hover:bg-elevated-2 hover:text-white disabled:opacity-35"
+                >
+                  <ZoomIn className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          </footer>
+        </>
+      )}
+    </dialog>
+  );
+}

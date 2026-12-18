@@ -1,6 +1,8 @@
 import {
   Camera,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Eye,
   Maximize2,
@@ -32,6 +34,14 @@ import type {
   VisionWatchSource,
 } from '../utils/imageFrame';
 import type { VoiceEngineMode } from '../utils/settingsStorage';
+import {
+  EMPTY_VISION_HISTORY,
+  formatVisionFrameMeta,
+  formatVisionFrameTime,
+  resolveSelectedVisionFrame,
+  stepVisionFrameScrub,
+} from '../utils/visionHistory';
+import type { VisionHistoryFrame } from '../utils/visionHistory';
 
 type PreviewMode = 'live' | 'ai-frame';
 
@@ -41,11 +51,13 @@ interface VisionPreviewStageProps {
   watchTrackLabel: string;
   cameraFacingMode: CameraFacingMode;
   lastSentFrame: TransmittedVisionFrame | null;
+  visionFrames?: readonly VisionHistoryFrame[];
   voiceMode: VoiceEngineMode;
   watchNextFrameSeconds: number | null;
   onSwitchScreen: () => void;
   onFlipCamera: () => void;
   onStopSharing: () => void;
+  onClearVisionHistory?: () => void;
 }
 
 function getPointerDistance(
@@ -61,15 +73,19 @@ export function VisionPreviewStage({
   watchTrackLabel,
   cameraFacingMode,
   lastSentFrame,
+  visionFrames = EMPTY_VISION_HISTORY,
   voiceMode,
   watchNextFrameSeconds,
   onSwitchScreen,
   onFlipCamera,
   onStopSharing,
+  onClearVisionHistory,
 }: VisionPreviewStageProps) {
   const [viewMode, setViewMode] = useState<PreviewMode>('live');
   const [isMinimized, setIsMinimized] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
+  const [filmstripExpanded, setFilmstripExpanded] = useState(true);
+  const [selectedFrameId, setSelectedFrameId] = useState<string | null>(null);
   const [framePulseActive, setFramePulseActive] = useState(false);
   const [zoom, setZoom] = useState<number>(VISION_ZOOM_MIN);
   const [pan, setPan] = useState<VisionPanOffset>({ x: 0, y: 0 });
@@ -80,6 +96,8 @@ export function VisionPreviewStage({
   const modalVideoRef = useRef<HTMLVideoElement | null>(null);
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const inlineFilmstripRef = useRef<HTMLDivElement | null>(null);
+  const modalFilmstripRef = useRef<HTMLDivElement | null>(null);
   const lastSeqRef = useRef<number>(0);
 
   // Live refs for smooth pointer drag & pinch-to-zoom without re-binding listeners
@@ -95,6 +113,46 @@ export function VisionPreviewStage({
   const isDuplex = voiceMode === 'duplex1';
   const isCamera = watchSource === 'camera';
   const shouldMirrorLive = isCamera && cameraFacingMode === 'user';
+  const resolvedSelection = resolveSelectedVisionFrame(visionFrames, selectedFrameId);
+  const activeHistoryFrame = resolvedSelection.frame;
+  const isInspectingHistory =
+    viewMode === 'ai-frame' && selectedFrameId !== null && activeHistoryFrame !== null;
+  const latestHistoryFrame =
+    visionFrames.length > 0 ? visionFrames[visionFrames.length - 1] : null;
+  const displayedFrameDataUrl = activeHistoryFrame?.dataUrl ?? lastSentFrame?.dataUrl ?? null;
+  const displayedFrameAlt = activeHistoryFrame
+    ? `Transmitted ${activeHistoryFrame.width} by ${activeHistoryFrame.height} JPEG frame #${activeHistoryFrame.frameNumber}`
+    : lastSentFrame
+      ? `Transmitted ${lastSentFrame.width} by ${lastSentFrame.height} JPEG frame`
+      : 'Transmitted JPEG frame';
+  const displayedFrameMeta = activeHistoryFrame
+    ? formatVisionFrameMeta(activeHistoryFrame)
+    : lastSentFrame
+      ? `#${lastSentFrame.seq} · ${isCamera ? 'Camera' : 'Screen'} · ${formatVisionFrameTime(lastSentFrame.sentAt)} · ${lastSentFrame.width}×${lastSentFrame.height} · ${formatByteSizeKb(lastSentFrame.byteSize)}`
+      : null;
+
+  // Auto-keep newest frame scrolled into view when pinned to Live; keep inspected tile visible when scrubbing
+  useEffect(() => {
+    const scrollStrip = (strip: HTMLDivElement | null) => {
+      if (!strip) return;
+      if (selectedFrameId === null) {
+        strip.scrollLeft = strip.scrollWidth;
+      } else if (activeHistoryFrame) {
+        const tile = strip.querySelector<HTMLElement>(
+          `[data-vision-tile-id="${activeHistoryFrame.id}"]`
+        );
+        if (tile && typeof tile.scrollIntoView === 'function') {
+          tile.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        }
+      }
+    };
+    if (!isMinimized && viewMode === 'ai-frame' && filmstripExpanded) {
+      scrollStrip(inlineFilmstripRef.current);
+    }
+    if (isExpanded && viewMode === 'ai-frame') {
+      scrollStrip(modalFilmstripRef.current);
+    }
+  }, [activeHistoryFrame, filmstripExpanded, isExpanded, isMinimized, selectedFrameId, viewMode, visionFrames.length]);
 
   const getStageDimensions = useCallback(() => {
     const el = stageRef.current;
@@ -321,9 +379,36 @@ export function VisionPreviewStage({
     }
   }, [applyZoom, resetZoomToFit]);
 
+  const scrubVisionHistory = useCallback(
+    (direction: 'prev' | 'next') => {
+      if (visionFrames.length === 0) return;
+      const fromLiveVideo = viewMode === 'live';
+      const nextId = stepVisionFrameScrub({
+        frames: visionFrames,
+        selectedFrameId: fromLiveVideo ? null : selectedFrameId,
+        direction,
+        allowReturnToLive: true,
+        fromLiveVideo,
+      });
+      if (fromLiveVideo && direction === 'prev') {
+        setViewMode('ai-frame');
+      }
+      setSelectedFrameId(nextId);
+      const dims = getStageDimensions();
+      setPan((prev) => clampVisionPan(prev, zoomRef.current, dims));
+    },
+    [getStageDimensions, selectedFrameId, viewMode, visionFrames]
+  );
+
   const handleDialogKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLDialogElement>) => {
-      if (event.key === '+' || event.key === '=') {
+      if (event.key === 'ArrowLeft' && visionFrames.length > 0) {
+        event.preventDefault();
+        scrubVisionHistory('prev');
+      } else if (event.key === 'ArrowRight' && visionFrames.length > 0) {
+        event.preventDefault();
+        scrubVisionHistory('next');
+      } else if (event.key === '+' || event.key === '=') {
         event.preventDefault();
         applyZoom(stepVisionZoom(zoomRef.current, 'in'));
       } else if (event.key === '-' || event.key === '_') {
@@ -334,7 +419,7 @@ export function VisionPreviewStage({
         resetZoomToFit();
       }
     },
-    [applyZoom, resetZoomToFit]
+    [applyZoom, resetZoomToFit, scrubVisionHistory, visionFrames.length]
   );
 
   // Fallback light-dismiss when clicking the ::backdrop in browsers lacking native `closedby="any"`
@@ -449,6 +534,7 @@ export function VisionPreviewStage({
                 type="button"
                 onClick={() => {
                   setViewMode('live');
+                  setSelectedFrameId(null);
                   setIsMinimized(false);
                 }}
                 aria-pressed={viewMode === 'live'}
@@ -568,83 +654,217 @@ export function VisionPreviewStage({
 
         {/* Inline Preview Body (height capped at <= 240px so Live Captions stays readable; click to expand) */}
         {!isMinimized && (
-          <div
-            role="button"
-            tabIndex={0}
-            onClick={openFullscreen}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                openFullscreen();
-              }
-            }}
-            aria-label="Click to expand fullscreen viewer"
-            data-testid="vision-preview-body"
-            className="group relative flex h-44 sm:h-56 max-h-[240px] w-full cursor-zoom-in items-center justify-center bg-[#0D0E10] p-2 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
-          >
-            {viewMode === 'live' ? (
-              <video
-                ref={videoRef}
-                autoPlay
-                playsInline
-                muted
-                data-testid="vision-live-video"
-                className={`h-full w-full rounded-lg object-contain ${
-                  shouldMirrorLive ? '-scale-x-100' : ''
-                }`}
-              />
-            ) : lastSentFrame ? (
-              <img
-                src={lastSentFrame.dataUrl}
-                alt={`Transmitted ${lastSentFrame.width} by ${lastSentFrame.height} JPEG frame`}
-                data-testid="vision-ai-frame-img"
-                className={`h-full w-full rounded-lg object-contain transition-shadow duration-200 ${
-                  framePulseActive ? 'ring-2 ring-[#57F287]/80' : 'ring-1 ring-[#2B2D31]'
-                }`}
-              />
-            ) : (
-              <div className="text-xs text-[#80848E]">Waiting for first transmitted JPEG frame...</div>
-            )}
-
-            {/* Overlay Metadata Pill: Frame-sent pulse + exact dimensions + KB size */}
-            {lastSentFrame && (
-              <div
-                data-testid="vision-frame-meta"
-                className={`pointer-events-none absolute right-3 bottom-2.5 flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] tabular-nums backdrop-blur-md transition-colors duration-200 ${
-                  framePulseActive
-                    ? 'border-[#57F287]/70 bg-[#12261A]/90 text-[#B8F5CC]'
-                    : 'border-hairline/90 bg-canvas/85 text-[#DBDEE1]'
-                }`}
-              >
-                <span
-                  aria-hidden="true"
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    framePulseActive ? 'bg-[#57F287]' : 'bg-[#23A55A]'
+          <>
+            <div
+              role="button"
+              tabIndex={0}
+              onClick={openFullscreen}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  openFullscreen();
+                }
+              }}
+              aria-label="Click to expand fullscreen viewer"
+              data-testid="vision-preview-body"
+              className="group relative flex h-44 sm:h-56 max-h-[240px] w-full cursor-zoom-in items-center justify-center bg-[#0D0E10] p-2 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
+            >
+              {viewMode === 'live' ? (
+                <video
+                  ref={videoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  data-testid="vision-live-video"
+                  className={`h-full w-full rounded-lg object-contain ${
+                    shouldMirrorLive ? '-scale-x-100' : ''
                   }`}
                 />
-                <span>
-                  {viewMode === 'ai-frame' ? `Sent #${lastSentFrame.seq}` : 'AI Frame'} ·{' '}
-                  {lastSentFrame.width}×{lastSentFrame.height} ·{' '}
-                  {formatByteSizeKb(lastSentFrame.byteSize)}
+              ) : displayedFrameDataUrl ? (
+                <img
+                  src={displayedFrameDataUrl}
+                  alt={displayedFrameAlt}
+                  data-testid="vision-ai-frame-img"
+                  className={`h-full w-full rounded-lg object-contain transition-shadow duration-200 ${
+                    isInspectingHistory
+                      ? 'ring-2 ring-[#5865F2]/80'
+                      : framePulseActive
+                        ? 'ring-2 ring-[#57F287]/80'
+                        : 'ring-1 ring-[#2B2D31]'
+                  }`}
+                />
+              ) : (
+                <div className="text-xs text-[#80848E]">Waiting for first transmitted JPEG frame...</div>
+              )}
+
+              {/* Overlay Metadata Pill: Frame-sent pulse + exact dimensions + KB size */}
+              {displayedFrameMeta && (
+                <div
+                  data-testid="vision-frame-meta"
+                  className={`pointer-events-none absolute right-3 bottom-2.5 flex max-w-[calc(100%-1.5rem)] items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] tabular-nums backdrop-blur-md transition-colors duration-200 ${
+                    isInspectingHistory
+                      ? 'border-[#5865F2]/65 bg-[#181B2C]/92 text-[#D8DCFF]'
+                      : framePulseActive
+                        ? 'border-[#57F287]/70 bg-[#12261A]/90 text-[#B8F5CC]'
+                        : 'border-hairline/90 bg-canvas/85 text-[#DBDEE1]'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                      isInspectingHistory
+                        ? 'bg-[#9BA6FA]'
+                        : framePulseActive
+                          ? 'bg-[#57F287]'
+                          : 'bg-[#23A55A]'
+                    }`}
+                  />
+                  <span className="truncate">
+                    {viewMode === 'ai-frame'
+                      ? displayedFrameMeta
+                      : `AI Frame · ${latestHistoryFrame ? formatVisionFrameMeta(latestHistoryFrame) : displayedFrameMeta}`}
+                  </span>
+                </div>
+              )}
+
+              {/* Top-left Mode Badge inside stage */}
+              <div className="absolute top-2.5 left-3 flex items-center gap-1.5">
+                <span className="pointer-events-none rounded-md border border-hairline/80 bg-canvas/80 px-2 py-0.5 text-[10px] font-medium text-[#B5BAC1] backdrop-blur-md">
+                  {viewMode === 'live'
+                    ? isCamera
+                      ? 'Live Camera Feed'
+                      : 'Live Screen Feed'
+                    : isInspectingHistory
+                      ? 'Inspecting Past AI Frame'
+                      : 'Exact 768px JPEG Sent to AI'}
                 </span>
+                {isInspectingHistory && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setSelectedFrameId(null);
+                    }}
+                    data-testid="vision-jump-live-inline"
+                    className="inline-flex items-center gap-1 rounded-md border border-[#23A55A]/60 bg-[#14261B]/95 px-2 py-0.5 text-[10px] font-semibold text-[#57F287] backdrop-blur-md transition-colors hover:bg-[#1B3324]"
+                  >
+                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[#57F287]" />
+                    <span>Live</span>
+                  </button>
+                )}
+              </div>
+
+              {/* Subtle hover affordance pill on desktop */}
+              <div className="pointer-events-none absolute top-2.5 right-3 hidden items-center gap-1 rounded-md border border-hairline/80 bg-canvas/80 px-2 py-0.5 text-[10px] font-medium text-[#DBDEE1] opacity-0 backdrop-blur-md transition-opacity duration-150 group-hover:opacity-100 group-focus-visible:opacity-100 sm:inline-flex">
+                <Maximize2 className="h-2.5 w-2.5 text-[#949BA4]" aria-hidden="true" />
+                <span>Click to expand</span>
+              </div>
+            </div>
+
+            {/* Sleek Collapsible Horizontal Filmstrip Below AI Frame */}
+            {viewMode === 'ai-frame' && visionFrames.length > 0 && (
+              <div
+                data-testid="vision-inline-filmstrip"
+                className="border-t border-hairline bg-[#111216]"
+              >
+                <div className="flex items-center justify-between gap-2 px-3 py-1.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setFilmstripExpanded((prev) => !prev)}
+                    aria-expanded={filmstripExpanded}
+                    className="inline-flex items-center gap-1.5 font-medium text-[#949BA4] transition-colors hover:text-[#F2F3F5]"
+                  >
+                    {filmstripExpanded ? (
+                      <ChevronUp className="h-3 w-3" aria-hidden="true" />
+                    ) : (
+                      <ChevronDown className="h-3 w-3" aria-hidden="true" />
+                    )}
+                    <span>What It Saw</span>
+                    <span className="font-mono text-[10px] tabular-nums text-[#6D717A]">
+                      ({visionFrames.length})
+                    </span>
+                  </button>
+
+                  <div className="flex items-center gap-1.5">
+                    {isInspectingHistory ? (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedFrameId(null)}
+                        className="inline-flex items-center gap-1 rounded-full border border-[#23A55A]/50 bg-[#14261B] px-2 py-0.5 text-[10px] font-semibold text-[#57F287] transition-colors hover:bg-[#1B3324]"
+                      >
+                        <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[#57F287]" />
+                        <span>Jump to Live</span>
+                      </button>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[#57F287]">
+                        <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[#23A55A]" />
+                        <span>Live</span>
+                      </span>
+                    )}
+                    {onClearVisionHistory && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedFrameId(null);
+                          onClearVisionHistory();
+                        }}
+                        title="Clear captured vision history"
+                        className="rounded px-1.5 py-0.5 text-[10px] text-[#6D717A] transition-colors hover:bg-white/[0.06] hover:text-[#F2797D]"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {filmstripExpanded && (
+                  <div
+                    ref={inlineFilmstripRef}
+                    className="flex items-center gap-1.5 overflow-x-auto px-3 pb-2"
+                  >
+                    {visionFrames.map((frame, idx) => {
+                      const isNewest = idx === visionFrames.length - 1;
+                      const isSelected =
+                        (isNewest && selectedFrameId === null) ||
+                        (selectedFrameId !== null && activeHistoryFrame?.id === frame.id);
+                      return (
+                        <button
+                          key={frame.id}
+                          type="button"
+                          data-vision-tile-id={frame.id}
+                          onClick={() => setSelectedFrameId(isNewest ? null : frame.id)}
+                          aria-pressed={isSelected}
+                          title={formatVisionFrameMeta(frame)}
+                          className={`relative flex h-11 w-[72px] shrink-0 overflow-hidden rounded-md border bg-[#08090B] transition-all focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
+                            isSelected
+                              ? isNewest && selectedFrameId === null
+                                ? 'border-[#23A55A] ring-1 ring-[#23A55A]/70'
+                                : 'border-[#5865F2] ring-1 ring-[#5865F2]/80'
+                              : 'border-white/10 opacity-70 hover:border-white/25 hover:opacity-100'
+                          }`}
+                        >
+                          <img
+                            src={frame.dataUrl}
+                            alt={`Frame #${frame.frameNumber}`}
+                            className="h-full w-full object-cover"
+                            loading="lazy"
+                          />
+                          <span className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between bg-gradient-to-t from-black/85 via-black/55 to-transparent px-1 pt-1.5 pb-0.5 font-mono text-[9px] tabular-nums text-[#F2F3F5]">
+                            <span>#{frame.frameNumber}</span>
+                            {isNewest && (
+                              <span className="rounded bg-[#23A55A]/90 px-1 text-[8px] font-sans font-semibold text-white">
+                                Live
+                              </span>
+                            )}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
-
-            {/* Top-left Mode Badge inside stage */}
-            <div className="pointer-events-none absolute top-2.5 left-3 rounded-md border border-hairline/80 bg-canvas/80 px-2 py-0.5 text-[10px] font-medium text-[#B5BAC1] backdrop-blur-md">
-              {viewMode === 'live'
-                ? isCamera
-                  ? 'Live Camera Feed'
-                  : 'Live Screen Feed'
-                : 'Exact 768px JPEG Sent to AI'}
-            </div>
-
-            {/* Subtle hover affordance pill on desktop */}
-            <div className="pointer-events-none absolute top-2.5 right-3 hidden items-center gap-1 rounded-md border border-hairline/80 bg-canvas/80 px-2 py-0.5 text-[10px] font-medium text-[#DBDEE1] opacity-0 backdrop-blur-md transition-opacity duration-150 group-hover:opacity-100 group-focus-visible:opacity-100 sm:inline-flex">
-              <Maximize2 className="h-2.5 w-2.5 text-[#949BA4]" aria-hidden="true" />
-              <span>Click to expand</span>
-            </div>
-          </div>
+          </>
         )}
       </section>
 
@@ -723,7 +943,10 @@ export function VisionPreviewStage({
             >
               <button
                 type="button"
-                onClick={() => setViewMode('live')}
+                onClick={() => {
+                  setViewMode('live');
+                  setSelectedFrameId(null);
+                }}
                 aria-pressed={viewMode === 'live'}
                 className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors whitespace-nowrap ${
                   viewMode === 'live'
@@ -839,14 +1062,18 @@ export function VisionPreviewStage({
                   shouldMirrorLive ? '-scale-x-100' : ''
                 }`}
               />
-            ) : lastSentFrame ? (
+            ) : displayedFrameDataUrl ? (
               <img
-                src={lastSentFrame.dataUrl}
-                alt={`Transmitted ${lastSentFrame.width} by ${lastSentFrame.height} JPEG frame`}
+                src={displayedFrameDataUrl}
+                alt={displayedFrameAlt}
                 draggable={false}
                 data-testid="vision-modal-ai-frame-img"
                 className={`pointer-events-none h-full w-full rounded-lg object-contain transition-shadow duration-200 ${
-                  framePulseActive ? 'ring-2 ring-[#57F287]/80' : 'ring-1 ring-[#2B2D31]'
+                  isInspectingHistory
+                    ? 'ring-2 ring-[#5865F2]/80'
+                    : framePulseActive
+                      ? 'ring-2 ring-[#57F287]/80'
+                      : 'ring-1 ring-[#2B2D31]'
                 }`}
               />
             ) : (
@@ -855,38 +1082,137 @@ export function VisionPreviewStage({
           </div>
 
           {/* Non-blocking Mode Pill */}
-          <div className="pointer-events-none absolute top-3 left-3 rounded-md border border-hairline/90 bg-canvas/85 px-2.5 py-1 text-[11px] font-medium text-[#B5BAC1] backdrop-blur-md">
-            {viewMode === 'live'
-              ? isCamera
-                ? 'Live Camera Feed'
-                : 'Live Screen Feed'
-              : 'Exact 768px JPEG Sent to AI'}
+          <div className="absolute top-3 left-3 flex items-center gap-1.5">
+            <span className="pointer-events-none rounded-md border border-hairline/90 bg-canvas/85 px-2.5 py-1 text-[11px] font-medium text-[#B5BAC1] backdrop-blur-md">
+              {viewMode === 'live'
+                ? isCamera
+                  ? 'Live Camera Feed'
+                  : 'Live Screen Feed'
+                : isInspectingHistory
+                  ? 'Inspecting Past AI Frame'
+                  : 'Exact 768px JPEG Sent to AI'}
+            </span>
+            {isInspectingHistory && (
+              <button
+                type="button"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSelectedFrameId(null);
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-[#23A55A]/60 bg-[#14261B]/95 px-2 py-1 text-[11px] font-semibold text-[#57F287] backdrop-blur-md transition-colors hover:bg-[#1B3324]"
+              >
+                <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[#57F287]" />
+                <span>Jump to Live</span>
+              </button>
+            )}
           </div>
         </div>
+
+        {/* Fullscreen Filmstrip Scrubber (AI Frame mode) */}
+        {viewMode === 'ai-frame' && visionFrames.length > 0 && (
+          <div
+            data-testid="vision-modal-filmstrip"
+            className="flex shrink-0 items-center gap-2 border-t border-hairline bg-[#111216] px-3.5 py-2 sm:px-5"
+          >
+            <button
+              type="button"
+              onClick={() => scrubVisionHistory('prev')}
+              disabled={resolvedSelection.index <= 0}
+              aria-label="Previous frame (Left Arrow)"
+              title="Previous frame (←)"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-hairline bg-elevated text-[#DBDEE1] transition-colors hover:bg-elevated-2 disabled:opacity-30"
+            >
+              <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+            </button>
+
+            <div
+              ref={modalFilmstripRef}
+              className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto py-0.5"
+            >
+              {visionFrames.map((frame, idx) => {
+                const isNewest = idx === visionFrames.length - 1;
+                const isSelected =
+                  (isNewest && selectedFrameId === null) ||
+                  (selectedFrameId !== null && activeHistoryFrame?.id === frame.id);
+                return (
+                  <button
+                    key={frame.id}
+                    type="button"
+                    data-vision-tile-id={frame.id}
+                    onClick={() => {
+                      setSelectedFrameId(isNewest ? null : frame.id);
+                      const dims = getStageDimensions();
+                      setPan((prev) => clampVisionPan(prev, zoomRef.current, dims));
+                    }}
+                    aria-pressed={isSelected}
+                    title={formatVisionFrameMeta(frame)}
+                    className={`relative flex h-12 w-[76px] shrink-0 overflow-hidden rounded-md border bg-[#08090B] transition-all focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
+                      isSelected
+                        ? isNewest && selectedFrameId === null
+                          ? 'border-[#23A55A] ring-2 ring-[#23A55A]/60'
+                          : 'border-[#5865F2] ring-2 ring-[#5865F2]/65'
+                        : 'border-white/10 opacity-70 hover:border-white/25 hover:opacity-100'
+                    }`}
+                  >
+                    <img
+                      src={frame.dataUrl}
+                      alt={`Frame #${frame.frameNumber}`}
+                      className="h-full w-full object-cover"
+                      loading="lazy"
+                    />
+                    <span className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between bg-gradient-to-t from-black/85 via-black/55 to-transparent px-1 pt-1.5 pb-0.5 font-mono text-[9px] tabular-nums text-[#F2F3F5]">
+                      <span>#{frame.frameNumber}</span>
+                      {isNewest && (
+                        <span className="rounded bg-[#23A55A]/90 px-1 text-[8px] font-sans font-semibold text-white">
+                          Live
+                        </span>
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => scrubVisionHistory('next')}
+              disabled={selectedFrameId === null}
+              aria-label="Next frame (Right Arrow)"
+              title="Next frame (→)"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-hairline bg-elevated text-[#DBDEE1] transition-colors hover:bg-elevated-2 disabled:opacity-30"
+            >
+              <ChevronRight className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+        )}
 
         {/* Footer Bar: Exact Transmitted Frame Specs + Zoom Controls */}
         <footer className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-t border-hairline bg-sidebar px-3.5 py-2.5 sm:px-5">
           {/* Exact AI Frame Resolution & KB Size */}
           <div className="flex min-w-0 items-center gap-2">
-            {lastSentFrame ? (
+            {displayedFrameMeta ? (
               <div
                 data-testid="vision-modal-frame-meta"
                 className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] tabular-nums transition-colors duration-200 ${
-                  framePulseActive
-                    ? 'border-[#57F287]/70 bg-[#12261A]/90 text-[#B8F5CC]'
-                    : 'border-hairline bg-canvas text-[#DBDEE1]'
+                  isInspectingHistory
+                    ? 'border-[#5865F2]/60 bg-[#181B2C] text-[#D8DCFF]'
+                    : framePulseActive
+                      ? 'border-[#57F287]/70 bg-[#12261A]/90 text-[#B8F5CC]'
+                      : 'border-hairline bg-canvas text-[#DBDEE1]'
                 }`}
               >
                 <span
                   aria-hidden="true"
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    framePulseActive ? 'bg-[#57F287]' : 'bg-[#23A55A]'
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                    isInspectingHistory
+                      ? 'bg-[#9BA6FA]'
+                      : framePulseActive
+                        ? 'bg-[#57F287]'
+                        : 'bg-[#23A55A]'
                   }`}
                 />
-                <span>
-                  AI Frame #{lastSentFrame.seq} · {lastSentFrame.width}×{lastSentFrame.height} ·{' '}
-                  {formatByteSizeKb(lastSentFrame.byteSize)}
-                </span>
+                <span>{displayedFrameMeta}</span>
               </div>
             ) : (
               <span className="font-mono text-[11px] text-[#80848E]">
@@ -894,7 +1220,7 @@ export function VisionPreviewStage({
               </span>
             )}
             <span className="hidden text-[11px] text-[#6D717A] lg:inline">
-              Scroll or pinch to zoom · Drag to pan · Double-click to toggle 200% · Esc to close
+              ←/→ scrub frames · Scroll or pinch to zoom · Drag to pan · Esc to close
             </span>
           </div>
 

@@ -5,8 +5,10 @@ import {
   ChevronDown,
   Copy,
   Eraser,
+  Eye,
   Globe,
   ImagePlus,
+  Info,
   Loader2,
   Maximize2,
   Mic,
@@ -21,8 +23,12 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import type {
+  FocusEvent as ReactFocusEvent,
+  PointerEvent as ReactPointerEvent,
+  ReactNode,
+} from 'react';
 import type { CallStatus } from '../hooks/useLiveVoiceCall';
 import {
   computeDistanceFromBottom,
@@ -37,6 +43,7 @@ import {
   tokenizeInlineFormattingWithHighlight,
 } from '../utils/captions';
 import type { CaptionEntry, HighlightedInlineToken } from '../utils/captions';
+import type { ContextWindowBoundaryResult } from '../utils/contextWindow';
 import { resolveCallSwitchPrompt } from '../utils/persistentCall';
 import type { Persona } from '../utils/personaStorage';
 import type { VoiceEngineMode } from '../utils/settingsStorage';
@@ -94,6 +101,315 @@ function prefersReducedMotion(): boolean {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
+function supportsNativePopover(el: HTMLDivElement | null): boolean {
+  return Boolean(el && typeof el.showPopover === 'function' && typeof el.hidePopover === 'function');
+}
+
+function isPopoverCurrentlyOpen(el: HTMLDivElement | null): boolean {
+  if (!el || !el.isConnected) return false;
+  try {
+    return el.matches(':popover-open');
+  } catch {
+    return false;
+  }
+}
+
+function safeShowPopover(el: HTMLDivElement | null): boolean {
+  if (!el || !el.isConnected || !supportsNativePopover(el)) return false;
+  try {
+    if (!isPopoverCurrentlyOpen(el)) {
+      el.showPopover();
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function safeHidePopover(el: HTMLDivElement | null): void {
+  if (!el || !el.isConnected || !supportsNativePopover(el)) return;
+  try {
+    if (isPopoverCurrentlyOpen(el)) {
+      el.hidePopover();
+    }
+  } catch {
+    // Ignore InvalidStateError during unmount or rapid hover transitions
+  }
+}
+
+/**
+ * Subtle, non-intrusive context window hairline divider with a native top-layer
+ * hover/focus/tap tooltip so it never clips inside the transcript scroller or shifts auto-scroll.
+ */
+function ContextWindowBoundaryDivider({
+  boundary,
+}: {
+  boundary: ContextWindowBoundaryResult;
+}) {
+  const tipId = useId();
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+  const pinnedRef = useRef(false);
+  const [isOpen, setIsOpen] = useState(false);
+  const [coords, setCoords] = useState<{ top: number; left: number; width: number }>({
+    top: 12,
+    left: 12,
+    width: 276,
+  });
+
+  const clearCloseTimer = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  }, []);
+
+  const updatePosition = useCallback(() => {
+    const trigger = triggerRef.current;
+    if (!trigger || !trigger.isConnected) return;
+    const margin = 12;
+    const gap = 8;
+    const viewportW = window.innerWidth || 390;
+    const viewportH = window.innerHeight || 800;
+    const maxWidth = Math.min(288, Math.max(196, viewportW - margin * 2));
+    const rect = trigger.getBoundingClientRect();
+
+    const measuredHeight = popoverRef.current?.offsetHeight || 84;
+    const measuredWidth = popoverRef.current?.offsetWidth || maxWidth;
+    const tipWidth = Math.min(maxWidth, Math.max(180, measuredWidth));
+
+    const idealLeft = rect.left + rect.width / 2 - tipWidth / 2;
+    const left = Math.max(margin, Math.min(viewportW - tipWidth - margin, idealLeft));
+
+    let top = rect.top - measuredHeight - gap;
+    if (top < margin) {
+      top = Math.min(viewportH - measuredHeight - margin, rect.bottom + gap);
+    }
+    top = Math.max(margin, top);
+
+    setCoords({ top, left, width: maxWidth });
+  }, []);
+
+  const openTip = useCallback(
+    (pin = false) => {
+      clearCloseTimer();
+      if (pin) pinnedRef.current = true;
+      const pop = popoverRef.current;
+      updatePosition();
+      if (supportsNativePopover(pop)) {
+        if (safeShowPopover(pop)) {
+          setIsOpen(true);
+          window.requestAnimationFrame(() => updatePosition());
+        }
+      } else {
+        setIsOpen(true);
+      }
+    },
+    [clearCloseTimer, updatePosition]
+  );
+
+  const closeTip = useCallback(() => {
+    clearCloseTimer();
+    pinnedRef.current = false;
+    const pop = popoverRef.current;
+    if (supportsNativePopover(pop)) {
+      safeHidePopover(pop);
+    }
+    setIsOpen(false);
+  }, [clearCloseTimer]);
+
+  const scheduleHoverClose = useCallback(() => {
+    if (pinnedRef.current) return;
+    clearCloseTimer();
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      if (!pinnedRef.current) {
+        closeTip();
+      }
+    }, 140);
+  }, [clearCloseTimer, closeTip]);
+
+  useEffect(() => {
+    const pop = popoverRef.current;
+    if (!pop || !supportsNativePopover(pop)) return;
+
+    const handleToggle = (event: Event) => {
+      const toggleEvent = event as Event & { newState?: string };
+      const open = toggleEvent.newState === 'open' || isPopoverCurrentlyOpen(pop);
+      if (!open) {
+        pinnedRef.current = false;
+        clearCloseTimer();
+      } else {
+        updatePosition();
+      }
+      setIsOpen(open);
+    };
+
+    pop.addEventListener('toggle', handleToggle);
+    return () => pop.removeEventListener('toggle', handleToggle);
+  }, [clearCloseTimer, updatePosition]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onViewportChange = () => updatePosition();
+    window.addEventListener('resize', onViewportChange);
+    window.addEventListener('scroll', onViewportChange, true);
+
+    const native = supportsNativePopover(popoverRef.current);
+    const onFallbackKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeTip();
+    };
+    const onFallbackPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        !triggerRef.current?.contains(target) &&
+        !popoverRef.current?.contains(target)
+      ) {
+        closeTip();
+      }
+    };
+
+    if (!native) {
+      document.addEventListener('keydown', onFallbackKeyDown);
+      document.addEventListener('pointerdown', onFallbackPointerDown);
+    }
+    return () => {
+      window.removeEventListener('resize', onViewportChange);
+      window.removeEventListener('scroll', onViewportChange, true);
+      if (!native) {
+        document.removeEventListener('keydown', onFallbackKeyDown);
+        document.removeEventListener('pointerdown', onFallbackPointerDown);
+      }
+    };
+  }, [closeTip, isOpen, updatePosition]);
+
+  useEffect(() => {
+    const pop = popoverRef.current;
+    return () => {
+      clearCloseTimer();
+      safeHidePopover(pop);
+    };
+  }, [clearCloseTimer]);
+
+  const handlePointerEnter = useCallback(
+    (event: ReactPointerEvent<HTMLButtonElement>) => {
+      if (event.pointerType === 'touch') return;
+      openTip(false);
+    },
+    [openTip]
+  );
+
+  const handlePointerLeave = useCallback(
+    (event: ReactPointerEvent<HTMLButtonElement>) => {
+      if (event.pointerType === 'touch') return;
+      scheduleHoverClose();
+    },
+    [scheduleHoverClose]
+  );
+
+  const handleClick = useCallback(() => {
+    const pop = popoverRef.current;
+    const currentlyOpen = supportsNativePopover(pop) ? isPopoverCurrentlyOpen(pop) : isOpen;
+    if (currentlyOpen && pinnedRef.current) {
+      closeTip();
+    } else {
+      openTip(true);
+    }
+  }, [closeTip, isOpen, openTip]);
+
+  const handleFocus = useCallback(
+    (event: ReactFocusEvent<HTMLButtonElement>) => {
+      if (event.currentTarget.matches(':focus-visible')) {
+        openTip(false);
+      }
+    },
+    [openTip]
+  );
+
+  const isEstimate = boundary.isEstimate;
+  const popoverAttrs = { popover: 'auto' } as Record<string, string>;
+
+  return (
+    <div
+      role="separator"
+      data-testid="context-window-boundary"
+      data-boundary-mode={boundary.mode}
+      aria-label={boundary.label}
+      className="flex items-center gap-2.5 py-1 text-[11px]"
+    >
+      <span
+        aria-hidden="true"
+        className={`h-px flex-1 border-t border-dashed ${
+          isEstimate ? 'border-[#F0B232]/30' : 'border-[#5865F2]/30'
+        }`}
+      />
+
+      <button
+        ref={triggerRef}
+        type="button"
+        onClick={handleClick}
+        onPointerEnter={handlePointerEnter}
+        onPointerLeave={handlePointerLeave}
+        onFocus={handleFocus}
+        onBlur={scheduleHoverClose}
+        aria-expanded={isOpen}
+        aria-controls={tipId}
+        data-testid="context-window-boundary-trigger"
+        className={`inline-flex max-w-[90%] shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
+          isEstimate
+            ? 'border-[#F0B232]/25 bg-[#1B1812]/90 text-[#DEC48C] hover:border-[#F0B232]/45 hover:text-[#FCE4B3]'
+            : 'border-[#5865F2]/25 bg-[#141722]/90 text-[#9BA6FA]/90 hover:border-[#5865F2]/45 hover:text-[#C5CCFF]'
+        }`}
+      >
+        <span
+          aria-hidden="true"
+          className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+            isEstimate ? 'bg-[#F0B232]/80' : 'bg-[#5865F2]/80'
+          }`}
+        />
+        <span className="truncate">{boundary.label}</span>
+        <Info className="h-3 w-3 shrink-0 opacity-70" aria-hidden="true" />
+      </button>
+
+      <div
+        ref={popoverRef}
+        id={tipId}
+        role="tooltip"
+        {...popoverAttrs}
+        onPointerEnter={clearCloseTimer}
+        onPointerLeave={(event) => {
+          if (event.pointerType !== 'touch') {
+            scheduleHoverClose();
+          }
+        }}
+        style={{
+          position: 'fixed',
+          top: `${coords.top}px`,
+          left: `${coords.left}px`,
+          maxWidth: `${coords.width}px`,
+        }}
+        className={`telemetry-tooltip-popover rounded-xl border border-white/[0.12] bg-[#16181F]/98 px-3 py-2 text-left text-[11px] leading-relaxed font-normal text-[#DBDEE1] shadow-2xl backdrop-blur-md ${
+          isOpen ? 'block' : 'hidden'
+        }`}
+      >
+        <div className="mb-0.5 text-[10px] font-semibold tracking-wide text-[#F2F3F5] uppercase">
+          {boundary.tooltipTitle}
+        </div>
+        <p className="text-[#B5BAC1]">{boundary.tooltipText}</p>
+      </div>
+
+      <span
+        aria-hidden="true"
+        className={`h-px flex-1 border-t border-dashed ${
+          isEstimate ? 'border-[#F0B232]/30' : 'border-[#5865F2]/30'
+        }`}
+      />
+    </div>
+  );
+}
+
 export interface StagedTextChatImage {
   thumbnailDataUrl: string;
   fullDataUrl: string;
@@ -120,6 +436,9 @@ interface LiveCaptionsProps {
   composerAccessory?: ReactNode;
   hideComposer?: boolean;
   hasPersonaMemory?: boolean;
+  visionFrameCount?: number;
+  onOpenVisionTimeline?: () => void;
+  contextBoundary?: ContextWindowBoundaryResult | null;
   onClearChat: () => void;
   onFullReset: () => void;
   onDeleteCaption: (captionId: string) => void;
@@ -146,6 +465,9 @@ export function LiveCaptions({
   composerAccessory,
   hideComposer = false,
   hasPersonaMemory = false,
+  visionFrameCount = 0,
+  onOpenVisionTimeline,
+  contextBoundary = null,
   onClearChat,
   onFullReset,
   onDeleteCaption,
@@ -547,7 +869,7 @@ export function LiveCaptions({
       aria-label="Live captions"
       className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
     >
-      {(hasTranscript || hasPersonaMemory) && (
+      {(hasTranscript || hasPersonaMemory || visionFrameCount > 0) && (
         <div className="flex min-h-[40px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-hairline px-1 pb-2 sm:px-2">
           <div className="flex min-w-0 items-center gap-2 text-xs font-medium text-[#8B909A]">
             <span className="whitespace-nowrap">Transcript</span>
@@ -600,6 +922,23 @@ export function LiveCaptions({
                   <Pause className="h-3 w-3 shrink-0" aria-hidden="true" />
                 )}
                 <span className="hidden sm:inline">{followEnabled ? 'Follow' : 'Paused'}</span>
+              </button>
+            )}
+
+            {visionFrameCount > 0 && onOpenVisionTimeline && (
+              <button
+                type="button"
+                onClick={onOpenVisionTimeline}
+                data-testid="transcript-vision-timeline-button"
+                aria-label={`Open What It Saw timeline (${visionFrameCount} captured ${visionFrameCount === 1 ? 'frame' : 'frames'})`}
+                title={`View ${visionFrameCount} captured Watch/Camera ${visionFrameCount === 1 ? 'frame' : 'frames'} (RAM only)`}
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-white/[0.03] px-2 text-xs font-medium text-[#B5BAC1] transition-colors hover:border-[#5865F2]/40 hover:bg-[#5865F2]/15 hover:text-[#D8DCFF] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
+              >
+                <Eye className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                <span>Vision</span>
+                <span className="font-mono text-[11px] tabular-nums text-[#8B909A]">
+                  ({visionFrameCount})
+                </span>
               </button>
             )}
 
@@ -1004,12 +1343,19 @@ export function LiveCaptions({
 
               const isModel = entry.speaker === 'model';
               const speakerLabel = isModel ? personaName : 'You';
+              const showContextBoundaryBefore =
+                !isFiltering &&
+                contextBoundary !== null &&
+                contextBoundary.beforeCaptionId === entry.id;
               return (
-                <article
-                  key={entry.id}
-                  data-testid={`caption-entry-${entry.id}`}
-                  className="group relative min-w-0 rounded-xl px-2.5 py-1.5 transition-colors hover:bg-white/[0.03]"
-                >
+                <Fragment key={entry.id}>
+                  {showContextBoundaryBefore && (
+                    <ContextWindowBoundaryDivider boundary={contextBoundary} />
+                  )}
+                  <article
+                    data-testid={`caption-entry-${entry.id}`}
+                    className="group relative min-w-0 rounded-xl px-2.5 py-1.5 transition-colors hover:bg-white/[0.03]"
+                  >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -1138,6 +1484,7 @@ export function LiveCaptions({
                     </div>
                   </div>
                 </article>
+                </Fragment>
               );
             })}
             {isTextChatSending && !isFiltering && (

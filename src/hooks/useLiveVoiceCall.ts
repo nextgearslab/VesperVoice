@@ -26,6 +26,12 @@ import {
 } from '../utils/captions';
 import type { CaptionEntry, SpokenCaptionLine } from '../utils/captions';
 import {
+  advanceLiveContextOnCompression,
+  createEmptyLiveContextState,
+  createLiveContextOnConnect,
+} from '../utils/contextWindow';
+import type { LiveContextTrackingState } from '../utils/contextWindow';
+import {
   captureSingleScreenFrame,
   ScreenWatchController,
   WATCH_SCREEN_INTERVAL_MS,
@@ -35,6 +41,7 @@ import type {
   TransmittedVisionFrame,
   VisionWatchSource,
 } from '../utils/imageFrame';
+import type { VisionFrameCaptureInput } from '../utils/visionHistory';
 import { resolveClientTimeZone } from '../utils/memoryHelpers';
 import type { Persona } from '../utils/personaStorage';
 import {
@@ -137,6 +144,7 @@ export interface UseLiveVoiceCallParams {
     updater: (prev: CaptionEntry[]) => CaptionEntry[]
   ) => void;
   onUpdatePersonaHandle: (personaId: string, handle: string | null) => void;
+  onVisionFrameSent?: (personaId: string, frame: VisionFrameCaptureInput) => void;
   onNotice?: (notice: CallNotice) => void;
 }
 
@@ -173,6 +181,7 @@ export interface UseLiveVoiceCallResult {
   lastServerPacketTone: 'dim' | 'normal' | 'amber';
   tokenCount: number | null;
   recentlyCompressed: boolean;
+  liveContextState: LiveContextTrackingState;
   goAwaySecondsLeft: number | null;
   watchNextFrameSeconds: number | null;
   activityEvents: ActivityEvent[];
@@ -225,6 +234,7 @@ export function useLiveVoiceCall({
   aiVolume,
   onUpdatePersonaCaptions,
   onUpdatePersonaHandle,
+  onVisionFrameSent,
   onNotice,
 }: UseLiveVoiceCallParams): UseLiveVoiceCallResult {
   const [status, setStatus] = useState<CallStatus>('idle');
@@ -260,6 +270,9 @@ export function useLiveVoiceCall({
   const [durationSeconds, setDurationSeconds] = useState(0);
   const [tokenCount, setTokenCount] = useState<number | null>(null);
   const [recentlyCompressed, setRecentlyCompressed] = useState(false);
+  const [liveContextState, setLiveContextState] = useState<LiveContextTrackingState>(() =>
+    createEmptyLiveContextState()
+  );
   const [goAwaySecondsLeft, setGoAwaySecondsLeft] = useState<number | null>(null);
   const [watchNextFrameSeconds, setWatchNextFrameSeconds] = useState<number | null>(null);
   const [activityEvents, setActivityEvents] = useState<ActivityEvent[]>([]);
@@ -302,6 +315,17 @@ export function useLiveVoiceCall({
 
   const onUpdateHandleRef = useRef(onUpdatePersonaHandle);
   onUpdateHandleRef.current = onUpdatePersonaHandle;
+
+  const onVisionFrameSentRef = useRef(onVisionFrameSent);
+  onVisionFrameSentRef.current = onVisionFrameSent;
+
+  const liveContextStateRef = useRef<LiveContextTrackingState>(liveContextState);
+  liveContextStateRef.current = liveContextState;
+
+  const updateLiveContextState = useCallback((next: LiveContextTrackingState) => {
+    liveContextStateRef.current = next;
+    setLiveContextState(next);
+  }, []);
 
   const onNoticeRef = useRef(onNotice);
   onNoticeRef.current = onNotice;
@@ -755,9 +779,17 @@ export function useLiveVoiceCall({
       setModelLevel(0);
       setTokenCount(null);
       setRecentlyCompressed(false);
+      updateLiveContextState(createEmptyLiveContextState());
       setLastResponseLatencyMs(null);
     },
-    [closeCurrentWebSocketCleanly, logActivityEvent, releaseWakeLock, stopScreenWatch, stopTimers]
+    [
+      closeCurrentWebSocketCleanly,
+      logActivityEvent,
+      releaseWakeLock,
+      stopScreenWatch,
+      stopTimers,
+      updateLiveContextState,
+    ]
   );
 
   // Sync ref and only tear down if the call owner persona itself unexpectedly changes mid-call
@@ -881,6 +913,14 @@ export function useLiveVoiceCall({
               // token count baseline so the first usage packet isn't mislogged as compression.
               if (!msg.resumed) {
                 lastTokenCountRef.current = null;
+                const seededCount = typeof msg.seededLines === 'number' ? msg.seededLines : 0;
+                updateLiveContextState(
+                  createLiveContextOnConnect(
+                    activePersonaRef.current.captions,
+                    targetPersonaId,
+                    seededCount
+                  )
+                );
               }
 
               if (typeof msg.seededLines === 'number' && msg.seededLines > 0) {
@@ -998,6 +1038,17 @@ export function useLiveVoiceCall({
               const next = msg.totalTokenCount;
               if (detectTokenCompressionDrop(prev, next)) {
                 setRecentlyCompressed(true);
+                if (prev !== null) {
+                  updateLiveContextState(
+                    advanceLiveContextOnCompression(
+                      liveContextStateRef.current,
+                      activePersonaRef.current.captions,
+                      prev,
+                      next,
+                      Date.now()
+                    )
+                  );
+                }
                 logActivityEvent(
                   'compression',
                   `Context compressed: ${formatCompactTokenCount(prev ?? 0)} → ${formatCompactTokenCount(next)} tokens`,
@@ -1225,6 +1276,7 @@ export function useLiveVoiceCall({
       stopGoAwayCountdown,
       stopThinkingTimer,
       teardownCall,
+      updateLiveContextState,
     ]
   );
 
@@ -1464,6 +1516,9 @@ export function useLiveVoiceCall({
     // insert a subtle divider and silently seed the new session with the last 30 lines
     // via sendClientContent (turnComplete: false) so the AI remembers without auto-speaking.
     const existingSpokenHistory = extractSpokenCaptions(persona.captions, 30);
+    updateLiveContextState(
+      createLiveContextOnConnect(persona.captions, persona.id, existingSpokenHistory.length)
+    );
     if (existingSpokenHistory.length > 0) {
       setLoadingMemoryLines(existingSpokenHistory.length);
       onUpdateCaptionsRef.current(persona.id, (prev) => appendCallMemoryDivider(prev));
@@ -1477,7 +1532,16 @@ export function useLiveVoiceCall({
       setHasResumptionHandle(false);
       openWebSocket({ mode: 'fresh' });
     }
-  }, [clearNoMicSignalTimer, logActivityEvent, markUserTurnRequested, openWebSocket, pushNotice, requestWakeLock, teardownCall]);
+  }, [
+    clearNoMicSignalTimer,
+    logActivityEvent,
+    markUserTurnRequested,
+    openWebSocket,
+    pushNotice,
+    requestWakeLock,
+    teardownCall,
+    updateLiveContextState,
+  ]);
 
   const endCall = useCallback(() => {
     teardownCall(true, true);
@@ -1675,14 +1739,24 @@ export function useLiveVoiceCall({
                   }
             );
             if (sent) {
+              const sentAt = Date.now();
               frameSeqRef.current += 1;
               setLastSentFrame({
                 dataUrl: frame.dataUrl,
                 width: frame.width,
                 height: frame.height,
                 byteSize: frame.byteSize,
-                sentAt: Date.now(),
+                sentAt,
                 seq: frameSeqRef.current,
+              });
+              const targetPersonaId = callPersonaIdRef.current ?? activePersonaRef.current.id;
+              onVisionFrameSentRef.current?.(targetPersonaId, {
+                source,
+                dataUrl: frame.dataUrl,
+                width: frame.width,
+                height: frame.height,
+                byteLength: frame.byteSize,
+                timestamp: sentAt,
               });
             }
           },
@@ -1928,6 +2002,7 @@ export function useLiveVoiceCall({
     lastServerPacketTone,
     tokenCount,
     recentlyCompressed,
+    liveContextState,
     goAwaySecondsLeft,
     watchNextFrameSeconds,
     activityEvents,
