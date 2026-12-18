@@ -3,6 +3,25 @@ export const VISION_JPEG_QUALITY = 0.75;
 export const THUMBNAIL_MAX_DIMENSION = 180;
 export const WATCH_SCREEN_INTERVAL_MS = 8000; // 0.125 FPS (1 frame every 8 seconds)
 
+export const VISION_DIFF_WIDTH = 32;
+export const VISION_DIFF_HEIGHT = 18;
+export const VISION_DIFF_CELL_COUNT = VISION_DIFF_WIDTH * VISION_DIFF_HEIGHT;
+export const VISION_TOKENS_PER_FRAME = 258;
+export const MAX_CONSECUTIVE_VISION_SKIPS = 7;
+
+export const VISION_DIFF_THRESHOLDS = {
+  screen: {
+    meanDiff: 1.5,
+    changedRatio: 0.015,
+    cellDelta: 12,
+  },
+  camera: {
+    meanDiff: 4.5,
+    changedRatio: 0.06,
+    cellDelta: 18,
+  },
+} as const;
+
 export const VISION_ZOOM_MIN = 1;
 export const VISION_ZOOM_MAX = 4;
 export const VISION_ZOOM_STEP = 0.25;
@@ -61,6 +80,186 @@ export function formatVisionZoomPercent(scale: number): string {
 
 export type VisionWatchSource = 'screen' | 'camera';
 export type CameraFacingMode = 'user' | 'environment';
+
+export interface VisionFrameDiffResult {
+  meanDiff: number;
+  changedRatio: number;
+}
+
+export type VisionFrameSendReason =
+  | 'initial'
+  | 'forced'
+  | 'keepalive'
+  | 'changed'
+  | 'unchanged';
+
+export interface ShouldSendVisionFrameInput {
+  source: VisionWatchSource;
+  prevLuma: Uint8Array | null;
+  nextLuma: Uint8Array;
+  consecutiveSkips: number;
+  forceSend?: boolean;
+}
+
+export interface ShouldSendVisionFrameDecision {
+  shouldSend: boolean;
+  reason: VisionFrameSendReason;
+  meanDiff: number;
+  changedRatio: number;
+}
+
+export interface VisionFrameSkippedInfo {
+  source: VisionWatchSource;
+  consecutiveSkips: number;
+  totalSkipped: number;
+  meanDiff: number;
+  changedRatio: number;
+  timestamp: number;
+}
+
+/**
+ * Converts RGBA pixel data into packed Rec.601 grayscale luma bytes (0..255).
+ */
+export function rgbaToLuma(rgba: Uint8ClampedArray | Uint8Array): Uint8Array {
+  const pixelCount = Math.floor(rgba.length / 4);
+  const luma = new Uint8Array(pixelCount);
+  for (let p = 0, i = 0; p < pixelCount; p += 1, i += 4) {
+    luma[p] = (77 * rgba[i] + 150 * rgba[i + 1] + 29 * rgba[i + 2] + 128) >> 8;
+  }
+  return luma;
+}
+
+/**
+ * Computes average absolute luma delta and fraction of cells exceeding `cellDeltaThreshold`
+ * between two downsampled grayscale frames (e.g. 32x18 = 576 cells).
+ */
+export function computeVisionFrameDiff(
+  prevLuma: Uint8Array,
+  nextLuma: Uint8Array,
+  cellDeltaThreshold: number = VISION_DIFF_THRESHOLDS.screen.cellDelta
+): VisionFrameDiffResult {
+  if (prevLuma.length === 0 && nextLuma.length === 0) {
+    return { meanDiff: 0, changedRatio: 0 };
+  }
+  if (prevLuma.length === 0 || nextLuma.length === 0 || prevLuma.length !== nextLuma.length) {
+    return { meanDiff: 255, changedRatio: 1 };
+  }
+
+  const safeThreshold =
+    Number.isFinite(cellDeltaThreshold) && cellDeltaThreshold >= 0
+      ? cellDeltaThreshold
+      : VISION_DIFF_THRESHOLDS.screen.cellDelta;
+
+  let totalDiff = 0;
+  let changedCells = 0;
+  const len = prevLuma.length;
+
+  for (let i = 0; i < len; i += 1) {
+    const delta = Math.abs(nextLuma[i] - prevLuma[i]);
+    totalDiff += delta;
+    if (delta >= safeThreshold) {
+      changedCells += 1;
+    }
+  }
+
+  return {
+    meanDiff: totalDiff / len,
+    changedRatio: changedCells / len,
+  };
+}
+
+/**
+ * Decides whether a Watch Screen / Camera tick should be encoded and sent to the AI
+ * based on source-specific perceptual diff thresholds, keepalive ceiling, and force-send flags.
+ */
+export function shouldSendVisionFrame({
+  source,
+  prevLuma,
+  nextLuma,
+  consecutiveSkips,
+  forceSend = false,
+}: ShouldSendVisionFrameInput): ShouldSendVisionFrameDecision {
+  if (!prevLuma || prevLuma.length === 0) {
+    return {
+      shouldSend: true,
+      reason: 'initial',
+      meanDiff: 0,
+      changedRatio: 0,
+    };
+  }
+
+  const thresholds = VISION_DIFF_THRESHOLDS[source];
+  const { meanDiff, changedRatio } = computeVisionFrameDiff(
+    prevLuma,
+    nextLuma,
+    thresholds.cellDelta
+  );
+
+  if (forceSend) {
+    return {
+      shouldSend: true,
+      reason: 'forced',
+      meanDiff,
+      changedRatio,
+    };
+  }
+
+  if (meanDiff >= thresholds.meanDiff || changedRatio >= thresholds.changedRatio) {
+    return {
+      shouldSend: true,
+      reason: 'changed',
+      meanDiff,
+      changedRatio,
+    };
+  }
+
+  const safeSkips =
+    Number.isFinite(consecutiveSkips) && consecutiveSkips > 0 ? Math.floor(consecutiveSkips) : 0;
+  if (safeSkips >= MAX_CONSECUTIVE_VISION_SKIPS) {
+    return {
+      shouldSend: true,
+      reason: 'keepalive',
+      meanDiff,
+      changedRatio,
+    };
+  }
+
+  return {
+    shouldSend: false,
+    reason: 'unchanged',
+    meanDiff,
+    changedRatio,
+  };
+}
+
+/**
+ * Estimates total vision tokens saved by skipped unchanged frames (258 tokens/frame).
+ */
+export function estimateSavedVisionTokens(skippedFrameCount: number): number {
+  if (!Number.isFinite(skippedFrameCount) || skippedFrameCount <= 0) {
+    return 0;
+  }
+  return Math.floor(skippedFrameCount) * VISION_TOKENS_PER_FRAME;
+}
+
+/**
+ * Formats a compact savings badge readout (e.g. "Skipped 12 unchanged · ~3.1k tok saved").
+ */
+export function formatVisionSkippedSummary(skippedFrameCount: number): string | null {
+  const count = Number.isFinite(skippedFrameCount) ? Math.floor(skippedFrameCount) : 0;
+  if (count <= 0) {
+    return null;
+  }
+  const savedTokens = count * VISION_TOKENS_PER_FRAME;
+  let tokenLabel: string;
+  if (savedTokens < 1000) {
+    tokenLabel = String(savedTokens);
+  } else {
+    const rounded = Math.round((savedTokens / 1000) * 10) / 10;
+    tokenLabel = Number.isInteger(rounded) ? `${rounded}k` : `${rounded.toFixed(1)}k`;
+  }
+  return `Skipped ${count} unchanged · ~${tokenLabel} tok saved`;
+}
 
 export interface ScaledDimensions {
   width: number;
@@ -297,7 +496,12 @@ export async function captureSingleScreenFrame(options?: {
 }
 
 interface WatchRuntimeOptions {
-  onFrame: (frame: CapturedVisionFrame, isFirstFrame: boolean) => void;
+  onFrame: (
+    frame: CapturedVisionFrame,
+    isFirstFrame: boolean,
+    reason?: VisionFrameSendReason
+  ) => void;
+  onFrameSkipped?: (info: VisionFrameSkippedInfo) => void;
   onStopped: () => void;
   intervalMs: number;
   quality: number;
@@ -361,6 +565,36 @@ export class ScreenWatchController {
   private source: VisionWatchSource | null = null;
   private facingMode: CameraFacingMode = 'user';
   private activeOptions: WatchRuntimeOptions | null = null;
+  private diffCanvas: HTMLCanvasElement | null = null;
+  private diffCtx: CanvasRenderingContext2D | null = null;
+  private lastSentLuma: Uint8Array | null = null;
+  private consecutiveSkips = 0;
+  private totalSkipped = 0;
+  private forceNextFrameFlag = false;
+
+  private sampleVideoLuma(video: HTMLVideoElement): Uint8Array | null {
+    if (!this.diffCanvas) {
+      const canvas = document.createElement('canvas');
+      canvas.width = VISION_DIFF_WIDTH;
+      canvas.height = VISION_DIFF_HEIGHT;
+      this.diffCanvas = canvas;
+      this.diffCtx = canvas.getContext('2d', { willReadFrequently: true });
+    }
+    if (!this.diffCtx) {
+      return null;
+    }
+    this.diffCtx.drawImage(video, 0, 0, VISION_DIFF_WIDTH, VISION_DIFF_HEIGHT);
+    const imageData = this.diffCtx.getImageData(0, 0, VISION_DIFF_WIDTH, VISION_DIFF_HEIGHT);
+    return rgbaToLuma(imageData.data);
+  }
+
+  /**
+   * Forces the next capture tick to bypass perceptual deduplication and send a fresh frame
+   * (e.g. after a Live 1 reconnect/rollover or 14k -> 8k context compression drop).
+   */
+  forceNextFrame(): void {
+    this.forceNextFrameFlag = true;
+  }
 
   private async acquireStream(
     source: VisionWatchSource,
@@ -461,13 +695,17 @@ export class ScreenWatchController {
         this.disposeDetachedMedia(video, stream);
         return false;
       }
+      const initialLuma = this.sampleVideoLuma(video);
       const firstFrame = encodeSourceToVisionFrame(
         video,
         video.videoWidth,
         video.videoHeight,
         runtime.quality
       );
-      runtime.onFrame(firstFrame, emitAsFirstFrame);
+      this.lastSentLuma = initialLuma;
+      this.consecutiveSkips = 0;
+      this.forceNextFrameFlag = false;
+      runtime.onFrame(firstFrame, emitAsFirstFrame, emitAsFirstFrame ? 'initial' : 'forced');
     } catch (err) {
       if (opSeq === this.operationSeq && this.stream === stream) {
         this.stop();
@@ -491,13 +729,50 @@ export class ScreenWatchController {
         return;
       }
       try {
+        const nextLuma = this.sampleVideoLuma(this.video);
+        if (nextLuma) {
+          const decision = shouldSendVisionFrame({
+            source,
+            prevLuma: this.lastSentLuma,
+            nextLuma,
+            consecutiveSkips: this.consecutiveSkips,
+            forceSend: this.forceNextFrameFlag,
+          });
+          if (!decision.shouldSend) {
+            this.consecutiveSkips += 1;
+            this.totalSkipped += 1;
+            runtime.onFrameSkipped?.({
+              source,
+              consecutiveSkips: this.consecutiveSkips,
+              totalSkipped: this.totalSkipped,
+              meanDiff: decision.meanDiff,
+              changedRatio: decision.changedRatio,
+              timestamp: Date.now(),
+            });
+            return;
+          }
+          const frame = encodeSourceToVisionFrame(
+            this.video,
+            this.video.videoWidth,
+            this.video.videoHeight,
+            runtime.quality
+          );
+          this.lastSentLuma = nextLuma;
+          this.consecutiveSkips = 0;
+          this.forceNextFrameFlag = false;
+          runtime.onFrame(frame, false, decision.reason);
+          return;
+        }
+
         const frame = encodeSourceToVisionFrame(
           this.video,
           this.video.videoWidth,
           this.video.videoHeight,
           runtime.quality
         );
-        runtime.onFrame(frame, false);
+        this.consecutiveSkips = 0;
+        this.forceNextFrameFlag = false;
+        runtime.onFrame(frame, false, this.lastSentLuma ? 'forced' : 'initial');
       } catch {
         // Ignore transient frame draw errors
       }
@@ -507,7 +782,12 @@ export class ScreenWatchController {
   }
 
   async start(options: {
-    onFrame: (frame: CapturedVisionFrame, isFirstFrame: boolean) => void;
+    onFrame: (
+      frame: CapturedVisionFrame,
+      isFirstFrame: boolean,
+      reason?: VisionFrameSendReason
+    ) => void;
+    onFrameSkipped?: (info: VisionFrameSkippedInfo) => void;
     onStopped: () => void;
     intervalMs?: number;
     quality?: number;
@@ -539,6 +819,7 @@ export class ScreenWatchController {
       facingMode,
       {
         onFrame: options.onFrame,
+        onFrameSkipped: options.onFrameSkipped,
         onStopped: options.onStopped,
         intervalMs,
         quality,
@@ -638,6 +919,10 @@ export class ScreenWatchController {
     this.clearActiveMediaOnly();
     this.source = null;
     this.activeOptions = null;
+    this.lastSentLuma = null;
+    this.consecutiveSkips = 0;
+    this.totalSkipped = 0;
+    this.forceNextFrameFlag = false;
 
     const cb = this.onStoppedCallback;
     this.onStoppedCallback = null;

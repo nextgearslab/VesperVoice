@@ -808,6 +808,9 @@ export default function App() {
   const watchTrackLabel = isDuplexMode ? duplexCall.watchTrackLabel : liveCall.watchTrackLabel;
   const cameraFacingMode = isDuplexMode ? duplexCall.cameraFacingMode : liveCall.cameraFacingMode;
   const lastSentFrame = isDuplexMode ? duplexCall.lastSentFrame : liveCall.lastSentFrame;
+  const skippedVisionFrames = isDuplexMode
+    ? duplexCall.skippedVisionFrames
+    : liveCall.skippedVisionFrames;
   const inputAnalyser = isDuplexMode ? duplexCall.inputAnalyser : liveCall.inputAnalyser;
   const outputAnalyser = isDuplexMode ? duplexCall.outputAnalyser : liveCall.outputAnalyser;
   const isWakeLockActive = isDuplexMode ? duplexCall.isWakeLockActive : liveCall.isWakeLockActive;
@@ -3567,6 +3570,7 @@ export default function App() {
               watchTrackLabel={watchTrackLabel}
               cameraFacingMode={cameraFacingMode}
               lastSentFrame={lastSentFrame}
+              skippedFrameCount={skippedVisionFrames}
               visionFrames={callPersonaVisionFrames}
               voiceMode={voiceMode}
               watchNextFrameSeconds={watchNextFrameSeconds}

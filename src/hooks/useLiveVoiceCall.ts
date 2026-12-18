@@ -163,6 +163,7 @@ export interface UseLiveVoiceCallResult {
   watchTrackLabel: string;
   cameraFacingMode: CameraFacingMode;
   lastSentFrame: TransmittedVisionFrame | null;
+  skippedVisionFrames: number;
   inputAnalyser: AnalyserNode | null;
   outputAnalyser: AnalyserNode | null;
   isWakeLockActive: boolean;
@@ -256,6 +257,7 @@ export function useLiveVoiceCall({
   const [watchTrackLabel, setWatchTrackLabel] = useState('');
   const [cameraFacingMode, setCameraFacingMode] = useState<CameraFacingMode>('user');
   const [lastSentFrame, setLastSentFrame] = useState<TransmittedVisionFrame | null>(null);
+  const [skippedVisionFrames, setSkippedVisionFrames] = useState(0);
   const [inputAnalyser, setInputAnalyser] = useState<AnalyserNode | null>(null);
   const [outputAnalyser, setOutputAnalyser] = useState<AnalyserNode | null>(null);
   const [isWakeLockActive, setIsWakeLockActive] = useState(false);
@@ -663,6 +665,7 @@ export function useLiveVoiceCall({
     setWatchStream(null);
     setWatchTrackLabel('');
     setLastSentFrame(null);
+    setSkippedVisionFrames(0);
     stopWatchCountdown();
   }, [stopWatchCountdown]);
 
@@ -908,6 +911,7 @@ export function useLiveVoiceCall({
               setErrorMessage(null);
               stopGoAwayCountdown();
               armNoMicSignalCheck();
+              screenWatchRef.current?.forceNextFrame();
 
               // Fresh / fallback sessions start a brand-new context window; clear prior
               // token count baseline so the first usage packet isn't mislogged as compression.
@@ -1038,6 +1042,7 @@ export function useLiveVoiceCall({
               const next = msg.totalTokenCount;
               if (detectTokenCompressionDrop(prev, next)) {
                 setRecentlyCompressed(true);
+                screenWatchRef.current?.forceNextFrame();
                 if (prev !== null) {
                   updateLiveContextState(
                     advanceLiveContextOnCompression(
@@ -1716,6 +1721,7 @@ export function useLiveVoiceCall({
 
       const isCamera = source === 'camera';
       visionTransitionSourceRef.current = source;
+      setSkippedVisionFrames(0);
       try {
         await controller.start({
           source,
@@ -1759,6 +1765,10 @@ export function useLiveVoiceCall({
                 timestamp: sentAt,
               });
             }
+          },
+          onFrameSkipped: ({ totalSkipped }) => {
+            resetWatchCountdown();
+            setSkippedVisionFrames(totalSkipped);
           },
           onStopped: () => {
             clearWatchUiState();
@@ -1984,6 +1994,7 @@ export function useLiveVoiceCall({
     watchTrackLabel,
     cameraFacingMode,
     lastSentFrame,
+    skippedVisionFrames,
     inputAnalyser,
     outputAnalyser,
     isWakeLockActive,

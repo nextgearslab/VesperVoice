@@ -21,6 +21,7 @@ import {
   clampVisionPan,
   clampVisionZoom,
   formatByteSizeKb,
+  formatVisionSkippedSummary,
   formatVisionZoomPercent,
   stepVisionZoom,
   VISION_ZOOM_MAX,
@@ -51,6 +52,7 @@ interface VisionPreviewStageProps {
   watchTrackLabel: string;
   cameraFacingMode: CameraFacingMode;
   lastSentFrame: TransmittedVisionFrame | null;
+  skippedFrameCount?: number;
   visionFrames?: readonly VisionHistoryFrame[];
   voiceMode: VoiceEngineMode;
   watchNextFrameSeconds: number | null;
@@ -73,6 +75,7 @@ export function VisionPreviewStage({
   watchTrackLabel,
   cameraFacingMode,
   lastSentFrame,
+  skippedFrameCount = 0,
   visionFrames = EMPTY_VISION_HISTORY,
   voiceMode,
   watchNextFrameSeconds,
@@ -466,6 +469,7 @@ export function VisionPreviewStage({
     : 'Screen Share';
 
   const isAtFit = zoom <= VISION_ZOOM_MIN && pan.x === 0 && pan.y === 0;
+  const skippedSummary = formatVisionSkippedSummary(skippedFrameCount);
   const dialogExtraProps = { closedby: 'any' } as Record<string, string>;
 
   return (
@@ -495,7 +499,7 @@ export function VisionPreviewStage({
               />
             </span>
 
-            <div className="flex min-w-0 items-center gap-1.5 text-xs">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
               <span className="font-semibold text-[#F2F3F5] whitespace-nowrap">What It Sees</span>
               <span aria-hidden="true" className="text-[#4E5058]">
                 ·
@@ -511,6 +515,15 @@ export function VisionPreviewStage({
               <span className="hidden font-mono text-[11px] tabular-nums text-[#80848E] sm:inline whitespace-nowrap">
                 ({cadenceLabel})
               </span>
+              {skippedSummary && (
+                <span
+                  data-testid="vision-skipped-badge"
+                  title="Unchanged ticks skipped by 32×18 perceptual diff (258 tokens/frame saved)"
+                  className="inline-flex items-center rounded-full border border-[#23A55A]/30 bg-[#14261B]/75 px-2 py-0.5 font-mono text-[10px] font-medium tabular-nums text-[#8FE8AE] whitespace-nowrap"
+                >
+                  {skippedSummary}
+                </span>
+              )}
               {watchTrackLabel && (
                 <span
                   title={watchTrackLabel}
@@ -905,7 +918,7 @@ export function VisionPreviewStage({
               />
             </span>
 
-            <div className="flex min-w-0 items-center gap-1.5 text-xs sm:text-[13px]">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs sm:text-[13px]">
               <h1 id={modalTitleId} className="font-semibold text-[#F2F3F5] whitespace-nowrap">
                 What It Sees
               </h1>
@@ -923,6 +936,15 @@ export function VisionPreviewStage({
               <span className="font-mono text-[11px] tabular-nums text-[#80848E] whitespace-nowrap">
                 ({cadenceLabel})
               </span>
+              {skippedSummary && (
+                <span
+                  data-testid="vision-modal-skipped-badge"
+                  title="Unchanged ticks skipped by 32×18 perceptual diff (258 tokens/frame saved)"
+                  className="inline-flex items-center rounded-full border border-[#23A55A]/30 bg-[#14261B]/75 px-2 py-0.5 font-mono text-[10px] font-medium tabular-nums text-[#8FE8AE] whitespace-nowrap"
+                >
+                  {skippedSummary}
+                </span>
+              )}
               {watchTrackLabel && (
                 <span
                   title={watchTrackLabel}

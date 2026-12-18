@@ -82,6 +82,7 @@ export interface UseDuplexVoiceCallResult {
   watchTrackLabel: string;
   cameraFacingMode: CameraFacingMode;
   lastSentFrame: TransmittedVisionFrame | null;
+  skippedVisionFrames: number;
   inputAnalyser: AnalyserNode | null;
   outputAnalyser: AnalyserNode | null;
   isWakeLockActive: boolean;
@@ -151,6 +152,7 @@ export function useDuplexVoiceCall({
   const [watchTrackLabel, setWatchTrackLabel] = useState('');
   const [cameraFacingMode, setCameraFacingMode] = useState<CameraFacingMode>('user');
   const [lastSentFrame, setLastSentFrame] = useState<TransmittedVisionFrame | null>(null);
+  const [skippedVisionFrames, setSkippedVisionFrames] = useState(0);
   const [inputAnalyser, setInputAnalyser] = useState<AnalyserNode | null>(null);
   const [outputAnalyser, setOutputAnalyser] = useState<AnalyserNode | null>(null);
   const [isWakeLockActive, setIsWakeLockActive] = useState(false);
@@ -378,6 +380,7 @@ export function useDuplexVoiceCall({
     setWatchStream(null);
     setWatchTrackLabel('');
     setLastSentFrame(null);
+    setSkippedVisionFrames(0);
     screenFramesSentRef.current = 0;
   }, []);
 
@@ -496,6 +499,7 @@ export function useDuplexVoiceCall({
         setStatus('connected');
         setErrorMessage(null);
         armNoMicSignalCheck();
+        screenWatchRef.current?.forceNextFrame();
         logActivityEvent(
           'connection',
           `Connected to Duplex 1 (${DUPLEX_MODEL_ID})`,
@@ -898,6 +902,7 @@ export function useDuplexVoiceCall({
 
       const isCamera = source === 'camera';
       visionTransitionSourceRef.current = source;
+      setSkippedVisionFrames(0);
       try {
         screenFramesSentRef.current = 0;
         await controller.start({
@@ -946,6 +951,9 @@ export function useDuplexVoiceCall({
                 timestamp: sentAt,
               });
             }
+          },
+          onFrameSkipped: ({ totalSkipped }) => {
+            setSkippedVisionFrames(totalSkipped);
           },
           onStopped: () => {
             clearWatchUiState();
@@ -1148,6 +1156,7 @@ export function useDuplexVoiceCall({
     watchTrackLabel,
     cameraFacingMode,
     lastSentFrame,
+    skippedVisionFrames,
     inputAnalyser,
     outputAnalyser,
     isWakeLockActive,
