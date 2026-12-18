@@ -1004,3 +1004,88 @@ export function computeClientFallbackStats(
     personaBreakdown: enrichedBreakdown,
   };
 }
+
+export interface ActivePersonaStatsSnapshot {
+  personaId: string;
+  name: string;
+  voiceName: string;
+  mode: PersonaMode;
+  avatarColor: string;
+  totalDurationSeconds: number;
+  averageCallSeconds: number;
+  callCount: number;
+  messageCount: number;
+  userMessages: number;
+  aiMessages: number;
+  userMessagePct: number;
+  aiMessagePct: number;
+  imagesSent: number;
+  sharePct: number;
+  rank: number | null;
+  totalRankedPersonas: number;
+}
+
+/**
+ * Formats the compact header Stats shortcut label next to Customize:
+ * shows talk time (e.g. "10h 4m", "45s") when > 0, or "Stats" otherwise.
+ */
+export function formatHeaderPersonaStatsLabel(
+  durationSeconds: number | null | undefined
+): string {
+  if (typeof durationSeconds !== 'number' || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+    return 'Stats';
+  }
+  return formatTalkDuration(durationSeconds);
+}
+
+/**
+ * Extracts a focused per-persona stats snapshot (including rank & You/AI split)
+ * from a `UserStatsResponse`, safely zero-filling if the persona has no activity yet
+ * in the selected timeframe.
+ */
+export function extractActivePersonaStats(
+  stats: UserStatsResponse | null,
+  persona: Pick<Persona, 'id' | 'name' | 'voiceName' | 'mode' | 'avatarColor'>
+): ActivePersonaStatsSnapshot {
+  const breakdown = stats?.personaBreakdown ?? [];
+  const activeRows = breakdown.filter(
+    (item) => item.totalDurationSeconds > 0 || item.callCount > 0 || item.messageCount > 0
+  );
+  const match = breakdown.find((item) => item.personaId === persona.id) ?? null;
+
+  const totalDurationSeconds = match?.totalDurationSeconds ?? 0;
+  const callCount = match?.callCount ?? 0;
+  const userMessages = match?.userMessages ?? 0;
+  const aiMessages = match?.aiMessages ?? 0;
+  const messageCount = match?.messageCount ?? userMessages + aiMessages;
+  const imagesSent = match?.imagesSent ?? 0;
+  const sharePct = match?.sharePct ?? 0;
+  const averageCallSeconds = callCount > 0 ? Math.round(totalDurationSeconds / callCount) : 0;
+
+  const userMessagePct =
+    messageCount > 0 ? computePercentageShare(userMessages, messageCount) : 50;
+  const aiMessagePct = messageCount > 0 ? 100 - userMessagePct : 50;
+
+  const rankIndex = activeRows.findIndex((item) => item.personaId === persona.id);
+  const rank = rankIndex >= 0 ? rankIndex + 1 : null;
+
+  return {
+    personaId: persona.id,
+    name: persona.name,
+    voiceName: persona.voiceName,
+    mode: persona.mode,
+    avatarColor: persona.avatarColor,
+    totalDurationSeconds,
+    averageCallSeconds,
+    callCount,
+    messageCount,
+    userMessages,
+    aiMessages,
+    userMessagePct,
+    aiMessagePct,
+    imagesSent,
+    sharePct,
+    rank,
+    totalRankedPersonas: activeRows.length,
+  };
+}

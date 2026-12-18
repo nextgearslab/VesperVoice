@@ -301,14 +301,15 @@ export async function deleteDbCustomTemplate(id: string): Promise<void> {
 }
 
 export async function saveDbMessage(personaId: string, entry: CaptionEntry): Promise<void> {
-  const hasImage = Boolean(entry.imageThumbnail);
+  const imageDataUrl = entry.imageFullUrl ?? entry.imageThumbnail ?? null;
+  const hasImage = Boolean(imageDataUrl);
   await apiJson(`/api/personas/${encodeURIComponent(personaId)}/messages`, {
     method: 'POST',
     body: JSON.stringify({
       id: entry.id,
       role: entry.speaker,
       text: entry.text,
-      imageDataUrl: entry.imageThumbnail ?? null,
+      imageDataUrl,
       inputMode: entry.inputMode ?? null,
       hasImage,
       attachmentCount: hasImage ? 1 : 0,

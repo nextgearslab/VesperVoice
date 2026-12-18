@@ -13,6 +13,7 @@ export interface CaptionEntry {
   interrupted?: boolean;
   grounded?: boolean;
   imageThumbnail?: string;
+  imageFullUrl?: string;
   inputMode?: CaptionInputMode;
   kind?: 'message' | 'divider';
 }
@@ -286,7 +287,8 @@ export function appendUserImageCaption(
   entries: CaptionEntry[],
   thumbnailDataUrl: string,
   label = 'Shared a screen snapshot',
-  now = Date.now()
+  now = Date.now(),
+  fullDataUrl?: string
 ): CaptionEntry[] {
   const finalized = entries.map((e) => (e.isFinal ? e : { ...e, isFinal: true }));
   const combined: CaptionEntry[] = [
@@ -299,6 +301,7 @@ export function appendUserImageCaption(
       createdAt: new Date(now).toISOString(),
       isFinal: true,
       imageThumbnail: thumbnailDataUrl,
+      ...(fullDataUrl ? { imageFullUrl: fullDataUrl } : {}),
       kind: 'message',
     },
   ];
@@ -630,4 +633,311 @@ export function splitTextByHighlightQuery(text: string, query: string): Highligh
   }
 
   return segments;
+}
+
+export type InlineTextTokenType = 'text' | 'italic' | 'bold' | 'code';
+
+export interface InlineTextToken {
+  type: InlineTextTokenType;
+  text: string;
+}
+
+export interface HighlightedInlineToken {
+  type: InlineTextTokenType;
+  segments: HighlightSegment[];
+}
+
+function isWhitespaceChar(ch: string | undefined): boolean {
+  return ch !== undefined && /\s/.test(ch);
+}
+
+/**
+ * Safely parses lightweight inline formatting (`*italic*`, `**bold**`, and `` `inline code` ``)
+ * into plain text tokens for pure React node rendering (never emits HTML or block-level markup).
+ * Unmatched delimiters and spaced math asterisks (e.g. `2 * 3 * 4`) stay literal text.
+ */
+export function parseInlineFormatting(text: string): InlineTextToken[] {
+  if (!text) return [];
+  const tokens: InlineTextToken[] = [];
+  let plainStart = 0;
+  let i = 0;
+
+  const flushPlain = (endIndex: number) => {
+    if (endIndex <= plainStart) return;
+    const chunk = text.slice(plainStart, endIndex);
+    const prev = tokens[tokens.length - 1];
+    if (prev && prev.type === 'text') {
+      prev.text += chunk;
+    } else {
+      tokens.push({ type: 'text', text: chunk });
+    }
+  };
+
+  while (i < text.length) {
+    const ch = text[i];
+
+    // 1. Inline code: `code` (content inside backticks is kept literal)
+    if (ch === '`') {
+      const closeIdx = text.indexOf('`', i + 1);
+      if (closeIdx > i + 1) {
+        const inner = text.slice(i + 1, closeIdx);
+        if (!inner.includes('\n')) {
+          flushPlain(i);
+          tokens.push({ type: 'code', text: inner });
+          i = closeIdx + 1;
+          plainStart = i;
+          continue;
+        }
+      }
+      i += 1;
+      continue;
+    }
+
+    // 2. Bold: **bold** (opening ** not followed by space, closing ** not preceded by space)
+    if (ch === '*' && text[i + 1] === '*') {
+      const firstInner = text[i + 2];
+      if (firstInner !== undefined && !isWhitespaceChar(firstInner) && firstInner !== '*') {
+        let searchFrom = i + 2;
+        let closeIdx = -1;
+        while (searchFrom < text.length) {
+          const candidate = text.indexOf('**', searchFrom);
+          if (candidate === -1) break;
+          const prevChar = text[candidate - 1];
+          if (candidate > i + 2 && !isWhitespaceChar(prevChar)) {
+            closeIdx = candidate;
+            break;
+          }
+          searchFrom = candidate + 1;
+        }
+        if (closeIdx > i + 2) {
+          const inner = text.slice(i + 2, closeIdx);
+          if (!inner.includes('\n')) {
+            flushPlain(i);
+            tokens.push({ type: 'bold', text: inner });
+            i = closeIdx + 2;
+            plainStart = i;
+            continue;
+          }
+        }
+      }
+      i += 2;
+      continue;
+    }
+
+    // 3. Italic: *italic* (single *, not part of **, no leading/trailing space inside)
+    if (ch === '*') {
+      const prevChar = i > 0 ? text[i - 1] : undefined;
+      const firstInner = text[i + 1];
+      if (
+        prevChar !== '*' &&
+        firstInner !== undefined &&
+        !isWhitespaceChar(firstInner) &&
+        firstInner !== '*'
+      ) {
+        let searchFrom = i + 1;
+        let closeIdx = -1;
+        while (searchFrom < text.length) {
+          const candidate = text.indexOf('*', searchFrom);
+          if (candidate === -1) break;
+          if (text[candidate + 1] === '*') {
+            searchFrom = candidate + 2;
+            continue;
+          }
+          const beforeClose = text[candidate - 1];
+          if (candidate > i + 1 && !isWhitespaceChar(beforeClose) && beforeClose !== '*') {
+            closeIdx = candidate;
+            break;
+          }
+          searchFrom = candidate + 1;
+        }
+        if (closeIdx > i + 1) {
+          const inner = text.slice(i + 1, closeIdx);
+          if (!inner.includes('\n')) {
+            flushPlain(i);
+            tokens.push({ type: 'italic', text: inner });
+            i = closeIdx + 1;
+            plainStart = i;
+            continue;
+          }
+        }
+      }
+      i += 1;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  flushPlain(text.length);
+  return tokens;
+}
+
+/**
+ * Returns the rendered plain-text content of an inline-formatted string (for search matching).
+ */
+export function stripInlineFormatting(text: string): string {
+  if (!text) return '';
+  return parseInlineFormatting(text)
+    .map((token) => token.text)
+    .join('');
+}
+
+/**
+ * Parses lightweight inline formatting AND applies case-insensitive search `<mark>` highlight
+ * segments across the visible text (even when a query spans formatting boundaries).
+ */
+export function tokenizeInlineFormattingWithHighlight(
+  text: string,
+  query = ''
+): HighlightedInlineToken[] {
+  const tokens = parseInlineFormatting(text);
+  if (tokens.length === 0) return [];
+
+  const needle = query.trim().toLowerCase();
+  if (!needle) {
+    return tokens.map((token) => ({
+      type: token.type,
+      segments: [{ text: token.text, matched: false }],
+    }));
+  }
+
+  const visiblePlain = tokens.map((token) => token.text).join('');
+  const lowerPlain = visiblePlain.toLowerCase();
+  const matchRanges: Array<{ start: number; end: number }> = [];
+  let cursor = 0;
+  while (cursor < lowerPlain.length) {
+    const idx = lowerPlain.indexOf(needle, cursor);
+    if (idx === -1) break;
+    matchRanges.push({ start: idx, end: idx + needle.length });
+    cursor = idx + needle.length;
+  }
+
+  if (matchRanges.length === 0) {
+    return tokens.map((token) => ({
+      type: token.type,
+      segments: [{ text: token.text, matched: false }],
+    }));
+  }
+
+  const result: HighlightedInlineToken[] = [];
+  let offset = 0;
+  let rangeIdx = 0;
+
+  for (const token of tokens) {
+    const tokenStart = offset;
+    const tokenEnd = offset + token.text.length;
+    offset = tokenEnd;
+
+    while (rangeIdx < matchRanges.length && matchRanges[rangeIdx].end <= tokenStart) {
+      rangeIdx += 1;
+    }
+
+    const segments: HighlightSegment[] = [];
+    let localPos = tokenStart;
+    let scanIdx = rangeIdx;
+
+    while (scanIdx < matchRanges.length && matchRanges[scanIdx].start < tokenEnd) {
+      const range = matchRanges[scanIdx];
+      const matchStart = Math.max(tokenStart, range.start);
+      const matchEnd = Math.min(tokenEnd, range.end);
+
+      if (matchStart > localPos) {
+        segments.push({
+          text: token.text.slice(localPos - tokenStart, matchStart - tokenStart),
+          matched: false,
+        });
+      }
+      if (matchEnd > matchStart) {
+        segments.push({
+          text: token.text.slice(matchStart - tokenStart, matchEnd - tokenStart),
+          matched: true,
+        });
+      }
+      localPos = matchEnd;
+      if (range.end <= tokenEnd) {
+        scanIdx += 1;
+      } else {
+        break;
+      }
+    }
+
+    if (localPos < tokenEnd) {
+      segments.push({
+        text: token.text.slice(localPos - tokenStart),
+        matched: false,
+      });
+    }
+
+    result.push({
+      type: token.type,
+      segments: segments.length > 0 ? segments : [{ text: token.text, matched: false }],
+    });
+  }
+
+  return result;
+}
+
+export interface ScrollMetrics {
+  scrollHeight: number;
+  scrollTop: number;
+  clientHeight: number;
+}
+
+export const AUTO_SCROLL_UNPIN_DISTANCE_PX = 88;
+export const AUTO_SCROLL_REPIN_DISTANCE_PX = 36;
+export const AUTO_SCROLL_MIN_UPWARD_DELTA_PX = 4;
+
+/**
+ * Computes pixels remaining below the current scroll viewport (clamped to >= 0).
+ */
+export function computeDistanceFromBottom(metrics: ScrollMetrics): number {
+  const height = Number.isFinite(metrics.scrollHeight) ? metrics.scrollHeight : 0;
+  const top = Number.isFinite(metrics.scrollTop) ? metrics.scrollTop : 0;
+  const client = Number.isFinite(metrics.clientHeight) ? metrics.clientHeight : 0;
+  return Math.max(0, height - top - client);
+}
+
+/**
+ * Returns true ONLY when the user genuinely scrolled upward far enough to read history.
+ * Never returns true during programmatic scrolls or downward layout growth (streaming deltas,
+ * newly loaded image thumbnails, or container height changes).
+ */
+export function shouldPauseAutoScrollOnScroll(params: {
+  prevScrollTop: number;
+  nextScrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+  isProgrammaticScroll: boolean;
+  unpinThresholdPx?: number;
+  minUpwardDeltaPx?: number;
+}): boolean {
+  if (params.isProgrammaticScroll) {
+    return false;
+  }
+  const unpinThreshold = params.unpinThresholdPx ?? AUTO_SCROLL_UNPIN_DISTANCE_PX;
+  const minUpwardDelta = params.minUpwardDeltaPx ?? AUTO_SCROLL_MIN_UPWARD_DELTA_PX;
+  const scrolledUpward = params.prevScrollTop - params.nextScrollTop >= minUpwardDelta;
+  if (!scrolledUpward) {
+    return false;
+  }
+  const distance = computeDistanceFromBottom({
+    scrollHeight: params.scrollHeight,
+    scrollTop: params.nextScrollTop,
+    clientHeight: params.clientHeight,
+  });
+  return distance >= unpinThreshold;
+}
+
+/**
+ * Returns true when the viewport is back within the bottom threshold so scroll-paused
+ * auto-follow can cleanly re-engage.
+ */
+export function shouldResumeAutoScrollOnScroll(params: {
+  scrollHeight: number;
+  scrollTop: number;
+  clientHeight: number;
+  repinThresholdPx?: number;
+}): boolean {
+  const repinThreshold = params.repinThresholdPx ?? AUTO_SCROLL_REPIN_DISTANCE_PX;
+  return computeDistanceFromBottom(params) <= repinThreshold;
 }

@@ -101,7 +101,12 @@ export interface UseDuplexVoiceCallResult {
   setPttHolding: (holding: boolean) => void;
   sendImageFrame: (
     base64Jpeg: string,
-    options?: { thumbnailDataUrl?: string; captionLabel?: string; dimensionsLabel?: string }
+    options?: {
+      thumbnailDataUrl?: string;
+      fullDataUrl?: string;
+      captionLabel?: string;
+      dimensionsLabel?: string;
+    }
   ) => boolean;
   snapScreen: () => Promise<boolean>;
   toggleWatchScreen: () => Promise<void>;
@@ -787,6 +792,7 @@ export function useDuplexVoiceCall({
       base64Jpeg: string,
       options?: {
         thumbnailDataUrl?: string;
+        fullDataUrl?: string;
         captionLabel?: string;
         dimensionsLabel?: string;
         quietLog?: boolean;
@@ -804,7 +810,9 @@ export function useDuplexVoiceCall({
           appendUserImageCaption(
             prev,
             options.thumbnailDataUrl!,
-            options.captionLabel ?? 'Shared a screen snapshot'
+            options.captionLabel ?? 'Shared a screen snapshot',
+            Date.now(),
+            options.fullDataUrl
           )
         );
       }
@@ -830,6 +838,7 @@ export function useDuplexVoiceCall({
       });
       return sendImageFrame(frame.base64, {
         thumbnailDataUrl: frame.thumbnailDataUrl,
+        fullDataUrl: frame.dataUrl,
         captionLabel: 'Snapped screen',
         dimensionsLabel: `${frame.width}×${frame.height} JPEG (q0.7) — share track stopped`,
       });
@@ -886,6 +895,7 @@ export function useDuplexVoiceCall({
               isFirstFrame
                 ? {
                     thumbnailDataUrl: frame.thumbnailDataUrl,
+                    fullDataUrl: frame.dataUrl,
                     captionLabel: isCamera ? 'Sharing Camera (1 FPS)' : 'Sharing Screen (1 FPS)',
                     dimensionsLabel: `${frame.width}×${frame.height} JPEG · quality 0.7 · 1 FPS`,
                   }

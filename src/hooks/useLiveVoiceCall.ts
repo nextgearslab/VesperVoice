@@ -183,7 +183,12 @@ export interface UseLiveVoiceCallResult {
   sendTextMessage: (text: string) => boolean;
   sendImageFrame: (
     base64Jpeg: string,
-    options?: { thumbnailDataUrl?: string; captionLabel?: string; dimensionsLabel?: string }
+    options?: {
+      thumbnailDataUrl?: string;
+      fullDataUrl?: string;
+      captionLabel?: string;
+      dimensionsLabel?: string;
+    }
   ) => boolean;
   snapScreen: () => Promise<boolean>;
   toggleWatchScreen: () => Promise<void>;
@@ -1517,7 +1522,12 @@ export function useLiveVoiceCall({
   const sendImageFrame = useCallback(
     (
       base64Jpeg: string,
-      options?: { thumbnailDataUrl?: string; captionLabel?: string; dimensionsLabel?: string }
+      options?: {
+        thumbnailDataUrl?: string;
+        fullDataUrl?: string;
+        captionLabel?: string;
+        dimensionsLabel?: string;
+      }
     ): boolean => {
       const ws = wsRef.current;
       if (!base64Jpeg || !ws || ws.readyState !== WebSocket.OPEN || !callActiveRef.current) {
@@ -1537,7 +1547,9 @@ export function useLiveVoiceCall({
             appendUserImageCaption(
               prev,
               options.thumbnailDataUrl!,
-              options.captionLabel ?? 'Shared a screen snapshot'
+              options.captionLabel ?? 'Shared a screen snapshot',
+              Date.now(),
+              options.fullDataUrl
             )
           );
         }
@@ -1562,6 +1574,7 @@ export function useLiveVoiceCall({
       const frame = await captureSingleScreenFrame();
       return sendImageFrame(frame.base64, {
         thumbnailDataUrl: frame.thumbnailDataUrl,
+        fullDataUrl: frame.dataUrl,
         captionLabel: 'Snapped screen',
         dimensionsLabel: `${frame.width}×${frame.height} JPEG — share track stopped`,
       });
@@ -1609,6 +1622,7 @@ export function useLiveVoiceCall({
               isFirstFrame
                 ? {
                     thumbnailDataUrl: frame.thumbnailDataUrl,
+                    fullDataUrl: frame.dataUrl,
                     captionLabel: isCamera
                       ? 'Started sharing camera (1 frame / 8s)'
                       : 'Started watching screen (1 frame / 8s)',

@@ -7,6 +7,7 @@ import {
   Mic,
   Pencil,
   RefreshCw,
+  Snowflake,
   Square,
   Upload,
   Volume2,
@@ -39,6 +40,7 @@ interface SettingsDrawerProps {
   pushToTalkEnabled: boolean;
   callChimesEnabled: boolean;
   alwaysShowTelemetry: boolean;
+  snowfallEnabled: boolean;
   personaStore: PersonaStoreState;
   activePersona: Persona;
   isCallActive: boolean;
@@ -56,6 +58,7 @@ interface SettingsDrawerProps {
     pushToTalkEnabled?: boolean;
     callChimesEnabled?: boolean;
     alwaysShowTelemetry?: boolean;
+    snowfallEnabled?: boolean;
   }) => void;
   onImportBackup: (result: MergeImportResult) => void;
   onNotifyToast: (message: string) => void;
@@ -75,6 +78,7 @@ export function SettingsDrawer({
   pushToTalkEnabled,
   callChimesEnabled,
   alwaysShowTelemetry,
+  snowfallEnabled,
   personaStore,
   activePersona,
   isCallActive,
@@ -642,6 +646,35 @@ export function SettingsDrawer({
                   <span
                     className={`inline-block h-4 w-4 rounded-full bg-white transition-transform ${
                       alwaysShowTelemetry ? 'translate-x-6' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 py-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-sm font-medium text-[#F2F3F5]">
+                    <Snowflake className="h-3.5 w-3.5 shrink-0 text-[#93C5FD]" aria-hidden="true" />
+                    <span>Snowfall Effect</span>
+                  </div>
+                  <p className="text-xs text-[#80848E]">
+                    Gentle winter snowfall and subtle frost accent across the stage (local device)
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={snowfallEnabled}
+                  aria-label="Toggle Snowfall Effect"
+                  data-testid="toggle-snowfall-effect"
+                  onClick={() => onChangeCallPreferences({ snowfallEnabled: !snowfallEnabled })}
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
+                    snowfallEnabled ? 'bg-[#5865F2]' : 'bg-elevated-2'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 rounded-full bg-white transition-transform ${
+                      snowfallEnabled ? 'translate-x-6' : 'translate-x-1'
                     }`}
                   />
                 </button>

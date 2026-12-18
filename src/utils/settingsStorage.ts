@@ -25,6 +25,7 @@ export interface VoiceSettings {
   pushToTalkEnabled?: boolean;
   callChimesEnabled?: boolean;
   alwaysShowTelemetry?: boolean;
+  snowfallEnabled?: boolean;
   aiVolume?: number;
 }
 
@@ -51,6 +52,7 @@ export function getDefaultVoiceSettings(): VoiceSettings {
     pushToTalkEnabled: false,
     callChimesEnabled: true,
     alwaysShowTelemetry: false,
+    snowfallEnabled: true,
     aiVolume: 1,
   };
 }
@@ -91,6 +93,8 @@ export function loadVoiceSettings(storage?: StorageLike | null): VoiceSettings {
         typeof parsed.callChimesEnabled === 'boolean' ? parsed.callChimesEnabled : true,
       alwaysShowTelemetry:
         typeof parsed.alwaysShowTelemetry === 'boolean' ? parsed.alwaysShowTelemetry : false,
+      snowfallEnabled:
+        typeof parsed.snowfallEnabled === 'boolean' ? parsed.snowfallEnabled : true,
       aiVolume: clampVolume(parsed.aiVolume, 1),
     };
   } catch {
@@ -146,6 +150,10 @@ export function saveVoiceSettings(
       settings.alwaysShowTelemetry !== undefined
         ? Boolean(settings.alwaysShowTelemetry)
         : (existing.alwaysShowTelemetry ?? false),
+    snowfallEnabled:
+      settings.snowfallEnabled !== undefined
+        ? Boolean(settings.snowfallEnabled)
+        : (existing.snowfallEnabled ?? true),
     aiVolume:
       settings.aiVolume !== undefined
         ? clampVolume(settings.aiVolume, 1)

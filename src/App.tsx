@@ -2,6 +2,7 @@ import {
   Activity,
   AlertCircle,
   AlertTriangle,
+  BarChart3,
   Brain,
   Camera,
   CheckCircle2,
@@ -38,7 +39,9 @@ import { MiniCallOverlay } from './components/MiniCallOverlay';
 import { PersonaAvatar } from './components/PersonaAvatar';
 import { PersonaModal } from './components/PersonaModal';
 import { PersonaSidebar } from './components/PersonaSidebar';
+import { PersonaStatsModal } from './components/PersonaStatsModal';
 import { SettingsDrawer } from './components/SettingsDrawer';
+import { SnowfallOverlay } from './components/SnowfallOverlay';
 import { StatsModal } from './components/StatsModal';
 import { TelemetryStrip } from './components/TelemetryStrip';
 import { VisionPreviewStage } from './components/VisionPreviewStage';
@@ -109,6 +112,12 @@ import {
 } from './utils/settingsStorage';
 import type { VoiceEngineMode } from './utils/settingsStorage';
 import {
+  computeClientFallbackStats,
+  extractActivePersonaStats,
+  formatHeaderPersonaStatsLabel,
+} from './utils/statsHelpers';
+import type { UserStatsResponse } from './utils/statsHelpers';
+import {
   bulkImportToDb,
   consolidatePersonaMemory,
   createDbCustomTemplate,
@@ -124,6 +133,7 @@ import {
   fetchDbPersonaMemory,
   fetchDbPersonas,
   fetchDbSettings,
+  fetchDbStats,
   fetchHealth,
   hasAcknowledgedLocalImport,
   logoutAccount,
@@ -172,6 +182,9 @@ export default function App() {
   const [alwaysShowTelemetry, setAlwaysShowTelemetry] = useState<boolean>(
     initialSettings.alwaysShowTelemetry ?? false
   );
+  const [snowfallEnabled, setSnowfallEnabled] = useState<boolean>(
+    initialSettings.snowfallEnabled ?? true
+  );
   const [aiVolume, setAiVolume] = useState<number>(initialSettings.aiVolume ?? 1);
   const lastNonZeroVolumeRef = useRef<number>(
     (initialSettings.aiVolume ?? 1) > 0 ? (initialSettings.aiVolume ?? 1) : 0.8
@@ -204,6 +217,8 @@ export default function App() {
   const [activityLogOpen, setActivityLogOpen] = useState(false);
   const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
   const [statsOpen, setStatsOpen] = useState(false);
+  const [personaStatsOpen, setPersonaStatsOpen] = useState(false);
+  const [cachedAllTimeStats, setCachedAllTimeStats] = useState<UserStatsResponse | null>(null);
   const [adminOpen, setAdminOpen] = useState(false);
   const [memoryStore, setMemoryStore] = useState<LocalMemoryStoreState>(() =>
     loadLocalMemoryStore()
@@ -1134,6 +1149,8 @@ export default function App() {
     setDbHydrated(false);
     setMemoryDrawerOpen(false);
     setStatsOpen(false);
+    setPersonaStatsOpen(false);
+    setCachedAllTimeStats(null);
     setAdminOpen(false);
     setMemoryStore({
       global: { content: '', profile: createEmptyAboutYouProfile(), updatedAt: null },
@@ -1228,6 +1245,7 @@ export default function App() {
       pushToTalkEnabled?: boolean;
       callChimesEnabled?: boolean;
       alwaysShowTelemetry?: boolean;
+      snowfallEnabled?: boolean;
       aiVolume?: number;
     }) => {
       const saved = saveVoiceSettings({
@@ -1239,6 +1257,7 @@ export default function App() {
         pushToTalkEnabled: patch.pushToTalkEnabled ?? pushToTalkEnabled,
         callChimesEnabled: patch.callChimesEnabled ?? callChimesEnabled,
         alwaysShowTelemetry: patch.alwaysShowTelemetry ?? alwaysShowTelemetry,
+        snowfallEnabled: patch.snowfallEnabled ?? snowfallEnabled,
         aiVolume: patch.aiVolume ?? aiVolume,
       });
 
@@ -1291,6 +1310,7 @@ export default function App() {
       liveModel,
       micDeviceId,
       pushToTalkEnabled,
+      snowfallEnabled,
     ]
   );
 
@@ -1695,12 +1715,14 @@ export default function App() {
       pushToTalkEnabled?: boolean;
       callChimesEnabled?: boolean;
       alwaysShowTelemetry?: boolean;
+      snowfallEnabled?: boolean;
     }) => {
       const saved = persistPrefs(patch);
       setGoogleSearchEnabled(saved.googleSearchEnabled ?? false);
       setPushToTalkEnabled(saved.pushToTalkEnabled ?? false);
       setCallChimesEnabled(saved.callChimesEnabled ?? true);
       setAlwaysShowTelemetry(saved.alwaysShowTelemetry ?? false);
+      setSnowfallEnabled(saved.snowfallEnabled ?? true);
     },
     [persistPrefs]
   );
@@ -1785,6 +1807,7 @@ export default function App() {
         const frame = await imageBlobToVisionFrame(blob);
         const sent = sendImageFrame(frame.base64, {
           thumbnailDataUrl: frame.thumbnailDataUrl,
+          fullDataUrl: frame.dataUrl,
           captionLabel: label,
           dimensionsLabel: `${frame.width}×${frame.height} JPEG`,
         });
@@ -1826,6 +1849,7 @@ export default function App() {
         activityLogOpen ||
         memoryDrawerOpen ||
         statsOpen ||
+        personaStatsOpen ||
         adminOpen ||
         personaModalState.open
       ) {
@@ -1846,12 +1870,12 @@ export default function App() {
     };
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
-  }, [activityLogOpen, adminOpen, handleImageBlobSend, memoryDrawerOpen, personaModalState.open, settingsOpen, statsOpen, status]);
+  }, [activityLogOpen, adminOpen, handleImageBlobSend, memoryDrawerOpen, personaModalState.open, personaStatsOpen, settingsOpen, statsOpen, status]);
 
   // Global keyboard shortcuts: M to toggle mute, Space for Push-to-Talk
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (settingsOpen || activityLogOpen || memoryDrawerOpen || statsOpen || adminOpen || personaModalState.open) return;
+      if (settingsOpen || activityLogOpen || memoryDrawerOpen || statsOpen || personaStatsOpen || adminOpen || personaModalState.open) return;
       if (isTypingTarget(event.target)) return;
 
       // Push-to-Talk: Hold Space to talk (ignore button focus so Space doesn't double-click)
@@ -1903,6 +1927,7 @@ export default function App() {
     isCallActive,
     memoryDrawerOpen,
     personaModalState.open,
+    personaStatsOpen,
     pushToTalkEnabled,
     setPttHolding,
     settingsOpen,
@@ -1931,6 +1956,92 @@ export default function App() {
   );
   const canConsolidateActivePersona =
     extractSpokenCaptions(activePersona.captions, MAX_CONSOLIDATION_TRANSCRIPT_LINES).length >= 2;
+
+  const isSyncedDbMode = Boolean(authEnabled && authUser && dbHydrated);
+  const prevCallActiveForStatsRef = useRef(isCallActive);
+
+  // Hydrate lightweight all-time stats once on DB login and refresh shortly after a call ends
+  useEffect(() => {
+    if (!isSyncedDbMode) {
+      setCachedAllTimeStats(null);
+      return;
+    }
+    let cancelled = false;
+    const tz = (() => {
+      try {
+        return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+      } catch {
+        return 'UTC';
+      }
+    })();
+    void fetchDbStats({ range: 'all', timeZone: tz })
+      .then((data) => {
+        if (!cancelled) {
+          setCachedAllTimeStats(data);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isSyncedDbMode]);
+
+  useEffect(() => {
+    const wasActive = prevCallActiveForStatsRef.current;
+    prevCallActiveForStatsRef.current = isCallActive;
+    if (!wasActive || isCallActive || !isSyncedDbMode) return;
+
+    let cancelled = false;
+    const tz = (() => {
+      try {
+        return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+      } catch {
+        return 'UTC';
+      }
+    })();
+    const timer = window.setTimeout(() => {
+      void fetchDbStats({ range: 'all', timeZone: tz })
+        .then((data) => {
+          if (!cancelled) {
+            setCachedAllTimeStats(data);
+          }
+        })
+        .catch(() => {});
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [isCallActive, isSyncedDbMode]);
+
+  const handleStatsSnapshotLoaded = useCallback((loaded: UserStatsResponse) => {
+    if (loaded.timeframe === 'all') {
+      setCachedAllTimeStats(loaded);
+    }
+  }, []);
+
+  const localAllTimeStats = useMemo(
+    () =>
+      isSyncedDbMode
+        ? null
+        : computeClientFallbackStats(personaStore.personas, memoryStore, new Date(), {
+            timeframe: 'all',
+          }),
+    [isSyncedDbMode, memoryStore, personaStore.personas]
+  );
+
+  const activePersonaHeaderStats = useMemo(
+    () =>
+      extractActivePersonaStats(
+        isSyncedDbMode ? cachedAllTimeStats : localAllTimeStats,
+        activePersona
+      ),
+    [activePersona, cachedAllTimeStats, isSyncedDbMode, localAllTimeStats]
+  );
+
+  const headerPersonaStatsLabel = formatHeaderPersonaStatsLabel(
+    activePersonaHeaderStats.totalDurationSeconds
+  );
 
   if (!authChecked) {
     return (
@@ -2045,6 +2156,7 @@ export default function App() {
       data-call-status={status}
       data-call-phase={callPhase}
       data-voice-mode={voiceMode}
+      data-snowfall={snowfallEnabled ? 'on' : 'off'}
       className="flex h-dvh overflow-hidden bg-canvas text-[#F2F3F5]"
     >
       <PersonaSidebar
@@ -2087,6 +2199,9 @@ export default function App() {
             ].join(', '),
           }}
         />
+
+        {/* Optional Decorative Snowfall Overlay (pointer-events-none, pauses when tab hidden) */}
+        <SnowfallOverlay enabled={snowfallEnabled} />
 
         {/* Decluttered Top Header */}
         <header className="safe-area-top relative z-10 flex min-h-14 shrink-0 items-center justify-between gap-2 border-b border-hairline bg-canvas/75 px-3 backdrop-blur-md sm:gap-3 sm:px-6">
@@ -2145,6 +2260,30 @@ export default function App() {
             >
               <SlidersHorizontal className="h-3.5 w-3.5 text-[#8B909A]" aria-hidden="true" />
               <span className="hidden sm:inline">Customize</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setPersonaStatsOpen(true)}
+              data-testid="header-persona-stats-button"
+              aria-label={`View stats for ${activePersona.name}`}
+              title={
+                activePersonaHeaderStats.totalDurationSeconds > 0
+                  ? `${activePersona.name}: ${headerPersonaStatsLabel} talk time (${activePersonaHeaderStats.callCount} ${activePersonaHeaderStats.callCount === 1 ? 'call' : 'calls'}) — click for details`
+                  : `View detailed stats for ${activePersona.name}`
+              }
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-hairline bg-white/[0.03] px-2.5 text-xs font-medium text-[#B5BAC1] transition-colors hover:bg-white/[0.08] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
+            >
+              <BarChart3 className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
+              <span
+                className={
+                  activePersonaHeaderStats.totalDurationSeconds > 0
+                    ? 'font-mono tabular-nums text-[#DBDEE1]'
+                    : 'hidden sm:inline'
+                }
+              >
+                {headerPersonaStatsLabel}
+              </span>
             </button>
           </div>
 
@@ -2421,7 +2560,7 @@ export default function App() {
         {isCallActive && (
           <footer
             data-testid="active-call-dock"
-            className="animate-stage-reveal safe-area-bottom shrink-0 border-t border-hairline bg-sidebar/95 px-3 pt-2.5 backdrop-blur-md sm:px-6 sm:pt-3"
+            className="vesper-frost-dock animate-stage-reveal safe-area-bottom relative z-10 shrink-0 border-t border-hairline bg-sidebar/95 px-3 pt-2.5 backdrop-blur-md sm:px-6 sm:pt-3"
           >
             <div className="mx-auto flex w-full max-w-4xl flex-col gap-2 md:flex-row md:items-center md:justify-between md:gap-3">
               {/* Mobile Row 1 / Desktop Left: Live Status Chip (+ mobile Volume) */}
@@ -2724,6 +2863,7 @@ export default function App() {
         pushToTalkEnabled={pushToTalkEnabled}
         callChimesEnabled={callChimesEnabled}
         alwaysShowTelemetry={alwaysShowTelemetry}
+        snowfallEnabled={snowfallEnabled}
         personaStore={personaStore}
         activePersona={activePersona}
         isCallActive={isCallActive}
@@ -2748,10 +2888,23 @@ export default function App() {
 
       <StatsModal
         isOpen={statsOpen}
-        isSyncedMode={Boolean(authEnabled && authUser && dbHydrated)}
+        isSyncedMode={isSyncedDbMode}
         personas={personaStore.personas}
         memoryStore={memoryStore}
+        onStatsLoaded={handleStatsSnapshotLoaded}
         onClose={() => setStatsOpen(false)}
+      />
+
+      <PersonaStatsModal
+        isOpen={personaStatsOpen}
+        isSyncedMode={isSyncedDbMode}
+        persona={activePersona}
+        personas={personaStore.personas}
+        memoryStore={memoryStore}
+        cachedAllTimeStats={cachedAllTimeStats}
+        onStatsLoaded={handleStatsSnapshotLoaded}
+        onOpenFullStats={() => setStatsOpen(true)}
+        onClose={() => setPersonaStatsOpen(false)}
       />
 
       {authEnabled && authUser?.role === 'admin' && (

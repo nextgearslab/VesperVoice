@@ -49,6 +49,7 @@ interface StatsModalProps {
   isSyncedMode: boolean;
   personas: Persona[];
   memoryStore: LocalMemoryStoreState;
+  onStatsLoaded?: (stats: UserStatsResponse) => void;
   onClose: () => void;
 }
 
@@ -90,6 +91,7 @@ export function StatsModal({
   isSyncedMode,
   personas,
   memoryStore,
+  onStatsLoaded,
   onClose,
 }: StatsModalProps) {
   const [timeframe, setTimeframe] = useState<StatsTimeframe>('all');
@@ -134,6 +136,7 @@ export function StatsModal({
           timeZone: browserTimeZone,
         });
         setStats(data);
+        onStatsLoaded?.(data);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Could not load stats.');
         setStats(
@@ -146,7 +149,7 @@ export function StatsModal({
         setLoading(false);
       }
     },
-    [browserTimeZone, isSyncedMode, memoryStore, personas, timeframe]
+    [browserTimeZone, isSyncedMode, memoryStore, onStatsLoaded, personas, timeframe]
   );
 
   useEffect(() => {

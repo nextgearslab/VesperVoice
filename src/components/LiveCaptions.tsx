@@ -1,12 +1,15 @@
 import {
   ArrowDown,
+  ArrowDownToLine,
   Check,
   ChevronDown,
   Copy,
   Eraser,
   Globe,
   ImagePlus,
+  Maximize2,
   Mic,
+  Pause,
   Phone,
   RotateCcw,
   Search,
@@ -16,22 +19,76 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { CallStatus } from '../hooks/useLiveVoiceCall';
 import {
+  computeDistanceFromBottom,
   extractSpokenCaptions,
   formatCaptionTime,
   groupCaptionsWithDayDividers,
   isDividerEntry,
   resolveCaptionTimestamp,
-  splitTextByHighlightQuery,
+  shouldPauseAutoScrollOnScroll,
+  shouldResumeAutoScrollOnScroll,
+  stripInlineFormatting,
+  tokenizeInlineFormattingWithHighlight,
 } from '../utils/captions';
-import type { CaptionEntry } from '../utils/captions';
+import type { CaptionEntry, HighlightedInlineToken } from '../utils/captions';
 import type { Persona } from '../utils/personaStorage';
 import type { VoiceEngineMode } from '../utils/settingsStorage';
 import { hexToRgba } from '../utils/visualizerMath';
 import { PersonaAvatar } from './PersonaAvatar';
+import { TranscriptImageLightbox } from './TranscriptImageLightbox';
+import type { TranscriptLightboxImage } from './TranscriptImageLightbox';
+
+function renderHighlightedSegments(token: HighlightedInlineToken, tokenIdx: number): ReactNode {
+  const children = token.segments.map((seg, segIdx) =>
+    seg.matched ? (
+      <mark
+        key={`${tokenIdx}-${segIdx}`}
+        className="rounded bg-[#5865F2]/40 px-0.5 text-white"
+      >
+        {seg.text}
+      </mark>
+    ) : (
+      <span key={`${tokenIdx}-${segIdx}`}>{seg.text}</span>
+    )
+  );
+
+  if (token.type === 'bold') {
+    return (
+      <strong key={tokenIdx} className="font-semibold text-[#F8F9FA]">
+        {children}
+      </strong>
+    );
+  }
+  if (token.type === 'italic') {
+    return (
+      <em key={tokenIdx} className="italic text-[#ECEEF1]">
+        {children}
+      </em>
+    );
+  }
+  if (token.type === 'code') {
+    return (
+      <code
+        key={tokenIdx}
+        className="rounded border border-white/[0.07] bg-white/[0.07] px-1.5 py-0.5 font-mono text-[0.86em] text-[#C5CCFF]"
+      >
+        {children}
+      </code>
+    );
+  }
+  return <span key={tokenIdx}>{children}</span>;
+}
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
 
 interface LiveCaptionsProps {
   persona: Persona;
@@ -71,12 +128,26 @@ export function LiveCaptions({
   const personaName = persona.name;
   const isDuplex = voiceMode === 'duplex1';
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const bottomAnchorRef = useRef<HTMLDivElement | null>(null);
+  const contentWrapperRef = useRef<HTMLDivElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const resetMenuContainerRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
-  const [autoScrollPinned, setAutoScrollPinned] = useState(true);
+  const scrollRafRef = useRef<number | null>(null);
+  const lastScrollTopRef = useRef<number>(0);
+  const programmaticScrollUntilRef = useRef<number>(0);
+  const lastAutoScrollAtRef = useRef<number>(0);
+  const touchStartYRef = useRef<number | null>(null);
+
+  // Follow mode (default ON): separates explicit user pause vs. scroll-up history inspection
+  const [followEnabled, setFollowEnabled] = useState(true);
+  const [pauseReason, setPauseReason] = useState<'none' | 'user_scroll' | 'manual_off'>('none');
+  const followEnabledRef = useRef(followEnabled);
+  followEnabledRef.current = followEnabled;
+  const pauseReasonRef = useRef(pauseReason);
+  pauseReasonRef.current = pauseReason;
+
+  const [lightboxImage, setLightboxImage] = useState<TranscriptLightboxImage | null>(null);
   const [resetMenuOpen, setResetMenuOpen] = useState(false);
   const [confirmingReset, setConfirmingReset] = useState<'clear_chat' | 'full_reset' | null>(null);
   const [draftText, setDraftText] = useState('');
@@ -91,12 +162,17 @@ export function LiveCaptions({
   const canSendLive = status === 'connected';
   const trimmedSearch = searchQuery.trim();
   const isFiltering = trimmedSearch.length > 0;
+  const isFilteringRef = useRef(isFiltering);
+  isFilteringRef.current = isFiltering;
 
   const filteredCaptions = useMemo(() => {
     if (!isFiltering) return captions;
     const needle = trimmedSearch.toLowerCase();
     return captions.filter(
-      (entry) => !isDividerEntry(entry) && entry.text.toLowerCase().includes(needle)
+      (entry) =>
+        !isDividerEntry(entry) &&
+        (entry.text.toLowerCase().includes(needle) ||
+          stripInlineFormatting(entry.text).toLowerCase().includes(needle))
     );
   }, [captions, isFiltering, trimmedSearch]);
 
@@ -105,10 +181,51 @@ export function LiveCaptions({
     [filteredCaptions]
   );
 
+  const scrollToBottomNow = useCallback((behavior: 'smooth' | 'auto') => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    const effectiveBehavior: ScrollBehavior =
+      behavior === 'smooth' && !prefersReducedMotion() ? 'smooth' : 'auto';
+    const now = performance.now();
+    programmaticScrollUntilRef.current = now + (effectiveBehavior === 'smooth' ? 520 : 140);
+    lastAutoScrollAtRef.current = now;
+
+    if (effectiveBehavior === 'smooth' && typeof el.scrollTo === 'function') {
+      el.scrollTo({ top: targetTop, behavior: 'smooth' });
+    } else {
+      el.scrollTop = targetTop;
+    }
+    lastScrollTopRef.current = el.scrollTop;
+  }, []);
+
+  const scheduleScrollToBottom = useCallback(
+    (behavior: 'smooth' | 'auto' = 'auto') => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+      }
+      scrollRafRef.current = window.requestAnimationFrame(() => {
+        scrollRafRef.current = null;
+        if (!followEnabledRef.current || isFilteringRef.current) return;
+        scrollToBottomNow(behavior);
+      });
+    },
+    [scrollToBottomNow]
+  );
+
   useEffect(() => {
     setResetMenuOpen(false);
     setConfirmingReset(null);
-  }, [persona.id]);
+    setLightboxImage(null);
+    // When switching personas, snap cleanly to the latest captions if Follow wasn't manually disabled
+    if (pauseReasonRef.current !== 'manual_off') {
+      setFollowEnabled(true);
+      setPauseReason('none');
+      followEnabledRef.current = true;
+      pauseReasonRef.current = 'none';
+      scheduleScrollToBottom('auto');
+    }
+  }, [persona.id, scheduleScrollToBottom]);
 
   useEffect(() => {
     if (!resetMenuOpen) return;
@@ -149,6 +266,9 @@ export function LiveCaptions({
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+      }
     };
   }, []);
 
@@ -181,23 +301,129 @@ export function LiveCaptions({
     }
   };
 
-  const handleScroll = () => {
+  const handleScroll = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setAutoScrollPinned(distanceFromBottom < 48);
-  };
 
-  useEffect(() => {
-    if (autoScrollPinned && !isFiltering && bottomAnchorRef.current) {
-      bottomAnchorRef.current.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    const nextScrollTop = el.scrollTop;
+    const prevScrollTop = lastScrollTopRef.current;
+    lastScrollTopRef.current = nextScrollTop;
+
+    const isProgrammatic = performance.now() < programmaticScrollUntilRef.current;
+
+    if (followEnabledRef.current) {
+      if (
+        shouldPauseAutoScrollOnScroll({
+          prevScrollTop,
+          nextScrollTop,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+          isProgrammaticScroll: isProgrammatic,
+        })
+      ) {
+        followEnabledRef.current = false;
+        pauseReasonRef.current = 'user_scroll';
+        setFollowEnabled(false);
+        setPauseReason('user_scroll');
+      }
+    } else if (
+      pauseReasonRef.current === 'user_scroll' &&
+      shouldResumeAutoScrollOnScroll({
+        scrollHeight: el.scrollHeight,
+        scrollTop: nextScrollTop,
+        clientHeight: el.clientHeight,
+      })
+    ) {
+      followEnabledRef.current = true;
+      pauseReasonRef.current = 'none';
+      setFollowEnabled(true);
+      setPauseReason('none');
     }
-  }, [captions, autoScrollPinned, isFiltering]);
+  }, []);
 
-  const jumpToLatest = () => {
-    setAutoScrollPinned(true);
-    bottomAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  };
+  // Break out of programmatic smooth scroll immediately if user actively wheels or drags upward
+  const handleWheelOnScroll = useCallback((event: React.WheelEvent<HTMLDivElement>) => {
+    if (event.deltaY < 0) {
+      programmaticScrollUntilRef.current = 0;
+    }
+  }, []);
+
+  const handleTouchStartOnScroll = useCallback((event: React.TouchEvent<HTMLDivElement>) => {
+    touchStartYRef.current = event.touches[0]?.clientY ?? null;
+  }, []);
+
+  const handleTouchMoveOnScroll = useCallback((event: React.TouchEvent<HTMLDivElement>) => {
+    const startY = touchStartYRef.current;
+    const currentY = event.touches[0]?.clientY;
+    if (startY !== null && currentY !== undefined && currentY - startY > 8) {
+      // Finger dragging down scrolls content up toward history
+      programmaticScrollUntilRef.current = 0;
+    }
+  }, []);
+
+  // Continuously follow new turns, streaming deltas, and call dividers when Follow is ON
+  useEffect(() => {
+    if (!followEnabled || isFiltering) return;
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const now = performance.now();
+    const distance = computeDistanceFromBottom({
+      scrollHeight: el.scrollHeight,
+      scrollTop: el.scrollTop,
+      clientHeight: el.clientHeight,
+    });
+    // Use smooth glide for distinct new messages when reasonably close; instant snap for rapid
+    // streaming updates (< 180ms apart) or large jumps so smooth animations never fight or lag
+    const rapidStream = now - lastAutoScrollAtRef.current < 180;
+    const useSmooth = !rapidStream && distance > 0 && distance < 420;
+    scheduleScrollToBottom(useSmooth ? 'smooth' : 'auto');
+  }, [captions, followEnabled, isFiltering, scheduleScrollToBottom]);
+
+  // ResizeObserver on scroll container + transcript content wrapper so VoiceStage / Vision /
+  // Telemetry / image thumbnail layout shifts never break bottom lock
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined') return;
+    const scrollEl = scrollContainerRef.current;
+    const contentEl = contentWrapperRef.current;
+    if (!scrollEl && !contentEl) return;
+
+    const observer = new ResizeObserver(() => {
+      if (followEnabledRef.current && !isFilteringRef.current) {
+        scheduleScrollToBottom('auto');
+      }
+    });
+    if (scrollEl) observer.observe(scrollEl);
+    if (contentEl) observer.observe(contentEl);
+
+    return () => {
+      observer.disconnect();
+    };
+  }, [hasTranscript, isFiltering, scheduleScrollToBottom]);
+
+  const handleThumbnailLoad = useCallback(() => {
+    if (followEnabledRef.current && !isFilteringRef.current) {
+      scheduleScrollToBottom('auto');
+    }
+  }, [scheduleScrollToBottom]);
+
+  const jumpToLatest = useCallback(() => {
+    followEnabledRef.current = true;
+    pauseReasonRef.current = 'none';
+    setFollowEnabled(true);
+    setPauseReason('none');
+    scrollToBottomNow('smooth');
+  }, [scrollToBottomNow]);
+
+  const handleToggleFollow = useCallback(() => {
+    if (followEnabledRef.current) {
+      followEnabledRef.current = false;
+      pauseReasonRef.current = 'manual_off';
+      setFollowEnabled(false);
+      setPauseReason('manual_off');
+    } else {
+      jumpToLatest();
+    }
+  }, [jumpToLatest]);
 
   const closeResetMenu = () => {
     setResetMenuOpen(false);
@@ -258,6 +484,38 @@ export function LiveCaptions({
           </div>
 
           <div className="flex items-center gap-1">
+            {/* Persistent Auto-scroll / Follow Toggle */}
+            {hasTranscript && (
+              <button
+                type="button"
+                onClick={handleToggleFollow}
+                aria-pressed={followEnabled}
+                data-testid="transcript-follow-toggle"
+                aria-label={
+                  followEnabled
+                    ? 'Auto-scroll Follow is on — click to pause'
+                    : 'Auto-scroll Follow is paused — click to follow latest captions'
+                }
+                title={
+                  followEnabled
+                    ? 'Auto-scroll: Following latest captions (click to pause)'
+                    : 'Auto-scroll: Paused (click to follow latest captions)'
+                }
+                className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 ${
+                  followEnabled
+                    ? 'border-[#5865F2]/35 bg-[#5865F2]/15 text-[#C5CCFF] hover:bg-[#5865F2]/25'
+                    : 'border-hairline bg-white/[0.03] text-[#8B909A] hover:bg-white/[0.07] hover:text-[#F2F3F5]'
+                }`}
+              >
+                {followEnabled ? (
+                  <ArrowDownToLine className="h-3 w-3 shrink-0" aria-hidden="true" />
+                ) : (
+                  <Pause className="h-3 w-3 shrink-0" aria-hidden="true" />
+                )}
+                <span className="hidden sm:inline">{followEnabled ? 'Follow' : 'Paused'}</span>
+              </button>
+            )}
+
             {searchOpen ? (
               <div className="flex items-center gap-1 rounded-full border border-hairline bg-elevated px-2.5 py-0.5">
                 <Search className="h-3.5 w-3.5 shrink-0 text-[#6E737E]" aria-hidden="true" />
@@ -453,6 +711,9 @@ export function LiveCaptions({
       <div
         ref={scrollContainerRef}
         onScroll={handleScroll}
+        onWheel={handleWheelOnScroll}
+        onTouchStart={handleTouchStartOnScroll}
+        onTouchMove={handleTouchMoveOnScroll}
         role="log"
         aria-live="polite"
         aria-relevant="additions text"
@@ -462,7 +723,7 @@ export function LiveCaptions({
           <div className="flex min-h-full items-center justify-center py-4">
             <div
               data-testid="persona-welcome-card"
-              className="relative flex w-full max-w-md flex-col items-center overflow-hidden rounded-3xl border border-hairline bg-elevated/80 px-6 py-7 text-center shadow-[0_20px_60px_rgba(0,0,0,0.45)] backdrop-blur-md sm:px-8 sm:py-9"
+              className="vesper-frost-surface relative flex w-full max-w-md flex-col items-center overflow-hidden rounded-3xl border border-hairline bg-elevated/80 px-6 py-7 text-center shadow-[0_20px_60px_rgba(0,0,0,0.45)] backdrop-blur-md sm:px-8 sm:py-9"
               style={{
                 backgroundImage: `radial-gradient(ellipse 85% 68% at 50% -6%, ${hexToRgba(persona.avatarColor, 0.22)}, transparent 72%)`,
               }}
@@ -557,7 +818,7 @@ export function LiveCaptions({
             </button>
           </div>
         ) : (
-          <div className="space-y-4">
+          <div ref={contentWrapperRef} className="space-y-4">
             {timelineItems.map((item) => {
               if (item.kind === 'day_divider') {
                 return (
@@ -657,20 +918,10 @@ export function LiveCaptions({
                         )}
                       </div>
                       <p className="mt-1 break-words [overflow-wrap:anywhere] text-[15px] leading-relaxed text-[#DBDEE1]">
-                        {isFiltering
-                          ? splitTextByHighlightQuery(entry.text, trimmedSearch).map((seg, segIdx) =>
-                              seg.matched ? (
-                                <mark
-                                  key={segIdx}
-                                  className="rounded bg-[#5865F2]/40 px-0.5 text-white"
-                                >
-                                  {seg.text}
-                                </mark>
-                              ) : (
-                                <span key={segIdx}>{seg.text}</span>
-                              )
-                            )
-                          : entry.text}
+                        {tokenizeInlineFormattingWithHighlight(
+                          entry.text,
+                          isFiltering ? trimmedSearch : ''
+                        ).map((token, tokenIdx) => renderHighlightedSegments(token, tokenIdx))}
                         {!entry.isFinal && (
                           <span
                             aria-hidden="true"
@@ -678,13 +929,36 @@ export function LiveCaptions({
                           />
                         )}
                       </p>
-                      {entry.imageThumbnail && (
+                      {(entry.imageThumbnail || entry.imageFullUrl) && (
                         <div className="mt-2">
-                          <img
-                            src={entry.imageThumbnail}
-                            alt={entry.text || 'Shared image thumbnail'}
-                            className="h-14 w-auto max-w-[120px] rounded-lg border border-[#2B2D31] object-cover"
-                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setLightboxImage({
+                                src: entry.imageFullUrl || entry.imageThumbnail!,
+                                captionLabel: entry.text || 'Shared image',
+                                speakerLabel,
+                                timestampMs: entryTs,
+                              })
+                            }
+                            data-testid={`caption-image-trigger-${entry.id}`}
+                            aria-label={`Open full image: ${entry.text || 'Shared image'}`}
+                            title="Click to zoom & inspect image"
+                            className="group/thumb relative inline-flex cursor-zoom-in overflow-hidden rounded-lg border border-[#2B2D31] bg-[#0D0E10] transition-all hover:border-[#5865F2]/70 hover:shadow-[0_4px_16px_rgba(0,0,0,0.45)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+                          >
+                            <img
+                              src={entry.imageThumbnail || entry.imageFullUrl}
+                              alt={entry.text || 'Shared image thumbnail'}
+                              onLoad={handleThumbnailLoad}
+                              className="block h-16 w-auto max-w-[144px] object-cover transition-transform duration-150 group-hover/thumb:scale-[1.03]"
+                            />
+                            <span
+                              aria-hidden="true"
+                              className="pointer-events-none absolute right-1 bottom-1 inline-flex h-5 w-5 items-center justify-center rounded-md border border-white/15 bg-black/70 text-[#F2F3F5] opacity-0 backdrop-blur-xs transition-opacity duration-150 group-hover/thumb:opacity-100 group-focus-visible/thumb:opacity-100"
+                            >
+                              <Maximize2 className="h-3 w-3" />
+                            </span>
+                          </button>
                         </div>
                       )}
                     </div>
@@ -733,28 +1007,37 @@ export function LiveCaptions({
                 </article>
               );
             })}
-            <div ref={bottomAnchorRef} />
           </div>
         )}
       </div>
 
-      {!autoScrollPinned && captions.length > 0 && (
-        <div className="pointer-events-none absolute inset-x-0 bottom-20 flex justify-center">
+      {!followEnabled && captions.length > 0 && !isFiltering && (
+        <div
+          className={`pointer-events-none absolute inset-x-0 z-20 flex justify-center ${
+            hideComposer ? 'bottom-4' : 'bottom-[4.5rem]'
+          }`}
+        >
           <button
             type="button"
             onClick={jumpToLatest}
-            className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-hairline bg-elevated-2 px-3.5 py-1.5 text-xs font-medium text-[#F2F3F5] shadow-lg transition-colors hover:bg-[#2A2F3A] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
+            data-testid="latest-captions-button"
+            className="animate-stage-reveal pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-[#5865F2]/45 bg-elevated-2/95 px-3.5 py-1.5 text-xs font-medium text-[#F2F3F5] shadow-[0_8px_24px_rgba(0,0,0,0.5)] backdrop-blur-md transition-colors hover:bg-[#2A2F3A] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
           >
-            <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
-            Latest captions
+            <ArrowDown className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
+            <span>Latest captions</span>
           </button>
         </div>
       )}
 
+      <TranscriptImageLightbox
+        image={lightboxImage}
+        onClose={() => setLightboxImage(null)}
+      />
+
       {/* Sleek Bottom Composer + Optional Idle Start Call Accessory */}
       {!hideComposer && (
         <div className="shrink-0 pt-2">
-          <div className="flex flex-col gap-2 rounded-2xl border border-hairline bg-elevated/90 p-2 shadow-[0_8px_28px_rgba(0,0,0,0.28)] backdrop-blur-md sm:flex-row sm:items-center sm:gap-2.5 sm:px-3 sm:py-2">
+          <div className="vesper-frost-surface flex flex-col gap-2 rounded-2xl border border-hairline bg-elevated/90 p-2 shadow-[0_8px_28px_rgba(0,0,0,0.28)] backdrop-blur-md sm:flex-row sm:items-center sm:gap-2.5 sm:px-3 sm:py-2">
             {isDuplex ? (
               <div
                 data-testid="duplex-voice-only-hint"

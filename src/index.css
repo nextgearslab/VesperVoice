@@ -90,3 +90,16 @@ dialog::backdrop {
 .telemetry-tooltip-popover {
   margin: 0;
 }
+
+/* Optional subtle winter frost accent on dock & primary cards when Snowfall Effect is ON */
+[data-snowfall="on"] .vesper-frost-dock {
+  border-top-color: rgb(186 220 255 / 0.16);
+  box-shadow: inset 0 1px 0 rgb(219 238 255 / 0.14);
+}
+
+[data-snowfall="on"] .vesper-frost-surface {
+  border-color: rgb(186 220 255 / 0.13);
+  box-shadow:
+    inset 0 1px 0 rgb(219 238 255 / 0.12),
+    0 8px 28px rgb(0 0 0 / 0.28);
+}
