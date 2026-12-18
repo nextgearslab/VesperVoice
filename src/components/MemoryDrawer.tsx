@@ -7,6 +7,7 @@ import {
   ChevronUp,
   Clock,
   Copy,
+  CornerDownRight,
   Globe,
   History,
   Loader2,
@@ -23,7 +24,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
-import { formatCallDuration, splitTextByHighlightQuery } from '../utils/captions';
+import { splitTextByHighlightQuery } from '../utils/captions';
 import {
   addMemoryBulletItem,
   addMemoryItem,
@@ -34,6 +35,7 @@ import {
   filterPersonaMemoryItems,
   findMatchingAboutYouFields,
   formatBirthdayFact,
+  formatCallJournalDuration,
   formatMemoryItemDisplayMeta,
   hasAboutYouProfileContent,
   MAX_ABOUT_YOU_FIELD_CHARS,
@@ -44,6 +46,7 @@ import {
   parseMemoryBulletItems,
   removeMemoryBulletItem,
   removeMemoryItemById,
+  resolveCallSummaryJumpState,
   resolveMemoryItems,
   sanitizeAboutYouProfile,
   sortMemoryItemsForDisplay,
@@ -81,6 +84,7 @@ interface MemoryDrawerProps {
   canConsolidate: boolean;
   isLoading?: boolean;
   isSyncedMode: boolean;
+  loadedCaptionIds?: ReadonlySet<string>;
   onClose: () => void;
   onSavePersonaMemory: (patch: {
     content?: string;
@@ -97,6 +101,7 @@ interface MemoryDrawerProps {
   onDeleteSummary: (summaryId: string) => Promise<void>;
   onConsolidateNow: () => Promise<void>;
   onRestoreSnapshot?: (snapshotId: string) => Promise<void>;
+  onJumpToCallStart?: (personaId: string, startMessageId: string) => Promise<void> | void;
 }
 
 function renderHighlightedText(text: string, query: string): ReactNode {
@@ -140,12 +145,14 @@ export function MemoryDrawer({
   canConsolidate,
   isLoading = false,
   isSyncedMode,
+  loadedCaptionIds,
   onClose,
   onSavePersonaMemory,
   onSaveGlobalMemory,
   onDeleteSummary,
   onConsolidateNow,
   onRestoreSnapshot,
+  onJumpToCallStart,
 }: MemoryDrawerProps) {
   const [activeTab, setActiveTab] = useState<MemoryTab>('persona');
   const [personaDraft, setPersonaDraft] = useState(personaMemory.content);
@@ -2120,73 +2127,120 @@ export function MemoryDrawer({
                 </div>
               ) : (
                 <ul className="space-y-2.5" data-testid="call-summaries-list">
-                  {filteredSummaries.map(({ summary: item, originalIndex, dateLabel, modeLabel }) => (
-                    <li
-                      key={item.id}
-                      className="group rounded-xl border border-hairline bg-[#131417] p-3.5"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#80848E]">
-                          <time dateTime={item.createdAt} className="font-medium text-[#B5BAC1]">
-                            {renderHighlightedText(dateLabel, trimmedSearch)}
-                          </time>
-                          <span aria-hidden="true">·</span>
-                          <span
-                            className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none ${
-                              item.mode === 'duplex'
-                                ? 'bg-[#5865F2]/20 text-[#B4BDFF]'
-                                : 'bg-elevated-2 text-[#B5BAC1]'
-                            }`}
-                          >
-                            {renderHighlightedText(modeLabel, trimmedSearch)}
-                          </span>
-                          {item.durationSeconds > 0 && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span className="font-mono tabular-nums">
-                                {formatCallDuration(item.durationSeconds)}
-                              </span>
-                            </>
-                          )}
-                          {item.messageCount > 0 && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span>{item.messageCount} turns</span>
-                            </>
-                          )}
-                          {memoryEnabled &&
-                            personaMemory.injectRecaps &&
-                            originalIndex < DEFAULT_MAX_INJECTED_SUMMARIES && (
+                  {filteredSummaries.map(({ summary: item, originalIndex, dateLabel, modeLabel }) => {
+                    const durationBadge = formatCallJournalDuration(item.durationSeconds);
+                    const jumpState = resolveCallSummaryJumpState(item, {
+                      isSyncedMode,
+                      loadedCaptionIds,
+                    });
+                    const displayDateIso = item.startedAt ?? item.createdAt;
+                    const canJumpToStart = Boolean(
+                      jumpState.canJump && item.startMessageId && onJumpToCallStart
+                    );
+
+                    return (
+                      <li
+                        key={item.id}
+                        data-testid={`call-summary-card-${item.id}`}
+                        className="group rounded-xl border border-hairline bg-[#131417] p-3.5 transition-colors hover:border-white/[0.1]"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#80848E]">
+                            <time
+                              dateTime={displayDateIso}
+                              title={new Date(displayDateIso).toLocaleString()}
+                              className="font-medium text-[#B5BAC1]"
+                            >
+                              {renderHighlightedText(dateLabel, trimmedSearch)}
+                            </time>
+                            <span aria-hidden="true">·</span>
+                            <span
+                              className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none ${
+                                item.mode === 'duplex'
+                                  ? 'bg-[#5865F2]/20 text-[#B4BDFF]'
+                                  : 'bg-elevated-2 text-[#B5BAC1]'
+                              }`}
+                            >
+                              {renderHighlightedText(modeLabel, trimmedSearch)}
+                            </span>
+                            {durationBadge && (
                               <span
-                                title="Included in next Start Call memory"
-                                className="rounded bg-[#23A55A]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#57F287]"
+                                data-testid={`call-summary-duration-${item.id}`}
+                                className="inline-flex items-center gap-1 rounded-full border border-hairline bg-elevated px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums text-[#C5C9D0]"
                               >
-                                Injected
+                                <Clock className="h-2.5 w-2.5 text-[#8B909A]" aria-hidden="true" />
+                                <span>{renderHighlightedText(durationBadge, trimmedSearch)}</span>
                               </span>
                             )}
+                            {item.messageCount > 0 && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>{item.messageCount} turns</span>
+                              </>
+                            )}
+                            {memoryEnabled &&
+                              personaMemory.injectRecaps &&
+                              originalIndex < DEFAULT_MAX_INJECTED_SUMMARIES && (
+                                <span
+                                  title="Included in next Start Call memory"
+                                  className="rounded bg-[#23A55A]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#57F287]"
+                                >
+                                  Injected
+                                </span>
+                              )}
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteSummaryClick(item.id)}
+                            disabled={deletingSummaryId === item.id}
+                            aria-label="Delete call summary"
+                            title="Delete this call summary"
+                            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[#6D717A] transition-colors hover:bg-[#2E1A1C] hover:text-[#F2797D] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                          >
+                            {deletingSummaryId === item.id ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            )}
+                          </button>
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteSummaryClick(item.id)}
-                          disabled={deletingSummaryId === item.id}
-                          aria-label="Delete call summary"
-                          title="Delete this call summary"
-                          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[#6D717A] transition-colors hover:bg-[#2E1A1C] hover:text-[#F2797D] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                        >
-                          {deletingSummaryId === item.id ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                          ) : (
-                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          )}
-                        </button>
-                      </div>
+                        <p className="mt-2 text-xs leading-relaxed text-[#DBDEE1]">
+                          {renderHighlightedText(item.summary, trimmedSearch)}
+                        </p>
 
-                      <p className="mt-2 text-xs leading-relaxed text-[#DBDEE1]">
-                        {renderHighlightedText(item.summary, trimmedSearch)}
-                      </p>
-                    </li>
-                  ))}
+                        {(canJumpToStart || jumpState.unavailableReason === 'deleted') && (
+                          <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-hairline/70 pt-2">
+                            {canJumpToStart ? (
+                              <button
+                                type="button"
+                                data-testid={`jump-to-call-start-${item.id}`}
+                                onClick={() => {
+                                  const anchorId = item.startMessageId;
+                                  if (!anchorId) return;
+                                  onClose();
+                                  void onJumpToCallStart?.(persona.id, anchorId);
+                                }}
+                                title="Jump to the opening message of this call"
+                                className="inline-flex h-6 items-center gap-1 rounded-md border border-[#5865F2]/35 bg-[#5865F2]/12 px-2 text-[11px] font-medium text-[#C5CCFF] transition-colors hover:border-[#5865F2]/60 hover:bg-[#5865F2]/25 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                              >
+                                <CornerDownRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                <span>Jump to Call</span>
+                              </button>
+                            ) : (
+                              <span
+                                data-testid={`jump-to-call-unavailable-${item.id}`}
+                                className="text-[11px] text-[#6D717A]"
+                              >
+                                Opening message deleted
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </div>

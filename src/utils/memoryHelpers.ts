@@ -57,6 +57,10 @@ export interface CallSummaryEntry {
   durationSeconds: number;
   messageCount: number;
   createdAt: string;
+  startMessageId?: string | null;
+  startedAt?: string | null;
+  /** False when the call's opening message is known to have been deleted. */
+  startMessageAvailable?: boolean;
 }
 
 export interface PersonaMemoryBundle {
@@ -2218,6 +2222,136 @@ export function formatCallSummaryModeLabel(mode: CallSummaryEntry['mode']): stri
 }
 
 /**
+ * Formats a call duration in seconds into a crisp Call Journal badge (e.g. "45s", "14m", "2h 28m"),
+ * returning `null` when duration is zero or unavailable.
+ */
+export function formatCallJournalDuration(
+  durationSeconds: number | null | undefined
+): string | null {
+  if (typeof durationSeconds !== 'number' || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+    return null;
+  }
+  const rounded = Math.round(durationSeconds);
+  if (rounded < 60) {
+    return `${rounded}s`;
+  }
+  const totalMinutes = Math.floor(rounded / 60);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours <= 0) {
+    return `${totalMinutes}m`;
+  }
+  return `${hours}h ${minutes}m`;
+}
+
+function parseOptionalIsoString(raw: unknown): string | null {
+  if (raw instanceof Date && Number.isFinite(raw.getTime())) {
+    return raw.toISOString();
+  }
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return null;
+  }
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+/**
+ * Normalizes a raw call summary record (camelCase client/API or snake_case Postgres row) into
+ * a safe `CallSummaryEntry`, gracefully defaulting `startMessageId` and `startedAt` to `null`
+ * for older legacy recaps.
+ */
+export function normalizeCallSummaryEntry(
+  raw: unknown,
+  fallbackPersonaId: string
+): CallSummaryEntry | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : '';
+  const summary = sanitizeMemoryText(obj.summary, MAX_CALL_SUMMARY_CHARS).replace(/\n+/g, ' ');
+  if (!id || !summary) return null;
+
+  const rawPersonaId =
+    typeof obj.personaId === 'string' && obj.personaId.trim()
+      ? obj.personaId.trim()
+      : typeof obj.persona_id === 'string' && obj.persona_id.trim()
+        ? obj.persona_id.trim()
+        : fallbackPersonaId;
+
+  const rawDuration = obj.durationSeconds ?? obj.duration_seconds;
+  const parsedDuration = typeof rawDuration === 'number' ? rawDuration : Number(rawDuration);
+  const durationSeconds =
+    Number.isFinite(parsedDuration) && parsedDuration > 0 ? Math.floor(parsedDuration) : 0;
+
+  const rawMsgCount = obj.messageCount ?? obj.message_count;
+  const parsedMsgCount = typeof rawMsgCount === 'number' ? rawMsgCount : Number(rawMsgCount);
+  const messageCount =
+    Number.isFinite(parsedMsgCount) && parsedMsgCount > 0 ? Math.floor(parsedMsgCount) : 0;
+
+  const createdAt =
+    parseOptionalIsoString(obj.createdAt ?? obj.created_at) ?? new Date().toISOString();
+
+  const rawStartMessageId = obj.startMessageId ?? obj.start_message_id;
+  const startMessageId =
+    typeof rawStartMessageId === 'string' && rawStartMessageId.trim().length > 0
+      ? rawStartMessageId.trim().slice(0, 140)
+      : null;
+
+  const startedAt = parseOptionalIsoString(obj.startedAt ?? obj.started_at);
+
+  const rawAvailable = obj.startMessageAvailable ?? obj.start_message_exists;
+  const startMessageAvailable =
+    startMessageId === null
+      ? false
+      : typeof rawAvailable === 'boolean'
+        ? rawAvailable
+        : true;
+
+  return {
+    id,
+    personaId: rawPersonaId,
+    mode: obj.mode === 'duplex' ? 'duplex' : 'live',
+    summary,
+    durationSeconds,
+    messageCount,
+    createdAt,
+    startMessageId,
+    startedAt,
+    startMessageAvailable,
+  };
+}
+
+export interface CallSummaryJumpState {
+  canJump: boolean;
+  unavailableReason: 'legacy' | 'deleted' | null;
+}
+
+/**
+ * Determines whether a Call Journal recap can jump straight to its call start message,
+ * distinguishing older legacy recaps (no `startMessageId`) from deleted anchor messages.
+ */
+export function resolveCallSummaryJumpState(
+  entry: Pick<CallSummaryEntry, 'startMessageId' | 'startMessageAvailable'>,
+  options: { isSyncedMode?: boolean; loadedCaptionIds?: ReadonlySet<string> } = {}
+): CallSummaryJumpState {
+  const startMessageId =
+    typeof entry.startMessageId === 'string' ? entry.startMessageId.trim() : '';
+  if (!startMessageId) {
+    return { canJump: false, unavailableReason: 'legacy' };
+  }
+  if (entry.startMessageAvailable === false) {
+    return { canJump: false, unavailableReason: 'deleted' };
+  }
+  if (
+    options.isSyncedMode === false &&
+    options.loadedCaptionIds &&
+    !options.loadedCaptionIds.has(startMessageId)
+  ) {
+    return { canJump: false, unavailableReason: 'deleted' };
+  }
+  return { canJump: true, unavailableReason: null };
+}
+
+/**
  * Case-insensitively filters Persona memory items against visible card text:
  * bullet text, formatted date/time label, and `"Pinned"` when pinned.
  * Preserves input order and exact `MemoryItem.id` references for safe mutations.
@@ -2305,7 +2439,7 @@ export function filterCallSummaries(
   const mapped: FilteredCallSummaryItem[] = summaries.map((summary, originalIndex) => ({
     summary,
     originalIndex,
-    dateLabel: formatCallSummaryDateLabel(summary.createdAt, options.timeZone),
+    dateLabel: formatCallSummaryDateLabel(summary.startedAt ?? summary.createdAt, options.timeZone),
     modeLabel: formatCallSummaryModeLabel(summary.mode),
   }));
 
@@ -2316,6 +2450,8 @@ export function filterCallSummaries(
     if (entry.dateLabel && entry.dateLabel.toLowerCase().includes(needle)) return true;
     if (entry.modeLabel.toLowerCase().includes(needle)) return true;
     if (entry.summary.mode.toLowerCase().includes(needle)) return true;
+    const durationLabel = formatCallJournalDuration(entry.summary.durationSeconds);
+    if (durationLabel && durationLabel.toLowerCase().includes(needle)) return true;
     return false;
   });
 }

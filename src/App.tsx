@@ -43,6 +43,7 @@ import { PersonaAvatar } from './components/PersonaAvatar';
 import { PersonaModal } from './components/PersonaModal';
 import { PersonaSidebar } from './components/PersonaSidebar';
 import { PersonaStatsModal } from './components/PersonaStatsModal';
+import { PinnedMessagesDialog } from './components/PinnedMessagesDialog';
 import { SettingsDrawer } from './components/SettingsDrawer';
 import { SnowfallOverlay } from './components/SnowfallOverlay';
 import { StatsModal } from './components/StatsModal';
@@ -159,6 +160,17 @@ import type {
   CustomPersonaTemplateInput,
 } from './utils/personaTemplateStorage';
 import {
+  createPinnedMessageFromCaption,
+  dedupeAndSortPinnedMessages,
+  isPinnableCaption,
+  loadLocalPinnedMessages,
+  pruneOrphanedLocalPins,
+  removePinnedMessage,
+  saveLocalPinnedMessages,
+  upsertPinnedMessage,
+} from './utils/pinnedMessages';
+import type { PinnedMessagesByPersona } from './utils/pinnedMessages';
+import {
   loadVoiceSettings,
   saveVoiceSettings,
 } from './utils/settingsStorage';
@@ -186,6 +198,7 @@ import {
   fetchDbPersonaMemory,
   fetchDbPersonaMemoryHistory,
   fetchDbPersonas,
+  fetchDbPinnedMessages,
   fetchDbSettings,
   fetchDbStats,
   fetchHealth,
@@ -193,6 +206,7 @@ import {
   hasAcknowledgedLocalImport,
   logoutAccount,
   markLocalImportAcknowledged,
+  pinDbMessage,
   resetDbPersona,
   restoreDbPersonaMemorySnapshot,
   saveDbGlobalMemory,
@@ -200,6 +214,7 @@ import {
   saveDbPersonaMemory,
   saveDbSettings,
   sendPersonaTextChat,
+  unpinDbMessage,
   updateDbCustomTemplate,
   updateDbPersona,
 } from './utils/syncClient';
@@ -314,6 +329,15 @@ export default function App() {
   const loadingOlderIdsRef = useRef<Set<string>>(new Set());
   const [visionTimelineOpen, setVisionTimelineOpen] = useState(false);
   const [visionHistoryByPersona, setVisionHistoryByPersona] = useState<VisionHistoryByPersona>({});
+  const [pinsDialogOpen, setPinsDialogOpen] = useState(false);
+  const [pinnedMessagesByPersona, setPinnedMessagesByPersona] = useState<PinnedMessagesByPersona>(
+    () => loadLocalPinnedMessages()
+  );
+  const pinnedMessagesByPersonaRef = useRef<PinnedMessagesByPersona>(pinnedMessagesByPersona);
+  pinnedMessagesByPersonaRef.current = pinnedMessagesByPersona;
+  const [loadingPinsPersonaId, setLoadingPinsPersonaId] = useState<string | null>(null);
+  const [pinningMessageIds, setPinningMessageIds] = useState<string[]>([]);
+  const pinningIdsRef = useRef<Set<string>>(new Set());
   const [cachedAllTimeStats, setCachedAllTimeStats] = useState<UserStatsResponse | null>(null);
   const [adminOpen, setAdminOpen] = useState(false);
   const [memoryStore, setMemoryStore] = useState<LocalMemoryStoreState>(() =>
@@ -564,6 +588,7 @@ export default function App() {
             [preferredActive]: initialPersonaMem,
           },
         });
+        setPinnedMessagesByPersona({});
         setDbHydrationError(null);
         setDbHydrationState('ready');
 
@@ -610,6 +635,45 @@ export default function App() {
       saveLocalCustomTemplates(customTemplates);
     }
   }, [authChecked, authEnabled, customTemplates]);
+
+  useEffect(() => {
+    if (shouldPersistWorkspaceLocally({ authChecked, dbEnabled: authEnabled })) {
+      saveLocalPinnedMessages(pinnedMessagesByPersona);
+    }
+  }, [authChecked, authEnabled, pinnedMessagesByPersona]);
+
+  // Hydrate active persona's Pinned Messages from Postgres on persona switch or dialog open
+  useEffect(() => {
+    if (!authEnabled || !authUser || !dbHydrated) return;
+    const personaId = activePersona.id;
+    let cancelled = false;
+    const controller = new AbortController();
+    const alreadyCached = Object.prototype.hasOwnProperty.call(
+      pinnedMessagesByPersonaRef.current,
+      personaId
+    );
+    if (!alreadyCached) {
+      setLoadingPinsPersonaId(personaId);
+    }
+    void fetchDbPinnedMessages(personaId, { signal: controller.signal })
+      .then((res) => {
+        if (cancelled) return;
+        setPinnedMessagesByPersona((prev) => ({
+          ...prev,
+          [personaId]: dedupeAndSortPinnedMessages(res.pins ?? []),
+        }));
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingPinsPersonaId((curr) => (curr === personaId ? null : curr));
+        }
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [activePersona.id, authEnabled, authUser, dbHydrated, pinsDialogOpen]);
 
   // Hydrate active persona's Living Memory from Postgres whenever switching personas or opening drawer
   useEffect(() => {
@@ -1003,6 +1067,8 @@ export default function App() {
         trigger: 'auto' | 'checkpoint' | 'manual';
         transcriptOverride?: MemoryTranscriptLine[];
         durationSeconds?: number;
+        startMessageId?: string | null;
+        startedAt?: string | null;
         mode?: PersonaMode;
       }
     ): Promise<void> => {
@@ -1054,6 +1120,8 @@ export default function App() {
           transcript,
           mode: options.mode ?? persona.mode,
           durationSeconds: options.durationSeconds ?? 0,
+          ...(options.startMessageId ? { startMessageId: options.startMessageId } : {}),
+          ...(options.startedAt ? { startedAt: options.startedAt } : {}),
           skipCallSummary: options.trigger === 'checkpoint',
           trigger: options.trigger,
           customApiKey: customApiKey.trim() || undefined,
@@ -1222,14 +1290,17 @@ export default function App() {
         );
         if (!targetPersona) return;
 
-        const newSpokenTurns: MemoryTranscriptLine[] = targetPersona.captions
-          .filter(
-            (entry): entry is CaptionEntry & { speaker: 'user' | 'model' } =>
-              !snapshot.existingIds.has(entry.id) &&
-              !isDividerEntry(entry) &&
-              (entry.speaker === 'user' || entry.speaker === 'model') &&
-              entry.text.trim().length > 0
-          )
+        const callEntries = targetPersona.captions.filter(
+          (entry): entry is CaptionEntry & { speaker: 'user' | 'model' } =>
+            !snapshot.existingIds.has(entry.id) &&
+            !isDividerEntry(entry) &&
+            (entry.speaker === 'user' || entry.speaker === 'model') &&
+            entry.text.trim().length > 0
+        );
+        const startMessageId = callEntries[0]?.id ?? null;
+        const startedAt = new Date(snapshot.startedAtMs).toISOString();
+
+        const newSpokenTurns: MemoryTranscriptLine[] = callEntries
           .map((entry) => ({
             speaker: entry.speaker,
             text: entry.text.trim(),
@@ -1241,6 +1312,8 @@ export default function App() {
             trigger: 'auto',
             transcriptOverride: newSpokenTurns,
             durationSeconds: elapsedSec,
+            startMessageId,
+            startedAt,
             mode: snapshot.mode,
           });
         }
@@ -1656,6 +1729,11 @@ export default function App() {
     setLoadingOlderPersonaIds([]);
     setVisionTimelineOpen(false);
     setVisionHistoryByPersona({});
+    setPinsDialogOpen(false);
+    setPinnedMessagesByPersona({});
+    setLoadingPinsPersonaId(null);
+    pinningIdsRef.current.clear();
+    setPinningMessageIds([]);
     setCachedAllTimeStats(null);
     setAdminOpen(false);
     setMemoryStore({
@@ -1872,8 +1950,13 @@ export default function App() {
   );
 
   const handleJumpToMessage = useCallback(
-    async (targetPersonaId: string, targetMessageId: string) => {
+    async (
+      targetPersonaId: string,
+      targetMessageId: string,
+      options?: { source?: 'search' | 'pin' | 'call_journal' }
+    ) => {
       setGlobalSearchOpen(false);
+      setPinsDialogOpen(false);
 
       const resolution = resolveJumpTargetMode({
         personas: personaStoreRef.current.personas,
@@ -1902,6 +1985,30 @@ export default function App() {
 
       // Deep history path: fetch a 50-message non-destructive read-only slice around the anchor
       if (!authEnabled || !authUser || !dbHydrated) {
+        if (options?.source === 'call_journal') {
+          setMemoryStore((prev) => {
+            const prevBundle = getPersonaMemoryBundle(prev, targetPersonaId);
+            return {
+              ...prev,
+              byPersona: {
+                ...prev.byPersona,
+                [targetPersonaId]: {
+                  ...prevBundle,
+                  summaries: prevBundle.summaries.map((s) =>
+                    s.startMessageId === targetMessageId
+                      ? { ...s, startMessageAvailable: false }
+                      : s
+                  ),
+                },
+              },
+            };
+          });
+          pushToast({
+            title: 'Opening message is no longer in chat history',
+            severity: 'warning',
+          });
+          return;
+        }
         pushToast({
           title: 'Message is outside local history',
           severity: 'warning',
@@ -1945,9 +2052,34 @@ export default function App() {
         if (controller.signal.aborted || reqId !== jumpRequestIdRef.current) {
           return;
         }
+        const errMsg = err instanceof Error ? err.message : 'Message may have been deleted.';
+        if (options?.source === 'call_journal' && errMsg.toLowerCase().includes('not found')) {
+          setMemoryStore((prev) => {
+            const prevBundle = getPersonaMemoryBundle(prev, targetPersonaId);
+            return {
+              ...prev,
+              byPersona: {
+                ...prev.byPersona,
+                [targetPersonaId]: {
+                  ...prevBundle,
+                  summaries: prevBundle.summaries.map((s) =>
+                    s.startMessageId === targetMessageId
+                      ? { ...s, startMessageAvailable: false }
+                      : s
+                  ),
+                },
+              },
+            };
+          });
+          pushToast({
+            title: 'Opening message is no longer in chat history',
+            severity: 'warning',
+          });
+          return;
+        }
         pushToast({
           title: 'Could not jump to message',
-          detail: err instanceof Error ? err.message : 'Message may have been deleted.',
+          detail: errMsg,
           severity: 'error',
         });
       } finally {
@@ -1957,6 +2089,137 @@ export default function App() {
       }
     },
     [authEnabled, authUser, dbHydrated, exitHistoricalJumpView, pushToast, switchViewedPersonaOnly]
+  );
+
+  const handleTogglePinMessage = useCallback(
+    async (personaId: string, entry: CaptionEntry) => {
+      if (!isPinnableCaption(entry)) return;
+      const busyKey = `${personaId}::${entry.id}`;
+      if (pinningIdsRef.current.has(busyKey)) return;
+
+      const currentPins = pinnedMessagesByPersonaRef.current[personaId] ?? [];
+      const wasPinned = currentPins.some((item) => item.messageId === entry.id);
+      const isDbMode = Boolean(authEnabled && authUser && dbHydrated);
+
+      if (!isDbMode) {
+        setPinnedMessagesByPersona((prev) => {
+          const existing = prev[personaId] ?? [];
+          const nextList = wasPinned
+            ? removePinnedMessage(existing, entry.id)
+            : (() => {
+                const created = createPinnedMessageFromCaption(entry);
+                return created ? upsertPinnedMessage(existing, created) : existing;
+              })();
+          return { ...prev, [personaId]: nextList };
+        });
+        return;
+      }
+
+      const prevPinsSnapshot = currentPins;
+      const optimisticPin = wasPinned ? null : createPinnedMessageFromCaption(entry);
+      setPinnedMessagesByPersona((prev) => {
+        const existing = prev[personaId] ?? [];
+        const nextList = wasPinned
+          ? removePinnedMessage(existing, entry.id)
+          : optimisticPin
+            ? upsertPinnedMessage(existing, optimisticPin)
+            : existing;
+        return { ...prev, [personaId]: nextList };
+      });
+
+      pinningIdsRef.current.add(busyKey);
+      setPinningMessageIds((prev) => (prev.includes(entry.id) ? prev : [...prev, entry.id]));
+      const startResetGen = resetGenerationByPersonaRef.current.get(personaId) ?? 0;
+
+      try {
+        if (wasPinned) {
+          await unpinDbMessage(personaId, entry.id);
+        } else {
+          let pinRes;
+          try {
+            pinRes = await pinDbMessage(personaId, entry.id);
+          } catch (pinErr) {
+            const msg = pinErr instanceof Error ? pinErr.message : '';
+            if (msg.toLowerCase().includes('not found')) {
+              // Ensure brand-new finalized caption is persisted before pinning
+              await saveDbMessage(personaId, entry);
+              syncedMessageFingerprintsRef.current.set(
+                `${personaId}::${entry.id}`,
+                buildSyncedMessageFingerprint(entry)
+              );
+              pinRes = await pinDbMessage(personaId, entry.id);
+            } else {
+              throw pinErr;
+            }
+          }
+          if ((resetGenerationByPersonaRef.current.get(personaId) ?? 0) !== startResetGen) {
+            return;
+          }
+          if (pinRes?.pin) {
+            setPinnedMessagesByPersona((prev) => ({
+              ...prev,
+              [personaId]: upsertPinnedMessage(prev[personaId] ?? [], pinRes.pin),
+            }));
+          }
+        }
+      } catch (err) {
+        if ((resetGenerationByPersonaRef.current.get(personaId) ?? 0) === startResetGen) {
+          setPinnedMessagesByPersona((prev) => ({
+            ...prev,
+            [personaId]: prevPinsSnapshot,
+          }));
+        }
+        pushToast({
+          title: wasPinned ? 'Could not unpin message' : 'Could not pin message',
+          detail: err instanceof Error ? err.message : 'Please try again.',
+          severity: 'error',
+        });
+      } finally {
+        pinningIdsRef.current.delete(busyKey);
+        setPinningMessageIds((prev) => prev.filter((id) => id !== entry.id));
+      }
+    },
+    [authEnabled, authUser, dbHydrated, pushToast]
+  );
+
+  const handleUnpinMessage = useCallback(
+    async (personaId: string, messageId: string) => {
+      const busyKey = `${personaId}::${messageId}`;
+      if (pinningIdsRef.current.has(busyKey)) return;
+
+      const prevPinsSnapshot = pinnedMessagesByPersonaRef.current[personaId] ?? [];
+      setPinnedMessagesByPersona((prev) => ({
+        ...prev,
+        [personaId]: removePinnedMessage(prev[personaId] ?? [], messageId),
+      }));
+
+      const isDbMode = Boolean(authEnabled && authUser && dbHydrated);
+      if (!isDbMode) return;
+
+      pinningIdsRef.current.add(busyKey);
+      setPinningMessageIds((prev) => (prev.includes(messageId) ? prev : [...prev, messageId]));
+      const startResetGen = resetGenerationByPersonaRef.current.get(personaId) ?? 0;
+
+      try {
+        await unpinDbMessage(personaId, messageId);
+      } catch (err) {
+        if ((resetGenerationByPersonaRef.current.get(personaId) ?? 0) === startResetGen) {
+          setPinnedMessagesByPersona((prev) => ({
+            ...prev,
+            [personaId]: prevPinsSnapshot,
+          }));
+        }
+        pushToast({
+          title: 'Could not unpin message',
+          detail: err instanceof Error ? err.message : 'Please try again.',
+          severity: 'error',
+        });
+      } finally {
+        pinningIdsRef.current.delete(busyKey);
+        setPinningMessageIds((prev) => prev.filter((id) => id !== messageId));
+      }
+    },
+    [authEnabled, authUser, dbHydrated, pushToast]
   );
 
   const handleSavePersonaModal = useCallback(
@@ -2158,6 +2421,12 @@ export default function App() {
           delete nextByPersona[id];
           return { ...prev, byPersona: nextByPersona };
         });
+        setPinnedMessagesByPersona((prev) => {
+          if (!(id in prev)) return prev;
+          const nextMap = { ...prev };
+          delete nextMap[id];
+          return nextMap;
+        });
       }
       if (deleted && authEnabled && authUser && dbHydrated) {
         void deleteDbPersona(id).catch(() => {});
@@ -2328,6 +2597,26 @@ export default function App() {
     );
     setPersonaStore((prev) => clearPersonaChatInStore(prev, personaId));
     clearSyncedFingerprintsForPersona(personaId);
+    setPinnedMessagesByPersona((prev) => ({
+      ...prev,
+      [personaId]: [],
+    }));
+    setMemoryStore((prev) => {
+      const prevBundle = getPersonaMemoryBundle(prev, personaId);
+      if (prevBundle.summaries.length === 0) return prev;
+      return {
+        ...prev,
+        byPersona: {
+          ...prev.byPersona,
+          [personaId]: {
+            ...prevBundle,
+            summaries: prevBundle.summaries.map((s) =>
+              s.startMessageId ? { ...s, startMessageAvailable: false } : s
+            ),
+          },
+        },
+      };
+    });
     if (authEnabled && authUser && dbHydrated) {
       void resetDbPersona(personaId, 'chat').catch(() => {});
     }
@@ -2363,6 +2652,10 @@ export default function App() {
     );
     setPersonaStore((prev) => clearPersonaChatInStore(prev, personaId));
     clearSyncedFingerprintsForPersona(personaId);
+    setPinnedMessagesByPersona((prev) => ({
+      ...prev,
+      [personaId]: [],
+    }));
     setVisionHistoryByPersona((prev) => clearVisionHistoryForPersona(prev, personaId));
     setVisionTimelineOpen(false);
     setMemoryStore((prev) => resetPersonaMemoryInStore(prev, personaId));
@@ -2406,12 +2699,33 @@ export default function App() {
 
   const handleDeleteCaption = useCallback(
     (captionId: string) => {
-      handleUpdatePersonaCaptions(activePersona.id, (prev) =>
-        deleteCaptionById(prev, captionId)
-      );
+      const personaId = activePersona.id;
+      handleUpdatePersonaCaptions(personaId, (prev) => deleteCaptionById(prev, captionId));
+      setPinnedMessagesByPersona((prev) => {
+        const existing = prev[personaId];
+        if (!existing || existing.length === 0) return prev;
+        const next = removePinnedMessage(existing, captionId);
+        return next === existing ? prev : { ...prev, [personaId]: next };
+      });
+      setMemoryStore((prev) => {
+        const prevBundle = getPersonaMemoryBundle(prev, personaId);
+        if (!prevBundle.summaries.some((s) => s.startMessageId === captionId)) return prev;
+        return {
+          ...prev,
+          byPersona: {
+            ...prev.byPersona,
+            [personaId]: {
+              ...prevBundle,
+              summaries: prevBundle.summaries.map((s) =>
+                s.startMessageId === captionId ? { ...s, startMessageAvailable: false } : s
+              ),
+            },
+          },
+        };
+      });
       if (authEnabled && authUser && dbHydrated) {
-        syncedMessageFingerprintsRef.current.delete(`${activePersona.id}::${captionId}`);
-        void deleteDbMessage(activePersona.id, captionId).catch(() => {});
+        syncedMessageFingerprintsRef.current.delete(`${personaId}::${captionId}`);
+        void deleteDbMessage(personaId, captionId).catch(() => {});
       }
     },
     [activePersona.id, authEnabled, authUser, dbHydrated, handleUpdatePersonaCaptions]
@@ -2970,6 +3284,7 @@ export default function App() {
         globalSearchOpen ||
         personaStatsOpen ||
         visionTimelineOpen ||
+        pinsDialogOpen ||
         adminOpen ||
         personaModalState.open
       ) {
@@ -2999,6 +3314,7 @@ export default function App() {
     memoryDrawerOpen,
     personaModalState.open,
     personaStatsOpen,
+    pinsDialogOpen,
     settingsOpen,
     statsOpen,
     visionTimelineOpen,
@@ -3027,6 +3343,7 @@ export default function App() {
         statsOpen ||
         personaStatsOpen ||
         visionTimelineOpen ||
+        pinsDialogOpen ||
         adminOpen ||
         personaModalState.open
       ) {
@@ -3058,6 +3375,7 @@ export default function App() {
     memoryDrawerOpen,
     personaModalState.open,
     personaStatsOpen,
+    pinsDialogOpen,
     settingsOpen,
     statsOpen,
     visionTimelineOpen,
@@ -3076,6 +3394,7 @@ export default function App() {
         globalSearchOpen ||
         personaStatsOpen ||
         visionTimelineOpen ||
+        pinsDialogOpen ||
         adminOpen ||
         personaModalState.open
       ) {
@@ -3134,6 +3453,7 @@ export default function App() {
     memoryDrawerOpen,
     personaModalState.open,
     personaStatsOpen,
+    pinsDialogOpen,
     pushToTalkEnabled,
     setPttHolding,
     settingsOpen,
@@ -3166,6 +3486,15 @@ export default function App() {
     extractSpokenCaptions(activePersona.captions, MAX_CONSOLIDATION_TRANSCRIPT_LINES).length >= 2;
 
   const isSyncedDbMode = Boolean(authEnabled && authUser && dbHydrated);
+  const activePersonaLoadedCaptionIds = useMemo(
+    () => new Set(activePersona.captions.map((c) => c.id)),
+    [activePersona.captions]
+  );
+  const activePersonaPinnedMessages = useMemo(() => {
+    const raw = pinnedMessagesByPersona[activePersona.id] ?? [];
+    return isSyncedDbMode ? raw : pruneOrphanedLocalPins(raw, activePersona.captions);
+  }, [activePersona.captions, activePersona.id, isSyncedDbMode, pinnedMessagesByPersona]);
+  const pinningMessageIdSet = useMemo(() => new Set(pinningMessageIds), [pinningMessageIds]);
   const prevCallActiveForStatsRef = useRef(isCallActive);
 
   // Hydrate lightweight all-time stats once on DB login and refresh shortly after a call ends
@@ -3857,6 +4186,10 @@ export default function App() {
             }
             visionFrameCount={activePersonaVisionFrames.length}
             onOpenVisionTimeline={() => setVisionTimelineOpen(true)}
+            pinnedMessages={activePersonaPinnedMessages}
+            pinningMessageIds={pinningMessageIdSet}
+            onTogglePinMessage={(entry) => void handleTogglePinMessage(activePersona.id, entry)}
+            onOpenPinsDialog={() => setPinsDialogOpen(true)}
             contextBoundary={activeContextBoundary}
             onClearChat={handleClearChat}
             onFullReset={handleFullReset}
@@ -4254,6 +4587,21 @@ export default function App() {
         onClose={() => setVisionTimelineOpen(false)}
       />
 
+      <PinnedMessagesDialog
+        isOpen={pinsDialogOpen}
+        persona={activePersona}
+        pins={activePersonaPinnedMessages}
+        isLoading={loadingPinsPersonaId === activePersona.id}
+        busyMessageIds={pinningMessageIdSet}
+        onJumpToMessage={(personaId, messageId) => {
+          void handleJumpToMessage(personaId, messageId, { source: 'pin' });
+        }}
+        onUnpinMessage={(messageId) => {
+          void handleUnpinMessage(activePersona.id, messageId);
+        }}
+        onClose={() => setPinsDialogOpen(false)}
+      />
+
       {authEnabled && authUser?.role === 'admin' && (
         <AdminModal
           isOpen={adminOpen}
@@ -4287,12 +4635,16 @@ export default function App() {
         canConsolidate={canConsolidateActivePersona}
         isLoading={loadingMemoryPersonaId === activePersona.id}
         isSyncedMode={Boolean(authEnabled && authUser && dbHydrated)}
+        loadedCaptionIds={activePersonaLoadedCaptionIds}
         onClose={() => setMemoryDrawerOpen(false)}
         onSavePersonaMemory={handleSavePersonaMemory}
         onSaveGlobalMemory={handleSaveGlobalMemory}
         onDeleteSummary={handleDeleteCallSummary}
         onConsolidateNow={handleConsolidateNow}
         onRestoreSnapshot={handleRestorePersonaMemorySnapshot}
+        onJumpToCallStart={(personaId, startMessageId) => {
+          void handleJumpToMessage(personaId, startMessageId, { source: 'call_journal' });
+        }}
       />
 
       <PersonaModal

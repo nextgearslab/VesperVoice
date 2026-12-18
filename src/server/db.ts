@@ -319,6 +319,24 @@ CREATE TABLE IF NOT EXISTS persona_memory_snapshots (
 
 CREATE INDEX IF NOT EXISTS idx_persona_memory_snapshots_user_persona_created
   ON persona_memory_snapshots(user_id, persona_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS pinned_messages (
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  persona_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  pinned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, persona_id, message_id),
+  FOREIGN KEY (user_id, persona_id, message_id)
+    REFERENCES messages(user_id, persona_id, id)
+    ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_pinned_messages_user_persona_pinned
+  ON pinned_messages(user_id, persona_id, pinned_at DESC, message_id DESC);
+
+ALTER TABLE call_summaries ADD COLUMN IF NOT EXISTS start_message_id TEXT NULL;
+ALTER TABLE call_summaries ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ NULL;
+ALTER TABLE call_summaries ADD COLUMN IF NOT EXISTS duration_seconds INTEGER NOT NULL DEFAULT 0;
 `;
 
 export async function initDatabase(): Promise<{ configured: boolean; connected: boolean }> {

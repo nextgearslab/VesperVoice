@@ -29,6 +29,7 @@ import type {
   MessageSearchRoleFilter,
   MessagesAroundResponse,
 } from './messageSearch';
+import type { PinnedMessageEntry, PinnedMessagesResponse } from './pinnedMessages';
 import type { StatsTimeframe, UserStatsResponse } from './statsHelpers';
 import type {
   UsageEngineType,
@@ -404,6 +405,41 @@ export async function fetchDbMessagesAround(
   });
 }
 
+// ---- Discord-Style Pinned Messages API ----
+
+export async function fetchDbPinnedMessages(
+  personaId: string,
+  options: { signal?: AbortSignal } = {}
+): Promise<PinnedMessagesResponse> {
+  return apiJson<PinnedMessagesResponse>(
+    `/api/personas/${encodeURIComponent(personaId)}/pins`,
+    {
+      method: 'GET',
+      ...(options.signal ? { signal: options.signal } : {}),
+    }
+  );
+}
+
+export async function pinDbMessage(
+  personaId: string,
+  messageId: string
+): Promise<{ pin: PinnedMessageEntry }> {
+  return apiJson<{ pin: PinnedMessageEntry }>(
+    `/api/personas/${encodeURIComponent(personaId)}/pins/${encodeURIComponent(messageId)}`,
+    { method: 'POST' }
+  );
+}
+
+export async function unpinDbMessage(
+  personaId: string,
+  messageId: string
+): Promise<{ ok: boolean; messageId: string }> {
+  return apiJson<{ ok: boolean; messageId: string }>(
+    `/api/personas/${encodeURIComponent(personaId)}/pins/${encodeURIComponent(messageId)}`,
+    { method: 'DELETE' }
+  );
+}
+
 export async function saveDbMessage(personaId: string, entry: CaptionEntry): Promise<void> {
   const imageDataUrl = entry.imageFullUrl ?? entry.imageThumbnail ?? null;
   const hasImage = Boolean(imageDataUrl);
@@ -746,6 +782,8 @@ export interface ConsolidateMemoryRequest {
   transcript: MemoryTranscriptLine[];
   mode: PersonaMode;
   durationSeconds?: number;
+  startMessageId?: string | null;
+  startedAt?: string | null;
   customApiKey?: string;
   existingGlobalMemory?: string;
   existingPersonaMemory?: string;
@@ -796,6 +834,8 @@ export async function consolidatePersonaMemory(
         transcript: textOnlyTranscript,
         mode: payload.mode,
         durationSeconds: payload.durationSeconds ?? 0,
+        ...(payload.startMessageId?.trim() ? { startMessageId: payload.startMessageId.trim() } : {}),
+        ...(payload.startedAt?.trim() ? { startedAt: payload.startedAt.trim() } : {}),
         ...(payload.customApiKey?.trim() ? { customApiKey: payload.customApiKey.trim() } : {}),
         ...(payload.existingGlobalMemory !== undefined
           ? { existingGlobalMemory: payload.existingGlobalMemory }

@@ -68,6 +68,7 @@ import {
   sanitizeCustomTemplateInput,
 } from '../utils/personaTemplateStorage.ts';
 import type { CustomPersonaTemplate } from '../utils/personaTemplateStorage.ts';
+import type { PinnedMessageEntry } from '../utils/pinnedMessages.ts';
 import {
   build24HourActivitySeries,
   buildDailyActivitySeries,
@@ -161,7 +162,19 @@ interface CallSummaryRow {
   summary: string;
   duration_seconds: number;
   message_count: number;
+  start_message_id?: string | null;
+  started_at?: Date | string | null;
+  start_message_exists?: boolean | null;
   created_at: Date | string;
+}
+
+interface PinnedMessageRow {
+  message_id: string;
+  role: string;
+  text: string;
+  has_image: boolean;
+  created_at: Date | string;
+  pinned_at: Date | string;
 }
 
 interface PersonaMemorySnapshotRow {
@@ -436,8 +449,20 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     };
   }
 
-  function mapCallSummaryRow(row: CallSummaryRow) {
+  function mapCallSummaryRow(row: CallSummaryRow): CallSummaryEntry {
     const createdAtDate = new Date(row.created_at);
+    const startMessageId =
+      typeof row.start_message_id === 'string' && row.start_message_id.trim().length > 0
+        ? row.start_message_id.trim().slice(0, 140)
+        : null;
+    const startedAt = toIsoOrNull(row.started_at);
+    const startMessageAvailable =
+      startMessageId === null
+        ? false
+        : typeof row.start_message_exists === 'boolean'
+          ? row.start_message_exists
+          : true;
+
     return {
       id: row.id,
       personaId: row.persona_id,
@@ -448,6 +473,23 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       createdAt: Number.isFinite(createdAtDate.getTime())
         ? createdAtDate.toISOString()
         : new Date().toISOString(),
+      startMessageId,
+      startedAt,
+      startMessageAvailable,
+    };
+  }
+
+  function mapPinnedMessageRow(row: PinnedMessageRow): PinnedMessageEntry {
+    const createdAt = toIsoOrNull(row.created_at) ?? new Date().toISOString();
+    const pinnedAt = toIsoOrNull(row.pinned_at) ?? createdAt;
+    return {
+      id: row.message_id,
+      messageId: row.message_id,
+      role: row.role === 'user' ? 'user' : 'model',
+      text: row.text,
+      hasImage: Boolean(row.has_image),
+      createdAt,
+      pinnedAt,
     };
   }
 
@@ -871,10 +913,26 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             [auth.userId, personaId]
           ),
           pool.query<CallSummaryRow>(
-            `SELECT id, persona_id, mode, summary, duration_seconds, message_count, created_at
-             FROM call_summaries
-             WHERE user_id = $1 AND persona_id = $2
-             ORDER BY created_at DESC
+            `SELECT
+               cs.id,
+               cs.persona_id,
+               cs.mode,
+               cs.summary,
+               cs.duration_seconds,
+               cs.message_count,
+               cs.start_message_id,
+               cs.started_at,
+               (m.id IS NOT NULL) AS start_message_exists,
+               cs.created_at
+             FROM call_summaries cs
+             LEFT JOIN messages m
+               ON m.user_id = cs.user_id
+              AND m.persona_id = cs.persona_id
+              AND m.id = cs.start_message_id
+              AND m.role IN ('user', 'model')
+              AND COALESCE(m.meta_json->>'kind', 'message') <> 'divider'
+             WHERE cs.user_id = $1 AND cs.persona_id = $2
+             ORDER BY cs.created_at DESC
              LIMIT 50`,
             [auth.userId, personaId]
           ),
@@ -1608,6 +1666,144 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       res.json({ ok: true });
     } catch {
       res.status(500).json({ error: 'Failed to clear chat history.' });
+    }
+  });
+
+  // ---- Discord-Style Pinned Messages (per persona) ----
+
+  router.get('/personas/:id/pins', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    const personaId = String(req.params.id ?? '').trim().slice(0, 120);
+    if (!personaId) {
+      res.status(400).json({ error: 'Invalid persona ID.' });
+      return;
+    }
+
+    try {
+      const pool = getPool();
+      const pinsRes = await pool.query<PinnedMessageRow>(
+        `SELECT
+           pm.message_id,
+           pm.pinned_at,
+           m.role,
+           m.text,
+           (m.has_image OR m.image_data_url IS NOT NULL) AS has_image,
+           m.created_at
+         FROM pinned_messages pm
+         INNER JOIN messages m
+           ON m.user_id = pm.user_id
+          AND m.persona_id = pm.persona_id
+          AND m.id = pm.message_id
+         WHERE pm.user_id = $1
+           AND pm.persona_id = $2
+           AND m.role IN ('user', 'model')
+           AND COALESCE(m.meta_json->>'kind', 'message') <> 'divider'
+         ORDER BY pm.pinned_at DESC, pm.message_id DESC`,
+        [auth.userId, personaId]
+      );
+
+      const pins = pinsRes.rows.map(mapPinnedMessageRow);
+      res.json({
+        pins,
+        totalCount: pins.length,
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to load pinned messages.' });
+    }
+  });
+
+  router.post('/personas/:id/pins/:messageId', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    const personaId = String(req.params.id ?? '').trim().slice(0, 120);
+    const messageId = String(req.params.messageId ?? '').trim().slice(0, 140);
+    if (!personaId || !messageId) {
+      res.status(400).json({ error: 'Invalid persona ID or message ID.' });
+      return;
+    }
+
+    try {
+      const pool = getPool();
+      const msgRes = await pool.query<{
+        id: string;
+        role: string;
+        text: string;
+        has_image: boolean;
+        meta_json: Record<string, unknown> | null;
+        created_at: Date | string;
+      }>(
+        `SELECT
+           id,
+           role,
+           text,
+           (has_image OR image_data_url IS NOT NULL) AS has_image,
+           meta_json,
+           created_at
+         FROM messages
+         WHERE user_id = $1 AND persona_id = $2 AND id = $3
+         LIMIT 1`,
+        [auth.userId, personaId, messageId]
+      );
+      const msg = msgRes.rows[0];
+      if (!msg) {
+        res.status(404).json({ error: 'Message not found.' });
+        return;
+      }
+      const isDivider =
+        msg.role === 'system' ||
+        (msg.meta_json && typeof msg.meta_json === 'object' && msg.meta_json.kind === 'divider');
+      if (isDivider || (msg.role !== 'user' && msg.role !== 'model')) {
+        res.status(400).json({ error: 'Divider or system messages cannot be pinned.' });
+        return;
+      }
+
+      const upsertRes = await pool.query<{ pinned_at: Date | string }>(
+        `INSERT INTO pinned_messages (user_id, persona_id, message_id, pinned_at)
+         VALUES ($1, $2, $3, NOW())
+         ON CONFLICT (user_id, persona_id, message_id) DO UPDATE SET
+           pinned_at = pinned_messages.pinned_at
+         RETURNING pinned_at`,
+        [auth.userId, personaId, messageId]
+      );
+
+      const pin = mapPinnedMessageRow({
+        message_id: msg.id,
+        role: msg.role,
+        text: msg.text,
+        has_image: msg.has_image,
+        created_at: msg.created_at,
+        pinned_at: upsertRes.rows[0]?.pinned_at ?? new Date(),
+      });
+
+      res.status(201).json({ pin });
+    } catch {
+      res.status(500).json({ error: 'Failed to pin message.' });
+    }
+  });
+
+  router.delete('/personas/:id/pins/:messageId', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    const personaId = String(req.params.id ?? '').trim().slice(0, 120);
+    const messageId = String(req.params.messageId ?? '').trim().slice(0, 140);
+    if (!personaId || !messageId) {
+      res.status(400).json({ error: 'Invalid persona ID or message ID.' });
+      return;
+    }
+
+    try {
+      const pool = getPool();
+      await pool.query(
+        'DELETE FROM pinned_messages WHERE user_id = $1 AND persona_id = $2 AND message_id = $3',
+        [auth.userId, personaId, messageId]
+      );
+      res.json({ ok: true, messageId });
+    } catch {
+      res.status(500).json({ error: 'Failed to unpin message.' });
     }
   });
 
@@ -2505,10 +2701,26 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           [auth.userId, personaId]
         ),
         pool.query<CallSummaryRow>(
-          `SELECT id, persona_id, mode, summary, duration_seconds, message_count, created_at
-           FROM call_summaries
-           WHERE user_id = $1 AND persona_id = $2
-           ORDER BY created_at DESC
+          `SELECT
+             cs.id,
+             cs.persona_id,
+             cs.mode,
+             cs.summary,
+             cs.duration_seconds,
+             cs.message_count,
+             cs.start_message_id,
+             cs.started_at,
+             (m.id IS NOT NULL) AS start_message_exists,
+             cs.created_at
+           FROM call_summaries cs
+           LEFT JOIN messages m
+             ON m.user_id = cs.user_id
+            AND m.persona_id = cs.persona_id
+            AND m.id = cs.start_message_id
+            AND m.role IN ('user', 'model')
+            AND COALESCE(m.meta_json->>'kind', 'message') <> 'divider'
+           WHERE cs.user_id = $1 AND cs.persona_id = $2
+           ORDER BY cs.created_at DESC
            LIMIT 50`,
           [auth.userId, personaId]
         ),
@@ -2960,6 +3172,11 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         typeof body.durationSeconds === 'number' && Number.isFinite(body.durationSeconds)
           ? Math.max(0, Math.floor(body.durationSeconds))
           : 0;
+      const startMessageId =
+        typeof body.startMessageId === 'string' && body.startMessageId.trim().length > 0
+          ? body.startMessageId.trim().slice(0, 140)
+          : null;
+      const startedAtIso = sanitizeCreatedAtInput(body.startedAt);
       const mode: 'live' | 'duplex' = body.mode === 'duplex' ? 'duplex' : 'live';
       const clientCustomApiKey =
         typeof body.customApiKey === 'string' ? body.customApiKey.trim().slice(0, 256) : '';
@@ -3193,6 +3410,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
                 durationSeconds,
                 messageCount: transcript.length,
                 createdAt: nowIso,
+                startMessageId,
+                startedAt: startedAtIso,
+                startMessageAvailable: Boolean(startMessageId),
               }
             : null;
 
@@ -3262,9 +3482,13 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
           if (savedSummary) {
             const sumSaveRes = await pool.query<CallSummaryRow>(
-              `INSERT INTO call_summaries (id, user_id, persona_id, mode, summary, duration_seconds, message_count, created_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
-               RETURNING id, persona_id, mode, summary, duration_seconds, message_count, created_at`,
+              `INSERT INTO call_summaries (
+                 id, user_id, persona_id, mode, summary, duration_seconds,
+                 message_count, start_message_id, started_at, created_at
+               )
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::timestamptz, NOW())
+               RETURNING id, persona_id, mode, summary, duration_seconds, message_count,
+                         start_message_id, started_at, created_at`,
               [
                 savedSummary.id,
                 userId,
@@ -3273,10 +3497,15 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
                 savedSummary.summary,
                 durationSeconds,
                 transcript.length,
+                startMessageId,
+                startedAtIso,
               ]
             );
             if (sumSaveRes.rows[0]) {
-              savedSummary = mapCallSummaryRow(sumSaveRes.rows[0]);
+              savedSummary = mapCallSummaryRow({
+                ...sumSaveRes.rows[0],
+                start_message_exists: Boolean(startMessageId),
+              });
             }
           }
         }

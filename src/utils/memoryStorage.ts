@@ -1,9 +1,9 @@
 import {
   createDefaultPersonaMemory,
   createEmptyAboutYouProfile,
-  MAX_CALL_SUMMARY_CHARS,
   MAX_GLOBAL_MEMORY_CHARS,
   MAX_PERSONA_MEMORY_CHARS,
+  normalizeCallSummaryEntry,
   resolveMemoryItems,
   sanitizeAboutYouProfile,
   sanitizeMemoryText,
@@ -48,33 +48,7 @@ function createEmptyMemoryStore(): LocalMemoryStoreState {
 }
 
 function sanitizeSummary(raw: unknown, fallbackPersonaId: string): CallSummaryEntry | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const obj = raw as Record<string, unknown>;
-  const id = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : '';
-  const summary = sanitizeMemoryText(obj.summary, MAX_CALL_SUMMARY_CHARS).replace(/\n+/g, ' ');
-  if (!id || !summary) return null;
-  const createdAt =
-    typeof obj.createdAt === 'string' && Number.isFinite(Date.parse(obj.createdAt))
-      ? obj.createdAt
-      : new Date().toISOString();
-  return {
-    id,
-    personaId:
-      typeof obj.personaId === 'string' && obj.personaId.trim()
-        ? obj.personaId.trim()
-        : fallbackPersonaId,
-    mode: obj.mode === 'duplex' ? 'duplex' : 'live',
-    summary,
-    durationSeconds:
-      typeof obj.durationSeconds === 'number' && Number.isFinite(obj.durationSeconds)
-        ? Math.max(0, Math.floor(obj.durationSeconds))
-        : 0,
-    messageCount:
-      typeof obj.messageCount === 'number' && Number.isFinite(obj.messageCount)
-        ? Math.max(0, Math.floor(obj.messageCount))
-        : 0,
-    createdAt,
-  };
+  return normalizeCallSummaryEntry(raw, fallbackPersonaId);
 }
 
 export function loadLocalMemoryStore(storage?: StorageLike | null): LocalMemoryStoreState {

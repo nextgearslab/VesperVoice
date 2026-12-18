@@ -18,6 +18,8 @@ import {
   Pause,
   Phone,
   PhoneForwarded,
+  Pin,
+  PinOff,
   RotateCcw,
   Search,
   SendHorizontal,
@@ -71,6 +73,8 @@ import type {
 } from '../utils/messageSearch';
 import { resolveCallSwitchPrompt } from '../utils/persistentCall';
 import type { Persona } from '../utils/personaStorage';
+import { isPinnableCaption } from '../utils/pinnedMessages';
+import type { PinnedMessageEntry } from '../utils/pinnedMessages';
 import type { VoiceEngineMode } from '../utils/settingsStorage';
 import { searchDbMessages } from '../utils/syncClient';
 import type { ComposerChannelMode } from '../utils/textChat';
@@ -510,6 +514,10 @@ interface LiveCaptionsProps {
   hasPersonaMemory?: boolean;
   visionFrameCount?: number;
   onOpenVisionTimeline?: () => void;
+  pinnedMessages?: PinnedMessageEntry[];
+  pinningMessageIds?: ReadonlySet<string>;
+  onTogglePinMessage?: (entry: CaptionEntry) => void;
+  onOpenPinsDialog?: () => void;
   contextBoundary?: ContextWindowBoundaryResult | null;
   onClearChat: () => void;
   onFullReset: () => void;
@@ -549,6 +557,10 @@ export function LiveCaptions({
   hasPersonaMemory = false,
   visionFrameCount = 0,
   onOpenVisionTimeline,
+  pinnedMessages = [],
+  pinningMessageIds,
+  onTogglePinMessage,
+  onOpenPinsDialog,
   contextBoundary = null,
   onClearChat,
   onFullReset,
@@ -769,6 +781,12 @@ export function LiveCaptions({
     setSearchOpen(false);
     clearRemoteSearch();
   }, [clearRemoteSearch]);
+
+  const pinnedMessageIdSet = useMemo(
+    () => new Set(pinnedMessages.map((item) => item.messageId)),
+    [pinnedMessages]
+  );
+  const pinnedCount = pinnedMessages.length;
 
   const timelineItems = useMemo(
     () => groupCaptionsWithDayDividers(filteredCaptions),
@@ -1370,7 +1388,7 @@ export function LiveCaptions({
       aria-label="Live captions"
       className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
     >
-      {(hasTranscript || hasPersonaMemory || visionFrameCount > 0) && (
+      {(hasTranscript || hasPersonaMemory || visionFrameCount > 0 || pinnedCount > 0) && (
         <div className="flex min-h-[40px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-hairline px-1 pb-2 sm:px-2">
           <div className="flex min-w-0 items-center gap-2 text-xs font-medium text-[#8B909A]">
             <span className="whitespace-nowrap">Transcript</span>
@@ -1445,6 +1463,41 @@ export function LiveCaptions({
                 <span className="font-mono text-[11px] tabular-nums text-[#8B909A]">
                   ({visionFrameCount})
                 </span>
+              </button>
+            )}
+
+            {onOpenPinsDialog && (hasTranscript || pinnedCount > 0) && (
+              <button
+                type="button"
+                onClick={onOpenPinsDialog}
+                data-testid="transcript-pins-button"
+                aria-label={`Pinned messages (${pinnedCount})`}
+                title={
+                  pinnedCount > 0
+                    ? `View ${pinnedCount} pinned ${pinnedCount === 1 ? 'message' : 'messages'} with ${personaName}`
+                    : `View pinned messages for ${personaName}`
+                }
+                className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 ${
+                  pinnedCount > 0
+                    ? 'border-[#F0B232]/35 bg-[#F0B232]/10 text-[#FCE4B3] hover:border-[#F0B232]/55 hover:bg-[#F0B232]/18'
+                    : 'border-hairline bg-white/[0.03] text-[#8B909A] hover:bg-white/[0.07] hover:text-[#F2F3F5]'
+                }`}
+              >
+                <Pin
+                  className={`h-3.5 w-3.5 shrink-0 ${
+                    pinnedCount > 0 ? 'text-[#F0B232]' : 'text-[#8B909A]'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span className="hidden sm:inline">Pins</span>
+                {pinnedCount > 0 && (
+                  <span
+                    data-testid="transcript-pins-count"
+                    className="font-mono text-[11px] tabular-nums"
+                  >
+                    ({formatMessageCount(pinnedCount)})
+                  </span>
+                )}
               </button>
             )}
 
@@ -2081,9 +2134,12 @@ export function LiveCaptions({
                 contextBoundary !== null &&
                 contextBoundary.beforeCaptionId === entry.id;
               const isPulsing = pulsingCaptionId === entry.id;
+              const isPinned = pinnedMessageIdSet.has(entry.id);
+              const isPinning = Boolean(pinningMessageIds?.has(entry.id));
               const hasCopyAction = entry.text.trim().length > 0;
+              const hasPinAction = Boolean(onTogglePinMessage) && isPinnableCaption(entry);
               const hasDeleteAction = !isViewingHistoricalJump;
-              const hasAnyActions = hasCopyAction || hasDeleteAction;
+              const hasAnyActions = hasCopyAction || hasPinAction || hasDeleteAction;
               const isActionsRevealed = isCaptionActionsRevealed(captionActionState, entry.id);
               const isConfirmingDelete = captionActionState.confirmingDeleteCaptionId === entry.id;
               const isCopied = copiedCaptionId === entry.id;
@@ -2096,12 +2152,17 @@ export function LiveCaptions({
                     data-caption-id={entry.id}
                     data-testid={`caption-entry-${entry.id}`}
                     data-actions-revealed={isActionsRevealed ? 'true' : undefined}
+                    data-pinned={isPinned ? 'true' : undefined}
                     onPointerDown={(event) => handleCaptionBubblePointerDown(entry.id, event)}
                     onClick={(event) => handleCaptionBubbleClick(entry.id, hasAnyActions, event)}
                     onPointerLeave={(event) => handleCaptionPointerLeave(entry.id, event)}
                     className={`group relative min-w-0 rounded-xl px-2.5 py-1.5 transition-colors hover:bg-white/[0.03] ${
-                      isActionsRevealed ? 'bg-white/[0.04]' : ''
-                    } ${isPulsing ? 'animate-jump-highlight' : ''}`}
+                      isPinned
+                        ? 'border-l-2 border-[#F0B232]/45 bg-[#F0B232]/[0.03]'
+                        : ''
+                    } ${isActionsRevealed ? 'bg-white/[0.04]' : ''} ${
+                      isPulsing ? 'animate-jump-highlight' : ''
+                    }`}
                   >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
@@ -2137,6 +2198,16 @@ export function LiveCaptions({
                           >
                             <Globe className="h-2.5 w-2.5" aria-hidden="true" />
                             <span>Searched web</span>
+                          </span>
+                        )}
+                        {isPinned && (
+                          <span
+                            data-testid={`pinned-indicator-${entry.id}`}
+                            title="Pinned message"
+                            className="inline-flex items-center gap-1 rounded-full border border-[#F0B232]/30 bg-[#262014]/85 px-1.5 py-0.5 text-[10px] font-medium leading-none text-[#FCE4B3]"
+                          >
+                            <Pin className="h-2.5 w-2.5 text-[#F0B232]" aria-hidden="true" />
+                            <span>Pinned</span>
                           </span>
                         )}
                         {entry.interrupted && (
@@ -2193,6 +2264,45 @@ export function LiveCaptions({
                       data-caption-action-controls="true"
                       className="mt-0.5 flex shrink-0 items-center gap-0.5"
                     >
+                      {hasPinAction && !isConfirmingDelete && (
+                        <button
+                          type="button"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            setCaptionActionState((prev) =>
+                              cancelCaptionDeleteConfirm(prev, entry.id)
+                            );
+                            onTogglePinMessage?.(entry);
+                          }}
+                          disabled={isPinning}
+                          data-testid={`pin-caption-${entry.id}`}
+                          aria-pressed={isPinned}
+                          aria-label={
+                            isPinned
+                              ? `Unpin message from ${speakerLabel}`
+                              : `Pin message from ${speakerLabel}`
+                          }
+                          title={isPinned ? 'Unpin message' : 'Pin message'}
+                          className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-all focus-visible:pointer-events-auto focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[#5865F2] disabled:cursor-wait disabled:opacity-50 ${
+                            isPinned
+                              ? isActionsRevealed
+                                ? 'pointer-events-auto bg-[#262014] text-[#F0B232] opacity-100 hover:bg-[#332917]'
+                                : 'pointer-events-none text-[#F0B232] opacity-0 hover:bg-[#262014] group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100'
+                              : isActionsRevealed
+                                ? 'pointer-events-auto text-[#8B909A] opacity-100 hover:bg-[#232428] hover:text-[#FCE4B3]'
+                                : 'pointer-events-none text-[#6D717A] opacity-0 hover:bg-[#232428] hover:text-[#FCE4B3] group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100'
+                          }`}
+                        >
+                          {isPinning ? (
+                            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                          ) : isPinned ? (
+                            <PinOff className="h-3.5 w-3.5" aria-hidden="true" />
+                          ) : (
+                            <Pin className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
+                        </button>
+                      )}
+
                       {hasCopyAction && !isConfirmingDelete && (
                         <button
                           type="button"
