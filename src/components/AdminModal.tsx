@@ -509,7 +509,7 @@ export function AdminModal({
                         <div className="flex items-center justify-between gap-2 text-[11px] text-[#80848E]">
                           <span className="inline-flex items-center gap-1.5">
                             <Sparkles className="h-3.5 w-3.5 text-[#06B6D4]" aria-hidden="true" />
-                            <span>Flash-Lite Memory API</span>
+                            <span>Flash-Lite API</span>
                           </span>
                           <span className="font-mono text-[10px] text-[#67E8F9]">exact</span>
                         </div>
@@ -529,6 +529,13 @@ export function AdminModal({
                         <p className="mt-1 font-mono text-[10px] tabular-nums text-[#6D717A]">
                           In {formatCompactTokens(health.apiUsage.flashLite.inputTokens)} · Out{' '}
                           {formatCompactTokens(health.apiUsage.flashLite.outputTokens)}
+                          {(health.apiUsage.flashLite.textChatRuns ?? 0) > 0 && (
+                            <>
+                              {' · '}
+                              {(health.apiUsage.flashLite.memoryRuns ?? 0).toLocaleString()} mem /{' '}
+                              {(health.apiUsage.flashLite.textChatRuns ?? 0).toLocaleString()} DM
+                            </>
+                          )}
                         </p>
                       </div>
 

@@ -77,6 +77,10 @@ interface ServerTokenEventsRow {
   input_tokens: string | number;
   output_tokens: string | number;
   total_tokens: string | number;
+  memory_runs: string | number;
+  text_chat_runs: string | number;
+  memory_tokens: string | number;
+  text_chat_tokens: string | number;
   first_event_at: Date | string | null;
 }
 
@@ -230,6 +234,10 @@ export function createAdminRouter(): express.Router {
                COALESCE(SUM(GREATEST(input_tokens, 0)), 0)::bigint AS input_tokens,
                COALESCE(SUM(GREATEST(output_tokens, 0)), 0)::bigint AS output_tokens,
                COALESCE(SUM(GREATEST(total_tokens, 0)), 0)::bigint AS total_tokens,
+               COUNT(*) FILTER (WHERE operation <> 'text_chat')::int AS memory_runs,
+               COUNT(*) FILTER (WHERE operation = 'text_chat')::int AS text_chat_runs,
+               COALESCE(SUM(GREATEST(total_tokens, 0)) FILTER (WHERE operation <> 'text_chat'), 0)::bigint AS memory_tokens,
+               COALESCE(SUM(GREATEST(total_tokens, 0)) FILTER (WHERE operation = 'text_chat'), 0)::bigint AS text_chat_tokens,
                MIN(created_at) AS first_event_at
              FROM ai_token_events`
           ),
@@ -251,7 +259,7 @@ export function createAdminRouter(): express.Router {
       const duplexAudioSec = Math.max(0, Number(talkRow?.duplex_audio_duration_seconds) || 0);
       const duplexVisionSec = Math.max(0, Number(talkRow?.duplex_vision_duration_seconds) || 0);
       const totalServerDur = liveDurationSec + duplexAudioSec + duplexVisionSec;
-      const liveShare = totalServerDur > 0 ? liveDurationSec / totalServerDur : 1;
+      const liveShare = totalServerDur > 0 ? liveDurationSec / totalServerDur : 0;
 
       const flashLiteRuns = Math.max(0, Number(tokenRow?.runs) || 0);
       const flashLiteInputTokens = Math.max(0, Number(tokenRow?.input_tokens) || 0);
@@ -260,6 +268,10 @@ export function createAdminRouter(): express.Router {
         flashLiteInputTokens + flashLiteOutputTokens,
         Number(tokenRow?.total_tokens) || 0
       );
+      const flashLiteMemoryRuns = Math.max(0, Number(tokenRow?.memory_runs) || 0);
+      const flashLiteTextChatRuns = Math.max(0, Number(tokenRow?.text_chat_runs) || 0);
+      const flashLiteMemoryTokens = Math.max(0, Number(tokenRow?.memory_tokens) || 0);
+      const flashLiteTextChatTokens = Math.max(0, Number(tokenRow?.text_chat_tokens) || 0);
 
       const earliestTimestamps = [
         toIsoOrNull(talkRow?.first_session_at),
@@ -280,15 +292,21 @@ export function createAdminRouter(): express.Router {
         flashLiteOutputTokens,
         live1DurationSeconds: liveDurationSec,
         live1VisionDurationSeconds: Math.max(0, Number(talkRow?.live_vision_duration_seconds) || 0),
-        live1UserTurns: Math.max(
-          Math.max(0, Number(talkRow?.live_user_turns) || 0),
-          Math.round(serverUserMsgs * liveShare)
-        ),
-        live1AiTurns: Math.max(
-          Math.max(0, Number(talkRow?.live_ai_turns) || 0),
-          Math.round(serverAiMsgs * liveShare)
-        ),
-        live1ImagesSent: Math.max(0, Number(talkRow?.live_images_sent) || 0),
+        live1UserTurns:
+          liveDurationSec > 0
+            ? Math.max(
+                Math.max(0, Number(talkRow?.live_user_turns) || 0),
+                Math.round(serverUserMsgs * liveShare)
+              )
+            : 0,
+        live1AiTurns:
+          liveDurationSec > 0
+            ? Math.max(
+                Math.max(0, Number(talkRow?.live_ai_turns) || 0),
+                Math.round(serverAiMsgs * liveShare)
+              )
+            : 0,
+        live1ImagesSent: liveDurationSec > 0 ? Math.max(0, Number(talkRow?.live_images_sent) || 0) : 0,
         duplex1AudioOnlySeconds: duplexAudioSec,
         duplex1VisionSeconds: duplexVisionSec,
       });
@@ -322,6 +340,10 @@ export function createAdminRouter(): express.Router {
               inputTokens: flashLiteInputTokens,
               outputTokens: flashLiteOutputTokens,
               totalTokens: flashLiteTotalTokens,
+              memoryRuns: flashLiteMemoryRuns,
+              textChatRuns: flashLiteTextChatRuns,
+              memoryTokens: flashLiteMemoryTokens,
+              textChatTokens: flashLiteTextChatTokens,
             },
             costEstimate: serverCostEstimate,
           },

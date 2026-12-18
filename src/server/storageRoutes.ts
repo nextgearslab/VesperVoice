@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { ThinkingLevel } from '@google/genai';
 import type { GoogleGenAI } from '@google/genai';
 import express from 'express';
 import type { Response } from 'express';
@@ -67,6 +68,15 @@ import type {
   RollupActivityInput,
   StatsTimeframe,
 } from '../utils/statsHelpers.ts';
+import {
+  buildTextChatContents,
+  buildTextDmSystemInstruction,
+  DEFAULT_TEXT_CHAT_CONTEXT_WINDOW,
+  MAX_TEXT_CHAT_MESSAGE_CHARS,
+  parseImageDataUrl,
+  resolveTextChatModel,
+} from '../utils/textChat.ts';
+import type { TextChatHistoryItem } from '../utils/textChat.ts';
 import {
   formatDeviceTypeLabel,
   formatModelDisplayName,
@@ -1156,6 +1166,426 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     }
   });
 
+  // ---- Off-Call Text DM Chat (gemini-3.5-flash-lite, ThinkingLevel.MINIMAL) ----
+
+  router.post('/personas/:id/chat', async (req: RequestWithAuth, res: Response) => {
+    const dbEnabled = isDbConfigured();
+    if (dbEnabled && !isDbConnected()) {
+      res.status(503).json({ error: 'Database persistence is currently unavailable.' });
+      return;
+    }
+    if (dbEnabled && !req.authUser?.id) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const personaId = String(req.params.id ?? '').trim().slice(0, 120);
+    if (!personaId) {
+      res.status(400).json({ error: 'Invalid persona ID.' });
+      return;
+    }
+
+    const body =
+      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const cleanedText =
+      typeof body.text === 'string'
+        ? body.text.trim().slice(0, MAX_TEXT_CHAT_MESSAGE_CHARS)
+        : '';
+    const hasRawImageField =
+      typeof body.imageDataUrl === 'string' && body.imageDataUrl.trim().length > 0;
+    const parsedImage = hasRawImageField ? parseImageDataUrl(body.imageDataUrl) : null;
+
+    if (hasRawImageField && !parsedImage) {
+      res.status(400).json({
+        error: 'Attached image must be a valid base64 JPEG/PNG/WebP/GIF under 1.5 MB.',
+      });
+      return;
+    }
+
+    if (!cleanedText && !parsedImage) {
+      res.status(400).json({ error: 'Message text or an image attachment is required.' });
+      return;
+    }
+
+    const clientCustomApiKey =
+      typeof body.customApiKey === 'string' ? body.customApiKey.trim().slice(0, 256) : '';
+    const textModel = resolveTextChatModel(body.model, process.env.TEXT_CHAT_MODEL);
+    const userId = req.authUser?.id ?? null;
+    const lockKey = `${userId ?? 'local'}::${personaId}`;
+    const startResetEpoch = resetEpochByKey.get(lockKey) ?? 0;
+
+    try {
+      const rawCustomApiKey =
+        clientCustomApiKey || (userId ? await getUserDecryptedApiKey(userId) : null) || '';
+      const resolver = options.getTextClient;
+      if (!resolver) {
+        res.status(500).json({ error: 'Text chat client is not configured.' });
+        return;
+      }
+      const { client } = resolver(rawCustomApiKey);
+      if (!client) {
+        res.status(400).json({
+          error: 'No Gemini API key configured. Open Settings to paste your Custom API Key.',
+        });
+        return;
+      }
+
+      let personaName =
+        typeof body.personaName === 'string' && body.personaName.trim()
+          ? body.personaName.trim().slice(0, 60)
+          : 'Persona';
+      let baseInstruction =
+        typeof body.systemInstruction === 'string' && body.systemInstruction.trim()
+          ? body.systemInstruction.slice(0, 64_000)
+          : DEFAULT_SYSTEM_INSTRUCTIONS;
+      let memoryEnabled = true;
+      let useGlobalMemory = true;
+      let injectRecaps = false;
+      let globalMemoryContent = '';
+      let aboutYouProfile = sanitizeAboutYouProfile(null);
+      let personaMemoryContent = '';
+      let recentSummaries: Array<{ summary: string; createdAt?: string | null }> = [];
+      let historyItems: TextChatHistoryItem[] = [];
+      let resolvedTimeZone: string | undefined =
+        typeof body.timeZone === 'string' && body.timeZone.trim()
+          ? body.timeZone.trim().slice(0, 80)
+          : undefined;
+
+      if (dbEnabled && userId) {
+        const pool = getPool();
+        const personaRes = await pool.query<{
+          id: string;
+          name: string;
+          system_instruction: string;
+        }>(
+          'SELECT id, name, system_instruction FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1',
+          [userId, personaId]
+        );
+        const personaRow = personaRes.rows[0];
+        if (!personaRow) {
+          res.status(404).json({ error: 'Persona not found.' });
+          return;
+        }
+        personaName = personaRow.name;
+        baseInstruction = personaRow.system_instruction;
+
+        const [globalRes, memRes, sumRes, histRes, safeTz] = await Promise.all([
+          pool.query<{ content: string; profile_json: Record<string, unknown> | null }>(
+            'SELECT content, profile_json FROM user_global_memory WHERE user_id = $1 LIMIT 1',
+            [userId]
+          ),
+          pool.query<{
+            content: string;
+            memory_enabled: boolean;
+            use_global_memory: boolean;
+            inject_recaps: boolean;
+          }>(
+            `SELECT content, memory_enabled, use_global_memory, inject_recaps
+             FROM persona_memory
+             WHERE user_id = $1 AND persona_id = $2
+             LIMIT 1`,
+            [userId, personaId]
+          ),
+          pool.query<{ summary: string; created_at: Date | string }>(
+            `SELECT summary, created_at
+             FROM call_summaries
+             WHERE user_id = $1 AND persona_id = $2
+             ORDER BY created_at DESC
+             LIMIT 5`,
+            [userId, personaId]
+          ),
+          pool.query<{
+            role: string;
+            text: string;
+            has_image: boolean | null;
+            image_data_url: string | null;
+            meta_json: Record<string, unknown> | null;
+          }>(
+            `SELECT role, text, has_image, image_data_url, meta_json
+             FROM (
+               SELECT role, text, has_image, image_data_url, meta_json, created_at, id
+               FROM messages
+               WHERE user_id = $1 AND persona_id = $2 AND role IN ('user', 'model')
+               ORDER BY created_at DESC, id DESC
+               LIMIT $3
+             ) recent
+             ORDER BY created_at ASC, id ASC`,
+            [userId, personaId, DEFAULT_TEXT_CHAT_CONTEXT_WINDOW]
+          ),
+          resolveSafePostgresTimeZone(pool, body.timeZone),
+        ]);
+
+        globalMemoryContent = globalRes.rows[0]?.content ?? '';
+        aboutYouProfile = sanitizeAboutYouProfile(globalRes.rows[0]?.profile_json);
+        if (memRes.rows[0]) {
+          personaMemoryContent = memRes.rows[0].content ?? '';
+          memoryEnabled = memRes.rows[0].memory_enabled !== false;
+          useGlobalMemory = Boolean(memRes.rows[0].use_global_memory);
+          injectRecaps = Boolean(memRes.rows[0].inject_recaps);
+        }
+        recentSummaries = sumRes.rows.map((row) => ({
+          summary: row.summary,
+          createdAt: toIsoOrNull(row.created_at),
+        }));
+        historyItems = histRes.rows.map((row) => ({
+          role: row.role,
+          text: row.text,
+          hasImage: Boolean(row.has_image || row.image_data_url),
+          kind:
+            row.meta_json && typeof row.meta_json === 'object' && row.meta_json.kind === 'divider'
+              ? 'divider'
+              : 'message',
+        }));
+        resolvedTimeZone = safeTz;
+      } else {
+        const memCtx =
+          body.memoryContext && typeof body.memoryContext === 'object'
+            ? (body.memoryContext as Record<string, unknown>)
+            : {};
+        if (typeof memCtx.memoryEnabled === 'boolean') memoryEnabled = memCtx.memoryEnabled;
+        if (typeof memCtx.useGlobalMemory === 'boolean') useGlobalMemory = memCtx.useGlobalMemory;
+        if (typeof memCtx.injectRecaps === 'boolean') injectRecaps = memCtx.injectRecaps;
+        if (typeof memCtx.globalMemory === 'string') globalMemoryContent = memCtx.globalMemory;
+        if (memCtx.aboutYouProfile !== undefined) {
+          aboutYouProfile = sanitizeAboutYouProfile(memCtx.aboutYouProfile);
+        }
+        if (typeof memCtx.personaMemory === 'string') personaMemoryContent = memCtx.personaMemory;
+        if (Array.isArray(memCtx.recentSummaries)) {
+          recentSummaries = memCtx.recentSummaries
+            .filter(
+              (s): s is { summary: string; createdAt?: string | null } =>
+                Boolean(s && typeof s === 'object' && typeof (s as Record<string, unknown>).summary === 'string')
+            )
+            .slice(0, 5);
+        }
+        if (Array.isArray(body.history)) {
+          historyItems = body.history as TextChatHistoryItem[];
+        }
+      }
+
+      const now = new Date();
+      const systemInstruction = buildTextDmSystemInstruction({
+        baseInstruction,
+        personaName,
+        now,
+        timeZone: resolvedTimeZone,
+        memoryEnabled,
+        globalMemory: globalMemoryContent,
+        aboutYouProfile,
+        personaMemory: personaMemoryContent,
+        useGlobalMemory,
+        injectRecaps,
+        recentSummaries,
+      });
+
+      const contents = buildTextChatContents(
+        historyItems,
+        {
+          text: cleanedText,
+          imageDataUrl: parsedImage?.dataUrl ?? null,
+        },
+        { maxMessages: DEFAULT_TEXT_CHAT_CONTEXT_WINDOW }
+      );
+
+      const response = await client.models.generateContent({
+        model: textModel,
+        contents,
+        config: {
+          systemInstruction,
+          thinkingConfig: {
+            thinkingLevel: ThinkingLevel.MINIMAL,
+          },
+        },
+      });
+
+      const tokenUsage = extractGeminiUsageMetadata(response.usageMetadata);
+      const replyText = (response.text ?? '').trim().slice(0, 32_000);
+
+      if (
+        dbEnabled &&
+        userId &&
+        (tokenUsage.inputTokens > 0 ||
+          tokenUsage.outputTokens > 0 ||
+          tokenUsage.totalTokens > 0)
+      ) {
+        try {
+          const pool = getPool();
+          await pool.query(
+            `INSERT INTO ai_token_events (
+               id, user_id, persona_id, model, operation,
+               input_tokens, output_tokens, total_tokens, created_at
+             )
+             VALUES ($1, $2, $3, $4, 'text_chat', $5, $6, $7, NOW())`,
+            [
+              crypto.randomUUID(),
+              userId,
+              personaId,
+              textModel,
+              tokenUsage.inputTokens,
+              tokenUsage.outputTokens,
+              tokenUsage.totalTokens,
+            ]
+          );
+        } catch (tokenLogErr) {
+          const msg = tokenLogErr instanceof Error ? tokenLogErr.message : String(tokenLogErr);
+          console.warn('[Vesper TokenLog] Failed to persist text_chat ai_token_events row:', msg);
+        }
+      }
+
+      if (!replyText) {
+        res.status(502).json({ error: 'No reply was returned. Please try again.' });
+        return;
+      }
+
+      if ((resetEpochByKey.get(lockKey) ?? 0) !== startResetEpoch) {
+        res.status(409).json({
+          error: 'Persona was reset while generating reply.',
+          code: 'reset_in_progress',
+        });
+        return;
+      }
+
+      const userCreatedAt = new Date();
+      const modelCreatedAt = new Date(userCreatedAt.getTime() + 1);
+      const rawClientUserMsgId =
+        typeof body.userMessageId === 'string' && body.userMessageId.trim().length > 0
+          ? body.userMessageId.trim().slice(0, 140)
+          : '';
+      const userMessageId =
+        rawClientUserMsgId || `user-${userCreatedAt.getTime()}-${crypto.randomUUID().slice(0, 6)}`;
+      const modelMessageId = `model-${modelCreatedAt.getTime()}-${crypto.randomUUID().slice(0, 6)}`;
+      const storedUserText = cleanedText || 'Shared an image';
+      const storedImageDataUrl = parsedImage?.dataUrl ?? null;
+      const hasImage = Boolean(storedImageDataUrl);
+      const attachmentCount = hasImage ? 1 : 0;
+
+      const userMetaJson: Record<string, unknown> = {
+        kind: 'message',
+        inputMode: 'text',
+        channel: 'text_dm',
+      };
+      const modelMetaJson: Record<string, unknown> = {
+        kind: 'message',
+        inputMode: 'text',
+        channel: 'text_dm',
+        model: textModel,
+      };
+
+      if (dbEnabled && userId) {
+        const pool = getPool();
+        await pool.query(
+          `INSERT INTO messages (id, persona_id, user_id, role, text, image_data_url, input_mode, has_image, attachment_count, meta_json, created_at)
+           VALUES ($1, $2, $3, 'user', $4, $5, 'text', $6, $7, $8::jsonb, $9)
+           ON CONFLICT (user_id, persona_id, id) DO UPDATE SET
+             text = EXCLUDED.text,
+             image_data_url = COALESCE(EXCLUDED.image_data_url, messages.image_data_url),
+             input_mode = 'text',
+             has_image = messages.has_image OR EXCLUDED.has_image,
+             attachment_count = GREATEST(messages.attachment_count, EXCLUDED.attachment_count),
+             meta_json = EXCLUDED.meta_json`,
+          [
+            userMessageId,
+            personaId,
+            userId,
+            storedUserText,
+            storedImageDataUrl,
+            hasImage,
+            attachmentCount,
+            JSON.stringify(userMetaJson),
+            userCreatedAt,
+          ]
+        );
+
+        await pool.query(
+          `INSERT INTO messages (id, persona_id, user_id, role, text, image_data_url, input_mode, has_image, attachment_count, meta_json, created_at)
+           VALUES ($1, $2, $3, 'model', $4, NULL, 'text', false, 0, $5::jsonb, $6)
+           ON CONFLICT (user_id, persona_id, id) DO UPDATE SET
+             text = EXCLUDED.text,
+             input_mode = 'text',
+             meta_json = EXCLUDED.meta_json`,
+          [
+            modelMessageId,
+            personaId,
+            userId,
+            replyText,
+            JSON.stringify(modelMetaJson),
+            modelCreatedAt,
+          ]
+        );
+
+        await pool.query(
+          `UPDATE personas
+           SET last_message_at = GREATEST(COALESCE(last_message_at, to_timestamp(0)), $3::timestamptz)
+           WHERE user_id = $1 AND id = $2`,
+          [userId, personaId, modelCreatedAt]
+        );
+        touchUserLastActive(userId);
+      }
+
+      const userMessage = mapMessageRowToCaption({
+        id: userMessageId,
+        persona_id: personaId,
+        role: 'user',
+        text: storedUserText,
+        image_data_url: storedImageDataUrl,
+        input_mode: 'text',
+        has_image: hasImage,
+        attachment_count: attachmentCount,
+        meta_json: userMetaJson,
+        created_at: userCreatedAt,
+      });
+
+      const modelMessage = mapMessageRowToCaption({
+        id: modelMessageId,
+        persona_id: personaId,
+        role: 'model',
+        text: replyText,
+        image_data_url: null,
+        input_mode: 'text',
+        has_image: false,
+        attachment_count: 0,
+        meta_json: modelMetaJson,
+        created_at: modelCreatedAt,
+      });
+
+      res.status(201).json({
+        userMessage,
+        modelMessage,
+        model: textModel,
+        tokenUsage,
+        lastMessageAt: modelCreatedAt.toISOString(),
+      });
+    } catch (err) {
+      const rawMessage = err instanceof Error ? err.message : 'Text chat failed.';
+      const lower = rawMessage.toLowerCase();
+      if (
+        lower.includes('429') ||
+        lower.includes('quota') ||
+        lower.includes('resource_exhausted')
+      ) {
+        res.status(429).json({
+          error: 'Rate limit hit (429) — wait briefly or check your Custom API Key in Settings.',
+        });
+        return;
+      }
+      if (
+        lower.includes('api_key_invalid') ||
+        lower.includes('api key not valid') ||
+        lower.includes('permission_denied') ||
+        lower.includes('403') ||
+        lower.includes('401')
+      ) {
+        res.status(401).json({
+          error: 'API key rejected — check your Custom API Key in Settings.',
+        });
+        return;
+      }
+      res.status(500).json({
+        error: rawMessage || 'Could not send message. Please try again.',
+      });
+    }
+  });
+
   // Honest persona reset:
   // - scope === 'chat': wipes visible messages & last_message_at only (keeps persona_memory & call_summaries)
   // - scope === 'full': atomically wipes messages, last_message_at, persona_memory notes, and call_summaries
@@ -1992,7 +2422,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
         if (transcript.length < 2) {
           res.status(400).json({
-            error: 'Need at least 2 spoken conversation turns to consolidate memory.',
+            error: 'Need at least 2 conversation turns to consolidate memory.',
           });
           return;
         }
@@ -2511,13 +2941,19 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           voice_messages: string | number;
           typed_messages: string | number;
           msg_images_sent: string | number;
+          call_user_messages: string | number;
+          call_ai_messages: string | number;
+          call_images_sent: string | number;
         }>(
           `SELECT
              COUNT(*) FILTER (WHERE role = 'user')::int AS user_messages,
              COUNT(*) FILTER (WHERE role = 'model')::int AS ai_messages,
              COUNT(*) FILTER (WHERE role = 'user' AND input_mode = 'voice')::int AS voice_messages,
              COUNT(*) FILTER (WHERE role = 'user' AND input_mode = 'text')::int AS typed_messages,
-             COALESCE(SUM(CASE WHEN role = 'user' AND has_image = true THEN GREATEST(attachment_count, 1) ELSE 0 END), 0)::int AS msg_images_sent
+             COALESCE(SUM(CASE WHEN role = 'user' AND has_image = true THEN GREATEST(attachment_count, 1) ELSE 0 END), 0)::int AS msg_images_sent,
+             COUNT(*) FILTER (WHERE role = 'user' AND COALESCE(meta_json->>'channel', '') <> 'text_dm')::int AS call_user_messages,
+             COUNT(*) FILTER (WHERE role = 'model' AND COALESCE(meta_json->>'channel', '') <> 'text_dm')::int AS call_ai_messages,
+             COALESCE(SUM(CASE WHEN role = 'user' AND has_image = true AND COALESCE(meta_json->>'channel', '') <> 'text_dm' THEN GREATEST(attachment_count, 1) ELSE 0 END), 0)::int AS call_images_sent
            FROM messages
            WHERE user_id = $1 AND role IN ('user', 'model') ${messageRangeSql}`,
           rangeParams
@@ -2527,12 +2963,24 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           input_tokens: string | number;
           output_tokens: string | number;
           total_tokens: string | number;
+          memory_runs: string | number;
+          text_chat_runs: string | number;
+          memory_tokens: string | number;
+          text_chat_tokens: string | number;
+          text_chat_input_tokens: string | number;
+          text_chat_output_tokens: string | number;
         }>(
           `SELECT
              COUNT(*)::int AS runs,
              COALESCE(SUM(GREATEST(input_tokens, 0)), 0)::bigint AS input_tokens,
              COALESCE(SUM(GREATEST(output_tokens, 0)), 0)::bigint AS output_tokens,
-             COALESCE(SUM(GREATEST(total_tokens, 0)), 0)::bigint AS total_tokens
+             COALESCE(SUM(GREATEST(total_tokens, 0)), 0)::bigint AS total_tokens,
+             COUNT(*) FILTER (WHERE operation <> 'text_chat')::int AS memory_runs,
+             COUNT(*) FILTER (WHERE operation = 'text_chat')::int AS text_chat_runs,
+             COALESCE(SUM(GREATEST(total_tokens, 0)) FILTER (WHERE operation <> 'text_chat'), 0)::bigint AS memory_tokens,
+             COALESCE(SUM(GREATEST(total_tokens, 0)) FILTER (WHERE operation = 'text_chat'), 0)::bigint AS text_chat_tokens,
+             COALESCE(SUM(GREATEST(input_tokens, 0)) FILTER (WHERE operation = 'text_chat'), 0)::bigint AS text_chat_input_tokens,
+             COALESCE(SUM(GREATEST(output_tokens, 0)) FILTER (WHERE operation = 'text_chat'), 0)::bigint AS text_chat_output_tokens
            FROM ai_token_events
            WHERE user_id = $1 ${tokenRangeSql}`,
           rangeParams
@@ -3004,6 +3452,18 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         flashLiteInputTokens + flashLiteOutputTokens,
         Number(tokenRow?.total_tokens) || 0
       );
+      const flashLiteMemoryRuns = Math.max(0, Number(tokenRow?.memory_runs) || 0);
+      const flashLiteTextChatRuns = Math.max(0, Number(tokenRow?.text_chat_runs) || 0);
+      const flashLiteMemoryTokens = Math.max(0, Number(tokenRow?.memory_tokens) || 0);
+      const flashLiteTextChatTokens = Math.max(0, Number(tokenRow?.text_chat_tokens) || 0);
+      const flashLiteTextChatInputTokens = Math.max(
+        0,
+        Number(tokenRow?.text_chat_input_tokens) || 0
+      );
+      const flashLiteTextChatOutputTokens = Math.max(
+        0,
+        Number(tokenRow?.text_chat_output_tokens) || 0
+      );
 
       const activeDateKeys = activeDaysRes.rows
         .map((r) => r.date_key)
@@ -3018,24 +3478,34 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         }
       }
 
+      const hasLiveCallActivity = liveDurationSeconds > 0 || liveCalls > 0;
+      const callUserMessages = Math.max(0, Number(msgRow?.call_user_messages) || 0);
+      const callAiMessages = Math.max(0, Number(msgRow?.call_ai_messages) || 0);
+      const callImagesSent = Math.max(0, Number(msgRow?.call_images_sent) || 0);
       const liveDurationShare =
         totalDurationSeconds > 0
           ? liveDurationSeconds / totalDurationSeconds
           : totalCalls > 0
             ? liveCalls / totalCalls
-            : 1;
-      const liveUserTurns = Math.max(
-        Math.max(0, Number(usageTotals?.live_user_turns) || 0),
-        Math.round(userMessages * liveDurationShare)
-      );
-      const liveAiTurns = Math.max(
-        Math.max(0, Number(usageTotals?.live_ai_turns) || 0),
-        Math.round(aiMessages * liveDurationShare)
-      );
-      const liveImagesSent = Math.max(
-        Math.max(0, Number(usageTotals?.live_images_sent) || 0),
-        Math.round(imagesSent * liveDurationShare)
-      );
+            : 0;
+      const liveUserTurns = hasLiveCallActivity
+        ? Math.max(
+            Math.max(0, Number(usageTotals?.live_user_turns) || 0),
+            Math.round(callUserMessages * liveDurationShare)
+          )
+        : 0;
+      const liveAiTurns = hasLiveCallActivity
+        ? Math.max(
+            Math.max(0, Number(usageTotals?.live_ai_turns) || 0),
+            Math.round(callAiMessages * liveDurationShare)
+          )
+        : 0;
+      const liveImagesSent = hasLiveCallActivity
+        ? Math.max(
+            Math.max(0, Number(usageTotals?.live_images_sent) || 0),
+            Math.round(callImagesSent * liveDurationShare)
+          )
+        : 0;
       const liveVisionDuration = Math.max(0, Number(usageTotals?.live_vision_duration) || 0);
       const duplexAudioDuration = Math.max(0, Number(usageTotals?.duplex_audio_duration) || 0);
       const duplexVisionDuration = Math.max(0, Number(usageTotals?.duplex_vision_duration) || 0);
@@ -3092,6 +3562,12 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           inputTokens: flashLiteInputTokens,
           outputTokens: flashLiteOutputTokens,
           totalTokens: flashLiteTotalTokens,
+          memoryRuns: flashLiteMemoryRuns,
+          textChatRuns: flashLiteTextChatRuns,
+          memoryTokens: flashLiteMemoryTokens,
+          textChatTokens: flashLiteTextChatTokens,
+          textChatInputTokens: flashLiteTextChatInputTokens,
+          textChatOutputTokens: flashLiteTextChatOutputTokens,
         },
         costEstimate,
         dailyActivity: buildDailyActivitySeries(dailyInputs, dailyWindowDays, now, anchorDateKey),

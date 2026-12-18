@@ -546,7 +546,7 @@ export function StatsModal({
                           <Mic className="h-3 w-3 text-[#57F287]" aria-hidden="true" />
                           {msgBreakdown.voiceMessages.toLocaleString()} voice
                         </span>
-                        <span className="inline-flex items-center gap-1" title="Typed mid-call messages">
+                        <span className="inline-flex items-center gap-1" title="Typed messages (mid-call &amp; off-call DM)">
                           <Keyboard className="h-3 w-3 text-[#9BA6FA]" aria-hidden="true" />
                           {msgBreakdown.typedMessages.toLocaleString()} typed
                         </span>
@@ -833,10 +833,16 @@ export function StatsModal({
 
                     <div className="mt-2.5 grid grid-cols-2 gap-2 font-mono text-xs tabular-nums">
                       <div className="rounded-md border border-hairline/70 bg-sidebar/60 px-2.5 py-1.5">
-                        <div className="text-[10px] text-[#80848E]">Consolidations</div>
+                        <div className="text-[10px] text-[#80848E]">API Runs</div>
                         <div className="mt-0.5 font-semibold text-[#F2F3F5]">
                           {flashLiteUsage.runs.toLocaleString()}
                         </div>
+                        {(flashLiteUsage.textChatRuns ?? 0) > 0 && (
+                          <div className="mt-0.5 text-[9px] text-[#80848E]">
+                            {(flashLiteUsage.memoryRuns ?? 0).toLocaleString()} mem ·{' '}
+                            {(flashLiteUsage.textChatRuns ?? 0).toLocaleString()} DM
+                          </div>
+                        )}
                       </div>
                       <div className="rounded-md border border-hairline/70 bg-sidebar/60 px-2.5 py-1.5">
                         <div className="text-[10px] text-[#80848E]">Exact Value</div>
@@ -860,8 +866,7 @@ export function StatsModal({
 
                     {flashLiteUsage.runs === 0 && (
                       <p className="mt-2 text-[10px] text-[#6D717A]">
-                        Exact token counts log automatically on memory checkpoints, call end, and
-                        Consolidate Now.
+                        Exact token counts log automatically on memory updates and off-call text DMs.
                       </p>
                     )}
                   </div>

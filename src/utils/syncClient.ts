@@ -323,6 +323,68 @@ export async function saveDbMessage(personaId: string, entry: CaptionEntry): Pro
   });
 }
 
+export interface TextChatRequest {
+  text?: string;
+  /** Compressed JPEG data URL from `imageBlobToVisionFrame` (max 768px edge). */
+  imageDataUrl?: string | null;
+  userMessageId?: string;
+  timeZone?: string;
+  model?: string;
+  customApiKey?: string;
+  /** Local-only fallback metadata when Postgres persistence is disabled. */
+  personaName?: string;
+  systemInstruction?: string;
+  history?: Array<{
+    role: 'user' | 'model';
+    text: string;
+    hasImage?: boolean;
+  }>;
+  memoryContext?: {
+    memoryEnabled: boolean;
+    useGlobalMemory: boolean;
+    injectRecaps: boolean;
+    globalMemory: string;
+    aboutYouProfile?: AboutYouProfile;
+    personaMemory: string;
+    recentSummaries?: Array<{ summary: string; createdAt?: string | null }>;
+  };
+}
+
+export interface TextChatResponse {
+  userMessage: CaptionEntry;
+  modelMessage: CaptionEntry;
+  model: string;
+  tokenUsage?: {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+  };
+  lastMessageAt: string;
+}
+
+export async function sendPersonaTextChat(
+  personaId: string,
+  payload: TextChatRequest
+): Promise<TextChatResponse> {
+  return apiJson<TextChatResponse>(`/api/personas/${encodeURIComponent(personaId)}/chat`, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...(payload.text !== undefined ? { text: payload.text } : {}),
+      ...(payload.imageDataUrl ? { imageDataUrl: payload.imageDataUrl } : {}),
+      ...(payload.userMessageId ? { userMessageId: payload.userMessageId } : {}),
+      ...(payload.timeZone ? { timeZone: payload.timeZone } : {}),
+      ...(payload.model ? { model: payload.model } : {}),
+      ...(payload.customApiKey?.trim() ? { customApiKey: payload.customApiKey.trim() } : {}),
+      ...(payload.personaName !== undefined ? { personaName: payload.personaName } : {}),
+      ...(payload.systemInstruction !== undefined
+        ? { systemInstruction: payload.systemInstruction }
+        : {}),
+      ...(payload.history !== undefined ? { history: payload.history } : {}),
+      ...(payload.memoryContext !== undefined ? { memoryContext: payload.memoryContext } : {}),
+    }),
+  });
+}
+
 export async function deleteDbMessage(personaId: string, messageId: string): Promise<void> {
   await apiJson(
     `/api/personas/${encodeURIComponent(personaId)}/messages/${encodeURIComponent(messageId)}`,

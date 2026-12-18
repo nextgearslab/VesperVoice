@@ -7,6 +7,7 @@ import {
   Eraser,
   Globe,
   ImagePlus,
+  Loader2,
   Maximize2,
   Mic,
   Pause,
@@ -39,6 +40,7 @@ import type { CaptionEntry, HighlightedInlineToken } from '../utils/captions';
 import { resolveCallSwitchPrompt } from '../utils/persistentCall';
 import type { Persona } from '../utils/personaStorage';
 import type { VoiceEngineMode } from '../utils/settingsStorage';
+import type { ComposerChannelMode } from '../utils/textChat';
 import { hexToRgba } from '../utils/visualizerMath';
 import { PersonaAvatar } from './PersonaAvatar';
 import { TranscriptImageLightbox } from './TranscriptImageLightbox';
@@ -92,11 +94,24 @@ function prefersReducedMotion(): boolean {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
+export interface StagedTextChatImage {
+  thumbnailDataUrl: string;
+  fullDataUrl: string;
+  width: number;
+  height: number;
+}
+
 interface LiveCaptionsProps {
   persona: Persona;
   captions: CaptionEntry[];
   status: CallStatus;
   voiceMode?: VoiceEngineMode;
+  composerMode?: ComposerChannelMode;
+  isTextChatSending?: boolean;
+  stagedImage?: StagedTextChatImage | null;
+  onClearStagedImage?: () => void;
+  showComposerSwitchCall?: boolean;
+  failedDraftRestore?: { personaId: string; text: string; seq: number } | null;
   otherCallPersonaName?: string | null;
   onStartCall?: () => void;
   onConfirmSwitchCall?: () => void;
@@ -117,6 +132,12 @@ export function LiveCaptions({
   captions,
   status,
   voiceMode = 'live1',
+  composerMode,
+  isTextChatSending = false,
+  stagedImage = null,
+  onClearStagedImage,
+  showComposerSwitchCall = true,
+  failedDraftRestore = null,
   otherCallPersonaName = null,
   onStartCall,
   onConfirmSwitchCall,
@@ -136,6 +157,7 @@ export function LiveCaptions({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const contentWrapperRef = useRef<HTMLDivElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const composerInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const resetMenuContainerRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
@@ -167,7 +189,23 @@ export function LiveCaptions({
   const canResetAny = hasTranscript || hasPersonaMemory;
   const isCallActive = status !== 'idle';
   const isBrowsingOtherDuringCall = Boolean(otherCallPersonaName && onConfirmSwitchCall);
-  const canSendLive = status === 'connected' && !isBrowsingOtherDuringCall;
+  const effectiveComposerMode: ComposerChannelMode =
+    composerMode ??
+    (isCallActive
+      ? isDuplex
+        ? 'duplex_locked'
+        : status === 'connected'
+          ? 'live_call'
+          : 'call_transitioning'
+      : 'text_dm');
+  const isTextDmMode = effectiveComposerMode === 'text_dm';
+  const isDuplexLocked = effectiveComposerMode === 'duplex_locked';
+  const canCompose =
+    effectiveComposerMode === 'live_call' || effectiveComposerMode === 'text_dm';
+  const canSubmit =
+    canCompose &&
+    !isTextChatSending &&
+    (draftText.trim().length > 0 || (isTextDmMode && Boolean(stagedImage)));
   const switchPrompt = resolveCallSwitchPrompt({
     isCallActive: isBrowsingOtherDuringCall,
     callPersonaId: isBrowsingOtherDuringCall ? '__other__' : null,
@@ -394,7 +432,23 @@ export function LiveCaptions({
     }
   }, []);
 
-  // Continuously follow new turns, streaming deltas, and call dividers when Follow is ON
+  // Auto-focus composer input when an image is staged for off-call DM so Enter sends immediately
+  const prevStagedUrlRef = useRef<string | null>(null);
+  useEffect(() => {
+    const nextUrl = stagedImage?.thumbnailDataUrl ?? null;
+    if (nextUrl && nextUrl !== prevStagedUrlRef.current && isTextDmMode) {
+      composerInputRef.current?.focus();
+    }
+    prevStagedUrlRef.current = nextUrl;
+  }, [isTextDmMode, stagedImage?.thumbnailDataUrl]);
+
+  // Restore failed off-call DM text draft if the user hasn't typed a replacement yet
+  useEffect(() => {
+    if (!failedDraftRestore || failedDraftRestore.personaId !== persona.id) return;
+    setDraftText((curr) => (curr.trim().length > 0 ? curr : failedDraftRestore.text));
+  }, [failedDraftRestore, persona.id]);
+
+  // Continuously follow new turns, streaming deltas, typing indicator, and call dividers when Follow is ON
   useEffect(() => {
     if (!followEnabled || isFiltering) return;
     const el = scrollContainerRef.current;
@@ -410,7 +464,7 @@ export function LiveCaptions({
     const rapidStream = now - lastAutoScrollAtRef.current < 180;
     const useSmooth = !rapidStream && distance > 0 && distance < 420;
     scheduleScrollToBottom(useSmooth ? 'smooth' : 'auto');
-  }, [captions, followEnabled, isFiltering, scheduleScrollToBottom]);
+  }, [captions, isTextChatSending, followEnabled, isFiltering, scheduleScrollToBottom]);
 
   // ResizeObserver on scroll container + transcript content wrapper so VoiceStage / Vision /
   // Telemetry / image thumbnail layout shifts never break bottom lock
@@ -475,7 +529,7 @@ export function LiveCaptions({
 
   const handleSubmitText = (event: React.FormEvent) => {
     event.preventDefault();
-    if (!canSendLive || !draftText.trim()) return;
+    if (!canSubmit) return;
     if (onSendText(draftText)) {
       setDraftText('');
     }
@@ -484,7 +538,7 @@ export function LiveCaptions({
   const handleImageFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = '';
-    if (!file || !canSendLive) return;
+    if (!file || !canCompose || isTextChatSending) return;
     onUploadImage(file);
   };
 
@@ -801,9 +855,9 @@ export function LiveCaptions({
 
               <p className="mt-3.5 max-w-xs text-xs leading-relaxed text-[#8B909A] sm:text-sm">
                 {isBrowsingOtherDuringCall
-                  ? `You're currently in a call with ${otherCallPersonaName}. Switch calls whenever you want to hang out with ${personaName}.`
+                  ? `You're in a call with ${otherCallPersonaName}. Text ${personaName} below anytime, or switch calls whenever you want.`
                   : status === 'idle'
-                    ? `Hop on a call to hang out with ${personaName}. Live captions and memory build here automatically.`
+                    ? `Start a voice call or message ${personaName} below. Captions, text DMs, and living memory stay synced here.`
                     : status === 'connecting'
                       ? 'Connecting to voice channel...'
                       : isDuplex
@@ -1086,6 +1140,30 @@ export function LiveCaptions({
                 </article>
               );
             })}
+            {isTextChatSending && !isFiltering && (
+              <div
+                data-testid="text-dm-typing-indicator"
+                role="status"
+                aria-live="polite"
+                className="flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-xs text-[#949BA4]"
+              >
+                <PersonaAvatar
+                  name={persona.name}
+                  avatarColor={persona.avatarColor}
+                  avatarIcon={persona.avatarIcon}
+                  avatarImageUrl={persona.avatarImageUrl}
+                  size="xs"
+                  showRing={false}
+                />
+                <span className="inline-flex items-center gap-1" aria-hidden="true">
+                  <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#9BA6FA] [animation-delay:0ms]" />
+                  <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#9BA6FA] [animation-delay:150ms]" />
+                  <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#9BA6FA] [animation-delay:300ms]" />
+                </span>
+                <span className="font-medium text-[#B5BAC1]">{personaName}</span>
+                <span>is typing...</span>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -1148,92 +1226,139 @@ export function LiveCaptions({
               </div>
             </div>
           ) : (
-            <div className="vesper-frost-surface flex flex-col gap-2 rounded-2xl border border-hairline bg-elevated/90 p-2 shadow-[0_8px_28px_rgba(0,0,0,0.28)] backdrop-blur-md sm:flex-row sm:items-center sm:gap-2.5 sm:px-3 sm:py-2">
-              {isDuplex ? (
+            <div className="vesper-frost-surface flex flex-col rounded-2xl border border-hairline bg-elevated/90 p-2 shadow-[0_8px_28px_rgba(0,0,0,0.28)] backdrop-blur-md sm:px-3 sm:py-2">
+              {isTextDmMode && stagedImage && (
                 <div
-                  data-testid="duplex-voice-only-hint"
-                  className="flex min-h-[36px] min-w-0 flex-1 items-center gap-2 px-2 text-xs text-[#8B909A]"
+                  data-testid="staged-dm-image-chip"
+                  className="mb-2 flex items-center gap-2 border-b border-hairline pb-2"
                 >
-                  <Mic className="h-3.5 w-3.5 shrink-0 text-[#6E737E]" aria-hidden="true" />
-                  <span className="truncate">
-                    {isBrowsingOtherDuringCall
-                      ? `In a call with ${otherCallPersonaName} · messaging paused here`
-                      : 'Duplex 1 is voice + live screen share only'}
-                  </span>
+                  <div className="inline-flex items-center gap-2 rounded-xl border border-[#5865F2]/35 bg-canvas/80 p-1.5 pr-2">
+                    <img
+                      src={stagedImage.thumbnailDataUrl}
+                      alt="Staged image attachment"
+                      className="h-10 w-10 rounded-lg border border-white/10 object-cover"
+                    />
+                    <div className="min-w-0 text-left">
+                      <div className="text-xs font-medium text-[#F2F3F5]">Image attached</div>
+                      <div className="font-mono text-[10px] text-[#8B909A]">
+                        {stagedImage.width}×{stagedImage.height} JPEG · Press Enter to send
+                      </div>
+                    </div>
+                    {onClearStagedImage && (
+                      <button
+                        type="button"
+                        onClick={onClearStagedImage}
+                        disabled={isTextChatSending}
+                        aria-label="Remove attached image"
+                        title="Remove attached image"
+                        className="ml-1 flex h-6 w-6 items-center justify-center rounded-full text-[#8B909A] transition-colors hover:bg-white/[0.08] hover:text-white disabled:opacity-40"
+                      >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
                 </div>
-              ) : (
-                <form
-                  onSubmit={handleSubmitText}
-                  className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2"
-                >
-                  <input
-                    ref={imageInputRef}
-                    type="file"
-                    accept="image/*"
-                    onChange={handleImageFileChange}
-                    aria-label="Upload image to call"
-                    className="sr-only"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => imageInputRef.current?.click()}
-                    disabled={!canSendLive}
-                    aria-label="Send an image"
-                    title={
-                      isBrowsingOtherDuringCall
-                        ? `Disabled while in a call with ${otherCallPersonaName}`
-                        : 'Upload image (max 768px JPEG) or press Ctrl+V anywhere'
-                    }
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#8B909A] transition-colors hover:bg-white/[0.07] hover:text-[#F2F3F5] disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                  >
-                    <ImagePlus className="h-4 w-4" aria-hidden="true" />
-                  </button>
-
-                  <input
-                    type="text"
-                    value={draftText}
-                    onChange={(e) => setDraftText(e.target.value)}
-                    disabled={!canSendLive}
-                    placeholder={
-                      canSendLive
-                        ? 'Message, paste a link, or Ctrl+V an image...'
-                        : isBrowsingOtherDuringCall
-                          ? `In a call with ${otherCallPersonaName} — messaging paused here`
-                          : `Start a call to message ${personaName}...`
-                    }
-                    aria-label="Send text message to voice call"
-                    className="min-w-0 flex-1 bg-transparent text-sm text-[#F2F3F5] placeholder-[#6E737E] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
-                  />
-
-                  {canSendLive && (
-                    <button
-                      type="submit"
-                      disabled={draftText.trim().length === 0}
-                      aria-label="Send message"
-                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#5865F2] text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-white/[0.06] disabled:text-[#6E737E] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
-                    >
-                      <SendHorizontal className="h-4 w-4" aria-hidden="true" />
-                    </button>
-                  )}
-                </form>
               )}
 
-              {(composerAccessory || isBrowsingOtherDuringCall) && (
-                <div className="flex shrink-0 items-center justify-between gap-2 border-t border-hairline pt-2 sm:justify-end sm:border-t-0 sm:border-l sm:pt-0 sm:pl-2.5">
-                  {composerAccessory}
-                  {isBrowsingOtherDuringCall && (
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-2.5">
+                {isDuplexLocked ? (
+                  <div
+                    data-testid="duplex-voice-only-hint"
+                    className="flex min-h-[36px] min-w-0 flex-1 items-center gap-2 px-2 text-xs text-[#8B909A]"
+                  >
+                    <Mic className="h-3.5 w-3.5 shrink-0 text-[#6E737E]" aria-hidden="true" />
+                    <span className="truncate">
+                      Duplex 1 is voice + live screen share only
+                    </span>
+                  </div>
+                ) : (
+                  <form
+                    onSubmit={handleSubmitText}
+                    className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2"
+                  >
+                    <input
+                      ref={imageInputRef}
+                      type="file"
+                      accept="image/*"
+                      onChange={handleImageFileChange}
+                      aria-label={
+                        isTextDmMode ? `Attach image for ${personaName}` : 'Upload image to call'
+                      }
+                      className="sr-only"
+                    />
                     <button
                       type="button"
-                      onClick={() => setConfirmingSwitchCall(true)}
-                      data-testid="composer-switch-call-button"
-                      className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-full border border-[#23A55A]/45 bg-[#182B20] px-3.5 text-xs font-semibold text-[#B8F5CC] transition-all hover:border-[#23A55A]/70 hover:bg-[#23A55A] hover:text-white active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap sm:text-sm"
+                      onClick={() => imageInputRef.current?.click()}
+                      disabled={!canCompose || isTextChatSending}
+                      aria-label="Send an image"
+                      title={
+                        isTextDmMode
+                          ? 'Attach image (768px JPEG) or press Ctrl+V anywhere'
+                          : 'Upload image (max 768px JPEG) or press Ctrl+V anywhere'
+                      }
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#8B909A] transition-colors hover:bg-white/[0.07] hover:text-[#F2F3F5] disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
                     >
-                      <PhoneForwarded className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      <span className="max-w-[180px] truncate">{switchPrompt.buttonLabel}</span>
+                      <ImagePlus className="h-4 w-4" aria-hidden="true" />
                     </button>
-                  )}
-                </div>
-              )}
+
+                    <input
+                      ref={composerInputRef}
+                      type="text"
+                      value={draftText}
+                      onChange={(e) => setDraftText(e.target.value)}
+                      disabled={!canCompose}
+                      placeholder={
+                        effectiveComposerMode === 'live_call'
+                          ? 'Message, paste a link, or Ctrl+V an image...'
+                          : isTextDmMode
+                            ? stagedImage
+                              ? `Add a note for ${personaName} or press Enter to send...`
+                              : `Message ${personaName} or Ctrl+V an image...`
+                            : 'Connecting to voice channel...'
+                      }
+                      aria-label={
+                        isTextDmMode
+                          ? `Send text message to ${personaName}`
+                          : 'Send text message to voice call'
+                      }
+                      className="min-w-0 flex-1 bg-transparent text-sm text-[#F2F3F5] placeholder-[#6E737E] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+                    />
+
+                    {canCompose && (
+                      <button
+                        type="submit"
+                        disabled={!canSubmit}
+                        data-testid="composer-send-button"
+                        aria-label={isTextChatSending ? 'Sending message...' : 'Send message'}
+                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#5865F2] text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-white/[0.06] disabled:text-[#6E737E] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+                      >
+                        {isTextChatSending ? (
+                          <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <SendHorizontal className="h-4 w-4" aria-hidden="true" />
+                        )}
+                      </button>
+                    )}
+                  </form>
+                )}
+
+                {(composerAccessory || (isBrowsingOtherDuringCall && showComposerSwitchCall)) && (
+                  <div className="flex shrink-0 items-center justify-between gap-2 border-t border-hairline pt-2 sm:justify-end sm:border-t-0 sm:border-l sm:pt-0 sm:pl-2.5">
+                    {composerAccessory}
+                    {isBrowsingOtherDuringCall && showComposerSwitchCall && (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmingSwitchCall(true)}
+                        data-testid="composer-switch-call-button"
+                        className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-full border border-[#23A55A]/45 bg-[#182B20] px-3.5 text-xs font-semibold text-[#B8F5CC] transition-all hover:border-[#23A55A]/70 hover:bg-[#23A55A] hover:text-white active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap sm:text-sm"
+                      >
+                        <PhoneForwarded className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span className="max-w-[180px] truncate">{switchPrompt.buttonLabel}</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>

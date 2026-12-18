@@ -51,6 +51,23 @@ export interface FlashLiteUsageStats {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  memoryRuns?: number;
+  textChatRuns?: number;
+  memoryTokens?: number;
+  textChatTokens?: number;
+  textChatInputTokens?: number;
+  textChatOutputTokens?: number;
+}
+
+export interface TokenEventLogEntry {
+  operation?: string | null;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  totalTokens?: number | null;
+}
+
+export interface AggregatedFlashLiteEvents extends FlashLiteUsageStats {
+  flashLiteCost: number;
 }
 
 export interface Live1CostEstimateInput {
@@ -225,6 +242,66 @@ export function estimatePaidApiCost(input: PaidApiCostEstimateInput): PaidApiCos
     dailyAverageCost,
     projectedMonthlyCost,
     windowDays,
+  };
+}
+
+/**
+ * Aggregates raw `ai_token_events` rows (spanning memory consolidations and `text_chat`
+ * off-call DM replies) into exact totals, operation splits, and exact Paid-Tier reference USD.
+ */
+export function aggregateFlashLiteTokenEvents(
+  events: readonly TokenEventLogEntry[],
+  model: string = PAID_TIER_REFERENCE_RATES.flashLite.model
+): AggregatedFlashLiteEvents {
+  let runs = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let totalTokens = 0;
+  let memoryRuns = 0;
+  let textChatRuns = 0;
+  let memoryTokens = 0;
+  let textChatTokens = 0;
+  let textChatInputTokens = 0;
+  let textChatOutputTokens = 0;
+
+  if (Array.isArray(events)) {
+    for (const evt of events) {
+      if (!evt || typeof evt !== 'object') continue;
+      const inTok = Math.floor(clampNonNegative(evt.inputTokens));
+      const outTok = Math.floor(clampNonNegative(evt.outputTokens));
+      const totTok = Math.max(inTok + outTok, Math.floor(clampNonNegative(evt.totalTokens)));
+      const op = typeof evt.operation === 'string' ? evt.operation.trim().toLowerCase() : '';
+
+      runs += 1;
+      inputTokens += inTok;
+      outputTokens += outTok;
+      totalTokens += totTok;
+
+      if (op === 'text_chat') {
+        textChatRuns += 1;
+        textChatTokens += totTok;
+        textChatInputTokens += inTok;
+        textChatOutputTokens += outTok;
+      } else {
+        memoryRuns += 1;
+        memoryTokens += totTok;
+      }
+    }
+  }
+
+  return {
+    model,
+    runs,
+    inputTokens,
+    outputTokens,
+    totalTokens,
+    memoryRuns,
+    textChatRuns,
+    memoryTokens,
+    textChatTokens,
+    textChatInputTokens,
+    textChatOutputTokens,
+    flashLiteCost: calculateFlashLiteCost(inputTokens, outputTokens),
   };
 }
 

@@ -35,6 +35,7 @@ import { ActivityLogDrawer } from './components/ActivityLogDrawer';
 import { AdminModal } from './components/AdminModal';
 import { AuthScreen } from './components/AuthScreen';
 import { LiveCaptions } from './components/LiveCaptions';
+import type { StagedTextChatImage } from './components/LiveCaptions';
 import { MemoryDrawer } from './components/MemoryDrawer';
 import { MiniCallOverlay } from './components/MiniCallOverlay';
 import { PersonaAvatar } from './components/PersonaAvatar';
@@ -92,6 +93,11 @@ import {
   shouldEndCallOnPersonaMutation,
   shouldSyncLiveInstructionOnEdit,
 } from './utils/persistentCall';
+import {
+  resolveComposerChannel,
+  TEXT_DM_AUTO_CONSOLIDATE_TURNS,
+  trimTextChatHistory,
+} from './utils/textChat';
 import {
   clearPersonaChatInStore,
   createPersonaInStore,
@@ -151,6 +157,7 @@ import {
   saveDbMessage,
   saveDbPersonaMemory,
   saveDbSettings,
+  sendPersonaTextChat,
   updateDbCustomTemplate,
   updateDbPersona,
 } from './utils/syncClient';
@@ -169,6 +176,18 @@ function isTypingTarget(target: EventTarget | null): boolean {
     el.tagName === 'SELECT' ||
     el.isContentEditable
   );
+}
+
+function buildSyncedMessageFingerprint(entry: CaptionEntry): string {
+  return `${entry.text}|${entry.interrupted ? 1 : 0}|${entry.grounded ? 1 : 0}|${entry.imageThumbnail ? entry.imageThumbnail.length : 0}`;
+}
+
+function resolveBrowserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
 }
 
 export default function App() {
@@ -244,6 +263,20 @@ export default function App() {
   const [loadingMemoryPersonaId, setLoadingMemoryPersonaId] = useState<string | null>(null);
   const [consolidatingPersonaIds, setConsolidatingPersonaIds] = useState<string[]>([]);
   const consolidatingIdsRef = useRef<Set<string>>(new Set());
+  const [sendingTextChatPersonaIds, setSendingTextChatPersonaIds] = useState<string[]>([]);
+  const sendingTextChatIdsRef = useRef<Set<string>>(new Set());
+  const [stagedTextChatImageByPersona, setStagedTextChatImageByPersona] = useState<
+    Record<string, StagedTextChatImage | null>
+  >({});
+  const stagedTextChatImageByPersonaRef = useRef<Record<string, StagedTextChatImage | null>>({});
+  stagedTextChatImageByPersonaRef.current = stagedTextChatImageByPersona;
+  const pendingTextChatMsgKeysRef = useRef<Set<string>>(new Set());
+  const textDmTurnsSinceConsolidationRef = useRef<Map<string, number>>(new Map());
+  const [failedDraftRestore, setFailedDraftRestore] = useState<{
+    personaId: string;
+    text: string;
+    seq: number;
+  } | null>(null);
   const resetGenerationByPersonaRef = useRef<Map<string, number>>(new Map());
   const postCallConsolidationTimersRef = useRef<Map<string, number>>(new Map());
   const callStartSnapshotRef = useRef<{
@@ -334,10 +367,7 @@ export default function App() {
     for (const p of personas) {
       for (const entry of p.captions) {
         if (entry.isFinal) {
-          map.set(
-            `${p.id}::${entry.id}`,
-            `${entry.text}|${entry.interrupted ? 1 : 0}|${entry.grounded ? 1 : 0}|${entry.imageThumbnail ? entry.imageThumbnail.length : 0}`
-          );
+          map.set(`${p.id}::${entry.id}`, buildSyncedMessageFingerprint(entry));
         }
       }
     }
@@ -530,12 +560,14 @@ export default function App() {
   useEffect(() => {
     if (!authEnabled || !authUser || !dbHydrated) return;
     const syncedMap = syncedMessageFingerprintsRef.current;
+    const pendingTextChatKeys = pendingTextChatMsgKeysRef.current;
     for (const persona of personaStore.personas) {
       for (const entry of persona.captions) {
         if (!entry.isFinal) continue;
         if (!entry.text.trim() && !entry.imageThumbnail) continue;
         const key = `${persona.id}::${entry.id}`;
-        const fingerprint = `${entry.text}|${entry.interrupted ? 1 : 0}|${entry.grounded ? 1 : 0}|${entry.imageThumbnail ? entry.imageThumbnail.length : 0}`;
+        if (pendingTextChatKeys.has(key)) continue;
+        const fingerprint = buildSyncedMessageFingerprint(entry);
         if (syncedMap.get(key) !== fingerprint) {
           syncedMap.set(key, fingerprint);
           void saveDbMessage(persona.id, entry).catch(() => {});
@@ -781,22 +813,13 @@ export default function App() {
   const reconnectCall = isDuplexMode ? duplexCall.reconnectCall : liveCall.reconnectCall;
   const toggleMute = isDuplexMode ? duplexCall.toggleMute : liveCall.toggleMute;
   const setPttHolding = isDuplexMode ? duplexCall.setPttHolding : liveCall.setPttHolding;
-  const sendTextMessage = useCallback(
-    (text: string) => {
-      if (
-        !shouldAllowMidCallMessaging({
-          isCallActive,
-          callStatus: status,
-          callPersonaId: activeCallPersonaId,
-          viewedPersonaId: activePersona.id,
-        })
-      ) {
-        return false;
-      }
-      return isDuplexMode ? false : liveCall.sendTextMessage(text);
-    },
-    [activeCallPersonaId, activePersona.id, isCallActive, isDuplexMode, liveCall, status]
-  );
+  const composerMode = resolveComposerChannel({
+    isCallActive,
+    callStatus: status,
+    callPersonaId: activeCallPersonaId,
+    viewedPersonaId: activePersona.id,
+    isCallDuplex: isDuplexMode,
+  });
   const sendImageFrame = isDuplexMode ? duplexCall.sendImageFrame : liveCall.sendImageFrame;
   const snapScreen = isDuplexMode ? duplexCall.snapScreen : liveCall.snapScreen;
   const toggleWatchScreen = isDuplexMode ? duplexCall.toggleWatchScreen : liveCall.toggleWatchScreen;
@@ -869,7 +892,7 @@ export default function App() {
       const totalChars = transcript.reduce((sum, line) => sum + line.text.trim().length, 0);
       if (transcript.length < 2 || totalChars < 10) {
         if (options.trigger === 'manual') {
-          throw new Error('Need at least 2 spoken conversation turns before consolidating memory.');
+          throw new Error('Need at least 2 conversation turns before consolidating memory.');
         }
         return;
       }
@@ -1307,6 +1330,12 @@ export default function App() {
     setSavedApiKeyPreview(null);
     setCustomApiKey('');
     setLegacyImportBanner(null);
+    sendingTextChatIdsRef.current.clear();
+    setSendingTextChatPersonaIds([]);
+    setStagedTextChatImageByPersona({});
+    pendingTextChatMsgKeysRef.current.clear();
+    textDmTurnsSinceConsolidationRef.current.clear();
+    setFailedDraftRestore(null);
   }, [activeCallPersonaId, endCall, flushEndUsageSession, isCallActive]);
 
   const handleImportLegacyLocalData = useCallback(async () => {
@@ -1650,6 +1679,13 @@ export default function App() {
       const deleted = next !== current;
       setPersonaStore(next);
       if (deleted) {
+        textDmTurnsSinceConsolidationRef.current.delete(id);
+        setStagedTextChatImageByPersona((prev) => {
+          if (!(id in prev)) return prev;
+          const nextMap = { ...prev };
+          delete nextMap[id];
+          return nextMap;
+        });
         setMemoryStore((prev) => {
           if (!(id in prev.byPersona)) return prev;
           const nextByPersona = { ...prev.byPersona };
@@ -1803,6 +1839,10 @@ export default function App() {
     const personaId = activePersona.id;
     const personaName = activePersona.name;
     suppressConsolidationAndEndCallForReset(personaId);
+    textDmTurnsSinceConsolidationRef.current.delete(personaId);
+    setStagedTextChatImageByPersona((prev) =>
+      prev[personaId] ? { ...prev, [personaId]: null } : prev
+    );
     setPersonaStore((prev) => clearPersonaChatInStore(prev, personaId));
     clearSyncedFingerprintsForPersona(personaId);
     if (authEnabled && authUser && dbHydrated) {
@@ -1824,6 +1864,10 @@ export default function App() {
     const personaId = activePersona.id;
     const personaName = activePersona.name;
     const resetGen = suppressConsolidationAndEndCallForReset(personaId);
+    textDmTurnsSinceConsolidationRef.current.delete(personaId);
+    setStagedTextChatImageByPersona((prev) =>
+      prev[personaId] ? { ...prev, [personaId]: null } : prev
+    );
     setPersonaStore((prev) => clearPersonaChatInStore(prev, personaId));
     clearSyncedFingerprintsForPersona(personaId);
     setMemoryStore((prev) => resetPersonaMemoryInStore(prev, personaId));
@@ -1982,41 +2026,304 @@ export default function App() {
     [persistPrefs]
   );
 
+  const sendOffCallTextChat = useCallback(
+    (targetPersonaId: string, rawText: string): boolean => {
+      if (sendingTextChatIdsRef.current.has(targetPersonaId)) {
+        return false;
+      }
+
+      const targetPersona = personaStoreRef.current.personas.find((p) => p.id === targetPersonaId);
+      if (!targetPersona) return false;
+
+      const stagedImage = stagedTextChatImageByPersonaRef.current[targetPersonaId] ?? null;
+      const cleanedText = rawText.trim();
+      if (!cleanedText && !stagedImage) {
+        return false;
+      }
+
+      const nowMs = Date.now();
+      const optimisticUserId = `user-${nowMs}-${Math.random().toString(36).slice(2, 7)}`;
+      const optimisticKey = `${targetPersonaId}::${optimisticUserId}`;
+      const startResetGen = resetGenerationByPersonaRef.current.get(targetPersonaId) ?? 0;
+      const priorCaptions = targetPersona.captions;
+
+      sendingTextChatIdsRef.current.add(targetPersonaId);
+      setSendingTextChatPersonaIds(Array.from(sendingTextChatIdsRef.current));
+      pendingTextChatMsgKeysRef.current.add(optimisticKey);
+
+      if (stagedImage) {
+        setStagedTextChatImageByPersona((prev) => ({
+          ...prev,
+          [targetPersonaId]: null,
+        }));
+      }
+
+      const optimisticEntry: CaptionEntry = {
+        id: optimisticUserId,
+        speaker: 'user',
+        text: cleanedText || 'Shared an image',
+        timestamp: nowMs,
+        createdAt: new Date(nowMs).toISOString(),
+        isFinal: true,
+        inputMode: 'text',
+        ...(stagedImage
+          ? {
+              imageThumbnail: stagedImage.thumbnailDataUrl,
+              imageFullUrl: stagedImage.fullDataUrl,
+            }
+          : {}),
+        kind: 'message',
+      };
+
+      setPersonaStore((prev) => {
+        const current = prev.personas.find((p) => p.id === targetPersonaId);
+        if (!current) return prev;
+        const combined = [...current.captions, optimisticEntry];
+        const capped = combined.length > 300 ? combined.slice(combined.length - 300) : combined;
+        return updatePersonaInStore(prev, targetPersonaId, {
+          captions: capped,
+          lastMessageAt: optimisticEntry.createdAt,
+        });
+      });
+
+      const isDbMode = Boolean(authEnabled && authUser && dbHydrated);
+      const currentMemState = memoryStoreRef.current;
+      const currentBundle = getPersonaMemoryBundle(currentMemState, targetPersonaId);
+      const localHistory = !isDbMode
+        ? trimTextChatHistory(priorCaptions).map((item) => ({
+            role: item.role,
+            text: item.text,
+          }))
+        : undefined;
+
+      void (async () => {
+        try {
+          const result = await sendPersonaTextChat(targetPersonaId, {
+            text: cleanedText,
+            // Always send compressed 768px JPEG data URL from imageBlobToVisionFrame (never raw PNG)
+            imageDataUrl: stagedImage?.fullDataUrl ?? null,
+            userMessageId: optimisticUserId,
+            timeZone: resolveBrowserTimeZone(),
+            customApiKey: customApiKey.trim() || undefined,
+            ...(!isDbMode
+              ? {
+                  personaName: targetPersona.name,
+                  systemInstruction: targetPersona.systemInstruction,
+                  history: localHistory,
+                  memoryContext: {
+                    memoryEnabled: currentBundle.memory.memoryEnabled,
+                    useGlobalMemory: currentBundle.memory.useGlobalMemory,
+                    injectRecaps: currentBundle.memory.injectRecaps,
+                    globalMemory: currentMemState.global.content,
+                    aboutYouProfile: currentMemState.global.profile,
+                    personaMemory: currentBundle.memory.content,
+                    recentSummaries: currentBundle.summaries.slice(0, 5).map((s) => ({
+                      summary: s.summary,
+                      createdAt: s.createdAt,
+                    })),
+                  },
+                }
+              : {}),
+          });
+
+          pendingTextChatMsgKeysRef.current.delete(optimisticKey);
+
+          // If Clear Chat or Full Reset occurred while reply was in-flight, discard cleanly
+          if ((resetGenerationByPersonaRef.current.get(targetPersonaId) ?? 0) !== startResetGen) {
+            return;
+          }
+
+          const finalUserEntry: CaptionEntry = {
+            ...result.userMessage,
+            ...(stagedImage
+              ? {
+                  imageThumbnail: stagedImage.thumbnailDataUrl,
+                  imageFullUrl: stagedImage.fullDataUrl,
+                }
+              : {}),
+          };
+          const finalModelEntry: CaptionEntry = result.modelMessage;
+
+          // Seed synced fingerprints before updating store so Postgres auto-sync does not re-POST them
+          syncedMessageFingerprintsRef.current.set(
+            `${targetPersonaId}::${finalUserEntry.id}`,
+            buildSyncedMessageFingerprint(finalUserEntry)
+          );
+          syncedMessageFingerprintsRef.current.set(
+            `${targetPersonaId}::${finalModelEntry.id}`,
+            buildSyncedMessageFingerprint(finalModelEntry)
+          );
+
+          setPersonaStore((prev) => {
+            const current = prev.personas.find((p) => p.id === targetPersonaId);
+            if (!current) return prev;
+            const replaced = current.captions.map((c) =>
+              c.id === optimisticUserId ? finalUserEntry : c
+            );
+            const hasUser = replaced.some((c) => c.id === finalUserEntry.id);
+            const withBoth = hasUser
+              ? [...replaced, finalModelEntry]
+              : [...replaced, finalUserEntry, finalModelEntry];
+            const capped = withBoth.length > 300 ? withBoth.slice(withBoth.length - 300) : withBoth;
+            return updatePersonaInStore(prev, targetPersonaId, {
+              captions: capped,
+              lastMessageAt: result.lastMessageAt,
+            });
+          });
+
+          // Silent background Living Memory checkpoint every 12 off-call DM turns (6 exchanges)
+          const nextTurnCount =
+            (textDmTurnsSinceConsolidationRef.current.get(targetPersonaId) ?? 0) + 2;
+          const latestBundle = getPersonaMemoryBundle(memoryStoreRef.current, targetPersonaId);
+          if (
+            nextTurnCount >= TEXT_DM_AUTO_CONSOLIDATE_TURNS &&
+            latestBundle.memory.memoryEnabled &&
+            latestBundle.memory.autoUpdate &&
+            !consolidatingIdsRef.current.has(targetPersonaId)
+          ) {
+            textDmTurnsSinceConsolidationRef.current.set(targetPersonaId, 0);
+            void runMemoryConsolidation(targetPersonaId, {
+              trigger: 'checkpoint',
+              mode: targetPersona.mode,
+            });
+          } else {
+            textDmTurnsSinceConsolidationRef.current.set(targetPersonaId, nextTurnCount);
+          }
+        } catch (err) {
+          pendingTextChatMsgKeysRef.current.delete(optimisticKey);
+          if ((resetGenerationByPersonaRef.current.get(targetPersonaId) ?? 0) === startResetGen) {
+            setPersonaStore((prev) => {
+              const current = prev.personas.find((p) => p.id === targetPersonaId);
+              if (!current) return prev;
+              return updatePersonaInStore(prev, targetPersonaId, {
+                captions: deleteCaptionById(current.captions, optimisticUserId),
+              });
+            });
+            if (stagedImage) {
+              setStagedTextChatImageByPersona((prev) => ({
+                ...prev,
+                [targetPersonaId]: prev[targetPersonaId] ?? stagedImage,
+              }));
+            }
+            if (cleanedText) {
+              setFailedDraftRestore({
+                personaId: targetPersonaId,
+                text: cleanedText,
+                seq: Date.now(),
+              });
+            }
+          }
+          pushToast({
+            title: `Could not message ${targetPersona.name}`,
+            detail: err instanceof Error ? err.message : 'Please try again.',
+            severity: 'error',
+          });
+        } finally {
+          sendingTextChatIdsRef.current.delete(targetPersonaId);
+          setSendingTextChatPersonaIds(Array.from(sendingTextChatIdsRef.current));
+        }
+      })();
+
+      return true;
+    },
+    [authEnabled, authUser, customApiKey, dbHydrated, pushToast, runMemoryConsolidation]
+  );
+
+  const sendTextMessage = useCallback(
+    (text: string) => {
+      if (composerMode === 'live_call') {
+        if (
+          !shouldAllowMidCallMessaging({
+            isCallActive,
+            callStatus: status,
+            callPersonaId: activeCallPersonaId,
+            viewedPersonaId: activePersona.id,
+          })
+        ) {
+          return false;
+        }
+        return isDuplexMode ? false : liveCall.sendTextMessage(text);
+      }
+      if (composerMode === 'text_dm') {
+        return sendOffCallTextChat(activePersona.id, text);
+      }
+      return false;
+    },
+    [
+      activeCallPersonaId,
+      activePersona.id,
+      composerMode,
+      isCallActive,
+      isDuplexMode,
+      liveCall,
+      sendOffCallTextChat,
+      status,
+    ]
+  );
+
   const handleImageBlobSend = useCallback(
     async (blob: Blob, label: string) => {
-      if (
-        !shouldAllowMidCallMessaging({
-          isCallActive,
-          callStatus: status,
-          callPersonaId: activeCallPersonaId,
-          viewedPersonaId: activePersona.id,
-        })
-      ) {
+      if (composerMode === 'live_call') {
+        if (
+          !shouldAllowMidCallMessaging({
+            isCallActive,
+            callStatus: status,
+            callPersonaId: activeCallPersonaId,
+            viewedPersonaId: activePersona.id,
+          })
+        ) {
+          return;
+        }
+        try {
+          const frame = await imageBlobToVisionFrame(blob);
+          const sent = sendImageFrame(frame.base64, {
+            thumbnailDataUrl: frame.thumbnailDataUrl,
+            fullDataUrl: frame.dataUrl,
+            captionLabel: label,
+            dimensionsLabel: `${frame.width}×${frame.height} JPEG`,
+          });
+          if (sent) {
+            setCallImagesSentSeq((n) => n + 1);
+            showToast(`Sent image (${frame.width}×${frame.height} JPEG)`);
+          }
+        } catch (err) {
+          pushToast({
+            title: 'Could not process image',
+            detail: err instanceof Error ? err.message : 'Try a PNG, JPEG, or WebP image.',
+            severity: 'error',
+          });
+        }
         return;
       }
-      try {
-        const frame = await imageBlobToVisionFrame(blob);
-        const sent = sendImageFrame(frame.base64, {
-          thumbnailDataUrl: frame.thumbnailDataUrl,
-          fullDataUrl: frame.dataUrl,
-          captionLabel: label,
-          dimensionsLabel: `${frame.width}×${frame.height} JPEG`,
-        });
-        if (sent) {
-          setCallImagesSentSeq((n) => n + 1);
-          showToast(`Sent image (${frame.width}×${frame.height} JPEG)`);
+
+      if (composerMode === 'text_dm') {
+        const targetId = activePersona.id;
+        if (sendingTextChatIdsRef.current.has(targetId)) return;
+        try {
+          // Always compress via imageBlobToVisionFrame (768px max-edge JPEG) before staging/sending
+          const frame = await imageBlobToVisionFrame(blob);
+          setStagedTextChatImageByPersona((prev) => ({
+            ...prev,
+            [targetId]: {
+              thumbnailDataUrl: frame.thumbnailDataUrl,
+              fullDataUrl: frame.dataUrl,
+              width: frame.width,
+              height: frame.height,
+            },
+          }));
+        } catch (err) {
+          pushToast({
+            title: 'Could not attach image',
+            detail: err instanceof Error ? err.message : 'Try a PNG, JPEG, or WebP image.',
+            severity: 'error',
+          });
         }
-      } catch (err) {
-        pushToast({
-          title: 'Could not process image',
-          detail: err instanceof Error ? err.message : 'Try a PNG, JPEG, or WebP image.',
-          severity: 'error',
-        });
       }
     },
     [
       activeCallPersonaId,
       activePersona.id,
+      composerMode,
       isCallActive,
       pushToast,
       sendImageFrame,
@@ -2039,16 +2346,11 @@ export default function App() {
     }
   }, [isSnappingScreen, showToast, snapScreen, status]);
 
-  // Global Ctrl+V image paste ONLY while viewing the active connected call persona
+  // Global Ctrl+V image paste: sends immediately on connected Live 1 call, or stages compressed JPEG for off-call Text DM
   useEffect(() => {
     const handlePaste = (event: ClipboardEvent) => {
       if (
-        !shouldAllowMidCallMessaging({
-          isCallActive,
-          callStatus: status,
-          callPersonaId: activeCallPersonaId,
-          viewedPersonaId: activePersona.id,
-        }) ||
+        (composerMode !== 'live_call' && composerMode !== 'text_dm') ||
         settingsOpen ||
         activityLogOpen ||
         memoryDrawerOpen ||
@@ -2075,18 +2377,15 @@ export default function App() {
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
   }, [
-    activeCallPersonaId,
-    activePersona.id,
     activityLogOpen,
     adminOpen,
+    composerMode,
     handleImageBlobSend,
-    isCallActive,
     memoryDrawerOpen,
     personaModalState.open,
     personaStatsOpen,
     settingsOpen,
     statsOpen,
-    status,
   ]);
 
   // Global keyboard shortcuts: M to toggle mute, Space for Push-to-Talk
@@ -2765,13 +3064,24 @@ export default function App() {
             captions={activePersona.captions}
             status={isViewingCallPersona ? status : 'idle'}
             voiceMode={isViewingCallPersona ? voiceMode : viewedVoiceMode}
+            composerMode={composerMode}
+            isTextChatSending={sendingTextChatPersonaIds.includes(activePersona.id)}
+            stagedImage={stagedTextChatImageByPersona[activePersona.id] ?? null}
+            onClearStagedImage={() =>
+              setStagedTextChatImageByPersona((prev) => ({
+                ...prev,
+                [activePersona.id]: null,
+              }))
+            }
+            showComposerSwitchCall={!isEmptyChat}
+            failedDraftRestore={failedDraftRestore}
             otherCallPersonaName={isBrowsingOtherDuringCall ? resolvedCallPersona.name : null}
             onStartCall={() => void startCall()}
             onConfirmSwitchCall={() => void handleConfirmSwitchCall(activePersona)}
             onCustomize={openCustomizeActivePersona}
             modeSwitcher={!isViewingCallPersona ? modeSwitcherControl : undefined}
-            composerAccessory={idleComposerAccessory}
-            hideComposer={!isViewingCallPersona && isEmptyChat}
+            composerAccessory={isEmptyChat ? null : idleComposerAccessory}
+            hideComposer={false}
             hasPersonaMemory={
               activeMemoryBundle.memory.content.trim().length > 0 ||
               activeMemoryBundle.summaries.length > 0
