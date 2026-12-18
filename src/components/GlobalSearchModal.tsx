@@ -1,9 +1,12 @@
 import {
   AlertCircle,
+  Check,
   CornerDownRight,
+  Database,
   Image as ImageIcon,
   Loader2,
   Search,
+  Sparkles,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
@@ -21,9 +24,19 @@ import type {
   MessageSearchResultItem,
   MessageSearchRoleFilter,
 } from '../utils/messageSearch';
+import { DEFAULT_SEMANTIC_SEARCH_LIMIT } from '../utils/semanticSearch';
+import type {
+  SemanticSearchMode,
+  SemanticSearchStatusResponse,
+} from '../utils/semanticSearch';
 import { sortPersonasForSidebar } from '../utils/personaSorting';
 import type { Persona } from '../utils/personaStorage';
-import { searchDbMessages } from '../utils/syncClient';
+import {
+  fetchSemanticSearchStatus,
+  searchDbMessages,
+  searchDbMessagesSemantic,
+  startSemanticIndexing,
+} from '../utils/syncClient';
 import { PersonaAvatar } from './PersonaAvatar';
 
 interface GlobalSearchModalProps {
@@ -34,11 +47,18 @@ interface GlobalSearchModalProps {
   onClose: () => void;
 }
 
+type CombinedSearchResultItem = MessageSearchResultItem & {
+  score?: number;
+  matchPercent?: number;
+};
+
 const ROLE_OPTIONS: readonly { id: MessageSearchRoleFilter; label: string }[] = [
   { id: 'all', label: 'All' },
   { id: 'user', label: 'You' },
   { id: 'model', label: 'AI' },
 ];
+
+const SEMANTIC_POLL_INTERVAL_MS = 2_000;
 
 export function GlobalSearchModal({
   isOpen,
@@ -47,12 +67,13 @@ export function GlobalSearchModal({
   onJumpToMessage,
   onClose,
 }: GlobalSearchModalProps) {
+  const [searchMode, setSearchMode] = useState<SemanticSearchMode>('keyword');
   const [query, setQuery] = useState('');
   const [personaFilter, setPersonaFilter] = useState<string>('all');
   const [roleFilter, setRoleFilter] = useState<MessageSearchRoleFilter>('all');
   const [hasImageOnly, setHasImageOnly] = useState(false);
 
-  const [results, setResults] = useState<MessageSearchResultItem[]>([]);
+  const [results, setResults] = useState<CombinedSearchResultItem[]>([]);
   const [totalMatches, setTotalMatches] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -60,14 +81,22 @@ export function GlobalSearchModal({
   const [error, setError] = useState<string | null>(null);
   const [hasSearched, setHasSearched] = useState(false);
 
+  const [semanticStatus, setSemanticStatus] = useState<SemanticSearchStatusResponse | null>(null);
+  const [startingIndex, setStartingIndex] = useState(false);
+  const [indexActionError, setIndexActionError] = useState<string | null>(null);
+
   const modalTitleId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const backdropPressedOutsideRef = useRef(false);
   const activeAbortRef = useRef<AbortController | null>(null);
   const prevQueryRef = useRef<string>('');
+  const wasIndexingRef = useRef(false);
 
   const sortedPersonas = useMemo(() => sortPersonasForSidebar(personas), [personas]);
+  const semanticEnabled = Boolean(isSyncedMode && semanticStatus?.enabled);
+  const effectiveSearchMode: SemanticSearchMode =
+    semanticEnabled && searchMode === 'semantic' ? 'semantic' : 'keyword';
 
   // Reset persona filter if selected persona was deleted
   useEffect(() => {
@@ -75,6 +104,42 @@ export function GlobalSearchModal({
       setPersonaFilter('all');
     }
   }, [personaFilter, personas]);
+
+  // Reset semantic state when leaving synced mode
+  useEffect(() => {
+    if (!isSyncedMode) {
+      setSemanticStatus(null);
+      setSearchMode('keyword');
+      setIndexActionError(null);
+    }
+  }, [isSyncedMode]);
+
+  // Fetch semantic search capability & counts whenever the modal opens in synced mode
+  useEffect(() => {
+    if (!isOpen || !isSyncedMode) return;
+    const controller = new AbortController();
+    setIndexActionError(null);
+
+    void fetchSemanticSearchStatus({ signal: controller.signal })
+      .then((status) => {
+        if (controller.signal.aborted) return;
+        setSemanticStatus(status);
+        wasIndexingRef.current = Boolean(status.isIndexing);
+        if (!status.enabled) {
+          setSearchMode('keyword');
+        }
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        // Gracefully stay on keyword search without surfacing noise on non-Ollama installs
+        setSemanticStatus(null);
+        setSearchMode('keyword');
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [isOpen, isSyncedMode]);
 
   // Sync native top-layer <dialog>
   useEffect(() => {
@@ -146,7 +211,10 @@ export function GlobalSearchModal({
   );
 
   const normalizedQuery = normalizeMessageSearchQuery(query);
-  const canSearch = normalizedQuery.length >= MIN_SEARCH_QUERY_LENGTH || hasImageOnly;
+  const canSearch =
+    effectiveSearchMode === 'semantic'
+      ? normalizedQuery.length >= MIN_SEARCH_QUERY_LENGTH
+      : normalizedQuery.length >= MIN_SEARCH_QUERY_LENGTH || hasImageOnly;
 
   const executeSearch = useCallback(
     async (offset: number, append: boolean) => {
@@ -208,6 +276,36 @@ export function GlobalSearchModal({
       setError(null);
 
       try {
+        if (effectiveSearchMode === 'semantic') {
+          const res = await searchDbMessagesSemantic(
+            {
+              q: normalizedQuery,
+              personaId: targetPersonaId,
+              role: roleFilter,
+              hasImage: hasImageOnly,
+              limit: DEFAULT_SEMANTIC_SEARCH_LIMIT,
+            },
+            { signal: controller.signal }
+          );
+          if (controller.signal.aborted) return;
+
+          setResults(res.results);
+          setTotalMatches(res.totalMatches);
+          setHasMore(false);
+          setHasSearched(true);
+          setSemanticStatus((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  indexedCount: res.indexedCount,
+                  totalCount: res.totalCount,
+                  model: res.model,
+                }
+              : prev
+          );
+          return;
+        }
+
         const res = await searchDbMessages(
           {
             q: normalizedQuery || undefined,
@@ -247,10 +345,71 @@ export function GlobalSearchModal({
         }
       }
     },
-    [canSearch, hasImageOnly, isSyncedMode, normalizedQuery, personaFilter, personas, roleFilter]
+    [
+      canSearch,
+      effectiveSearchMode,
+      hasImageOnly,
+      isSyncedMode,
+      normalizedQuery,
+      personaFilter,
+      personas,
+      roleFilter,
+    ]
   );
 
-  // Debounce text typing by 250ms; trigger immediately on filter toggles
+  // Keep latest search trigger in a ref so typing never resets the 2s indexing poll timer
+  const pollRefreshRef = useRef({
+    canSearch,
+    effectiveSearchMode,
+    executeSearch,
+  });
+  pollRefreshRef.current = {
+    canSearch,
+    effectiveSearchMode,
+    executeSearch,
+  };
+
+  // Poll semantic indexing status cleanly while an indexing run is active
+  const isSemanticIndexing = Boolean(semanticStatus?.enabled && semanticStatus.isIndexing);
+  useEffect(() => {
+    if (!isOpen || !isSyncedMode || !isSemanticIndexing) return;
+
+    let cancelled = false;
+    let pollAbort: AbortController | null = null;
+
+    const pollOnce = () => {
+      pollAbort?.abort();
+      const controller = new AbortController();
+      pollAbort = controller;
+
+      void fetchSemanticSearchStatus({ signal: controller.signal })
+        .then((nextStatus) => {
+          if (cancelled || controller.signal.aborted) return;
+          const finishedIndexing = wasIndexingRef.current && !nextStatus.isIndexing;
+          wasIndexingRef.current = Boolean(nextStatus.isIndexing);
+          setSemanticStatus(nextStatus);
+          if (
+            finishedIndexing &&
+            pollRefreshRef.current.effectiveSearchMode === 'semantic' &&
+            pollRefreshRef.current.canSearch
+          ) {
+            void pollRefreshRef.current.executeSearch(0, false);
+          }
+        })
+        .catch(() => {
+          // Ignore transient poll errors; next tick will retry
+        });
+    };
+
+    const intervalId = window.setInterval(pollOnce, SEMANTIC_POLL_INTERVAL_MS);
+    return () => {
+      cancelled = true;
+      pollAbort?.abort();
+      window.clearInterval(intervalId);
+    };
+  }, [isOpen, isSemanticIndexing, isSyncedMode]);
+
+  // Debounce text typing (250ms keyword / 350ms semantic); trigger immediately on filter or mode toggles
   useEffect(() => {
     if (!isOpen) return;
     if (!canSearch) {
@@ -269,7 +428,7 @@ export function GlobalSearchModal({
 
     const queryChanged = prevQueryRef.current !== normalizedQuery;
     prevQueryRef.current = normalizedQuery;
-    const delayMs = queryChanged ? 250 : 0;
+    const delayMs = queryChanged ? (effectiveSearchMode === 'semantic' ? 350 : 250) : 0;
 
     const timer = window.setTimeout(() => {
       void executeSearch(0, false);
@@ -278,13 +437,53 @@ export function GlobalSearchModal({
     return () => {
       window.clearTimeout(timer);
     };
-  }, [canSearch, executeSearch, isOpen, normalizedQuery]);
+  }, [canSearch, effectiveSearchMode, executeSearch, isOpen, normalizedQuery]);
 
   useEffect(() => {
     return () => {
       activeAbortRef.current?.abort();
     };
   }, []);
+
+  const handleModeChange = useCallback(
+    (nextMode: SemanticSearchMode) => {
+      if (nextMode === effectiveSearchMode) return;
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
+      setSearchMode(nextMode);
+      setResults([]);
+      setTotalMatches(0);
+      setHasMore(false);
+      setError(null);
+      setHasSearched(false);
+      inputRef.current?.focus();
+    },
+    [effectiveSearchMode]
+  );
+
+  const handleStartIndexing = useCallback(async () => {
+    if (startingIndex || semanticStatus?.isIndexing) return;
+    setStartingIndex(true);
+    setIndexActionError(null);
+    try {
+      const res = await startSemanticIndexing();
+      wasIndexingRef.current = Boolean(res.isIndexing);
+      setSemanticStatus({
+        enabled: res.enabled,
+        model: res.model,
+        indexedCount: res.indexedCount,
+        totalCount: res.totalCount,
+        isIndexing: res.isIndexing,
+        lastError: res.lastError ?? null,
+      });
+    } catch (err) {
+      setIndexActionError(
+        err instanceof Error ? err.message : 'Could not start semantic indexing.'
+      );
+    } finally {
+      setStartingIndex(false);
+    }
+  }, [semanticStatus?.isIndexing, startingIndex]);
 
   const handleJump = useCallback(
     (item: MessageSearchResultItem) => {
@@ -298,6 +497,16 @@ export function GlobalSearchModal({
     if (personaFilter === 'all') return null;
     return personas.find((p) => p.id === personaFilter)?.name ?? null;
   }, [personaFilter, personas]);
+
+  const semanticIndexedCount = semanticStatus?.indexedCount ?? 0;
+  const semanticTotalCount = semanticStatus?.totalCount ?? 0;
+  const semanticRemainingCount = Math.max(0, semanticTotalCount - semanticIndexedCount);
+  const semanticAllIndexed =
+    semanticTotalCount > 0 && semanticIndexedCount >= semanticTotalCount;
+  const semanticProgressPct =
+    semanticTotalCount > 0
+      ? Math.min(100, Math.round((semanticIndexedCount / semanticTotalCount) * 100))
+      : 0;
 
   const dialogExtraProps = { closedby: 'any' } as Record<string, string>;
 
@@ -319,14 +528,26 @@ export function GlobalSearchModal({
             <h2 id={modalTitleId} className="sr-only">
               Search all messages
             </h2>
-            <Search className="h-4 w-4 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+            {effectiveSearchMode === 'semantic' ? (
+              <Sparkles className="h-4 w-4 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+            ) : (
+              <Search className="h-4 w-4 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+            )}
             <input
               ref={inputRef}
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search messages across all personas..."
-              aria-label="Search messages across all personas"
+              placeholder={
+                effectiveSearchMode === 'semantic'
+                  ? 'Describe a moment, topic, or feeling...'
+                  : 'Search messages across all personas...'
+              }
+              aria-label={
+                effectiveSearchMode === 'semantic'
+                  ? 'Semantic search across all personas'
+                  : 'Search messages across all personas'
+              }
               data-testid="global-search-input"
               className="min-w-0 flex-1 bg-transparent text-sm text-[#F2F3F5] placeholder-[#6E737E] focus:outline-none"
             />
@@ -360,6 +581,43 @@ export function GlobalSearchModal({
           {/* Filter Pills Bar */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline bg-sidebar/75 px-4 py-2.5">
             <div className="flex flex-wrap items-center gap-2">
+              {semanticEnabled && (
+                <div
+                  role="group"
+                  aria-label="Search mode"
+                  data-testid="global-search-mode-toggle"
+                  className="inline-flex items-center gap-0.5 rounded-lg border border-hairline bg-canvas p-0.5 text-xs font-medium"
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleModeChange('keyword')}
+                    aria-pressed={effectiveSearchMode === 'keyword'}
+                    data-testid="global-search-mode-keyword"
+                    className={`rounded-md px-2 py-0.5 transition-colors whitespace-nowrap ${
+                      effectiveSearchMode === 'keyword'
+                        ? 'bg-elevated-2 text-[#F2F3F5] shadow-xs'
+                        : 'text-[#80848E] hover:text-[#DBDEE1]'
+                    }`}
+                  >
+                    Keyword
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleModeChange('semantic')}
+                    aria-pressed={effectiveSearchMode === 'semantic'}
+                    data-testid="global-search-mode-semantic"
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors whitespace-nowrap ${
+                      effectiveSearchMode === 'semantic'
+                        ? 'bg-[#5865F2]/25 text-[#D8DCFF] shadow-xs'
+                        : 'text-[#80848E] hover:text-[#DBDEE1]'
+                    }`}
+                  >
+                    <Sparkles className="h-3 w-3" aria-hidden="true" />
+                    <span>Semantic</span>
+                  </button>
+                </div>
+              )}
+
               <select
                 value={personaFilter}
                 onChange={(e) => setPersonaFilter(e.target.value)}
@@ -426,6 +684,88 @@ export function GlobalSearchModal({
             )}
           </div>
 
+          {/* Semantic Indexing Status Strip */}
+          {semanticEnabled && effectiveSearchMode === 'semantic' && (
+            <div
+              data-testid="semantic-index-status-bar"
+              className="border-b border-hairline bg-canvas/70 px-4 py-2"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex min-w-0 items-center gap-2 text-[#B5BAC1]">
+                  <Database className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                  <span className="font-mono text-[11px] tabular-nums">
+                    Indexed {formatMessageCount(semanticIndexedCount)} /{' '}
+                    {formatMessageCount(semanticTotalCount)}
+                  </span>
+                  {semanticStatus?.model && (
+                    <span className="hidden truncate rounded bg-white/[0.05] px-1.5 py-0.5 font-mono text-[10px] text-[#80848E] sm:inline">
+                      {semanticStatus.model}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {semanticStatus?.isIndexing ? (
+                    <span
+                      data-testid="semantic-indexing-indicator"
+                      className="inline-flex h-6 items-center gap-1.5 rounded-lg border border-[#5865F2]/40 bg-[#5865F2]/15 px-2.5 text-[11px] font-medium text-[#D8DCFF] whitespace-nowrap"
+                    >
+                      <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                      <span>
+                        Indexing{semanticTotalCount > 0 ? ` (${semanticProgressPct}%)` : '...'}
+                      </span>
+                    </span>
+                  ) : semanticAllIndexed ? (
+                    <span className="inline-flex h-6 items-center gap-1 rounded-lg border border-[#23A55A]/35 bg-[#23A55A]/15 px-2 text-[11px] font-medium text-[#7EE2A8] whitespace-nowrap">
+                      <Check className="h-3 w-3" aria-hidden="true" />
+                      <span>All indexed</span>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void handleStartIndexing()}
+                      disabled={startingIndex || semanticTotalCount === 0}
+                      data-testid="semantic-index-history-btn"
+                      className="inline-flex h-6 items-center gap-1.5 rounded-lg border border-[#5865F2]/45 bg-[#5865F2]/20 px-2.5 text-[11px] font-medium text-[#D8DCFF] transition-colors hover:bg-[#5865F2]/30 hover:text-white disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {startingIndex ? (
+                        <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Sparkles className="h-3 w-3" aria-hidden="true" />
+                      )}
+                      <span>
+                        {semanticIndexedCount > 0 && semanticRemainingCount > 0
+                          ? `Index History (+${formatMessageCount(semanticRemainingCount)})`
+                          : 'Index History'}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {semanticStatus?.isIndexing && semanticTotalCount > 0 && (
+                <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-white/[0.07]">
+                  <div
+                    className="h-full rounded-full bg-[#5865F2] transition-[width] duration-300"
+                    style={{ width: `${Math.max(4, semanticProgressPct)}%` }}
+                  />
+                </div>
+              )}
+
+              {(indexActionError || (!semanticStatus?.isIndexing && semanticStatus?.lastError)) && (
+                <p
+                  role="alert"
+                  className="mt-1.5 flex items-center gap-1.5 text-[11px] text-[#F2A679]"
+                >
+                  <AlertCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  <span className="truncate">
+                    {indexActionError ?? semanticStatus?.lastError}
+                  </span>
+                </p>
+              )}
+            </div>
+          )}
+
           {/* Results Body */}
           <div className="min-h-[220px] flex-1 overflow-y-auto px-3 py-3 sm:px-4">
             {error && (
@@ -439,30 +779,76 @@ export function GlobalSearchModal({
             )}
 
             {!canSearch ? (
-              <div className="flex h-full min-h-[200px] flex-col items-center justify-center gap-2 px-4 text-center">
-                <div className="flex h-10 w-10 items-center justify-center rounded-2xl border border-hairline bg-sidebar text-[#9BA6FA]">
-                  <Search className="h-5 w-5" aria-hidden="true" />
+              effectiveSearchMode === 'semantic' ? (
+                <div className="flex h-full min-h-[200px] flex-col items-center justify-center gap-2.5 px-4 text-center">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-2xl border border-[#5865F2]/30 bg-[#5865F2]/10 text-[#9BA6FA]">
+                    <Sparkles className="h-5 w-5" aria-hidden="true" />
+                  </div>
+                  <p className="text-sm font-medium text-[#DBDEE1]">
+                    Find that moment by meaning
+                  </p>
+                  <p className="max-w-sm text-xs leading-relaxed text-[#80848E]">
+                    Describe a topic, story, or feeling in your own words — no exact keyword
+                    required.
+                  </p>
+                  {semanticIndexedCount === 0 &&
+                    semanticTotalCount > 0 &&
+                    !semanticStatus?.isIndexing && (
+                      <button
+                        type="button"
+                        onClick={() => void handleStartIndexing()}
+                        disabled={startingIndex}
+                        className="mt-1 inline-flex h-8 items-center gap-1.5 rounded-full border border-[#5865F2]/50 bg-[#5865F2]/20 px-4 text-xs font-medium text-[#D8DCFF] transition-colors hover:bg-[#5865F2]/30 hover:text-white disabled:opacity-50"
+                      >
+                        {startingIndex ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                        <span>
+                          Index History ({formatMessageCount(semanticTotalCount)} msgs)
+                        </span>
+                      </button>
+                    )}
                 </div>
-                <p className="text-sm font-medium text-[#DBDEE1]">
-                  Search full conversation history
-                </p>
-                <p className="max-w-sm text-xs leading-relaxed text-[#80848E]">
-                  Type at least {MIN_SEARCH_QUERY_LENGTH} characters to search across{' '}
-                  {isSyncedMode ? 'all synced Postgres history' : 'all saved personas'}, or toggle{' '}
-                  <strong className="font-medium text-[#B5BAC1]">Has Image</strong> to browse
-                  shared screenshots and photos.
-                </p>
-              </div>
+              ) : (
+                <div className="flex h-full min-h-[200px] flex-col items-center justify-center gap-2 px-4 text-center">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-2xl border border-hairline bg-sidebar text-[#9BA6FA]">
+                    <Search className="h-5 w-5" aria-hidden="true" />
+                  </div>
+                  <p className="text-sm font-medium text-[#DBDEE1]">
+                    Search full conversation history
+                  </p>
+                  <p className="max-w-sm text-xs leading-relaxed text-[#80848E]">
+                    Type at least {MIN_SEARCH_QUERY_LENGTH} characters to search across{' '}
+                    {isSyncedMode ? 'all synced Postgres history' : 'all saved personas'}, or toggle{' '}
+                    <strong className="font-medium text-[#B5BAC1]">Has Image</strong> to browse
+                    shared screenshots and photos.
+                  </p>
+                </div>
+              )
             ) : loading && results.length === 0 ? (
               <div className="flex h-full min-h-[200px] items-center justify-center gap-2 text-xs text-[#8B909A]">
                 <Loader2 className="h-4 w-4 animate-spin text-[#9BA6FA]" aria-hidden="true" />
-                <span>Searching history...</span>
+                <span>
+                  {effectiveSearchMode === 'semantic'
+                    ? 'Matching meaning across history...'
+                    : 'Searching history...'}
+                </span>
               </div>
             ) : results.length === 0 && hasSearched ? (
               <div className="flex h-full min-h-[200px] flex-col items-center justify-center gap-2 px-4 text-center">
-                <p className="text-sm font-medium text-[#B5BAC1]">No matching messages found</p>
-                <p className="text-xs text-[#6E737E]">
-                  Try a shorter keyword or broaden your persona / speaker filters.
+                <p className="text-sm font-medium text-[#B5BAC1]">
+                  {effectiveSearchMode === 'semantic' && semanticIndexedCount === 0
+                    ? 'No messages indexed yet'
+                    : 'No matching messages found'}
+                </p>
+                <p className="max-w-sm text-xs text-[#6E737E]">
+                  {effectiveSearchMode === 'semantic'
+                    ? semanticIndexedCount === 0
+                      ? 'Click Index History above to embed your conversations for semantic search.'
+                      : 'Try phrasing the idea differently or broadening your persona / speaker filters.'
+                    : 'Try a shorter keyword or broaden your persona / speaker filters.'}
                 </p>
               </div>
             ) : (
@@ -475,6 +861,8 @@ export function GlobalSearchModal({
                   const isModel = item.role === 'model';
                   const speakerLabel = isModel ? item.personaName : 'You';
                   const timeLabel = formatSearchResultTimestamp(item.createdAt);
+                  const showMatchBadge =
+                    effectiveSearchMode === 'semantic' && typeof item.matchPercent === 'number';
 
                   return (
                     <button
@@ -510,6 +898,18 @@ export function GlobalSearchModal({
                           >
                             {speakerLabel}
                           </span>
+                          {showMatchBadge && (
+                            <span
+                              data-testid={`semantic-match-badge-${item.id}`}
+                              className={`inline-flex items-center rounded-full border px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums ${
+                                (item.matchPercent ?? 0) >= 70
+                                  ? 'border-[#23A55A]/35 bg-[#23A55A]/15 text-[#7EE2A8]'
+                                  : 'border-[#5865F2]/35 bg-[#5865F2]/15 text-[#C5CCFF]'
+                              }`}
+                            >
+                              {item.matchPercent}% match
+                            </span>
+                          )}
                           {item.hasImage && (
                             <span className="inline-flex items-center gap-1 rounded-full border border-[#5865F2]/30 bg-[#5865F2]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#C5CCFF]">
                               <ImageIcon className="h-2.5 w-2.5" aria-hidden="true" />
@@ -555,7 +955,7 @@ export function GlobalSearchModal({
                   );
                 })}
 
-                {hasMore && (
+                {hasMore && effectiveSearchMode === 'keyword' && (
                   <div className="flex justify-center pt-2 pb-1">
                     <button
                       type="button"

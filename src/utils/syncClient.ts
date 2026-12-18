@@ -30,6 +30,11 @@ import type {
   MessageSearchRoleFilter,
   MessagesAroundResponse,
 } from './messageSearch';
+import type {
+  SemanticIndexStartResponse,
+  SemanticSearchResponse,
+  SemanticSearchStatusResponse,
+} from './semanticSearch';
 import type { PinnedMessageEntry, PinnedMessagesResponse } from './pinnedMessages';
 import {
   parseFilenameFromContentDisposition,
@@ -409,6 +414,68 @@ export async function searchDbMessages(
   }
   const qs = params.toString();
   return apiJson<MessageSearchResponse>(qs ? `/api/search/messages?${qs}` : '/api/search/messages', {
+    method: 'GET',
+    ...(requestOptions.signal ? { signal: requestOptions.signal } : {}),
+  });
+}
+
+export interface SearchDbSemanticParams {
+  q: string;
+  personaId?: string | null;
+  role?: MessageSearchRoleFilter;
+  hasImage?: boolean;
+  limit?: number;
+}
+
+export async function fetchSemanticSearchStatus(
+  options: { personaId?: string | null; signal?: AbortSignal } = {}
+): Promise<SemanticSearchStatusResponse> {
+  const params = new URLSearchParams();
+  if (typeof options.personaId === 'string' && options.personaId.trim().length > 0) {
+    params.set('personaId', options.personaId.trim());
+  }
+  const qs = params.toString();
+  return apiJson<SemanticSearchStatusResponse>(
+    qs ? `/api/search/semantic/status?${qs}` : '/api/search/semantic/status',
+    {
+      method: 'GET',
+      ...(options.signal ? { signal: options.signal } : {}),
+    }
+  );
+}
+
+export async function startSemanticIndexing(
+  options: { personaId?: string | null } = {}
+): Promise<SemanticIndexStartResponse> {
+  return apiJson<SemanticIndexStartResponse>('/api/search/semantic/index', {
+    method: 'POST',
+    body: JSON.stringify(
+      typeof options.personaId === 'string' && options.personaId.trim().length > 0
+        ? { personaId: options.personaId.trim() }
+        : {}
+    ),
+  });
+}
+
+export async function searchDbMessagesSemantic(
+  options: SearchDbSemanticParams,
+  requestOptions: { signal?: AbortSignal } = {}
+): Promise<SemanticSearchResponse> {
+  const params = new URLSearchParams();
+  params.set('q', options.q.trim());
+  if (typeof options.personaId === 'string' && options.personaId.trim().length > 0) {
+    params.set('personaId', options.personaId.trim());
+  }
+  if (options.role && options.role !== 'all') {
+    params.set('role', options.role);
+  }
+  if (options.hasImage === true) {
+    params.set('hasImage', 'true');
+  }
+  if (typeof options.limit === 'number' && Number.isFinite(options.limit)) {
+    params.set('limit', String(Math.max(1, Math.min(50, Math.floor(options.limit)))));
+  }
+  return apiJson<SemanticSearchResponse>(`/api/search/semantic?${params.toString()}`, {
     method: 'GET',
     ...(requestOptions.signal ? { signal: requestOptions.signal } : {}),
   });

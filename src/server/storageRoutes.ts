@@ -73,9 +73,17 @@ import {
   clampAroundWindowCount,
   escapeSqlLikePattern,
   MIN_SEARCH_QUERY_LENGTH,
+  normalizeMessageSearchQuery,
+  normalizeSearchRoleFilter,
+  parseSearchBooleanParam,
   validateMessageSearchFilters,
 } from '../utils/messageSearch.ts';
 import type { MessageSearchResultItem } from '../utils/messageSearch.ts';
+import {
+  clampSemanticSearchLimit,
+  DEFAULT_SEMANTIC_SEARCH_LIMIT,
+} from '../utils/semanticSearch.ts';
+import { createSemanticIndexer, SemanticEmbedError } from './semanticIndexer.ts';
 import {
   MAX_CUSTOM_PERSONA_TEMPLATES,
   sanitizeCustomTemplateInput,
@@ -479,6 +487,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
   const inFlightConsolidations = new Set<string>();
   const resetEpochByKey = new Map<string, number>();
   const textChatCooldowns = new ModelCooldownTracker();
+  const semanticIndexer = createSemanticIndexer();
 
   function mapPersonaTemplateRow(row: PersonaTemplateRow): CustomPersonaTemplate {
     const avatarIcon = sanitizeAvatarIcon(row.avatar_icon);
@@ -1304,6 +1313,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         auth.userId,
         personaId,
       ]);
+      semanticIndexer.invalidateUserCache(auth.userId);
       res.json({ ok: true });
     } catch {
       res.status(500).json({ error: 'Failed to delete persona.' });
@@ -1701,6 +1711,112 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     }
   });
 
+  // ---- Opt-In Semantic "Find That Moment" Search (Ollama nomic-embed-text + BYTEA) ----
+
+  router.get('/search/semantic/status', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    const rawPersonaId =
+      typeof req.query.personaId === 'string' ? req.query.personaId.trim().slice(0, 120) : '';
+    const personaId = rawPersonaId && rawPersonaId !== 'all' ? rawPersonaId : null;
+
+    try {
+      const status = await semanticIndexer.getStatus(getPool(), auth.userId, personaId);
+      res.json(status);
+    } catch {
+      res.status(500).json({ error: 'Failed to load semantic search status.' });
+    }
+  });
+
+  router.post('/search/semantic/index', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    const body =
+      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const rawPersonaId =
+      typeof body.personaId === 'string' ? body.personaId.trim().slice(0, 120) : '';
+    const personaId = rawPersonaId && rawPersonaId !== 'all' ? rawPersonaId : null;
+
+    try {
+      const result = await semanticIndexer.startIndexing(getPool(), auth.userId, personaId);
+      res.status(202).json(result);
+    } catch (err) {
+      if (err instanceof SemanticEmbedError) {
+        res.status(err.statusCode).json({
+          error: err.message,
+          enabled: semanticIndexer.isEnabled(),
+          code: err.code,
+        });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to start semantic indexing.' });
+    }
+  });
+
+  router.get('/search/semantic', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    if (!semanticIndexer.isEnabled()) {
+      res.status(503).json({
+        error: 'Semantic search is not enabled on this server (OLLAMA_EMBED_URL is unset).',
+        enabled: false,
+      });
+      return;
+    }
+
+    const q = normalizeMessageSearchQuery(req.query.q);
+    if (q.length < MIN_SEARCH_QUERY_LENGTH) {
+      res.status(400).json({
+        error: `Enter at least ${MIN_SEARCH_QUERY_LENGTH} characters for semantic search.`,
+      });
+      return;
+    }
+
+    const rawPersonaId =
+      typeof req.query.personaId === 'string' ? req.query.personaId.trim().slice(0, 120) : '';
+    const personaId = rawPersonaId && rawPersonaId !== 'all' ? rawPersonaId : null;
+    const role = normalizeSearchRoleFilter(req.query.role);
+    const hasImage = parseSearchBooleanParam(req.query.hasImage);
+    const limit = clampSemanticSearchLimit(req.query.limit, DEFAULT_SEMANTIC_SEARCH_LIMIT);
+
+    const controller = new AbortController();
+    const handleResponseClose = () => {
+      if (!res.writableEnded) {
+        controller.abort();
+      }
+    };
+    res.on('close', handleResponseClose);
+
+    try {
+      const response = await semanticIndexer.searchUserMessages(
+        getPool(),
+        auth.userId,
+        { q, personaId, role, hasImage, limit },
+        controller.signal
+      );
+      if (!res.writableEnded) {
+        res.json(response);
+      }
+    } catch (err) {
+      if (controller.signal.aborted || res.writableEnded) {
+        return;
+      }
+      if (err instanceof SemanticEmbedError) {
+        res.status(err.statusCode).json({
+          error: err.message,
+          code: err.code,
+        });
+        return;
+      }
+      res.status(500).json({ error: 'Semantic search failed.' });
+    } finally {
+      res.off('close', handleResponseClose);
+    }
+  });
+
   router.get(
     '/personas/:id/messages/around/:messageId',
     async (req: RequestWithAuth, res: Response) => {
@@ -1866,6 +1982,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         );
       }
 
+      semanticIndexer.invalidateUserCache(auth.userId);
+
       res.status(201).json({
         ok: true,
         savedCount: sanitized.length,
@@ -1899,6 +2017,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
          WHERE user_id = $1 AND id = $2`,
         [auth.userId, personaId]
       );
+      semanticIndexer.invalidateUserCache(auth.userId);
       res.json({ ok: true });
     } catch {
       res.status(500).json({ error: 'Failed to delete message.' });
@@ -1921,6 +2040,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         'UPDATE personas SET last_message_at = NULL WHERE user_id = $1 AND id = $2',
         [auth.userId, personaId]
       );
+      semanticIndexer.invalidateUserCache(auth.userId);
       res.json({ ok: true });
     } catch {
       res.status(500).json({ error: 'Failed to clear chat history.' });
@@ -2793,6 +2913,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
            WHERE user_id = $1 AND id = $2`,
           [userId, personaId, modelCreatedAt]
         );
+        semanticIndexer.invalidateUserCache(userId);
         touchUserLastActive(userId);
       }
 
@@ -2932,6 +3053,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           [auth.userId, personaId]
         );
         await client.query('COMMIT');
+        semanticIndexer.invalidateUserCache(auth.userId);
 
         const existingPrefs = memRes.rows[0];
         res.json({
@@ -2953,6 +3075,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       }
 
       await client.query('COMMIT');
+      semanticIndexer.invalidateUserCache(auth.userId);
       res.json({ ok: true, scope });
     } catch {
       await client.query('ROLLBACK').catch(() => {});
@@ -3211,6 +3334,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       }
 
       await client.query('COMMIT');
+      semanticIndexer.invalidateUserCache(auth.userId);
       res.json({
         ok: true,
         importedPersonas,

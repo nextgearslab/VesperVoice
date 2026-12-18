@@ -337,6 +337,23 @@ CREATE INDEX IF NOT EXISTS idx_pinned_messages_user_persona_pinned
 ALTER TABLE call_summaries ADD COLUMN IF NOT EXISTS start_message_id TEXT NULL;
 ALTER TABLE call_summaries ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ NULL;
 ALTER TABLE call_summaries ADD COLUMN IF NOT EXISTS duration_seconds INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS message_embeddings (
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  persona_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  model TEXT NOT NULL,
+  dims INTEGER NOT NULL,
+  embedding BYTEA NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, persona_id, message_id),
+  FOREIGN KEY (user_id, persona_id, message_id)
+    REFERENCES messages(user_id, persona_id, id)
+    ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_message_embeddings_user_model
+  ON message_embeddings(user_id, model);
 `;
 
 export async function initDatabase(): Promise<{ configured: boolean; connected: boolean }> {
