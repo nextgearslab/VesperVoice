@@ -29,24 +29,34 @@ import {
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   FocusEvent as ReactFocusEvent,
+  MouseEvent as ReactMouseEvent,
   PointerEvent as ReactPointerEvent,
   ReactNode,
 } from 'react';
 import type { CallStatus } from '../hooks/useLiveVoiceCall';
 import {
+  cancelCaptionDeleteConfirm,
   computeDistanceFromBottom,
   computeHonestMessageCounts,
+  confirmCaptionDelete,
+  DELETE_CONFIRM_AUTO_RESET_MS,
+  dismissCaptionActions,
   formatCaptionTime,
   formatMessageCount,
   groupCaptionsWithDayDividers,
+  INITIAL_CAPTION_ACTION_STATE,
+  isCaptionActionsRevealed,
   isDividerEntry,
+  requestCaptionDeleteConfirm,
   resolveCaptionTimestamp,
   shouldPauseAutoScrollOnScroll,
   shouldResumeAutoScrollOnScroll,
+  shouldToggleCaptionActionsOnBubbleTap,
   stripInlineFormatting,
+  toggleCaptionActionReveal,
   tokenizeInlineFormattingWithHighlight,
 } from '../utils/captions';
-import type { CaptionEntry, HighlightedInlineToken } from '../utils/captions';
+import type { CaptionActionState, CaptionEntry, HighlightedInlineToken } from '../utils/captions';
 import type { ContextWindowBoundaryResult } from '../utils/contextWindow';
 import {
   buildSearchSnippet,
@@ -115,6 +125,36 @@ function prefersReducedMotion(): boolean {
     return false;
   }
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+function isInteractiveCaptionTarget(target: EventTarget | null): boolean {
+  const el =
+    target instanceof Element
+      ? target
+      : target instanceof Node
+        ? target.parentElement
+        : null;
+  if (!el) return false;
+  return Boolean(
+    el.closest(
+      'a, button, input, textarea, select, [role="button"], [data-caption-action-controls="true"]'
+    )
+  );
+}
+
+function hasActiveWindowTextSelection(): boolean {
+  if (typeof window === 'undefined' || typeof window.getSelection !== 'function') {
+    return false;
+  }
+  const selection = window.getSelection();
+  return Boolean(selection && !selection.isCollapsed && selection.toString().trim().length > 0);
+}
+
+function isCoarsePointerDevice(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  return window.matchMedia('(hover: none) and (pointer: coarse)').matches;
 }
 
 function supportsNativePopover(el: HTMLDivElement | null): boolean {
@@ -554,6 +594,17 @@ export function LiveCaptions({
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [copiedCaptionId, setCopiedCaptionId] = useState<string | null>(null);
+  const [captionActionState, setCaptionActionState] = useState<CaptionActionState>(
+    INITIAL_CAPTION_ACTION_STATE
+  );
+  const captionActionStateRef = useRef(captionActionState);
+  captionActionStateRef.current = captionActionState;
+  const bubblePointerDownRef = useRef<{
+    captionId: string;
+    pointerType: string;
+    x: number;
+    y: number;
+  } | null>(null);
   const [remoteSearchActive, setRemoteSearchActive] = useState(false);
   const [remoteSearchQuery, setRemoteSearchQuery] = useState('');
   const [remoteSearchResults, setRemoteSearchResults] = useState<MessageSearchResultItem[]>([]);
@@ -761,6 +812,8 @@ export function LiveCaptions({
     setConfirmingReset(null);
     setConfirmingSwitchCall(false);
     setLightboxImage(null);
+    setCaptionActionState(dismissCaptionActions());
+    bubblePointerDownRef.current = null;
     pendingPrependAnchorRef.current = null;
     // When switching personas (without an active jump target), snap cleanly to latest captions
     if (
@@ -827,6 +880,60 @@ export function LiveCaptions({
       clearRemoteSearch();
     }
   }, [clearRemoteSearch, remoteSearchActive, remoteSearchQuery, trimmedSearch]);
+
+  useEffect(() => {
+    if (showRemoteSearchResults || isViewingHistoricalJump) {
+      setCaptionActionState(dismissCaptionActions());
+    }
+  }, [isViewingHistoricalJump, showRemoteSearchResults]);
+
+  const hasOpenCaptionActions =
+    captionActionState.activeActionCaptionId !== null ||
+    captionActionState.confirmingDeleteCaptionId !== null;
+
+  // Dismiss touch-revealed actions or inline delete confirmation on outside tap or Escape
+  useEffect(() => {
+    if (!hasOpenCaptionActions) return;
+    const handleOutsidePointerDown = (event: PointerEvent) => {
+      const current = captionActionStateRef.current;
+      const activeId = current.confirmingDeleteCaptionId ?? current.activeActionCaptionId;
+      if (!activeId) return;
+      const targetEl =
+        event.target instanceof Element
+          ? event.target
+          : event.target instanceof Node
+            ? event.target.parentElement
+            : null;
+      const articleEl = targetEl?.closest<HTMLElement>('[data-caption-id]');
+      if (articleEl?.dataset.captionId === activeId) {
+        return;
+      }
+      setCaptionActionState(dismissCaptionActions());
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setCaptionActionState(dismissCaptionActions());
+      }
+    };
+    document.addEventListener('pointerdown', handleOutsidePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handleOutsidePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [hasOpenCaptionActions]);
+
+  // Auto-reset 2-step inline delete confirmation after ~4s if not confirmed
+  useEffect(() => {
+    const confirmingId = captionActionState.confirmingDeleteCaptionId;
+    if (!confirmingId) return;
+    const timerId = window.setTimeout(() => {
+      setCaptionActionState((prev) => cancelCaptionDeleteConfirm(prev, confirmingId));
+    }, DELETE_CONFIRM_AUTO_RESET_MS);
+    return () => {
+      window.clearTimeout(timerId);
+    };
+  }, [captionActionState.confirmingDeleteCaptionId]);
 
   // Pause auto-scroll cleanly while inspecting a read-only historical jump slice
   useEffect(() => {
@@ -925,6 +1032,7 @@ export function LiveCaptions({
   }, []);
 
   const handleCopyCaption = async (entry: CaptionEntry) => {
+    setCaptionActionState((prev) => cancelCaptionDeleteConfirm(prev, entry.id));
     const text = entry.text.trim();
     if (!text) return;
     try {
@@ -952,6 +1060,73 @@ export function LiveCaptions({
       // Ignore clipboard permission errors cleanly
     }
   };
+
+  const handleCaptionBubblePointerDown = useCallback(
+    (captionId: string, event: ReactPointerEvent<HTMLElement>) => {
+      bubblePointerDownRef.current = {
+        captionId,
+        pointerType: event.pointerType,
+        x: event.clientX,
+        y: event.clientY,
+      };
+    },
+    []
+  );
+
+  const handleCaptionBubbleClick = useCallback(
+    (captionId: string, hasAnyActions: boolean, event: ReactMouseEvent<HTMLElement>) => {
+      const pointerInfo =
+        bubblePointerDownRef.current?.captionId === captionId
+          ? bubblePointerDownRef.current
+          : null;
+      bubblePointerDownRef.current = null;
+
+      if (!hasAnyActions) return;
+
+      const movedTooFar = pointerInfo
+        ? Math.hypot(event.clientX - pointerInfo.x, event.clientY - pointerInfo.y) > 10
+        : false;
+
+      if (
+        !shouldToggleCaptionActionsOnBubbleTap({
+          pointerType: pointerInfo?.pointerType,
+          isCoarsePointer: isCoarsePointerDevice(),
+          isInteractiveTarget: isInteractiveCaptionTarget(event.target),
+          hasTextSelection: hasActiveWindowTextSelection(),
+          movedTooFar,
+        })
+      ) {
+        return;
+      }
+
+      setCaptionActionState((prev) => toggleCaptionActionReveal(prev, captionId));
+    },
+    []
+  );
+
+  const handleCaptionPointerLeave = useCallback(
+    (captionId: string, event: ReactPointerEvent<HTMLElement>) => {
+      if (event.pointerType === 'mouse') {
+        setCaptionActionState((prev) => cancelCaptionDeleteConfirm(prev, captionId));
+      }
+    },
+    []
+  );
+
+  const handleRequestDeleteCaption = useCallback((captionId: string) => {
+    setCaptionActionState((prev) => requestCaptionDeleteConfirm(prev, captionId));
+  }, []);
+
+  const handleConfirmDeleteCaption = useCallback(
+    (captionId: string) => {
+      const result = confirmCaptionDelete(captionActionStateRef.current, captionId);
+      setCaptionActionState(result.nextState);
+      if (result.shouldDelete) {
+        onDeleteCaption(captionId);
+      }
+    },
+    [onDeleteCaption]
+  );
 
   const handleScroll = useCallback(() => {
     const el = scrollContainerRef.current;
@@ -1906,6 +2081,12 @@ export function LiveCaptions({
                 contextBoundary !== null &&
                 contextBoundary.beforeCaptionId === entry.id;
               const isPulsing = pulsingCaptionId === entry.id;
+              const hasCopyAction = entry.text.trim().length > 0;
+              const hasDeleteAction = !isViewingHistoricalJump;
+              const hasAnyActions = hasCopyAction || hasDeleteAction;
+              const isActionsRevealed = isCaptionActionsRevealed(captionActionState, entry.id);
+              const isConfirmingDelete = captionActionState.confirmingDeleteCaptionId === entry.id;
+              const isCopied = copiedCaptionId === entry.id;
               return (
                 <Fragment key={entry.id}>
                   {showContextBoundaryBefore && (
@@ -1914,9 +2095,13 @@ export function LiveCaptions({
                   <article
                     data-caption-id={entry.id}
                     data-testid={`caption-entry-${entry.id}`}
+                    data-actions-revealed={isActionsRevealed ? 'true' : undefined}
+                    onPointerDown={(event) => handleCaptionBubblePointerDown(entry.id, event)}
+                    onClick={(event) => handleCaptionBubbleClick(entry.id, hasAnyActions, event)}
+                    onPointerLeave={(event) => handleCaptionPointerLeave(entry.id, event)}
                     className={`group relative min-w-0 rounded-xl px-2.5 py-1.5 transition-colors hover:bg-white/[0.03] ${
-                      isPulsing ? 'animate-jump-highlight' : ''
-                    }`}
+                      isActionsRevealed ? 'bg-white/[0.04]' : ''
+                    } ${isPulsing ? 'animate-jump-highlight' : ''}`}
                   >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
@@ -2004,25 +2189,31 @@ export function LiveCaptions({
                       )}
                     </div>
 
-                    <div className="mt-0.5 flex shrink-0 items-center gap-0.5">
-                      {entry.text.trim().length > 0 && (
+                    <div
+                      data-caption-action-controls="true"
+                      className="mt-0.5 flex shrink-0 items-center gap-0.5"
+                    >
+                      {hasCopyAction && !isConfirmingDelete && (
                         <button
                           type="button"
-                          onClick={() => void handleCopyCaption(entry)}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            void handleCopyCaption(entry);
+                          }}
                           data-testid={`copy-caption-${entry.id}`}
                           aria-label={
-                            copiedCaptionId === entry.id
-                              ? 'Copied caption'
-                              : `Copy caption from ${speakerLabel}`
+                            isCopied ? 'Copied caption' : `Copy caption from ${speakerLabel}`
                           }
-                          title={copiedCaptionId === entry.id ? 'Copied' : 'Copy caption'}
-                          className={`flex h-6 items-center justify-center gap-1 rounded-md px-1.5 text-[11px] transition-all focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
-                            copiedCaptionId === entry.id
-                              ? 'bg-[#182B20] text-[#57F287] opacity-100'
-                              : 'text-[#6D717A] opacity-0 hover:bg-[#232428] hover:text-[#F2F3F5] group-hover:opacity-100'
+                          title={isCopied ? 'Copied' : 'Copy caption'}
+                          className={`flex h-6 items-center justify-center gap-1 rounded-md px-1.5 text-[11px] transition-all focus-visible:pointer-events-auto focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
+                            isCopied
+                              ? 'pointer-events-auto bg-[#182B20] text-[#57F287] opacity-100'
+                              : isActionsRevealed
+                                ? 'pointer-events-auto text-[#8B909A] opacity-100 hover:bg-[#232428] hover:text-[#F2F3F5]'
+                                : 'pointer-events-none text-[#6D717A] opacity-0 hover:bg-[#232428] hover:text-[#F2F3F5] group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100'
                           }`}
                         >
-                          {copiedCaptionId === entry.id ? (
+                          {isCopied ? (
                             <>
                               <Check className="h-3 w-3" aria-hidden="true" />
                               <span>Copied</span>
@@ -2033,18 +2224,61 @@ export function LiveCaptions({
                         </button>
                       )}
 
-                      {!isViewingHistoricalJump && (
-                        <button
-                          type="button"
-                          onClick={() => onDeleteCaption(entry.id)}
-                          data-testid={`delete-caption-${entry.id}`}
-                          aria-label={`Delete caption from ${speakerLabel}: ${entry.text.slice(0, 40)}`}
-                          title="Delete this caption line from saved memory"
-                          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[#6D717A] opacity-0 transition-all hover:bg-[#2E1A1C] hover:text-[#F2797D] group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                      )}
+                      {hasDeleteAction &&
+                        (isConfirmingDelete ? (
+                          <div
+                            data-testid={`delete-confirm-group-${entry.id}`}
+                            className="pointer-events-auto inline-flex items-center gap-0.5 rounded-full border border-[#DA373C]/50 bg-[#2E1618]/95 p-0.5 opacity-100 shadow-xs"
+                          >
+                            <button
+                              type="button"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                handleConfirmDeleteCaption(entry.id);
+                              }}
+                              data-testid={`confirm-delete-caption-${entry.id}`}
+                              aria-label={`Confirm delete caption from ${speakerLabel}`}
+                              title="Click again to delete this caption line"
+                              className="inline-flex h-5 items-center gap-1 rounded-full bg-[#DA373C] px-2 text-[11px] font-semibold text-white transition-colors hover:bg-[#C12F34] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-white whitespace-nowrap"
+                            >
+                              <Trash2 className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                              <span>Delete?</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                setCaptionActionState((prev) =>
+                                  cancelCaptionDeleteConfirm(prev, entry.id)
+                                );
+                              }}
+                              data-testid={`cancel-delete-caption-${entry.id}`}
+                              aria-label="Cancel delete"
+                              title="Cancel delete"
+                              className="flex h-5 w-5 items-center justify-center rounded-full text-[#C9A3A5] transition-colors hover:bg-white/[0.1] hover:text-white focus-visible:outline-2 focus-visible:outline-white"
+                            >
+                              <X className="h-3 w-3" aria-hidden="true" />
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              handleRequestDeleteCaption(entry.id);
+                            }}
+                            data-testid={`delete-caption-${entry.id}`}
+                            aria-label={`Delete caption from ${speakerLabel}: ${entry.text.slice(0, 40)}`}
+                            title="Delete this caption line from saved memory"
+                            className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-all hover:bg-[#2E1A1C] hover:text-[#F2797D] focus-visible:pointer-events-auto focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
+                              isActionsRevealed
+                                ? 'pointer-events-auto text-[#8B909A] opacity-100'
+                                : 'pointer-events-none text-[#6D717A] opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100'
+                            }`}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        ))}
                     </div>
                   </div>
                 </article>

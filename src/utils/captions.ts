@@ -1125,3 +1125,136 @@ export function reconcileTotalMessageCountOnCaptionsChange(params: {
     hasOlderMessages: nextHasOlder,
   };
 }
+
+export const DELETE_CONFIRM_AUTO_RESET_MS = 4000;
+
+export interface CaptionActionState {
+  activeActionCaptionId: string | null;
+  confirmingDeleteCaptionId: string | null;
+}
+
+export const INITIAL_CAPTION_ACTION_STATE: CaptionActionState = {
+  activeActionCaptionId: null,
+  confirmingDeleteCaptionId: null,
+};
+
+/**
+ * Determines whether tapping/clicking a message bubble should toggle touch tap-to-reveal
+ * controls without interfering with desktop mouse clicks, links, buttons, image thumbnails,
+ * drag-scrolling, or text selection.
+ */
+export function shouldToggleCaptionActionsOnBubbleTap(params: {
+  pointerType: string | null | undefined;
+  isCoarsePointer?: boolean;
+  isInteractiveTarget: boolean;
+  hasTextSelection: boolean;
+  movedTooFar?: boolean;
+}): boolean {
+  if (params.isInteractiveTarget || params.hasTextSelection || params.movedTooFar) {
+    return false;
+  }
+  if (params.pointerType === 'touch' || params.pointerType === 'pen') {
+    return true;
+  }
+  if (!params.pointerType && params.isCoarsePointer) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Toggles touch tap-to-reveal controls for `captionId`.
+ * Tapping the same caption dismisses both its revealed actions and any pending delete confirm;
+ * tapping a different caption switches focus to the new caption and clears prior delete confirm.
+ */
+export function toggleCaptionActionReveal(
+  state: CaptionActionState,
+  captionId: string
+): CaptionActionState {
+  if (!captionId) {
+    return INITIAL_CAPTION_ACTION_STATE;
+  }
+  if (state.activeActionCaptionId === captionId) {
+    return {
+      activeActionCaptionId: null,
+      confirmingDeleteCaptionId:
+        state.confirmingDeleteCaptionId === captionId ? null : state.confirmingDeleteCaptionId,
+    };
+  }
+  return {
+    activeActionCaptionId: captionId,
+    confirmingDeleteCaptionId: null,
+  };
+}
+
+/**
+ * Step 1 of 2-step inline delete confirmation: arms confirmation for `captionId` without deleting.
+ * Preserves touch-revealed state if this caption was already revealed, without leaving a sticky
+ * mobile reveal behind on desktop hover clicks.
+ */
+export function requestCaptionDeleteConfirm(
+  state: CaptionActionState,
+  captionId: string
+): CaptionActionState {
+  if (!captionId) return state;
+  return {
+    activeActionCaptionId: state.activeActionCaptionId === captionId ? captionId : null,
+    confirmingDeleteCaptionId: captionId,
+  };
+}
+
+/**
+ * Step 2 of 2-step inline delete confirmation: only permits deletion when `captionId` is
+ * actively armed in `confirmingDeleteCaptionId`, then resets action state cleanly.
+ */
+export function confirmCaptionDelete(
+  state: CaptionActionState,
+  captionId: string
+): { nextState: CaptionActionState; shouldDelete: boolean } {
+  if (!captionId || state.confirmingDeleteCaptionId !== captionId) {
+    return { nextState: state, shouldDelete: false };
+  }
+  return {
+    nextState: INITIAL_CAPTION_ACTION_STATE,
+    shouldDelete: true,
+  };
+}
+
+/**
+ * Cancels pending inline delete confirmation (on cancel button, 4s timeout, copy click, or
+ * desktop mouse-leave) while preserving touch-revealed Copy/Delete controls if active.
+ */
+export function cancelCaptionDeleteConfirm(
+  state: CaptionActionState,
+  captionId?: string | null
+): CaptionActionState {
+  if (!state.confirmingDeleteCaptionId) return state;
+  if (captionId && state.confirmingDeleteCaptionId !== captionId) return state;
+  return {
+    ...state,
+    confirmingDeleteCaptionId: null,
+  };
+}
+
+/**
+ * Dismisses all revealed caption actions and pending delete confirmations (outside tap, Esc,
+ * persona switch, or view mode change).
+ */
+export function dismissCaptionActions(): CaptionActionState {
+  return INITIAL_CAPTION_ACTION_STATE;
+}
+
+/**
+ * Returns true when a caption's action controls must be explicitly visible and interactive
+ * (touch-revealed or armed for 2-step delete confirmation).
+ */
+export function isCaptionActionsRevealed(
+  state: CaptionActionState,
+  captionId: string
+): boolean {
+  if (!captionId) return false;
+  return (
+    state.activeActionCaptionId === captionId ||
+    state.confirmingDeleteCaptionId === captionId
+  );
+}
