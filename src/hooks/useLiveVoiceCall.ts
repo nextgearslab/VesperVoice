@@ -122,7 +122,7 @@ export interface UseLiveVoiceCallParams {
   activePersona: Persona;
   composedSystemInstruction?: string;
   /** Optional fresh resolver invoked at Start Call / reconnect so local date & time are never stale. */
-  resolveSystemInstruction?: () => string;
+  resolveSystemInstruction?: (personaId?: string) => string;
   customApiKey: string;
   liveModel: LiveModelId;
   micDeviceId: string;
@@ -175,7 +175,7 @@ export interface UseLiveVoiceCallResult {
   watchNextFrameSeconds: number | null;
   activityEvents: ActivityEvent[];
   errorMessage: string | null;
-  startCall: () => Promise<void>;
+  startCall: (personaOverride?: Persona) => Promise<void>;
   endCall: () => void;
   reconnectCall: () => void;
   toggleMute: () => void;
@@ -269,7 +269,9 @@ export function useLiveVoiceCall({
   const composedSystemInstructionRef = useRef<string | undefined>(composedSystemInstruction);
   composedSystemInstructionRef.current = composedSystemInstruction;
 
-  const resolveSystemInstructionRef = useRef<(() => string) | undefined>(resolveSystemInstruction);
+  const resolveSystemInstructionRef = useRef<((personaId?: string) => string) | undefined>(
+    resolveSystemInstruction
+  );
   resolveSystemInstructionRef.current = resolveSystemInstruction;
 
   const customApiKeyRef = useRef(customApiKey);
@@ -752,17 +754,19 @@ export function useLiveVoiceCall({
     [closeCurrentWebSocketCleanly, logActivityEvent, releaseWakeLock, stopScreenWatch, stopTimers]
   );
 
-  // Sync ref and cleanly end any active call whenever the active persona changes
+  // Sync ref and only tear down if the call owner persona itself unexpectedly changes mid-call
   const prevPersonaIdRef = useRef<string>(activePersona.id);
   useEffect(() => {
     if (prevPersonaIdRef.current !== activePersona.id) {
       prevPersonaIdRef.current = activePersona.id;
-      if (callActiveRef.current) {
+      if (callActiveRef.current && callPersonaIdRef.current !== activePersona.id) {
         teardownCall(true, false);
       }
       setErrorMessage(null);
-      resumptionHandleRef.current = activePersona.resumptionHandle;
-      setHasResumptionHandle(Boolean(activePersona.resumptionHandle));
+      if (!callActiveRef.current) {
+        resumptionHandleRef.current = activePersona.resumptionHandle;
+        setHasResumptionHandle(Boolean(activePersona.resumptionHandle));
+      }
     } else if (!callActiveRef.current) {
       resumptionHandleRef.current = activePersona.resumptionHandle;
       setHasResumptionHandle(Boolean(activePersona.resumptionHandle));
@@ -815,7 +819,7 @@ export function useLiveVoiceCall({
             liveModel: selectedModel,
             voiceName: persona.voiceName,
             systemInstruction:
-              resolveSystemInstructionRef.current?.() ??
+              resolveSystemInstructionRef.current?.(targetPersonaId) ??
               composedSystemInstructionRef.current ??
               persona.systemInstruction,
             googleSearchEnabled: googleSearchEnabledRef.current,
@@ -1246,10 +1250,14 @@ export function useLiveVoiceCall({
     }, MANUAL_RECONNECT_WAIT_MS);
   }, [closeCurrentWebSocketCleanly, logActivityEvent, openWebSocket, stopThinkingTimer]);
 
-  const startCall = useCallback(async () => {
+  const startCall = useCallback(async (personaOverride?: Persona) => {
     if (callActiveRef.current) return;
 
-    const persona = activePersonaRef.current;
+    const persona = personaOverride ?? activePersonaRef.current;
+    prevPersonaIdRef.current = persona.id;
+    activePersonaRef.current = persona;
+    resumptionHandleRef.current = persona.resumptionHandle;
+    setHasResumptionHandle(Boolean(persona.resumptionHandle));
     setErrorMessage(null);
     setStatus('connecting');
     setIsLoadingMemory(false);
@@ -1426,7 +1434,7 @@ export function useLiveVoiceCall({
     // Resume Memory on Start Call: if this persona already has saved captions,
     // insert a subtle divider and silently seed the new session with the last 30 lines
     // via sendClientContent (turnComplete: false) so the AI remembers without auto-speaking.
-    const existingSpokenHistory = extractSpokenCaptions(activePersonaRef.current.captions, 30);
+    const existingSpokenHistory = extractSpokenCaptions(persona.captions, 30);
     if (existingSpokenHistory.length > 0) {
       setLoadingMemoryLines(existingSpokenHistory.length);
       onUpdateCaptionsRef.current(persona.id, (prev) => appendCallMemoryDivider(prev));

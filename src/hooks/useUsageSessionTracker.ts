@@ -21,6 +21,7 @@ import type { UsageSessionTelemetryCounters } from '../utils/usageTracking';
 
 interface ActiveUsageSession {
   id: string | null;
+  personaId: string;
   startedAtMs: number;
   startPromise: Promise<string | null>;
   ending: boolean;
@@ -155,6 +156,14 @@ export function useUsageSessionTracker({
   // Main call lifecycle edge tracker (start / end) — runs BEFORE the vision latch effect
   // so `sessionRef.current` is always initialized before any same-render latch runs.
   useEffect(() => {
+    if (
+      sessionRef.current &&
+      !sessionRef.current.ending &&
+      sessionRef.current.personaId !== personaId
+    ) {
+      flushEndUsageSession();
+    }
+
     const action = nextUsageAction({
       hasActiveSession: sessionRef.current !== null,
       canTrack,
@@ -171,6 +180,7 @@ export function useUsageSessionTracker({
       const initialCamera = isWatchingCameraRef.current;
       const entry: ActiveUsageSession = {
         id: null,
+        personaId,
         startedAtMs,
         startPromise: Promise.resolve(null),
         ending: false,

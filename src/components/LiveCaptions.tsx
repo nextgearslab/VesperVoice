@@ -11,6 +11,7 @@ import {
   Mic,
   Pause,
   Phone,
+  PhoneForwarded,
   RotateCcw,
   Search,
   SendHorizontal,
@@ -35,6 +36,7 @@ import {
   tokenizeInlineFormattingWithHighlight,
 } from '../utils/captions';
 import type { CaptionEntry, HighlightedInlineToken } from '../utils/captions';
+import { resolveCallSwitchPrompt } from '../utils/persistentCall';
 import type { Persona } from '../utils/personaStorage';
 import type { VoiceEngineMode } from '../utils/settingsStorage';
 import { hexToRgba } from '../utils/visualizerMath';
@@ -95,7 +97,9 @@ interface LiveCaptionsProps {
   captions: CaptionEntry[];
   status: CallStatus;
   voiceMode?: VoiceEngineMode;
+  otherCallPersonaName?: string | null;
   onStartCall?: () => void;
+  onConfirmSwitchCall?: () => void;
   onCustomize?: () => void;
   modeSwitcher?: ReactNode;
   composerAccessory?: ReactNode;
@@ -113,7 +117,9 @@ export function LiveCaptions({
   captions,
   status,
   voiceMode = 'live1',
+  otherCallPersonaName = null,
   onStartCall,
+  onConfirmSwitchCall,
   onCustomize,
   modeSwitcher,
   composerAccessory,
@@ -150,6 +156,7 @@ export function LiveCaptions({
   const [lightboxImage, setLightboxImage] = useState<TranscriptLightboxImage | null>(null);
   const [resetMenuOpen, setResetMenuOpen] = useState(false);
   const [confirmingReset, setConfirmingReset] = useState<'clear_chat' | 'full_reset' | null>(null);
+  const [confirmingSwitchCall, setConfirmingSwitchCall] = useState(false);
   const [draftText, setDraftText] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -159,7 +166,15 @@ export function LiveCaptions({
   const hasTranscript = captions.length > 0;
   const canResetAny = hasTranscript || hasPersonaMemory;
   const isCallActive = status !== 'idle';
-  const canSendLive = status === 'connected';
+  const isBrowsingOtherDuringCall = Boolean(otherCallPersonaName && onConfirmSwitchCall);
+  const canSendLive = status === 'connected' && !isBrowsingOtherDuringCall;
+  const switchPrompt = resolveCallSwitchPrompt({
+    isCallActive: isBrowsingOtherDuringCall,
+    callPersonaId: isBrowsingOtherDuringCall ? '__other__' : null,
+    callPersonaName: otherCallPersonaName,
+    viewedPersonaId: persona.id,
+    viewedPersonaName: personaName,
+  });
   const trimmedSearch = searchQuery.trim();
   const isFiltering = trimmedSearch.length > 0;
   const isFilteringRef = useRef(isFiltering);
@@ -216,6 +231,7 @@ export function LiveCaptions({
   useEffect(() => {
     setResetMenuOpen(false);
     setConfirmingReset(null);
+    setConfirmingSwitchCall(false);
     setLightboxImage(null);
     // When switching personas, snap cleanly to the latest captions if Follow wasn't manually disabled
     if (pauseReasonRef.current !== 'manual_off') {
@@ -226,6 +242,23 @@ export function LiveCaptions({
       scheduleScrollToBottom('auto');
     }
   }, [persona.id, scheduleScrollToBottom]);
+
+  useEffect(() => {
+    if (!isBrowsingOtherDuringCall) {
+      setConfirmingSwitchCall(false);
+    }
+  }, [isBrowsingOtherDuringCall]);
+
+  useEffect(() => {
+    if (!confirmingSwitchCall) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setConfirmingSwitchCall(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [confirmingSwitchCall]);
 
   useEffect(() => {
     if (!resetMenuOpen) return;
@@ -767,38 +800,84 @@ export function LiveCaptions({
               )}
 
               <p className="mt-3.5 max-w-xs text-xs leading-relaxed text-[#8B909A] sm:text-sm">
-                {status === 'idle'
-                  ? `Hop on a call to hang out with ${personaName}. Live captions and memory build here automatically.`
-                  : status === 'connecting'
-                    ? 'Connecting to voice channel...'
-                    : isDuplex
-                      ? 'Channel is live. Start speaking or share your screen at 1 FPS.'
-                      : 'Channel is live. Start speaking, type below, or paste an image.'}
+                {isBrowsingOtherDuringCall
+                  ? `You're currently in a call with ${otherCallPersonaName}. Switch calls whenever you want to hang out with ${personaName}.`
+                  : status === 'idle'
+                    ? `Hop on a call to hang out with ${personaName}. Live captions and memory build here automatically.`
+                    : status === 'connecting'
+                      ? 'Connecting to voice channel...'
+                      : isDuplex
+                        ? 'Channel is live. Start speaking or share your screen at 1 FPS.'
+                        : 'Channel is live. Start speaking, type below, or paste an image.'}
               </p>
 
-              {status === 'idle' && (onStartCall || onCustomize) && (
-                <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
-                  {onStartCall && (
-                    <button
-                      type="button"
-                      onClick={onStartCall}
-                      data-testid="welcome-start-call-button"
-                      className="inline-flex h-10 items-center justify-center gap-2 rounded-full bg-[#23A55A] px-5 text-sm font-semibold text-white shadow-[0_6px_20px_rgba(35,165,90,0.3)] transition-all hover:bg-[#1E8E4C] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap"
+              {status === 'idle' && (isBrowsingOtherDuringCall || onStartCall || onCustomize) && (
+                <div className="mt-6 flex w-full flex-col items-center gap-2.5">
+                  {isBrowsingOtherDuringCall && confirmingSwitchCall ? (
+                    <div
+                      data-testid="welcome-switch-confirm"
+                      className="w-full rounded-2xl border border-[#23A55A]/40 bg-[#15221B]/95 px-4 py-3 text-center"
                     >
-                      <Phone className="h-4 w-4" aria-hidden="true" />
-                      <span>Start Voice Call</span>
-                    </button>
-                  )}
-                  {onCustomize && (
-                    <button
-                      type="button"
-                      onClick={onCustomize}
-                      data-testid="welcome-customize-button"
-                      className="inline-flex h-10 items-center justify-center gap-1.5 rounded-full border border-hairline bg-white/[0.04] px-4 text-sm font-medium text-[#DBDEE1] transition-colors hover:bg-white/[0.09] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
-                    >
-                      <SlidersHorizontal className="h-3.5 w-3.5 text-[#949BA4]" aria-hidden="true" />
-                      <span>Customize</span>
-                    </button>
+                      <p className="text-xs font-medium text-[#E3E5E8]">
+                        {switchPrompt.confirmMessage}
+                      </p>
+                      <div className="mt-2.5 flex items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmingSwitchCall(false)}
+                          className="inline-flex h-8 items-center justify-center rounded-full border border-hairline bg-white/[0.04] px-3.5 text-xs font-medium text-[#B5BAC1] transition-colors hover:bg-white/[0.09] hover:text-white"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="confirm-switch-call-button"
+                          onClick={() => {
+                            setConfirmingSwitchCall(false);
+                            onConfirmSwitchCall?.();
+                          }}
+                          className="inline-flex h-8 items-center justify-center gap-1.5 rounded-full bg-[#23A55A] px-4 text-xs font-semibold text-white shadow-[0_4px_14px_rgba(35,165,90,0.3)] transition-colors hover:bg-[#1E8E4C] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap"
+                        >
+                          <PhoneForwarded className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Switch Call</span>
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center justify-center gap-2.5">
+                      {isBrowsingOtherDuringCall ? (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmingSwitchCall(true)}
+                          data-testid="welcome-switch-call-button"
+                          className="inline-flex h-10 items-center justify-center gap-2 rounded-full bg-[#23A55A] px-5 text-sm font-semibold text-white shadow-[0_6px_20px_rgba(35,165,90,0.3)] transition-all hover:bg-[#1E8E4C] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap"
+                        >
+                          <PhoneForwarded className="h-4 w-4" aria-hidden="true" />
+                          <span>{switchPrompt.buttonLabel}</span>
+                        </button>
+                      ) : onStartCall ? (
+                        <button
+                          type="button"
+                          onClick={onStartCall}
+                          data-testid="welcome-start-call-button"
+                          className="inline-flex h-10 items-center justify-center gap-2 rounded-full bg-[#23A55A] px-5 text-sm font-semibold text-white shadow-[0_6px_20px_rgba(35,165,90,0.3)] transition-all hover:bg-[#1E8E4C] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap"
+                        >
+                          <Phone className="h-4 w-4" aria-hidden="true" />
+                          <span>Start Voice Call</span>
+                        </button>
+                      ) : null}
+                      {onCustomize && (
+                        <button
+                          type="button"
+                          onClick={onCustomize}
+                          data-testid="welcome-customize-button"
+                          className="inline-flex h-10 items-center justify-center gap-1.5 rounded-full border border-hairline bg-white/[0.04] px-4 text-sm font-medium text-[#DBDEE1] transition-colors hover:bg-white/[0.09] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
+                        >
+                          <SlidersHorizontal className="h-3.5 w-3.5 text-[#949BA4]" aria-hidden="true" />
+                          <span>Customize</span>
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               )}
@@ -1034,75 +1113,129 @@ export function LiveCaptions({
         onClose={() => setLightboxImage(null)}
       />
 
-      {/* Sleek Bottom Composer + Optional Idle Start Call Accessory */}
+      {/* Sleek Bottom Composer + Optional Idle Start / Switch Call Accessory */}
       {!hideComposer && (
         <div className="shrink-0 pt-2">
-          <div className="vesper-frost-surface flex flex-col gap-2 rounded-2xl border border-hairline bg-elevated/90 p-2 shadow-[0_8px_28px_rgba(0,0,0,0.28)] backdrop-blur-md sm:flex-row sm:items-center sm:gap-2.5 sm:px-3 sm:py-2">
-            {isDuplex ? (
-              <div
-                data-testid="duplex-voice-only-hint"
-                className="flex min-h-[36px] min-w-0 flex-1 items-center gap-2 px-2 text-xs text-[#8B909A]"
-              >
-                <Mic className="h-3.5 w-3.5 shrink-0 text-[#6E737E]" aria-hidden="true" />
-                <span className="truncate">Duplex 1 is voice + live screen share only</span>
+          {isBrowsingOtherDuringCall && confirmingSwitchCall ? (
+            <div
+              data-testid="composer-switch-confirm"
+              className="vesper-frost-surface animate-stage-reveal flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[#23A55A]/45 bg-[#15221B]/95 px-3.5 py-2.5 shadow-[0_8px_28px_rgba(0,0,0,0.32)] backdrop-blur-md"
+            >
+              <div className="flex min-w-0 items-center gap-2 text-xs sm:text-sm">
+                <PhoneForwarded className="h-4 w-4 shrink-0 text-[#57F287]" aria-hidden="true" />
+                <span className="font-medium text-[#F2F3F5]">{switchPrompt.confirmMessage}</span>
               </div>
-            ) : (
-              <form
-                onSubmit={handleSubmitText}
-                className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2"
-              >
-                <input
-                  ref={imageInputRef}
-                  type="file"
-                  accept="image/*"
-                  onChange={handleImageFileChange}
-                  aria-label="Upload image to call"
-                  className="sr-only"
-                />
+              <div className="flex shrink-0 items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() => imageInputRef.current?.click()}
-                  disabled={!canSendLive}
-                  aria-label="Send an image"
-                  title="Upload image (max 768px JPEG) or press Ctrl+V anywhere"
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#8B909A] transition-colors hover:bg-white/[0.07] hover:text-[#F2F3F5] disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                  onClick={() => setConfirmingSwitchCall(false)}
+                  className="inline-flex h-8 items-center justify-center rounded-full border border-hairline bg-white/[0.04] px-3 text-xs font-medium text-[#B5BAC1] transition-colors hover:bg-white/[0.09] hover:text-white whitespace-nowrap"
                 >
-                  <ImagePlus className="h-4 w-4" aria-hidden="true" />
+                  Cancel
                 </button>
-
-                <input
-                  type="text"
-                  value={draftText}
-                  onChange={(e) => setDraftText(e.target.value)}
-                  disabled={!canSendLive}
-                  placeholder={
-                    canSendLive
-                      ? 'Message, paste a link, or Ctrl+V an image...'
-                      : `Start a call to message ${personaName}...`
-                  }
-                  aria-label="Send text message to voice call"
-                  className="min-w-0 flex-1 bg-transparent text-sm text-[#F2F3F5] placeholder-[#6E737E] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
-                />
-
-                {canSendLive && (
-                  <button
-                    type="submit"
-                    disabled={draftText.trim().length === 0}
-                    aria-label="Send message"
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#5865F2] text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-white/[0.06] disabled:text-[#6E737E] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
-                  >
-                    <SendHorizontal className="h-4 w-4" aria-hidden="true" />
-                  </button>
-                )}
-              </form>
-            )}
-
-            {composerAccessory && (
-              <div className="flex shrink-0 items-center justify-between gap-2 border-t border-hairline pt-2 sm:justify-end sm:border-t-0 sm:border-l sm:pt-0 sm:pl-2.5">
-                {composerAccessory}
+                <button
+                  type="button"
+                  data-testid="confirm-switch-call-button"
+                  onClick={() => {
+                    setConfirmingSwitchCall(false);
+                    onConfirmSwitchCall?.();
+                  }}
+                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-full bg-[#23A55A] px-3.5 text-xs font-semibold text-white shadow-[0_4px_14px_rgba(35,165,90,0.3)] transition-colors hover:bg-[#1E8E4C] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap"
+                >
+                  <PhoneForwarded className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Switch Call</span>
+                </button>
               </div>
-            )}
-          </div>
+            </div>
+          ) : (
+            <div className="vesper-frost-surface flex flex-col gap-2 rounded-2xl border border-hairline bg-elevated/90 p-2 shadow-[0_8px_28px_rgba(0,0,0,0.28)] backdrop-blur-md sm:flex-row sm:items-center sm:gap-2.5 sm:px-3 sm:py-2">
+              {isDuplex ? (
+                <div
+                  data-testid="duplex-voice-only-hint"
+                  className="flex min-h-[36px] min-w-0 flex-1 items-center gap-2 px-2 text-xs text-[#8B909A]"
+                >
+                  <Mic className="h-3.5 w-3.5 shrink-0 text-[#6E737E]" aria-hidden="true" />
+                  <span className="truncate">
+                    {isBrowsingOtherDuringCall
+                      ? `In a call with ${otherCallPersonaName} · messaging paused here`
+                      : 'Duplex 1 is voice + live screen share only'}
+                  </span>
+                </div>
+              ) : (
+                <form
+                  onSubmit={handleSubmitText}
+                  className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2"
+                >
+                  <input
+                    ref={imageInputRef}
+                    type="file"
+                    accept="image/*"
+                    onChange={handleImageFileChange}
+                    aria-label="Upload image to call"
+                    className="sr-only"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => imageInputRef.current?.click()}
+                    disabled={!canSendLive}
+                    aria-label="Send an image"
+                    title={
+                      isBrowsingOtherDuringCall
+                        ? `Disabled while in a call with ${otherCallPersonaName}`
+                        : 'Upload image (max 768px JPEG) or press Ctrl+V anywhere'
+                    }
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#8B909A] transition-colors hover:bg-white/[0.07] hover:text-[#F2F3F5] disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                  >
+                    <ImagePlus className="h-4 w-4" aria-hidden="true" />
+                  </button>
+
+                  <input
+                    type="text"
+                    value={draftText}
+                    onChange={(e) => setDraftText(e.target.value)}
+                    disabled={!canSendLive}
+                    placeholder={
+                      canSendLive
+                        ? 'Message, paste a link, or Ctrl+V an image...'
+                        : isBrowsingOtherDuringCall
+                          ? `In a call with ${otherCallPersonaName} — messaging paused here`
+                          : `Start a call to message ${personaName}...`
+                    }
+                    aria-label="Send text message to voice call"
+                    className="min-w-0 flex-1 bg-transparent text-sm text-[#F2F3F5] placeholder-[#6E737E] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+                  />
+
+                  {canSendLive && (
+                    <button
+                      type="submit"
+                      disabled={draftText.trim().length === 0}
+                      aria-label="Send message"
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#5865F2] text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-white/[0.06] disabled:text-[#6E737E] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+                    >
+                      <SendHorizontal className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  )}
+                </form>
+              )}
+
+              {(composerAccessory || isBrowsingOtherDuringCall) && (
+                <div className="flex shrink-0 items-center justify-between gap-2 border-t border-hairline pt-2 sm:justify-end sm:border-t-0 sm:border-l sm:pt-0 sm:pl-2.5">
+                  {composerAccessory}
+                  {isBrowsingOtherDuringCall && (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmingSwitchCall(true)}
+                      data-testid="composer-switch-call-button"
+                      className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-full border border-[#23A55A]/45 bg-[#182B20] px-3.5 text-xs font-semibold text-[#B8F5CC] transition-all hover:border-[#23A55A]/70 hover:bg-[#23A55A] hover:text-white active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap sm:text-sm"
+                    >
+                      <PhoneForwarded className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span className="max-w-[180px] truncate">{switchPrompt.buttonLabel}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
     </section>

@@ -30,6 +30,7 @@ import { PersonaAvatar } from './PersonaAvatar';
 interface PersonaSidebarProps {
   personas: Persona[];
   activePersonaId: string;
+  callPersonaId?: string | null;
   isCallActive: boolean;
   mobileOpen: boolean;
   authUser?: AuthUser | null;
@@ -49,6 +50,7 @@ interface PersonaSidebarProps {
 export function PersonaSidebar({
   personas,
   activePersonaId,
+  callPersonaId = null,
   isCallActive,
   mobileOpen,
   authUser = null,
@@ -256,7 +258,7 @@ export function PersonaSidebar({
         ) : (
           displayedPersonas.map((persona) => {
             const isActive = persona.id === activePersonaId;
-            const isLive = isActive && isCallActive;
+            const isLive = isCallActive && (callPersonaId ? persona.id === callPersonaId : isActive);
             const isPinned = Boolean(persona.pinned);
             const spokenCount = extractSpokenCaptions(persona.captions, 300).length;
             const lastActiveMs = resolvePersonaLastActiveMs(persona);
@@ -268,19 +270,28 @@ export function PersonaSidebar({
               <div
                 key={persona.id}
                 data-testid={`persona-item-${persona.id}`}
-                title={`${persona.name} · ${persona.voiceName} · ${modeLabel}`}
+                data-in-call={isLive ? 'true' : 'false'}
+                title={`${persona.name} · ${persona.voiceName} · ${modeLabel}${isLive ? ' · In Call' : ''}`}
                 className={`group relative flex h-[52px] items-center overflow-hidden rounded-xl transition-colors ${
                   isActive
                     ? 'bg-elevated text-[#F2F3F5]'
-                    : 'text-[#B5BAC1] hover:bg-white/[0.04] hover:text-[#F2F3F5]'
+                    : isLive
+                      ? 'bg-[#15221B]/80 text-[#F2F3F5] hover:bg-[#192A21]'
+                      : 'text-[#B5BAC1] hover:bg-white/[0.04] hover:text-[#F2F3F5]'
                 }`}
                 style={
                   isActive
                     ? {
                         backgroundImage: `linear-gradient(90deg, ${hexToRgba(persona.avatarColor, 0.14)}, transparent 68%)`,
-                        boxShadow: `inset 2.5px 0 0 ${hexToRgba(persona.avatarColor, 0.85)}`,
+                        boxShadow: `inset 2.5px 0 0 ${
+                          isLive ? 'rgba(35, 165, 90, 0.9)' : hexToRgba(persona.avatarColor, 0.85)
+                        }`,
                       }
-                    : undefined
+                    : isLive
+                      ? {
+                          boxShadow: 'inset 2.5px 0 0 rgba(35, 165, 90, 0.85)',
+                        }
+                      : undefined
                 }
               >
                 <button
@@ -291,7 +302,7 @@ export function PersonaSidebar({
                     onCloseMobile();
                   }}
                   aria-current={isActive ? 'true' : undefined}
-                  aria-label={`Switch to ${persona.name}`}
+                  aria-label={isLive && !isActive ? `Return to active call with ${persona.name}` : `Switch to ${persona.name}`}
                   className="flex h-full min-w-0 flex-1 items-center gap-2.5 px-2.5 text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
                 >
                   <div className="relative flex h-8 w-8 shrink-0 items-center justify-center">
@@ -301,13 +312,16 @@ export function PersonaSidebar({
                       avatarIcon={persona.avatarIcon}
                       avatarImageUrl={persona.avatarImageUrl}
                       size="sm"
-                      showRing={isActive}
+                      showRing={isActive || isLive}
                     />
                     {isLive && (
                       <span
                         aria-hidden="true"
-                        className="absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full border-2 border-elevated bg-[#23A55A]"
-                      />
+                        className="absolute -right-0.5 -bottom-0.5 flex h-2.5 w-2.5 items-center justify-center"
+                      >
+                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#57F287] opacity-60" />
+                        <span className="relative inline-flex h-2.5 w-2.5 rounded-full border-2 border-elevated bg-[#23A55A]" />
+                      </span>
                     )}
                   </div>
 
@@ -323,7 +337,7 @@ export function PersonaSidebar({
                         <span className="truncate text-[13px] font-medium leading-tight text-[#F2F3F5]">
                           {persona.name}
                         </span>
-                        {persona.mode === 'duplex' && (
+                        {persona.mode === 'duplex' && !isLive && (
                           <span
                             data-testid={`persona-duplex-badge-${persona.id}`}
                             title="Duplex 1"
@@ -333,7 +347,15 @@ export function PersonaSidebar({
                           </span>
                         )}
                       </div>
-                      {relativeTime && (
+                      {isLive ? (
+                        <span
+                          data-testid={`persona-in-call-badge-${persona.id}`}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[#23A55A]/40 bg-[#23A55A]/20 px-1.5 py-0.5 text-[9px] font-semibold leading-none tracking-wide text-[#57F287] whitespace-nowrap"
+                        >
+                          <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[#57F287]" />
+                          <span>In Call</span>
+                        </span>
+                      ) : relativeTime ? (
                         <span
                           data-testid={`persona-relative-time-${persona.id}`}
                           title={lastActiveMs ? new Date(lastActiveMs).toLocaleString() : undefined}
@@ -341,11 +363,15 @@ export function PersonaSidebar({
                         >
                           {relativeTime}
                         </span>
-                      )}
+                      ) : null}
                     </div>
 
                     <div className="mt-0.5 flex items-center gap-1.5 text-[11px] leading-tight text-[#6E737E]">
-                      {spokenCount > 0 ? (
+                      {isLive ? (
+                        <span className="truncate font-medium text-[#7FE8A2]">
+                          {isActive ? 'Voice connected' : 'Tap to return to call'}
+                        </span>
+                      ) : spokenCount > 0 ? (
                         <span className="truncate tabular-nums">
                           {spokenCount} {spokenCount === 1 ? 'msg' : 'msgs'}
                         </span>

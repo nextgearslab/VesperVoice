@@ -53,7 +53,7 @@ export interface UseDuplexVoiceCallParams {
   activePersona: Persona;
   composedSystemInstruction?: string;
   /** Optional fresh resolver invoked at Start Call so local date & time are never stale. */
-  resolveSystemInstruction?: () => string;
+  resolveSystemInstruction?: (personaId?: string) => string;
   customApiKey: string;
   micDeviceId: string;
   pushToTalkEnabled: boolean;
@@ -94,7 +94,7 @@ export interface UseDuplexVoiceCallResult {
   lastServerPacketTone: 'dim' | 'normal' | 'amber';
   activityEvents: ActivityEvent[];
   errorMessage: string | null;
-  startCall: () => Promise<void>;
+  startCall: (personaOverride?: Persona) => Promise<void>;
   endCall: () => void;
   reconnectCall: () => void;
   toggleMute: () => void;
@@ -169,7 +169,9 @@ export function useDuplexVoiceCall({
   const composedSystemInstructionRef = useRef<string | undefined>(composedSystemInstruction);
   composedSystemInstructionRef.current = composedSystemInstruction;
 
-  const resolveSystemInstructionRef = useRef<(() => string) | undefined>(resolveSystemInstruction);
+  const resolveSystemInstructionRef = useRef<((personaId?: string) => string) | undefined>(
+    resolveSystemInstruction
+  );
   resolveSystemInstructionRef.current = resolveSystemInstruction;
 
   const customApiKeyRef = useRef(customApiKey);
@@ -449,12 +451,12 @@ export function useDuplexVoiceCall({
     [logActivityEvent, releaseWakeLock, stopScreenWatch, stopTimers]
   );
 
-  // Cleanly end any active Duplex 1 call if the user switches personas
+  // Only tear down if the call owner persona itself unexpectedly changes mid-call
   const prevPersonaIdRef = useRef<string>(activePersona.id);
   useEffect(() => {
     if (prevPersonaIdRef.current !== activePersona.id) {
       prevPersonaIdRef.current = activePersona.id;
-      if (callActiveRef.current) {
+      if (callActiveRef.current && callPersonaIdRef.current !== activePersona.id) {
         teardownCall(false);
       }
       setErrorMessage(null);
@@ -593,17 +595,19 @@ export function useDuplexVoiceCall({
     client.connect({
       customApiKey: customApiKeyRef.current,
       systemInstruction:
-        resolveSystemInstructionRef.current?.() ??
+        resolveSystemInstructionRef.current?.(targetPersonaId) ??
         composedSystemInstructionRef.current ??
         persona.systemInstruction,
       voiceName: persona.voiceName,
     });
   }, [armNoMicSignalCheck, logActivityEvent, pushNotice, teardownCall]);
 
-  const startCall = useCallback(async () => {
+  const startCall = useCallback(async (personaOverride?: Persona) => {
     if (callActiveRef.current) return;
 
-    const persona = activePersonaRef.current;
+    const persona = personaOverride ?? activePersonaRef.current;
+    prevPersonaIdRef.current = persona.id;
+    activePersonaRef.current = persona;
     setErrorMessage(null);
     setStatus('connecting');
     setDurationSeconds(0);

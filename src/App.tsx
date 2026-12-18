@@ -30,6 +30,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { ActiveCallMiniPanel } from './components/ActiveCallMiniPanel';
 import { ActivityLogDrawer } from './components/ActivityLogDrawer';
 import { AdminModal } from './components/AdminModal';
 import { AuthScreen } from './components/AuthScreen';
@@ -84,6 +85,13 @@ import {
   saveLocalMemoryStore,
 } from './utils/memoryStorage';
 import type { LocalMemoryStoreState } from './utils/memoryStorage';
+import {
+  resolveCallOwnership,
+  shouldAllowMidCallMessaging,
+  shouldAllowQuickModeSwitch,
+  shouldEndCallOnPersonaMutation,
+  shouldSyncLiveInstructionOnEdit,
+} from './utils/persistentCall';
 import {
   clearPersonaChatInStore,
   createPersonaInStore,
@@ -230,11 +238,14 @@ export default function App() {
   customTemplatesRef.current = customTemplates;
   const memoryStoreRef = useRef<LocalMemoryStoreState>(memoryStore);
   memoryStoreRef.current = memoryStore;
+  const [callPersonaId, setCallPersonaId] = useState<string | null>(null);
+  const callPersonaIdRef = useRef<string | null>(null);
+  callPersonaIdRef.current = callPersonaId;
   const [loadingMemoryPersonaId, setLoadingMemoryPersonaId] = useState<string | null>(null);
   const [consolidatingPersonaIds, setConsolidatingPersonaIds] = useState<string[]>([]);
   const consolidatingIdsRef = useRef<Set<string>>(new Set());
   const resetGenerationByPersonaRef = useRef<Map<string, number>>(new Map());
-  const postCallConsolidationTimerRef = useRef<number | null>(null);
+  const postCallConsolidationTimersRef = useRef<Map<string, number>>(new Map());
   const callStartSnapshotRef = useRef<{
     personaId: string;
     mode: PersonaMode;
@@ -299,15 +310,24 @@ export default function App() {
 
   useEffect(() => {
     const timers = toastTimersRef.current;
+    const consolidationTimers = postCallConsolidationTimersRef.current;
     return () => {
       for (const timer of timers.values()) {
         window.clearTimeout(timer);
       }
       timers.clear();
+      for (const timer of consolidationTimers.values()) {
+        window.clearTimeout(timer);
+      }
+      consolidationTimers.clear();
     };
   }, []);
 
   const activePersona = getActivePersona(personaStore);
+  const callPersona = useMemo(() => {
+    if (!callPersonaId) return activePersona;
+    return personaStore.personas.find((p) => p.id === callPersonaId) ?? activePersona;
+  }, [activePersona, callPersonaId, personaStore.personas]);
 
   const seedSyncedFingerprints = useCallback((personas: Persona[]) => {
     const map = new Map<string, string>();
@@ -547,8 +567,13 @@ export default function App() {
   );
 
   const activeMemoryBundle = getPersonaMemoryBundle(memoryStore, activePersona.id);
-  const buildSystemInstructionForActivePersona = useCallback(() => {
-    const persona = getActivePersona(personaStoreRef.current);
+  const callMemoryBundle = getPersonaMemoryBundle(memoryStore, callPersona.id);
+
+  const buildSystemInstructionForPersona = useCallback((personaId?: string) => {
+    const store = personaStoreRef.current;
+    const targetId = personaId ?? callPersonaIdRef.current ?? store.activePersonaId;
+    const persona =
+      store.personas.find((p) => p.id === targetId) ?? getActivePersona(store);
     const currentMem = memoryStoreRef.current;
     const bundle = getPersonaMemoryBundle(currentMem, persona.id);
     return composeSystemInstructionWithMemory({
@@ -565,37 +590,37 @@ export default function App() {
     });
   }, []);
 
-  const effectiveSystemInstruction = useMemo(
+  const callEffectiveSystemInstruction = useMemo(
     () =>
       composeSystemInstructionWithMemory({
-        baseInstruction: activePersona.systemInstruction,
-        personaName: activePersona.name,
+        baseInstruction: callPersona.systemInstruction,
+        personaName: callPersona.name,
         now: new Date(),
-        memoryEnabled: activeMemoryBundle.memory.memoryEnabled,
+        memoryEnabled: callMemoryBundle.memory.memoryEnabled,
         globalMemory: memoryStore.global.content,
         aboutYouProfile: memoryStore.global.profile,
-        personaMemory: activeMemoryBundle.memory.content,
-        useGlobalMemory: activeMemoryBundle.memory.useGlobalMemory,
-        injectRecaps: activeMemoryBundle.memory.injectRecaps,
-        recentSummaries: activeMemoryBundle.summaries,
+        personaMemory: callMemoryBundle.memory.content,
+        useGlobalMemory: callMemoryBundle.memory.useGlobalMemory,
+        injectRecaps: callMemoryBundle.memory.injectRecaps,
+        recentSummaries: callMemoryBundle.summaries,
       }),
     [
-      activePersona.name,
-      activePersona.systemInstruction,
-      activeMemoryBundle.memory.content,
-      activeMemoryBundle.memory.memoryEnabled,
-      activeMemoryBundle.memory.useGlobalMemory,
-      activeMemoryBundle.memory.injectRecaps,
-      activeMemoryBundle.summaries,
+      callPersona.name,
+      callPersona.systemInstruction,
+      callMemoryBundle.memory.content,
+      callMemoryBundle.memory.memoryEnabled,
+      callMemoryBundle.memory.useGlobalMemory,
+      callMemoryBundle.memory.injectRecaps,
+      callMemoryBundle.summaries,
       memoryStore.global.content,
       memoryStore.global.profile,
     ]
   );
 
   const liveCall = useLiveVoiceCall({
-    activePersona,
-    composedSystemInstruction: effectiveSystemInstruction,
-    resolveSystemInstruction: buildSystemInstructionForActivePersona,
+    activePersona: callPersona,
+    composedSystemInstruction: callEffectiveSystemInstruction,
+    resolveSystemInstruction: buildSystemInstructionForPersona,
     customApiKey,
     liveModel,
     micDeviceId,
@@ -609,9 +634,9 @@ export default function App() {
   });
 
   const duplexCall = useDuplexVoiceCall({
-    activePersona,
-    composedSystemInstruction: effectiveSystemInstruction,
-    resolveSystemInstruction: buildSystemInstructionForActivePersona,
+    activePersona: callPersona,
+    composedSystemInstruction: callEffectiveSystemInstruction,
+    resolveSystemInstruction: buildSystemInstructionForPersona,
     customApiKey,
     micDeviceId,
     pushToTalkEnabled,
@@ -621,12 +646,40 @@ export default function App() {
     onNotice: pushToast,
   });
 
-  const isDuplexMode = activePersona.mode === 'duplex';
+  const activeCallEngine: PersonaMode | null = duplexCall.isCallActive
+    ? 'duplex'
+    : liveCall.isCallActive
+      ? 'live'
+      : null;
+  const isCallActive = activeCallEngine !== null;
+  const ownership = resolveCallOwnership({
+    selectedPersonaId: activePersona.id,
+    callPersonaId,
+    isCallActive,
+    personas: personaStore.personas,
+  });
+  const resolvedCallPersona = ownership.callPersona ?? callPersona;
+  const activeCallPersonaId = ownership.activeCallPersonaId;
+  const isViewingCallPersona = ownership.isViewingCallPersona;
+  const isBrowsingOtherDuringCall = ownership.isBrowsingOtherDuringCall;
+
+  // Reset callPersonaId only once the voice engine has genuinely returned to idle
+  useEffect(() => {
+    if (!isCallActive && callPersonaId !== null) {
+      callPersonaIdRef.current = null;
+      setCallPersonaId(null);
+    }
+  }, [callPersonaId, isCallActive]);
+
+  const isDuplexMode = activeCallEngine
+    ? activeCallEngine === 'duplex'
+    : resolvedCallPersona.mode === 'duplex';
   const voiceMode: VoiceEngineMode = isDuplexMode ? 'duplex1' : 'live1';
+  const viewedIsDuplexMode = activePersona.mode === 'duplex';
+  const viewedVoiceMode: VoiceEngineMode = viewedIsDuplexMode ? 'duplex1' : 'live1';
   const status = isDuplexMode ? duplexCall.status : liveCall.status;
   const callPhase = isDuplexMode ? duplexCall.callPhase : liveCall.callPhase;
   const activeLiveModel = liveCall.activeLiveModel;
-  const isCallActive = liveCall.isCallActive || duplexCall.isCallActive;
   const isMuted = isDuplexMode ? duplexCall.isMuted : liveCall.isMuted;
   const isPttHolding = isDuplexMode ? duplexCall.isPttHolding : liveCall.isPttHolding;
   const isModelSpeaking = isDuplexMode ? duplexCall.isModelSpeaking : liveCall.isModelSpeaking;
@@ -667,34 +720,82 @@ export default function App() {
   const logActiveActivityEvent = isDuplexMode
     ? duplexCall.logActivityEvent
     : liveCall.logActivityEvent;
-  const rawStartCall = isDuplexMode ? duplexCall.startCall : liveCall.startCall;
-  const startCall = useCallback(async () => {
-    const bundle = getPersonaMemoryBundle(memoryStoreRef.current, activePersona.id);
-    if (!bundle.memory.memoryEnabled) {
-      logActiveActivityEvent('info', `Living Memory is OFF for ${activePersona.name} (stateless call)`);
-    } else {
-      const injectionMessage = formatMemoryInjectionLog({
-        memoryEnabled: bundle.memory.memoryEnabled,
-        personaMemory: bundle.memory.content,
-        globalMemory: memoryStoreRef.current.global.content,
-        aboutYouProfile: memoryStoreRef.current.global.profile,
-        useGlobalMemory: bundle.memory.useGlobalMemory,
-        injectRecaps: bundle.memory.injectRecaps,
-        recapCount: bundle.summaries.length,
-      });
-      if (injectionMessage) {
-        logActiveActivityEvent('info', injectionMessage);
+  const startCallForPersona = useCallback(
+    async (targetPersona: Persona) => {
+      if (authEnabled && authUser && dbHydrated && !memoryStoreRef.current.byPersona[targetPersona.id]) {
+        try {
+          const fetched = await fetchDbPersonaMemory(targetPersona.id);
+          setMemoryStore((prev) => ({
+            ...prev,
+            byPersona: {
+              ...prev.byPersona,
+              [targetPersona.id]: fetched,
+            },
+          }));
+          memoryStoreRef.current = {
+            ...memoryStoreRef.current,
+            byPersona: {
+              ...memoryStoreRef.current.byPersona,
+              [targetPersona.id]: fetched,
+            },
+          };
+        } catch {
+          // Proceed with default memory bundle if hydration fails
+        }
       }
-    }
-    return rawStartCall();
-  }, [activePersona.id, activePersona.name, logActiveActivityEvent, rawStartCall]);
+
+      const targetIsDuplex = targetPersona.mode === 'duplex';
+      const targetEngine = targetIsDuplex ? duplexCall : liveCall;
+      const bundle = getPersonaMemoryBundle(memoryStoreRef.current, targetPersona.id);
+      if (!bundle.memory.memoryEnabled) {
+        targetEngine.logActivityEvent(
+          'info',
+          `Living Memory is OFF for ${targetPersona.name} (stateless call)`
+        );
+      } else {
+        const injectionMessage = formatMemoryInjectionLog({
+          memoryEnabled: bundle.memory.memoryEnabled,
+          personaMemory: bundle.memory.content,
+          globalMemory: memoryStoreRef.current.global.content,
+          aboutYouProfile: memoryStoreRef.current.global.profile,
+          useGlobalMemory: bundle.memory.useGlobalMemory,
+          injectRecaps: bundle.memory.injectRecaps,
+          recapCount: bundle.summaries.length,
+        });
+        if (injectionMessage) {
+          targetEngine.logActivityEvent('info', injectionMessage);
+        }
+      }
+
+      callPersonaIdRef.current = targetPersona.id;
+      setCallPersonaId(targetPersona.id);
+      return targetEngine.startCall(targetPersona);
+    },
+    [authEnabled, authUser, dbHydrated, duplexCall, liveCall]
+  );
+  const startCall = useCallback(
+    async () => startCallForPersona(activePersona),
+    [activePersona, startCallForPersona]
+  );
   const endCall = isDuplexMode ? duplexCall.endCall : liveCall.endCall;
   const reconnectCall = isDuplexMode ? duplexCall.reconnectCall : liveCall.reconnectCall;
   const toggleMute = isDuplexMode ? duplexCall.toggleMute : liveCall.toggleMute;
   const setPttHolding = isDuplexMode ? duplexCall.setPttHolding : liveCall.setPttHolding;
   const sendTextMessage = useCallback(
-    (text: string) => (isDuplexMode ? false : liveCall.sendTextMessage(text)),
-    [isDuplexMode, liveCall]
+    (text: string) => {
+      if (
+        !shouldAllowMidCallMessaging({
+          isCallActive,
+          callStatus: status,
+          callPersonaId: activeCallPersonaId,
+          viewedPersonaId: activePersona.id,
+        })
+      ) {
+        return false;
+      }
+      return isDuplexMode ? false : liveCall.sendTextMessage(text);
+    },
+    [activeCallPersonaId, activePersona.id, isCallActive, isDuplexMode, liveCall, status]
   );
   const sendImageFrame = isDuplexMode ? duplexCall.sendImageFrame : liveCall.sendImageFrame;
   const snapScreen = isDuplexMode ? duplexCall.snapScreen : liveCall.snapScreen;
@@ -706,19 +807,19 @@ export default function App() {
   const documentPip = useDocumentPip({
     width: 340,
     height: 210,
-    title: `${activePersona.name} · Vesper Voice`,
+    title: `${resolvedCallPersona.name} · Vesper Voice`,
   });
 
-  // Track voice call usage sessions reliably in Postgres (heartbeat + keepalive pagehide + server fallback)
+  // Track voice call usage sessions reliably in Postgres — strictly pinned to callPersonaId
   const activeSessionModel = isDuplexMode ? DUPLEX_MODEL_ID : activeLiveModel;
   const { flushEndUsageSession } = useUsageSessionTracker({
     authEnabled,
     isAuthenticated: Boolean(authUser),
-    personaId: activePersona.id,
-    personaName: activePersona.name,
-    mode: activePersona.mode,
+    personaId: resolvedCallPersona.id,
+    personaName: resolvedCallPersona.name,
+    mode: resolvedCallPersona.mode,
     model: activeSessionModel,
-    captions: activePersona.captions,
+    captions: resolvedCallPersona.captions,
     isCallActive,
     status,
     isWatchingScreen,
@@ -867,20 +968,92 @@ export default function App() {
     [authEnabled, authUser, customApiKey, dbHydrated, logActiveActivityEvent, showToast]
   );
 
-  // Track call start/end lifecycle: mid-call checkpoints (~every 20 finalized turns) + post-call recap
+  const schedulePostCallConsolidation = useCallback(
+    (
+      snapshot: NonNullable<typeof callStartSnapshotRef.current>
+    ) => {
+      const currentResetGen = resetGenerationByPersonaRef.current.get(snapshot.personaId) ?? 0;
+      const postCallMemoryEnabled = getPersonaMemoryBundle(
+        memoryStoreRef.current,
+        snapshot.personaId
+      ).memory.memoryEnabled;
+      if (
+        !shouldRunPostCallConsolidation({
+          hadConnected: snapshot.hadConnected,
+          memoryEnabled: postCallMemoryEnabled,
+          suppressedByReset: snapshot.suppressedByReset,
+          resetGenerationAtStart: snapshot.resetGenerationAtStart,
+          currentResetGeneration: currentResetGen,
+        })
+      ) {
+        return;
+      }
+
+      const elapsedSec = Math.max(1, Math.round((Date.now() - snapshot.startedAtMs) / 1000));
+      const existingTimer = postCallConsolidationTimersRef.current.get(snapshot.personaId);
+      if (existingTimer !== undefined) {
+        window.clearTimeout(existingTimer);
+      }
+
+      const timer = window.setTimeout(() => {
+        if (postCallConsolidationTimersRef.current.get(snapshot.personaId) === timer) {
+          postCallConsolidationTimersRef.current.delete(snapshot.personaId);
+        }
+        if (
+          (resetGenerationByPersonaRef.current.get(snapshot.personaId) ?? 0) !==
+            snapshot.resetGenerationAtStart ||
+          !getPersonaMemoryBundle(memoryStoreRef.current, snapshot.personaId).memory.memoryEnabled
+        ) {
+          return;
+        }
+        const targetPersona = personaStoreRef.current.personas.find(
+          (p) => p.id === snapshot.personaId
+        );
+        if (!targetPersona) return;
+
+        const newSpokenTurns: MemoryTranscriptLine[] = targetPersona.captions
+          .filter(
+            (entry): entry is CaptionEntry & { speaker: 'user' | 'model' } =>
+              !snapshot.existingIds.has(entry.id) &&
+              !isDividerEntry(entry) &&
+              (entry.speaker === 'user' || entry.speaker === 'model') &&
+              entry.text.trim().length > 0
+          )
+          .map((entry) => ({
+            speaker: entry.speaker,
+            text: entry.text.trim(),
+          }))
+          .slice(-MAX_CONSOLIDATION_TRANSCRIPT_LINES);
+
+        if (newSpokenTurns.length >= 2) {
+          void runMemoryConsolidation(snapshot.personaId, {
+            trigger: 'auto',
+            transcriptOverride: newSpokenTurns,
+            durationSeconds: elapsedSec,
+            mode: snapshot.mode,
+          });
+        }
+      }, 200);
+      postCallConsolidationTimersRef.current.set(snapshot.personaId, timer);
+    },
+    [runMemoryConsolidation]
+  );
+
+  // Track call start/end lifecycle strictly for callPersonaId: mid-call 20-turn checkpoints + post-call recap
   useEffect(() => {
     const MID_CALL_CHECKPOINT_TURNS = 20;
 
     if (isCallActive) {
       if (!callStartSnapshotRef.current) {
         callStartSnapshotRef.current = {
-          personaId: activePersona.id,
-          mode: activePersona.mode,
+          personaId: resolvedCallPersona.id,
+          mode: resolvedCallPersona.mode,
           startedAtMs: Date.now(),
-          existingIds: new Set(activePersona.captions.map((c) => c.id)),
+          existingIds: new Set(resolvedCallPersona.captions.map((c) => c.id)),
           hadConnected: status === 'connected',
           lastCheckpointTurnCount: 0,
-          resetGenerationAtStart: resetGenerationByPersonaRef.current.get(activePersona.id) ?? 0,
+          resetGenerationAtStart:
+            resetGenerationByPersonaRef.current.get(resolvedCallPersona.id) ?? 0,
           suppressedByReset: false,
         };
       } else {
@@ -891,12 +1064,12 @@ export default function App() {
         const currentResetGen = resetGenerationByPersonaRef.current.get(snapshot.personaId) ?? 0;
         if (
           status === 'connected' &&
-          snapshot.personaId === activePersona.id &&
+          snapshot.personaId === resolvedCallPersona.id &&
           !snapshot.suppressedByReset &&
           currentResetGen === snapshot.resetGenerationAtStart &&
           !consolidatingIdsRef.current.has(snapshot.personaId)
         ) {
-          const finalizedNewTurns: MemoryTranscriptLine[] = activePersona.captions
+          const finalizedNewTurns: MemoryTranscriptLine[] = resolvedCallPersona.captions
             .filter(
               (entry): entry is CaptionEntry & { speaker: 'user' | 'model' } =>
                 !snapshot.existingIds.has(entry.id) &&
@@ -932,74 +1105,45 @@ export default function App() {
     const snapshot = callStartSnapshotRef.current;
     if (!snapshot) return;
     callStartSnapshotRef.current = null;
+    schedulePostCallConsolidation(snapshot);
+  }, [
+    isCallActive,
+    resolvedCallPersona.captions,
+    resolvedCallPersona.id,
+    resolvedCallPersona.mode,
+    runMemoryConsolidation,
+    schedulePostCallConsolidation,
+    status,
+  ]);
 
-    const currentResetGen = resetGenerationByPersonaRef.current.get(snapshot.personaId) ?? 0;
-    const postCallMemoryEnabled = getPersonaMemoryBundle(
-      memoryStoreRef.current,
-      snapshot.personaId
-    ).memory.memoryEnabled;
-    if (
-      !shouldRunPostCallConsolidation({
-        hadConnected: snapshot.hadConnected,
-        memoryEnabled: postCallMemoryEnabled,
-        suppressedByReset: snapshot.suppressedByReset,
-        resetGenerationAtStart: snapshot.resetGenerationAtStart,
-        currentResetGeneration: currentResetGen,
-      })
-    ) {
-      return;
-    }
-
-    const elapsedSec = Math.max(1, Math.round((Date.now() - snapshot.startedAtMs) / 1000));
-    if (postCallConsolidationTimerRef.current !== null) {
-      window.clearTimeout(postCallConsolidationTimerRef.current);
-    }
-    const timer = window.setTimeout(() => {
-      postCallConsolidationTimerRef.current = null;
-      if (
-        (resetGenerationByPersonaRef.current.get(snapshot.personaId) ?? 0) !==
-          snapshot.resetGenerationAtStart ||
-        !getPersonaMemoryBundle(memoryStoreRef.current, snapshot.personaId).memory.memoryEnabled
-      ) {
-        return;
+  const handleConfirmSwitchCall = useCallback(
+    async (targetPersona: Persona) => {
+      if (isCallActive) {
+        // 1. Cleanly tear down outgoing call (finalizes open captions synchronously)
+        endCall();
+        // 2. Flush outgoing usage session before callPersonaId switches
+        flushEndUsageSession();
+        // 3. Schedule outgoing persona's post-call memory recap independently
+        const outgoingSnapshot = callStartSnapshotRef.current;
+        callStartSnapshotRef.current = null;
+        if (outgoingSnapshot) {
+          schedulePostCallConsolidation(outgoingSnapshot);
+        }
+        callPersonaIdRef.current = null;
+        setCallPersonaId(null);
       }
-      const targetPersona = personaStoreRef.current.personas.find(
-        (p) => p.id === snapshot.personaId
-      );
-      if (!targetPersona) return;
 
-      const newSpokenTurns: MemoryTranscriptLine[] = targetPersona.captions
-        .filter(
-          (entry): entry is CaptionEntry & { speaker: 'user' | 'model' } =>
-            !snapshot.existingIds.has(entry.id) &&
-            !isDividerEntry(entry) &&
-            (entry.speaker === 'user' || entry.speaker === 'model') &&
-            entry.text.trim().length > 0
-        )
-        .map((entry) => ({
-          speaker: entry.speaker,
-          text: entry.text.trim(),
-        }))
-        .slice(-MAX_CONSOLIDATION_TRANSCRIPT_LINES);
-
-      if (newSpokenTurns.length >= 2) {
-        void runMemoryConsolidation(snapshot.personaId, {
-          trigger: 'auto',
-          transcriptOverride: newSpokenTurns,
-          durationSeconds: elapsedSec,
-          mode: snapshot.mode,
-        });
-      }
-    }, 200);
-    postCallConsolidationTimerRef.current = timer;
-
-    return () => {
-      window.clearTimeout(timer);
-      if (postCallConsolidationTimerRef.current === timer) {
-        postCallConsolidationTimerRef.current = null;
-      }
-    };
-  }, [activePersona.captions, activePersona.id, activePersona.mode, isCallActive, runMemoryConsolidation, status]);
+      // 4. Start new call for the target persona
+      await startCallForPersona(targetPersona);
+    },
+    [
+      endCall,
+      flushEndUsageSession,
+      isCallActive,
+      schedulePostCallConsolidation,
+      startCallForPersona,
+    ]
+  );
 
   const handleSavePersonaMemory = useCallback(
     async (patch: {
@@ -1136,9 +1280,11 @@ export default function App() {
   }, []);
 
   const handleLogout = useCallback(async () => {
-    if (isCallActive) {
+    if (shouldEndCallOnPersonaMutation(isCallActive, activeCallPersonaId, { type: 'logout' })) {
       endCall();
     }
+    callPersonaIdRef.current = null;
+    setCallPersonaId(null);
     flushEndUsageSession({ keepalive: true });
     try {
       await logoutAccount();
@@ -1161,7 +1307,7 @@ export default function App() {
     setSavedApiKeyPreview(null);
     setCustomApiKey('');
     setLegacyImportBanner(null);
-  }, [endCall, flushEndUsageSession, isCallActive]);
+  }, [activeCallPersonaId, endCall, flushEndUsageSession, isCallActive]);
 
   const handleImportLegacyLocalData = useCallback(async () => {
     if (!authUser || !legacyImportBanner || isImportingLegacy) return;
@@ -1317,9 +1463,7 @@ export default function App() {
   const handleSelectPersona = useCallback(
     (id: string) => {
       if (id === personaStore.activePersonaId) return;
-      if (isCallActive) {
-        endCall();
-      }
+      // Discord-style persistent calls: switching the viewed persona never drops an active call
       setPersonaStore((prev) => ({
         ...prev,
         activePersonaId: id,
@@ -1328,7 +1472,7 @@ export default function App() {
         void saveDbSettings({ settings: { activePersonaId: id } }).catch(() => {});
       }
     },
-    [authEnabled, authUser, dbHydrated, endCall, isCallActive, personaStore.activePersonaId]
+    [authEnabled, authUser, dbHydrated, personaStore.activePersonaId]
   );
 
   const handleSavePersonaModal = useCallback(
@@ -1340,12 +1484,17 @@ export default function App() {
           prevPersona && trimmedNextName && prevPersona.name !== trimmedNextName
             ? prevPersona.name
             : null;
-        const isEditingActive = editingId === activePersona.id;
         const modeChanged =
-          isEditingActive && draft.mode !== undefined && draft.mode !== activePersona.mode;
+          Boolean(prevPersona) && draft.mode !== undefined && draft.mode !== prevPersona?.mode;
         const instructionChanged =
-          isEditingActive && draft.systemInstruction !== activePersona.systemInstruction;
-        if (isCallActive && modeChanged) {
+          Boolean(prevPersona) && draft.systemInstruction !== prevPersona?.systemInstruction;
+        if (
+          shouldEndCallOnPersonaMutation(isCallActive, activeCallPersonaId, {
+            type: 'edit_persona_mode',
+            targetPersonaId: editingId,
+            modeChanged,
+          })
+        ) {
           endCall();
         }
         setPersonaStore((prev) => updatePersonaInStore(prev, editingId, draft));
@@ -1424,7 +1573,16 @@ export default function App() {
             })
             .catch(() => {});
         }
-        if (isCallActive && !modeChanged && (instructionChanged || Boolean(renamedFrom))) {
+        if (
+          shouldSyncLiveInstructionOnEdit({
+            isCallActive,
+            callPersonaId: activeCallPersonaId,
+            editedPersonaId: editingId,
+            modeChanged,
+            instructionChanged,
+            renamed: Boolean(renamedFrom),
+          })
+        ) {
           const latestBundle = getPersonaMemoryBundle(memoryStoreRef.current, editingId);
           syncLiveSystemInstruction(
             composeSystemInstructionWithMemory({
@@ -1442,9 +1600,6 @@ export default function App() {
           );
         }
       } else {
-        if (isCallActive) {
-          endCall();
-        }
         const next = createPersonaInStore(personaStoreRef.current, draft);
         const createdPersona = next.personas[next.personas.length - 1] ?? null;
         const nextIndex = Math.max(0, next.personas.length - 1);
@@ -1456,9 +1611,7 @@ export default function App() {
       }
     },
     [
-      activePersona.id,
-      activePersona.mode,
-      activePersona.systemInstruction,
+      activeCallPersonaId,
       authEnabled,
       authUser,
       dbHydrated,
@@ -1470,9 +1623,6 @@ export default function App() {
 
   const handleDuplicatePersona = useCallback(
     (id: string) => {
-      if (isCallActive) {
-        endCall();
-      }
       const next = duplicatePersonaInStore(personaStoreRef.current, id);
       const duplicatedIndex = next.personas.findIndex((p) => p.id === next.activePersonaId);
       const duplicatedPersona = next.personas[duplicatedIndex] ?? null;
@@ -1482,12 +1632,17 @@ export default function App() {
         void saveDbSettings({ settings: { activePersonaId: duplicatedPersona.id } }).catch(() => {});
       }
     },
-    [authEnabled, authUser, dbHydrated, endCall, isCallActive]
+    [authEnabled, authUser, dbHydrated]
   );
 
   const handleDeletePersona = useCallback(
     (id: string) => {
-      if (id === activePersona.id && isCallActive) {
+      if (
+        shouldEndCallOnPersonaMutation(isCallActive, activeCallPersonaId, {
+          type: 'delete_persona',
+          targetPersonaId: id,
+        })
+      ) {
         endCall();
       }
       const current = personaStoreRef.current;
@@ -1507,7 +1662,7 @@ export default function App() {
         void saveDbSettings({ settings: { activePersonaId: next.activePersonaId } }).catch(() => {});
       }
     },
-    [activePersona.id, authEnabled, authUser, dbHydrated, endCall, isCallActive]
+    [activeCallPersonaId, authEnabled, authUser, dbHydrated, endCall, isCallActive]
   );
 
   const handleTogglePinPersona = useCallback(
@@ -1534,7 +1689,17 @@ export default function App() {
 
   const handleQuickSwitchMode = useCallback(
     (nextMode: PersonaMode) => {
-      if (isCallActive || nextMode === activePersona.mode) return;
+      if (
+        !shouldAllowQuickModeSwitch({
+          isCallActive,
+          callPersonaId: activeCallPersonaId,
+          viewedPersonaId: activePersona.id,
+          currentMode: activePersona.mode,
+          nextMode,
+        })
+      ) {
+        return;
+      }
       const id = activePersona.id;
       setPersonaStore((prev) => updatePersonaInStore(prev, id, { mode: nextMode }));
       if (authEnabled && authUser && dbHydrated) {
@@ -1549,7 +1714,16 @@ export default function App() {
           .catch(() => {});
       }
     },
-    [activePersona.createdAt, activePersona.id, activePersona.mode, authEnabled, authUser, dbHydrated, isCallActive]
+    [
+      activeCallPersonaId,
+      activePersona.createdAt,
+      activePersona.id,
+      activePersona.mode,
+      authEnabled,
+      authUser,
+      dbHydrated,
+      isCallActive,
+    ]
   );
 
   const handleSaveCustomTemplate = useCallback(
@@ -1596,19 +1770,25 @@ export default function App() {
     (personaId: string): number => {
       const nextResetGen = (resetGenerationByPersonaRef.current.get(personaId) ?? 0) + 1;
       resetGenerationByPersonaRef.current.set(personaId, nextResetGen);
-      if (postCallConsolidationTimerRef.current !== null) {
-        window.clearTimeout(postCallConsolidationTimerRef.current);
-        postCallConsolidationTimerRef.current = null;
+      const pendingTimer = postCallConsolidationTimersRef.current.get(personaId);
+      if (pendingTimer !== undefined) {
+        window.clearTimeout(pendingTimer);
+        postCallConsolidationTimersRef.current.delete(personaId);
       }
       if (callStartSnapshotRef.current && callStartSnapshotRef.current.personaId === personaId) {
         callStartSnapshotRef.current.suppressedByReset = true;
       }
-      if (isCallActive) {
+      if (
+        shouldEndCallOnPersonaMutation(isCallActive, activeCallPersonaId, {
+          type: 'reset_persona',
+          targetPersonaId: personaId,
+        })
+      ) {
         endCall();
       }
       return nextResetGen;
     },
-    [endCall, isCallActive]
+    [activeCallPersonaId, endCall, isCallActive]
   );
 
   const clearSyncedFingerprintsForPersona = useCallback((personaId: string) => {
@@ -1750,9 +1930,11 @@ export default function App() {
   const handleImportBackup = useCallback(
     (result: MergeImportResult) => {
       if (
-        isCallActive &&
-        (result.importedPersonaIds.includes(activePersona.id) ||
-          result.nextState.activePersonaId !== activePersona.id)
+        shouldEndCallOnPersonaMutation(isCallActive, activeCallPersonaId, {
+          type: 'import_backup',
+          importedPersonaIds: result.importedPersonaIds,
+          nextPersonaIds: result.nextState.personas.map((p) => p.id),
+        })
       ) {
         endCall();
       }
@@ -1779,7 +1961,7 @@ export default function App() {
       }
       showToast(formatImportToastMessage(result));
     },
-    [activePersona.id, authEnabled, authUser, dbHydrated, endCall, isCallActive, showToast]
+    [activeCallPersonaId, authEnabled, authUser, dbHydrated, endCall, isCallActive, showToast]
   );
 
   const handleSaveSettings = useCallback(
@@ -1802,7 +1984,16 @@ export default function App() {
 
   const handleImageBlobSend = useCallback(
     async (blob: Blob, label: string) => {
-      if (status !== 'connected') return;
+      if (
+        !shouldAllowMidCallMessaging({
+          isCallActive,
+          callStatus: status,
+          callPersonaId: activeCallPersonaId,
+          viewedPersonaId: activePersona.id,
+        })
+      ) {
+        return;
+      }
       try {
         const frame = await imageBlobToVisionFrame(blob);
         const sent = sendImageFrame(frame.base64, {
@@ -1823,7 +2014,15 @@ export default function App() {
         });
       }
     },
-    [pushToast, sendImageFrame, showToast, status]
+    [
+      activeCallPersonaId,
+      activePersona.id,
+      isCallActive,
+      pushToast,
+      sendImageFrame,
+      showToast,
+      status,
+    ]
   );
 
   const handleSnapScreenClick = useCallback(async () => {
@@ -1840,11 +2039,16 @@ export default function App() {
     }
   }, [isSnappingScreen, showToast, snapScreen, status]);
 
-  // Global Ctrl+V image paste anywhere while on an active connected call
+  // Global Ctrl+V image paste ONLY while viewing the active connected call persona
   useEffect(() => {
     const handlePaste = (event: ClipboardEvent) => {
       if (
-        status !== 'connected' ||
+        !shouldAllowMidCallMessaging({
+          isCallActive,
+          callStatus: status,
+          callPersonaId: activeCallPersonaId,
+          viewedPersonaId: activePersona.id,
+        }) ||
         settingsOpen ||
         activityLogOpen ||
         memoryDrawerOpen ||
@@ -1870,7 +2074,20 @@ export default function App() {
     };
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
-  }, [activityLogOpen, adminOpen, handleImageBlobSend, memoryDrawerOpen, personaModalState.open, personaStatsOpen, settingsOpen, statsOpen, status]);
+  }, [
+    activeCallPersonaId,
+    activePersona.id,
+    activityLogOpen,
+    adminOpen,
+    handleImageBlobSend,
+    isCallActive,
+    memoryDrawerOpen,
+    personaModalState.open,
+    personaStatsOpen,
+    settingsOpen,
+    statsOpen,
+    status,
+  ]);
 
   // Global keyboard shortcuts: M to toggle mute, Space for Push-to-Talk
   useEffect(() => {
@@ -2076,10 +2293,10 @@ export default function App() {
       <button
         type="button"
         onClick={() => handleQuickSwitchMode('live')}
-        aria-pressed={!isDuplexMode}
+        aria-pressed={!viewedIsDuplexMode}
         title="Live 1: voice, hybrid text, memory & web search"
         className={`inline-flex h-7 items-center rounded-full px-2.5 transition-colors whitespace-nowrap ${
-          !isDuplexMode
+          !viewedIsDuplexMode
             ? 'bg-elevated-2 text-white shadow-xs'
             : 'text-[#8B909A] hover:text-[#DBDEE1]'
         }`}
@@ -2089,16 +2306,16 @@ export default function App() {
       <button
         type="button"
         onClick={() => handleQuickSwitchMode('duplex')}
-        aria-pressed={isDuplexMode}
+        aria-pressed={viewedIsDuplexMode}
         title="Duplex 1: full-duplex voice + 1 FPS live screen share"
         className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 transition-colors whitespace-nowrap ${
-          isDuplexMode
+          viewedIsDuplexMode
             ? 'bg-[#5865F2]/25 text-[#D8DCFF] shadow-xs'
             : 'text-[#8B909A] hover:text-[#DBDEE1]'
         }`}
       >
         <Zap
-          className={`h-3 w-3 shrink-0 ${isDuplexMode ? 'text-[#9BA6FA]' : 'text-[#6E737E]'}`}
+          className={`h-3 w-3 shrink-0 ${viewedIsDuplexMode ? 'text-[#9BA6FA]' : 'text-[#6E737E]'}`}
           aria-hidden="true"
         />
         <span>Duplex 1</span>
@@ -2119,6 +2336,8 @@ export default function App() {
         <span>Start Call</span>
       </button>
     </>
+  ) : isBrowsingOtherDuringCall ? (
+    modeSwitcherControl
   ) : null;
 
   const compactVolumeControl = (
@@ -2162,6 +2381,7 @@ export default function App() {
       <PersonaSidebar
         personas={personaStore.personas}
         activePersonaId={activePersona.id}
+        callPersonaId={activeCallPersonaId}
         isCallActive={isCallActive}
         mobileOpen={mobilePersonasOpen}
         authUser={authEnabled ? authUser : null}
@@ -2211,9 +2431,15 @@ export default function App() {
               type="button"
               onClick={() => setMobilePersonasOpen(true)}
               aria-label="Open personas menu"
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-[#DBDEE1] transition-colors hover:bg-white/[0.07] lg:hidden"
+              className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-[#DBDEE1] transition-colors hover:bg-white/[0.07] lg:hidden"
             >
               <Menu className="h-4 w-4" aria-hidden="true" />
+              {isBrowsingOtherDuringCall && (
+                <span
+                  aria-hidden="true"
+                  className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-[#23A55A] ring-2 ring-canvas"
+                />
+              )}
             </button>
 
             <button
@@ -2229,7 +2455,7 @@ export default function App() {
                 avatarIcon={activePersona.avatarIcon}
                 avatarImageUrl={activePersona.avatarImageUrl}
                 size="sm"
-                showRing={isCallActive}
+                showRing={isViewingCallPersona}
               />
               <div className="min-w-0">
                 <h1 className="truncate text-sm font-semibold tracking-tight text-[#F2F3F5] sm:text-[15px]">
@@ -2242,9 +2468,9 @@ export default function App() {
                   </span>
                   <span
                     data-testid="active-mode-badge"
-                    className={isDuplexMode ? 'font-medium text-[#B4BDFF]' : ''}
+                    className={viewedIsDuplexMode ? 'font-medium text-[#B4BDFF]' : ''}
                   >
-                    {isDuplexMode ? 'Duplex 1' : 'Live 1'}
+                    {viewedIsDuplexMode ? 'Duplex 1' : 'Live 1'}
                   </span>
                 </p>
               </div>
@@ -2474,10 +2700,10 @@ export default function App() {
             </div>
           )}
 
-          {/* Voice Stage: revealed smoothly ONLY during an active call */}
-          {isCallActive && (
+          {/* Voice Stage, Telemetry & Vision Preview: revealed ONLY when viewing the active call persona */}
+          {isViewingCallPersona && (
             <VoiceStage
-              persona={activePersona}
+              persona={resolvedCallPersona}
               status={status}
               callPhase={callPhase}
               isMuted={isMuted}
@@ -2497,7 +2723,7 @@ export default function App() {
             />
           )}
 
-          {isCallActive && (
+          {isViewingCallPersona && (
             <TelemetryStrip
               voiceMode={voiceMode}
               liveModel={activeLiveModel}
@@ -2519,7 +2745,7 @@ export default function App() {
             />
           )}
 
-          {watchSource !== null && (
+          {isViewingCallPersona && watchSource !== null && (
             <VisionPreviewStage
               watchSource={watchSource}
               watchStream={watchStream}
@@ -2537,13 +2763,15 @@ export default function App() {
           <LiveCaptions
             persona={activePersona}
             captions={activePersona.captions}
-            status={status}
-            voiceMode={voiceMode}
+            status={isViewingCallPersona ? status : 'idle'}
+            voiceMode={isViewingCallPersona ? voiceMode : viewedVoiceMode}
+            otherCallPersonaName={isBrowsingOtherDuringCall ? resolvedCallPersona.name : null}
             onStartCall={() => void startCall()}
+            onConfirmSwitchCall={() => void handleConfirmSwitchCall(activePersona)}
             onCustomize={openCustomizeActivePersona}
-            modeSwitcher={!isCallActive ? modeSwitcherControl : undefined}
+            modeSwitcher={!isViewingCallPersona ? modeSwitcherControl : undefined}
             composerAccessory={idleComposerAccessory}
-            hideComposer={!isCallActive && isEmptyChat}
+            hideComposer={!isViewingCallPersona && isEmptyChat}
             hasPersonaMemory={
               activeMemoryBundle.memory.content.trim().length > 0 ||
               activeMemoryBundle.summaries.length > 0
@@ -2556,8 +2784,27 @@ export default function App() {
           />
         </main>
 
-        {/* Active Call Control Dock — ONLY rendered during an active call (zero dead buttons when idle) */}
-        {isCallActive && (
+        {/* Discord-Style Mini Active Call Panel — shown ONLY when browsing another persona mid-call */}
+        {isBrowsingOtherDuringCall && (
+          <ActiveCallMiniPanel
+            persona={resolvedCallPersona}
+            callPhase={callPhase}
+            isMuted={isMuted}
+            pushToTalkEnabled={pushToTalkEnabled}
+            isPttHolding={isPttHolding}
+            userLevel={userLevel}
+            modelLevel={modelLevel}
+            durationSeconds={durationSeconds}
+            watchSource={watchSource}
+            onToggleMute={toggleMute}
+            onSetPttHolding={setPttHolding}
+            onReturnToCall={() => handleSelectPersona(resolvedCallPersona.id)}
+            onEndCall={endCall}
+          />
+        )}
+
+        {/* Active Call Control Dock — ONLY rendered when viewing the active call persona */}
+        {isViewingCallPersona && (
           <footer
             data-testid="active-call-dock"
             className="vesper-frost-dock animate-stage-reveal safe-area-bottom relative z-10 shrink-0 border-t border-hairline bg-sidebar/95 px-3 pt-2.5 backdrop-blur-md sm:px-6 sm:pt-3"
@@ -2956,7 +3203,7 @@ export default function App() {
       {documentPip.pipContainer &&
         createPortal(
           <MiniCallOverlay
-            persona={activePersona}
+            persona={resolvedCallPersona}
             voiceMode={voiceMode}
             status={status}
             callPhase={callPhase}
@@ -2975,7 +3222,12 @@ export default function App() {
             onToggleWatchScreen={() => void toggleWatchScreen()}
             onSnapScreen={() => void handleSnapScreenClick()}
             onToggleCall={handleCallToggle}
-            onReturnToTab={documentPip.returnToTab}
+            onReturnToTab={() => {
+              if (activeCallPersonaId) {
+                handleSelectPersona(activeCallPersonaId);
+              }
+              documentPip.returnToTab();
+            }}
           />,
           documentPip.pipContainer
         )}
@@ -2984,7 +3236,9 @@ export default function App() {
       {toasts.length > 0 && (
         <div
           aria-live="polite"
-          className="fixed right-4 bottom-20 z-[60] flex max-w-sm flex-col gap-2 sm:right-6"
+          className={`fixed right-4 z-[60] flex max-w-sm flex-col gap-2 sm:right-6 ${
+            isBrowsingOtherDuringCall ? 'bottom-24 md:bottom-52' : 'bottom-20'
+          }`}
         >
           {toasts.map((toast) => {
             const isError = toast.severity === 'error';
