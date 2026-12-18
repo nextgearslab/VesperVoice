@@ -1,15 +1,18 @@
 import {
+  AlertTriangle,
   ArrowUpRight,
   Loader2,
   Mic,
   MicOff,
   Monitor,
   PhoneOff,
+  RefreshCw,
   Video,
 } from 'lucide-react';
 import type { CallPhase } from '../hooks/useLiveVoiceCall';
 import { formatCallDuration } from '../utils/captions';
 import type { VisionWatchSource } from '../utils/imageFrame';
+import type { MicHealthWarning } from '../utils/micWatchdog';
 import { formatMiniCallStatus } from '../utils/persistentCall';
 import type { Persona } from '../utils/personaStorage';
 import { MIC_SPEECH_THRESHOLD, MODEL_AUDIBLE_THRESHOLD } from '../utils/telemetry';
@@ -26,6 +29,9 @@ export interface ActiveCallMiniPanelProps {
   modelLevel: number;
   durationSeconds: number;
   watchSource: VisionWatchSource | null;
+  micHealth?: MicHealthWarning | null;
+  isReconnectingMic?: boolean;
+  onReconnectMic?: () => void;
   onToggleMute: () => void;
   onSetPttHolding: (holding: boolean) => void;
   onReturnToCall: () => void;
@@ -49,6 +55,9 @@ export function ActiveCallMiniPanel({
   modelLevel,
   durationSeconds,
   watchSource,
+  micHealth = null,
+  isReconnectingMic = false,
+  onReconnectMic,
   onToggleMute,
   onSetPttHolding,
   onReturnToCall,
@@ -220,6 +229,34 @@ export function ActiveCallMiniPanel({
           </div>
         </div>
 
+        {/* Optional compact mic health alert when hardware mic drops while browsing */}
+        {micHealth !== null && onReconnectMic && (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="mini-call-mic-health-banner"
+            className="flex items-center justify-between gap-2 rounded-xl border border-[#F0B232]/40 bg-[#262014]/95 px-2.5 py-1.5 text-[11px] text-[#FCE4B3]"
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              <AlertTriangle className="h-3 w-3 shrink-0 text-[#F0B232]" aria-hidden="true" />
+              <span className="truncate font-medium">{micHealth.message}</span>
+            </div>
+            <button
+              type="button"
+              onClick={onReconnectMic}
+              disabled={isReconnectingMic}
+              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-[#F0B232]/50 bg-[#F0B232]/15 px-2 text-[11px] font-semibold text-[#FCE4B3] transition-colors hover:bg-[#F0B232]/25 hover:text-white disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap"
+            >
+              {isReconnectingMic ? (
+                <Loader2 className="h-2.5 w-2.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <RefreshCw className="h-2.5 w-2.5" aria-hidden="true" />
+              )}
+              <span>Reconnect Mic</span>
+            </button>
+          </div>
+        )}
+
         {/* Dedicated 1-Click Return to Call Action */}
         <button
           type="button"
@@ -246,8 +283,35 @@ export function ActiveCallMiniPanel({
             ? 'rgba(35, 165, 90, 0.5)'
             : hexToRgba(persona.avatarColor, 0.32),
         }}
-        className="vesper-frost-dock animate-stage-reveal safe-area-bottom relative z-20 flex shrink-0 items-center justify-between gap-2 border-t bg-sidebar/95 px-3 pt-2 backdrop-blur-xl md:hidden"
+        className="vesper-frost-dock animate-stage-reveal safe-area-bottom relative z-20 flex shrink-0 flex-col gap-2 border-t bg-sidebar/95 px-3 pt-2 backdrop-blur-xl md:hidden"
       >
+        {micHealth !== null && onReconnectMic && (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="mini-bar-mic-health-banner"
+            className="flex items-center justify-between gap-2 rounded-xl border border-[#F0B232]/40 bg-[#262014]/95 px-2.5 py-1.5 text-[11px] text-[#FCE4B3]"
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              <AlertTriangle className="h-3 w-3 shrink-0 text-[#F0B232]" aria-hidden="true" />
+              <span className="truncate font-medium">{micHealth.message}</span>
+            </div>
+            <button
+              type="button"
+              onClick={onReconnectMic}
+              disabled={isReconnectingMic}
+              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-[#F0B232]/50 bg-[#F0B232]/15 px-2 text-[11px] font-semibold text-[#FCE4B3] transition-colors hover:bg-[#F0B232]/25 hover:text-white disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap"
+            >
+              {isReconnectingMic ? (
+                <Loader2 className="h-2.5 w-2.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <RefreshCw className="h-2.5 w-2.5" aria-hidden="true" />
+              )}
+              <span>Reconnect Mic</span>
+            </button>
+          </div>
+        )}
+        <div className="flex items-center justify-between gap-2">
         <button
           type="button"
           onClick={onReturnToCall}
@@ -356,6 +420,7 @@ export function ActiveCallMiniPanel({
           >
             <PhoneOff className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
+        </div>
         </div>
       </div>
     </>

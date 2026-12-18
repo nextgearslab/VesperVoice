@@ -57,6 +57,12 @@ export interface VoiceAudioStartOptions {
   targetChunkMs?: number;
 }
 
+export interface VoiceAudioMicBinding {
+  micLabel: string;
+  deviceId: string;
+  track: MediaStreamTrack | null;
+}
+
 /**
  * Manages full-duplex Web Audio API capture (16kHz PCM via AudioWorklet) and
  * gapless 24kHz PCM playback with instant barge-in interruption stopping,
@@ -119,7 +125,22 @@ export class VoiceAudioEngine {
     return this.outputAnalyser;
   }
 
-  async start(deviceId?: string, options?: VoiceAudioStartOptions): Promise<{ micLabel: string }> {
+  getActiveMicTrack(): MediaStreamTrack | null {
+    return this.mediaStream?.getAudioTracks()[0] ?? null;
+  }
+
+  private connectSourceToInputGraph(source: MediaStreamAudioSourceNode): void {
+    if (this.inputAnalyser) {
+      source.connect(this.inputAnalyser);
+    }
+    if (this.workletNode) {
+      source.connect(this.workletNode);
+    } else if (this.scriptNode) {
+      source.connect(this.scriptNode);
+    }
+  }
+
+  async start(deviceId?: string, options?: VoiceAudioStartOptions): Promise<VoiceAudioMicBinding> {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       throw new Error(
         'Microphone capture is not supported in this browser context. Ensure you are on HTTPS or localhost.'
@@ -136,8 +157,12 @@ export class VoiceAudioEngine {
       throw new Error(formatMicError(err));
     }
     this.mediaStream = stream;
-    const activeTrack = stream.getAudioTracks()[0];
+    const activeTrack = stream.getAudioTracks()[0] ?? null;
     const micLabel = activeTrack?.label?.trim() || '';
+    const activeDeviceId =
+      typeof activeTrack?.getSettings === 'function'
+        ? activeTrack.getSettings().deviceId?.trim() || ''
+        : '';
 
     // Input AudioContext targeting 16kHz (resampler guarantees 16kHz even if browser overrides)
     const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -173,7 +198,6 @@ export class VoiceAudioEngine {
     const inputAnalyser = inputCtx.createAnalyser();
     inputAnalyser.fftSize = 256;
     inputAnalyser.smoothingTimeConstant = 0.65;
-    source.connect(inputAnalyser);
     this.inputAnalyser = inputAnalyser;
 
     // Zero-gain sink so AudioWorklet / ScriptProcessor pulls audio without mic loopback echo
@@ -215,13 +239,11 @@ export class VoiceAudioEngine {
             handleMicSamples(event.data);
           }
         };
-        source.connect(workletNode);
         workletNode.connect(silentSink);
         this.workletNode = workletNode;
       } catch {
         this.attachScriptProcessorFallback(
           inputCtx,
-          source,
           silentSink,
           handleMicSamples,
           workletBufferSize
@@ -230,20 +252,95 @@ export class VoiceAudioEngine {
     } else {
       this.attachScriptProcessorFallback(
         inputCtx,
-        source,
         silentSink,
         handleMicSamples,
         workletBufferSize
       );
     }
 
+    this.connectSourceToInputGraph(source);
     this.startMeterLoop();
-    return { micLabel };
+    return { micLabel, deviceId: activeDeviceId, track: activeTrack };
+  }
+
+  /**
+   * Hot-swaps the microphone MediaStream and MediaStreamAudioSourceNode in-place inside
+   * the existing AudioContext graph (same analyser + worklet/script processor -> silent sink)
+   * without tearing down playback, mute state, or the live WebSocket session.
+   */
+  async replaceMicInput(deviceId?: string): Promise<VoiceAudioMicBinding> {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error(
+        'Microphone capture is not supported in this browser context. Ensure you are on HTTPS or localhost.'
+      );
+    }
+    if (!this.inputCtx) {
+      throw new Error('Voice audio engine is not active.');
+    }
+
+    let nextStream: MediaStream;
+    try {
+      nextStream = await navigator.mediaDevices.getUserMedia({
+        audio: buildMicTrackConstraints(deviceId),
+        video: false,
+      });
+    } catch (err) {
+      throw new Error(formatMicError(err));
+    }
+
+    // If the call ended while waiting for getUserMedia, release the new tracks cleanly
+    const inputCtx = this.inputCtx;
+    if (!inputCtx) {
+      for (const track of nextStream.getTracks()) {
+        track.stop();
+      }
+      throw new Error('Voice call ended before microphone could reconnect.');
+    }
+
+    const previousSource = this.sourceNode;
+    const previousStream = this.mediaStream;
+
+    if (previousSource) {
+      try {
+        previousSource.disconnect();
+      } catch {
+        // Ignore already-disconnected source node
+      }
+      this.sourceNode = null;
+    }
+
+    if (previousStream) {
+      for (const track of previousStream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // Ignore already-stopped tracks
+        }
+      }
+    }
+
+    this.mediaStream = nextStream;
+    const nextSource = inputCtx.createMediaStreamSource(nextStream);
+    this.sourceNode = nextSource;
+    this.connectSourceToInputGraph(nextSource);
+
+    if (inputCtx.state === 'suspended') {
+      await inputCtx.resume().catch(() => {});
+    }
+    this.resumeOutputContext();
+
+    const activeTrack = nextStream.getAudioTracks()[0] ?? null;
+    const micLabel = activeTrack?.label?.trim() || '';
+    const activeDeviceId =
+      typeof activeTrack?.getSettings === 'function'
+        ? activeTrack.getSettings().deviceId?.trim() || ''
+        : '';
+
+    return { micLabel, deviceId: activeDeviceId, track: activeTrack };
   }
 
   private attachScriptProcessorFallback(
     ctx: AudioContext,
-    source: MediaStreamAudioSourceNode,
     sink: GainNode,
     onSamples: (samples: Float32Array) => void,
     desiredBufferSize = 2048
@@ -260,7 +357,6 @@ export class VoiceAudioEngine {
       const channel = event.inputBuffer.getChannelData(0);
       onSamples(new Float32Array(channel));
     };
-    source.connect(processor);
     processor.connect(sink);
     this.scriptNode = processor;
   }

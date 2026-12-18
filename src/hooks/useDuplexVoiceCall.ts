@@ -18,6 +18,13 @@ import { appendActivityEvent } from '../utils/activityLog';
 import type { ActivityEvent, ActivityEventKind } from '../utils/activityLog';
 import { formatShortMicName } from '../utils/audioDevices';
 import {
+  classifyMicHealthEvent,
+  OS_MUTE_DEBOUNCE_MS,
+  resolvePreferredReconnectDeviceId,
+  toMicHealthWarning,
+} from '../utils/micWatchdog';
+import type { MicHealthResult, MicHealthWarning } from '../utils/micWatchdog';
+import {
   appendCaptionDelta,
   appendTrackedCaption,
   appendUserImageCaption,
@@ -91,6 +98,8 @@ export interface UseDuplexVoiceCallResult {
   modelLevel: number;
   activeMicName: string;
   noMicSignalWarning: boolean;
+  micHealth: MicHealthWarning | null;
+  isReconnectingMic: boolean;
   durationSeconds: number;
   lastResponseLatencyMs: number | null;
   lastServerPacketAgoSec: number | null;
@@ -100,6 +109,7 @@ export interface UseDuplexVoiceCallResult {
   startCall: (personaOverride?: Persona) => Promise<void>;
   endCall: () => void;
   reconnectCall: () => void;
+  reconnectMic: () => Promise<boolean>;
   toggleMute: () => void;
   setPttHolding: (holding: boolean) => void;
   sendImageFrame: (
@@ -161,6 +171,8 @@ export function useDuplexVoiceCall({
   const [modelLevel, setModelLevel] = useState(0);
   const [activeMicName, setActiveMicName] = useState('Default Mic');
   const [noMicSignalWarning, setNoMicSignalWarning] = useState(false);
+  const [micHealth, setMicHealth] = useState<MicHealthWarning | null>(null);
+  const [isReconnectingMic, setIsReconnectingMic] = useState(false);
   const [durationSeconds, setDurationSeconds] = useState(0);
   const [lastResponseLatencyMs, setLastResponseLatencyMs] = useState<number | null>(null);
   const [lastServerPacketAgoSec, setLastServerPacketAgoSec] = useState<number | null>(null);
@@ -217,6 +229,12 @@ export function useDuplexVoiceCall({
   const isPttHoldingRef = useRef(false);
   const hasPlayedJoinChimeRef = useRef(false);
   const hasSeenMicSignalRef = useRef(false);
+  const micHealthRef = useRef<MicHealthWarning | null>(null);
+  const isReconnectingMicRef = useRef(false);
+  const micWatchdogCleanupRef = useRef<(() => void) | null>(null);
+  const micMuteDebounceTimerRef = useRef<number | null>(null);
+  const micMutedSinceRef = useRef<number | null>(null);
+  const micTrackSyncMuteRef = useRef<(() => void) | null>(null);
   const durationTimerRef = useRef<number | null>(null);
   const telemetryTickTimerRef = useRef<number | null>(null);
   const noMicSignalTimerRef = useRef<number | null>(null);
@@ -315,6 +333,203 @@ export function useDuplexVoiceCall({
     }, NO_MIC_SIGNAL_DELAY_MS);
   }, [logActivityEvent]);
 
+  const clearMicWatchdog = useCallback(() => {
+    if (micMuteDebounceTimerRef.current !== null) {
+      window.clearTimeout(micMuteDebounceTimerRef.current);
+      micMuteDebounceTimerRef.current = null;
+    }
+    micMutedSinceRef.current = null;
+    micTrackSyncMuteRef.current = null;
+    if (micWatchdogCleanupRef.current) {
+      const cleanup = micWatchdogCleanupRef.current;
+      micWatchdogCleanupRef.current = null;
+      cleanup();
+    }
+  }, []);
+
+  const attachMicWatchdog = useCallback(
+    (track: MediaStreamTrack | null, deviceIdHint?: string) => {
+      clearMicWatchdog();
+      if (!track || !callActiveRef.current || userEndedRef.current) {
+        return;
+      }
+
+      const trackSettings = typeof track.getSettings === 'function' ? track.getSettings() : {};
+      const activeTrackIdentity = {
+        deviceId: trackSettings.deviceId || deviceIdHint || '',
+        label: track.label || '',
+      };
+
+      let disposed = false;
+
+      const clearMuteTimer = () => {
+        if (micMuteDebounceTimerRef.current !== null) {
+          window.clearTimeout(micMuteDebounceTimerRef.current);
+          micMuteDebounceTimerRef.current = null;
+        }
+        micMutedSinceRef.current = null;
+      };
+
+      const applyMicHealth = (result: MicHealthResult, detail?: string) => {
+        const warning = toMicHealthWarning(result);
+        if (!warning) {
+          if (micHealthRef.current !== null) {
+            micHealthRef.current = null;
+            setMicHealth(null);
+          }
+          return;
+        }
+        const changed =
+          micHealthRef.current?.status !== warning.status ||
+          micHealthRef.current?.message !== warning.message;
+        micHealthRef.current = warning;
+        setMicHealth(warning);
+        if (changed) {
+          logActivityEvent('warning', warning.message, detail);
+        }
+      };
+
+      const armOsMuteTimer = () => {
+        if (
+          disposed ||
+          !callActiveRef.current ||
+          userEndedRef.current ||
+          isMutedRef.current ||
+          !track.muted
+        ) {
+          return;
+        }
+        if (micMuteDebounceTimerRef.current !== null) {
+          return;
+        }
+        micMutedSinceRef.current = Date.now();
+        micMuteDebounceTimerRef.current = window.setTimeout(() => {
+          micMuteDebounceTimerRef.current = null;
+          if (disposed || !callActiveRef.current || userEndedRef.current || !track.muted) {
+            return;
+          }
+          const mutedDurationMs =
+            micMutedSinceRef.current !== null
+              ? Date.now() - micMutedSinceRef.current
+              : OS_MUTE_DEBOUNCE_MS;
+          const result = classifyMicHealthEvent({
+            type: 'track_muted',
+            appMuted: isMutedRef.current,
+            mutedDurationMs,
+          });
+          if (result.status === 'os_muted' && micHealthRef.current?.status !== 'disconnected') {
+            applyMicHealth(result, activeTrackIdentity.label || undefined);
+          }
+        }, OS_MUTE_DEBOUNCE_MS);
+      };
+
+      const syncMuteState = () => {
+        if (disposed) return;
+        if (isMutedRef.current) {
+          clearMuteTimer();
+        } else if (track.muted) {
+          armOsMuteTimer();
+        }
+      };
+
+      const handleEnded = () => {
+        if (disposed || !callActiveRef.current || userEndedRef.current) return;
+        clearMuteTimer();
+        applyMicHealth(
+          classifyMicHealthEvent({ type: 'track_ended' }),
+          activeTrackIdentity.label || undefined
+        );
+      };
+
+      const handleMute = () => {
+        if (disposed || !callActiveRef.current || userEndedRef.current) return;
+        armOsMuteTimer();
+      };
+
+      const handleUnmute = () => {
+        if (disposed || !callActiveRef.current || userEndedRef.current) return;
+        clearMuteTimer();
+        const prevStatus = micHealthRef.current?.status ?? 'ok';
+        const result = classifyMicHealthEvent({
+          type: 'track_unmuted',
+          currentStatus: prevStatus,
+        });
+        if (result.status === 'ok' && prevStatus === 'os_muted') {
+          micHealthRef.current = null;
+          setMicHealth(null);
+          logActivityEvent('info', 'Microphone unmuted by OS/Bluetooth — audio recovered');
+        }
+      };
+
+      const handleDeviceChange = () => {
+        if (
+          disposed ||
+          !callActiveRef.current ||
+          userEndedRef.current ||
+          isReconnectingMicRef.current
+        ) {
+          return;
+        }
+        if (micHealthRef.current?.status === 'disconnected') {
+          return;
+        }
+        if (!navigator.mediaDevices?.enumerateDevices) {
+          return;
+        }
+        void navigator.mediaDevices
+          .enumerateDevices()
+          .then((devices) => {
+            if (
+              disposed ||
+              !callActiveRef.current ||
+              userEndedRef.current ||
+              isReconnectingMicRef.current
+            ) {
+              return;
+            }
+            if (micHealthRef.current?.status === 'disconnected') {
+              return;
+            }
+            const result = classifyMicHealthEvent({
+              type: 'device_change',
+              activeTrack: activeTrackIdentity,
+              availableInputs: devices,
+            });
+            if (result.status === 'device_changed') {
+              applyMicHealth(
+                result,
+                activeTrackIdentity.label ? `Previous: ${activeTrackIdentity.label}` : undefined
+              );
+            }
+          })
+          .catch(() => {});
+      };
+
+      track.addEventListener('ended', handleEnded);
+      track.addEventListener('mute', handleMute);
+      track.addEventListener('unmute', handleUnmute);
+      navigator.mediaDevices?.addEventListener?.('devicechange', handleDeviceChange);
+
+      micTrackSyncMuteRef.current = syncMuteState;
+      micWatchdogCleanupRef.current = () => {
+        disposed = true;
+        clearMuteTimer();
+        micTrackSyncMuteRef.current = null;
+        track.removeEventListener('ended', handleEnded);
+        track.removeEventListener('mute', handleMute);
+        track.removeEventListener('unmute', handleUnmute);
+        navigator.mediaDevices?.removeEventListener?.('devicechange', handleDeviceChange);
+      };
+
+      if (track.readyState === 'ended') {
+        handleEnded();
+      } else if (track.muted && !isMutedRef.current) {
+        armOsMuteTimer();
+      }
+    },
+    [clearMicWatchdog, logActivityEvent]
+  );
+
   // Keep mic muted when Push-to-Talk is enabled
   useEffect(() => {
     if (pushToTalkEnabled) {
@@ -324,6 +539,7 @@ export function useDuplexVoiceCall({
       setIsMuted(true);
       audioEngineRef.current?.setMuted(true);
       clearNoMicSignalTimer();
+      micTrackSyncMuteRef.current?.();
     } else if (isPttHoldingRef.current) {
       isPttHoldingRef.current = false;
       setIsPttHoldingState(false);
@@ -429,6 +645,7 @@ export function useDuplexVoiceCall({
 
       stopScreenWatch();
       releaseWakeLock();
+      clearMicWatchdog();
       stopTimers();
 
       if (duplexClientRef.current) {
@@ -442,6 +659,10 @@ export function useDuplexVoiceCall({
       }
       setInputAnalyser(null);
       setOutputAnalyser(null);
+      micHealthRef.current = null;
+      setMicHealth(null);
+      isReconnectingMicRef.current = false;
+      setIsReconnectingMic(false);
 
       if (playEndChime && wasActive) {
         logActivityEvent('connection', 'Duplex 1 call ended by user');
@@ -459,7 +680,7 @@ export function useDuplexVoiceCall({
       setModelLevel(0);
       setLastResponseLatencyMs(null);
     },
-    [logActivityEvent, releaseWakeLock, stopScreenWatch, stopTimers]
+    [clearMicWatchdog, logActivityEvent, releaseWakeLock, stopScreenWatch, stopTimers]
   );
 
   // Only tear down if the call owner persona itself unexpectedly changes mid-call
@@ -627,6 +848,11 @@ export function useDuplexVoiceCall({
     setLastServerPacketAgoSec(null);
     setLastServerPacketTone('dim');
     setNoMicSignalWarning(false);
+    clearMicWatchdog();
+    micHealthRef.current = null;
+    setMicHealth(null);
+    isReconnectingMicRef.current = false;
+    setIsReconnectingMic(false);
     hasSeenMicSignalRef.current = false;
     hasPlayedJoinChimeRef.current = false;
     modelLevelRef.current = 0;
@@ -690,9 +916,13 @@ export function useDuplexVoiceCall({
     engine.setMuted(isMutedRef.current);
     audioEngineRef.current = engine;
 
+    let boundMicTrack: MediaStreamTrack | null = null;
+    let boundMicDeviceId = '';
     try {
       // Stream steady 60ms 16kHz mono Int16LE PCM chunks (960 samples/chunk, exact 3:1 ratio from 48kHz)
-      const { micLabel } = await engine.start(micDeviceIdRef.current, { targetChunkMs: 60 });
+      const { micLabel, deviceId, track } = await engine.start(micDeviceIdRef.current, { targetChunkMs: 60 });
+      boundMicTrack = track;
+      boundMicDeviceId = deviceId;
       const shortMic = formatShortMicName(micLabel);
       setActiveMicName(shortMic);
       logActivityEvent('info', `Microphone active: ${shortMic}`);
@@ -721,6 +951,7 @@ export function useDuplexVoiceCall({
 
     setInputAnalyser(engine.getInputAnalyser());
     setOutputAnalyser(engine.getOutputAnalyser());
+    attachMicWatchdog(boundMicTrack, boundMicDeviceId || micDeviceIdRef.current);
 
     void requestWakeLock();
 
@@ -741,7 +972,112 @@ export function useDuplexVoiceCall({
     }, 500);
 
     openDuplexConnection();
-  }, [clearNoMicSignalTimer, logActivityEvent, openDuplexConnection, pushNotice, requestWakeLock, teardownCall]);
+  }, [
+    attachMicWatchdog,
+    clearMicWatchdog,
+    clearNoMicSignalTimer,
+    logActivityEvent,
+    openDuplexConnection,
+    pushNotice,
+    requestWakeLock,
+    teardownCall,
+  ]);
+
+  const reconnectMic = useCallback(async (): Promise<boolean> => {
+    if (!callActiveRef.current || userEndedRef.current || isReconnectingMicRef.current) {
+      return false;
+    }
+    const engine = audioEngineRef.current;
+    if (!engine) {
+      return false;
+    }
+
+    const previousWarning = micHealthRef.current;
+    isReconnectingMicRef.current = true;
+    setIsReconnectingMic(true);
+    // Detach listeners before stopping old track so swap never triggers a spurious `ended` warning
+    clearMicWatchdog();
+
+    try {
+      let preferredDeviceId: string | undefined = micDeviceIdRef.current.trim() || undefined;
+      if (navigator.mediaDevices?.enumerateDevices) {
+        try {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          preferredDeviceId = resolvePreferredReconnectDeviceId(micDeviceIdRef.current, devices);
+        } catch {
+          preferredDeviceId = micDeviceIdRef.current.trim() || undefined;
+        }
+      }
+
+      if (!callActiveRef.current || userEndedRef.current || audioEngineRef.current !== engine) {
+        return false;
+      }
+
+      const { micLabel, deviceId, track } = await engine.replaceMicInput(preferredDeviceId);
+
+      if (!callActiveRef.current || userEndedRef.current || audioEngineRef.current !== engine) {
+        return false;
+      }
+
+      const shortMic = formatShortMicName(micLabel);
+      setActiveMicName(shortMic);
+      micHealthRef.current = null;
+      setMicHealth(null);
+      clearNoMicSignalTimer();
+      hasSeenMicSignalRef.current = false;
+      if (!isMutedRef.current && statusRef.current === 'connected') {
+        armNoMicSignalCheck();
+      }
+      attachMicWatchdog(track, deviceId || preferredDeviceId);
+      logActivityEvent(
+        'info',
+        `Microphone reconnected: ${shortMic}`,
+        preferredDeviceId
+          ? 'Re-bound saved input device without interrupting call'
+          : 'Switched to system default input without interrupting call'
+      );
+      return true;
+    } catch (err) {
+      const remainingTrack = engine.getActiveMicTrack();
+      if (
+        callActiveRef.current &&
+        !userEndedRef.current &&
+        remainingTrack &&
+        remainingTrack.readyState === 'live'
+      ) {
+        attachMicWatchdog(remainingTrack);
+      }
+      const rawMsg =
+        err instanceof Error
+          ? err.message
+          : 'Could not reconnect microphone. Check permissions or connect a mic.';
+      const friendly = formatPlainEnglishError(rawMsg);
+      const nextWarning: MicHealthWarning = {
+        status: previousWarning?.status ?? 'disconnected',
+        message: friendly.title || rawMsg,
+      };
+      micHealthRef.current = nextWarning;
+      setMicHealth(nextWarning);
+      logActivityEvent('error', `Mic reconnect failed: ${friendly.title}`, rawMsg);
+      pushNotice({
+        title: friendly.title,
+        detail: rawMsg,
+        severity: 'error',
+        action: friendly.action,
+      });
+      return false;
+    } finally {
+      isReconnectingMicRef.current = false;
+      setIsReconnectingMic(false);
+    }
+  }, [
+    armNoMicSignalCheck,
+    attachMicWatchdog,
+    clearMicWatchdog,
+    clearNoMicSignalTimer,
+    logActivityEvent,
+    pushNotice,
+  ]);
 
   const endCall = useCallback(() => {
     teardownCall(true);
@@ -775,6 +1111,7 @@ export function useDuplexVoiceCall({
       } else if (callActiveRef.current && statusRef.current === 'connected') {
         armNoMicSignalCheck();
       }
+      micTrackSyncMuteRef.current?.();
       return next;
     });
   }, [armNoMicSignalCheck, clearNoMicSignalTimer, logActivityEvent]);
@@ -800,6 +1137,7 @@ export function useDuplexVoiceCall({
           duplexClientRef.current?.sendAudioStop();
         }
       }
+      micTrackSyncMuteRef.current?.();
     },
     [armNoMicSignalCheck, clearNoMicSignalTimer]
   );
@@ -1165,6 +1503,8 @@ export function useDuplexVoiceCall({
     modelLevel,
     activeMicName,
     noMicSignalWarning,
+    micHealth,
+    isReconnectingMic,
     durationSeconds,
     lastResponseLatencyMs,
     lastServerPacketAgoSec,
@@ -1174,6 +1514,7 @@ export function useDuplexVoiceCall({
     startCall,
     endCall,
     reconnectCall,
+    reconnectMic,
     toggleMute,
     setPttHolding,
     sendImageFrame,

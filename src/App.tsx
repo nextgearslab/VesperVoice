@@ -941,6 +941,8 @@ export default function App() {
   const modelLevel = isDuplexMode ? duplexCall.modelLevel : liveCall.modelLevel;
   const activeMicName = isDuplexMode ? duplexCall.activeMicName : liveCall.activeMicName;
   const noMicSignalWarning = isDuplexMode ? duplexCall.noMicSignalWarning : liveCall.noMicSignalWarning;
+  const micHealth = isDuplexMode ? duplexCall.micHealth : liveCall.micHealth;
+  const isReconnectingMic = isDuplexMode ? duplexCall.isReconnectingMic : liveCall.isReconnectingMic;
   const durationSeconds = isDuplexMode ? duplexCall.durationSeconds : liveCall.durationSeconds;
   const loadingMemoryLines = isDuplexMode ? 0 : liveCall.loadingMemoryLines;
   const thinkingElapsedSec = isDuplexMode ? 0 : liveCall.thinkingElapsedSec;
@@ -1021,6 +1023,7 @@ export default function App() {
   );
   const endCall = isDuplexMode ? duplexCall.endCall : liveCall.endCall;
   const reconnectCall = isDuplexMode ? duplexCall.reconnectCall : liveCall.reconnectCall;
+  const reconnectMic = isDuplexMode ? duplexCall.reconnectMic : liveCall.reconnectMic;
   const toggleMute = isDuplexMode ? duplexCall.toggleMute : liveCall.toggleMute;
   const setPttHolding = isDuplexMode ? duplexCall.setPttHolding : liveCall.setPttHolding;
   const composerMode = resolveComposerChannel({
@@ -4096,6 +4099,9 @@ export default function App() {
               outputAnalyser={outputAnalyser}
               activeMicName={activeMicName}
               noMicSignalWarning={noMicSignalWarning}
+              micHealth={micHealth}
+              isReconnectingMic={isReconnectingMic}
+              onReconnectMic={() => void reconnectMic()}
               loadingMemoryLines={loadingMemoryLines}
               thinkingElapsedSec={thinkingElapsedSec}
               waitingOnGoogleSec={waitingOnGoogleSec}
@@ -4211,6 +4217,9 @@ export default function App() {
             modelLevel={modelLevel}
             durationSeconds={durationSeconds}
             watchSource={watchSource}
+            micHealth={micHealth}
+            isReconnectingMic={isReconnectingMic}
+            onReconnectMic={() => void reconnectMic()}
             onToggleMute={toggleMute}
             onSetPttHolding={setPttHolding}
             onReturnToCall={() => handleSelectPersona(resolvedCallPersona.id)}

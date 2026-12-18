@@ -4,11 +4,13 @@ import {
   Loader2,
   Mic,
   MicOff,
+  RefreshCw,
   User,
 } from 'lucide-react';
 import { AudioVisualizerCanvas } from './AudioVisualizerCanvas';
 import { PersonaAvatar } from './PersonaAvatar';
 import type { CallPhase, CallStatus } from '../hooks/useLiveVoiceCall';
+import type { MicHealthWarning } from '../utils/micWatchdog';
 import type { Persona } from '../utils/personaStorage';
 import {
   classifyMicMeterZone,
@@ -32,6 +34,9 @@ interface VoiceStageProps {
   outputAnalyser?: AnalyserNode | null;
   activeMicName: string;
   noMicSignalWarning: boolean;
+  micHealth?: MicHealthWarning | null;
+  isReconnectingMic?: boolean;
+  onReconnectMic?: () => void;
   loadingMemoryLines: number;
   thinkingElapsedSec: number;
   waitingOnGoogleSec: number | null;
@@ -52,6 +57,9 @@ export function VoiceStage({
   outputAnalyser = null,
   activeMicName,
   noMicSignalWarning,
+  micHealth = null,
+  isReconnectingMic = false,
+  onReconnectMic,
   loadingMemoryLines,
   thinkingElapsedSec,
   waitingOnGoogleSec,
@@ -161,8 +169,9 @@ export function VoiceStage({
   return (
     <section
       aria-label="Voice channel participants"
-      className="animate-stage-reveal grid grid-cols-1 gap-2.5 sm:grid-cols-2 sm:gap-3.5"
+      className="animate-stage-reveal flex flex-col gap-2.5"
     >
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 sm:gap-3.5">
       {/* Active AI Persona Card */}
       <div
         data-testid="participant-persona"
@@ -269,9 +278,11 @@ export function VoiceStage({
             ? 'border-[#DA373C]/70'
             : userTalking
               ? 'border-[#23A55A]/65'
-              : noMicSignalWarning
-                ? 'border-[#F0B232]/45'
-                : 'border-hairline'
+              : micHealth !== null && isCallActive
+                ? 'border-[#F0B232]/60'
+                : noMicSignalWarning
+                  ? 'border-[#F0B232]/45'
+                  : 'border-hairline'
         }`}
       >
         <div className="relative flex h-14 w-14 shrink-0 items-center justify-center">
@@ -356,6 +367,36 @@ export function VoiceStage({
           />
         </div>
       </div>
+      </div>
+
+      {micHealth !== null && isCallActive && onReconnectMic && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="mic-health-banner"
+          data-mic-health-status={micHealth.status}
+          className="flex items-center justify-between gap-2.5 rounded-xl border border-[#F0B232]/40 bg-[#262014]/95 px-3.5 py-2 text-xs text-[#FCE4B3] shadow-[0_4px_16px_rgba(0,0,0,0.22)] backdrop-blur-sm"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[#F0B232]" aria-hidden="true" />
+            <span className="truncate font-medium">{micHealth.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={onReconnectMic}
+            disabled={isReconnectingMic}
+            data-testid="reconnect-mic-button"
+            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border border-[#F0B232]/50 bg-[#F0B232]/15 px-3 text-xs font-semibold text-[#FCE4B3] transition-colors hover:bg-[#F0B232]/25 hover:text-white disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#F0B232] whitespace-nowrap"
+          >
+            {isReconnectingMic ? (
+              <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+            ) : (
+              <RefreshCw className="h-3 w-3" aria-hidden="true" />
+            )}
+            <span>{isReconnectingMic ? 'Reconnecting...' : 'Reconnect Mic'}</span>
+          </button>
+        </div>
+      )}
     </section>
   );
 }
