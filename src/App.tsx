@@ -50,6 +50,7 @@ import { TelemetryStrip } from './components/TelemetryStrip';
 import { VisionPreviewStage } from './components/VisionPreviewStage';
 import { VisionTimelineDialog } from './components/VisionTimelineDialog';
 import { VoiceStage } from './components/VoiceStage';
+import { WorkspaceBootShell } from './components/WorkspaceBootShell';
 import { DEFAULT_LIVE_MODEL_ID } from './constants/defaultPrompt';
 import type { LiveModelId } from './constants/defaultPrompt';
 import { DUPLEX_MODEL_ID } from './duplex/duplexClient';
@@ -190,6 +191,12 @@ import {
   updateDbCustomTemplate,
   updateDbPersona,
 } from './utils/syncClient';
+import {
+  canSyncWorkspaceToDb,
+  resolveWorkspaceBootView,
+  shouldPersistWorkspaceLocally,
+} from './utils/workspaceBoot';
+import type { DbHydrationState } from './utils/workspaceBoot';
 import type { AuthUser, LegacyLocalDataSummary } from './utils/syncClient';
 
 interface ToastBanner extends CallNotice {
@@ -248,7 +255,19 @@ export default function App() {
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [allowRegistration, setAllowRegistration] = useState(true);
   const [hasUsers, setHasUsers] = useState(false);
-  const [dbHydrated, setDbHydrated] = useState(false);
+  const [dbHydrationState, setDbHydrationState] = useState<DbHydrationState>('loading');
+  const [dbHydrationError, setDbHydrationError] = useState<string | null>(null);
+  const [dbHydrationAttempt, setDbHydrationAttempt] = useState(0);
+  const dbHydrated = canSyncWorkspaceToDb({
+    dbEnabled: authEnabled,
+    isAuthenticated: Boolean(authUser),
+    dbHydrationState,
+  });
+  const workspaceBootView = resolveWorkspaceBootView({
+    dbEnabled: authEnabled,
+    isAuthenticated: Boolean(authUser),
+    dbHydrationState,
+  });
   const [hasSavedServerApiKey, setHasSavedServerApiKey] = useState(false);
   const [savedApiKeyPreview, setSavedApiKeyPreview] = useState<string | null>(null);
   const [legacyImportBanner, setLegacyImportBanner] = useState<LegacyLocalDataSummary | null>(null);
@@ -448,12 +467,16 @@ export default function App() {
   // Hydrate Postgres-backed personas & settings once authenticated
   useEffect(() => {
     if (!authEnabled || !authUser) {
-      setDbHydrated(false);
+      setDbHydrationState('loading');
+      setDbHydrationError(null);
       setLegacyImportBanner(null);
       return;
     }
 
     let cancelled = false;
+    setDbHydrationState('loading');
+    setDbHydrationError(null);
+
     const hydrateFromDb = async () => {
       try {
         const [personasRes, settingsRes, globalMemRes, templatesRes] = await Promise.all([
@@ -488,7 +511,7 @@ export default function App() {
 
         let loadedPersonas = personasRes.personas;
         if (loadedPersonas.length === 0) {
-          // Seed starter personas into the new account so immediate edits/chats have FK rows
+          // Seed starter personas only when Postgres genuinely returns 0 personas for a brand-new account
           const starters = createStarterPersonas();
           loadedPersonas = starters;
           void bulkImportToDb({
@@ -519,7 +542,8 @@ export default function App() {
             [preferredActive]: initialPersonaMem,
           },
         });
-        setDbHydrated(true);
+        setDbHydrationError(null);
+        setDbHydrationState('ready');
 
         // Offer 1-click legacy localStorage import whenever un-imported local personas/chats exist
         if (!hasAcknowledgedLocalImport(authUser.id)) {
@@ -530,11 +554,12 @@ export default function App() {
         }
       } catch (err) {
         if (!cancelled) {
-          pushToast({
-            title: 'Could not sync account data',
-            detail: err instanceof Error ? err.message : 'Check your database connection.',
-            severity: 'error',
-          });
+          setDbHydrationError(
+            err instanceof Error
+              ? err.message
+              : 'Could not reach your synced database. Check your connection and try again.'
+          );
+          setDbHydrationState('error');
         }
       }
     };
@@ -543,26 +568,26 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [authEnabled, authUser, pushToast, seedSyncedFingerprints]);
+  }, [authEnabled, authUser, dbHydrationAttempt, seedSyncedFingerprints]);
 
-  // Persist persona store & memory store to localStorage ONLY in local fallback mode
+  // Persist persona store & memory store to localStorage ONLY once confirmed in local fallback mode
   useEffect(() => {
-    if (!authEnabled) {
+    if (shouldPersistWorkspaceLocally({ authChecked, dbEnabled: authEnabled })) {
       savePersonaStore(personaStore);
     }
-  }, [authEnabled, personaStore]);
+  }, [authChecked, authEnabled, personaStore]);
 
   useEffect(() => {
-    if (!authEnabled) {
+    if (shouldPersistWorkspaceLocally({ authChecked, dbEnabled: authEnabled })) {
       saveLocalMemoryStore(memoryStore);
     }
-  }, [authEnabled, memoryStore]);
+  }, [authChecked, authEnabled, memoryStore]);
 
   useEffect(() => {
-    if (!authEnabled) {
+    if (shouldPersistWorkspaceLocally({ authChecked, dbEnabled: authEnabled })) {
       saveLocalCustomTemplates(customTemplates);
     }
-  }, [authEnabled, customTemplates]);
+  }, [authChecked, authEnabled, customTemplates]);
 
   // Hydrate active persona's Living Memory from Postgres whenever switching personas or opening drawer
   useEffect(() => {
@@ -898,7 +923,7 @@ export default function App() {
   const activeSessionModel = isDuplexMode ? DUPLEX_MODEL_ID : activeLiveModel;
   const { flushEndUsageSession, markBaselineCaptionIds } = useUsageSessionTracker({
     authEnabled,
-    isAuthenticated: Boolean(authUser),
+    isAuthenticated: Boolean(authUser && dbHydrated),
     personaId: resolvedCallPersona.id,
     personaName: resolvedCallPersona.name,
     mode: resolvedCallPersona.mode,
@@ -1359,8 +1384,16 @@ export default function App() {
   }, [activePersona.id, activePersona.mode, runMemoryConsolidation]);
 
   const handleAuthenticated = useCallback((user: AuthUser) => {
+    setDbHydrationState('loading');
+    setDbHydrationError(null);
     setAuthUser(user);
     setHasUsers(true);
+  }, []);
+
+  const handleRetryDbHydration = useCallback(() => {
+    setDbHydrationError(null);
+    setDbHydrationState('loading');
+    setDbHydrationAttempt((attempt) => attempt + 1);
   }, []);
 
   const handleLogout = useCallback(async () => {
@@ -1376,7 +1409,8 @@ export default function App() {
       // Clear local session state even if network call fails
     }
     setAuthUser(null);
-    setDbHydrated(false);
+    setDbHydrationState('loading');
+    setDbHydrationError(null);
     setMemoryDrawerOpen(false);
     setStatsOpen(false);
     setGlobalSearchOpen(false);
@@ -1456,7 +1490,7 @@ export default function App() {
   }, [authUser]);
 
   const handleClearSavedServerApiKey = useCallback(async () => {
-    if (!authEnabled || !authUser) return;
+    if (!dbHydrated) return;
     try {
       const res = await saveDbSettings({ clearCustomApiKey: true });
       setHasSavedServerApiKey(res.hasSavedCustomApiKey);
@@ -1470,7 +1504,7 @@ export default function App() {
         severity: 'error',
       });
     }
-  }, [authEnabled, authUser, pushToast, showToast]);
+  }, [dbHydrated, pushToast, showToast]);
   const clearActivityEvents = isDuplexMode
     ? duplexCall.clearActivityEvents
     : liveCall.clearActivityEvents;
@@ -2691,6 +2725,7 @@ export default function App() {
   useEffect(() => {
     const handlePaste = (event: ClipboardEvent) => {
       if (
+        workspaceBootView !== 'ready' ||
         (composerMode !== 'live_call' && composerMode !== 'text_dm') ||
         settingsOpen ||
         activityLogOpen ||
@@ -2731,11 +2766,15 @@ export default function App() {
     settingsOpen,
     statsOpen,
     visionTimelineOpen,
+    workspaceBootView,
   ]);
 
   // Global Ctrl+K / Cmd+K shortcut for Discord-style Global Message Search
   useEffect(() => {
     const handleGlobalSearchShortcut = (event: KeyboardEvent) => {
+      if (workspaceBootView !== 'ready') {
+        return;
+      }
       if (
         !(event.ctrlKey || event.metaKey) ||
         event.altKey ||
@@ -2786,12 +2825,14 @@ export default function App() {
     settingsOpen,
     statsOpen,
     visionTimelineOpen,
+    workspaceBootView,
   ]);
 
   // Global keyboard shortcuts: M to toggle mute, Space for Push-to-Talk
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (
+        workspaceBootView !== 'ready' ||
         settingsOpen ||
         activityLogOpen ||
         memoryDrawerOpen ||
@@ -2863,6 +2904,7 @@ export default function App() {
     statsOpen,
     toggleMute,
     visionTimelineOpen,
+    workspaceBootView,
   ]);
 
   const handleCallToggle = () => {
@@ -3033,6 +3075,19 @@ export default function App() {
         allowRegistration={allowRegistration}
         hasUsers={hasUsers}
         onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
+
+  if (workspaceBootView !== 'ready') {
+    return (
+      <WorkspaceBootShell
+        mode={workspaceBootView}
+        authUser={authEnabled ? authUser : null}
+        snowfallEnabled={snowfallEnabled}
+        errorMessage={dbHydrationError}
+        onRetry={handleRetryDbHydration}
+        onLogout={authEnabled ? () => void handleLogout() : undefined}
       />
     );
   }
