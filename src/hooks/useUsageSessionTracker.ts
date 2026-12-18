@@ -76,6 +76,7 @@ export function useUsageSessionTracker({
   imagesSentSeq,
 }: UseUsageSessionTrackerOptions): {
   flushEndUsageSession: (options?: { keepalive?: boolean }) => void;
+  markBaselineCaptionIds: (targetPersonaId: string, captionIds: readonly string[]) => void;
 } {
   const sessionRef = useRef<ActiveUsageSession | null>(null);
   const captionsRef = useRef<CaptionEntry[]>(captions);
@@ -300,5 +301,18 @@ export function useUsageSessionTracker({
     };
   }, [flushEndUsageSession]);
 
-  return { flushEndUsageSession };
+  const markBaselineCaptionIds = useCallback(
+    (targetPersonaId: string, captionIds: readonly string[]) => {
+      const current = sessionRef.current;
+      if (!current || current.ending || current.personaId !== targetPersonaId) return;
+      for (const id of captionIds) {
+        if (id) {
+          current.baselineCaptionIds.add(id);
+        }
+      }
+    },
+    []
+  );
+
+  return { flushEndUsageSession, markBaselineCaptionIds };
 }

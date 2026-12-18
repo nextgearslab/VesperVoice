@@ -29,6 +29,11 @@ import {
   sanitizeMemoryText,
   sanitizeTranscriptForConsolidation,
 } from './memoryEngine.ts';
+import {
+  countNonDividerCaptions,
+  parsePaginationCursorTimestamp,
+} from '../utils/captions.ts';
+import type { CaptionEntry, CaptionInputMode, CaptionSpeaker } from '../utils/captions.ts';
 import { estimatePaidApiCost } from '../utils/costEstimator.ts';
 import type { CallSummaryEntry, MemoryItem } from '../utils/memoryHelpers.ts';
 import {
@@ -318,14 +323,17 @@ function sanitizeMessageInput(raw: unknown, fallbackIndex = 0) {
   };
 }
 
-function mapMessageRowToCaption(row: MessageRow) {
+function mapMessageRowToCaption(row: MessageRow): CaptionEntry {
   const createdAtDate = new Date(row.created_at);
   const timestamp = Number.isFinite(createdAtDate.getTime()) ? createdAtDate.getTime() : Date.now();
   const meta = row.meta_json && typeof row.meta_json === 'object' ? row.meta_json : {};
-  const speaker =
+  const speaker: CaptionSpeaker =
     row.role === 'user' || row.role === 'model' || row.role === 'system' ? row.role : 'model';
   const rawInputMode = row.input_mode ?? (typeof meta.inputMode === 'string' ? meta.inputMode : null);
-  const inputMode = rawInputMode === 'voice' || rawInputMode === 'text' ? rawInputMode : undefined;
+  const inputMode: CaptionInputMode | undefined =
+    rawInputMode === 'voice' || rawInputMode === 'text' ? rawInputMode : undefined;
+  const kind: 'message' | 'divider' =
+    meta.kind === 'divider' || speaker === 'system' ? 'divider' : 'message';
 
   return {
     id: row.id,
@@ -339,7 +347,7 @@ function mapMessageRowToCaption(row: MessageRow) {
     ...(meta.grounded === true ? { grounded: true } : {}),
     ...(row.image_data_url ? { imageThumbnail: row.image_data_url } : {}),
     ...(inputMode ? { inputMode } : {}),
-    kind: meta.kind === 'divider' || speaker === 'system' ? 'divider' : 'message',
+    kind,
   };
 }
 
@@ -434,19 +442,33 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         return;
       }
 
-      const messagesRes = await pool.query<MessageRow>(
-        `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, created_at
-         FROM (
-           SELECT
-             id, persona_id, role, text, image_data_url, input_mode, meta_json, created_at,
-             ROW_NUMBER() OVER (PARTITION BY persona_id ORDER BY created_at DESC, id DESC) AS rn
+      const [messagesRes, countsRes] = await Promise.all([
+        pool.query<MessageRow>(
+          `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, created_at
+           FROM (
+             SELECT
+               id, persona_id, role, text, image_data_url, input_mode, meta_json, created_at,
+               ROW_NUMBER() OVER (PARTITION BY persona_id ORDER BY created_at DESC, id DESC) AS rn
+             FROM messages
+             WHERE user_id = $1
+           ) ranked
+           WHERE rn <= 300
+           ORDER BY created_at ASC, id ASC`,
+          [auth.userId]
+        ),
+        pool.query<{ persona_id: string; non_divider_count: number }>(
+          `SELECT
+             persona_id,
+             COUNT(*) FILTER (
+               WHERE role IN ('user', 'model')
+                 AND COALESCE(meta_json->>'kind', 'message') <> 'divider'
+             )::int AS non_divider_count
            FROM messages
            WHERE user_id = $1
-         ) ranked
-         WHERE rn <= 300
-         ORDER BY created_at ASC, id ASC`,
-        [auth.userId]
-      );
+           GROUP BY persona_id`,
+          [auth.userId]
+        ),
+      ]);
 
       const messagesByPersona = new Map<string, ReturnType<typeof mapMessageRowToCaption>[]>();
       for (const row of messagesRes.rows) {
@@ -455,11 +477,20 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         messagesByPersona.set(row.persona_id, list);
       }
 
+      const countByPersona = new Map<string, number>();
+      for (const row of countsRes.rows) {
+        countByPersona.set(row.persona_id, Math.max(0, Number(row.non_divider_count) || 0));
+      }
+
       const personas = personasRes.rows.map((p) => {
         const lastMsgDate = p.last_message_at ? new Date(p.last_message_at) : null;
         const updatedDate = new Date(p.updated_at);
         const avatarIcon = sanitizeAvatarIcon(p.avatar_icon);
         const avatarImageUrl = sanitizeAvatarImageUrl(p.avatar_image_url);
+        const captions = messagesByPersona.get(p.id) ?? [];
+        const loadedCount = countNonDividerCaptions(captions);
+        const totalMessageCount = Math.max(loadedCount, countByPersona.get(p.id) ?? 0);
+        const hasOlderMessages = totalMessageCount > loadedCount;
         return {
           id: p.id,
           name: p.name,
@@ -469,7 +500,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           voiceName: isValidVoiceName(p.voice_name) ? p.voice_name : 'Aoede',
           mode: p.mode === 'duplex' ? 'duplex' : 'live',
           systemInstruction: p.system_instruction,
-          captions: messagesByPersona.get(p.id) ?? [],
+          captions,
+          totalMessageCount,
+          hasOlderMessages,
           resumptionHandle: null,
           pinned: Boolean(p.pinned),
           lastMessageAt:
@@ -535,6 +568,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         persona: {
           ...clean,
           captions: [],
+          totalMessageCount: 0,
+          hasOlderMessages: false,
           resumptionHandle: null,
           lastMessageAt: null,
           updatedAt: new Date().toISOString(),
@@ -998,36 +1033,80 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     if (!auth) return;
 
     const personaId = String(req.params.id ?? '').trim().slice(0, 120);
-    const rawLimit = Number(req.query.limit ?? 150);
-    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(300, Math.floor(rawLimit))) : 150;
-    const rawBefore = typeof req.query.before === 'string' ? req.query.before.trim() : '';
-    const beforeMs = rawBefore ? Date.parse(rawBefore) : NaN;
+    if (!personaId) {
+      res.status(400).json({ error: 'Invalid persona ID.' });
+      return;
+    }
+
+    const rawLimit = Number(req.query.limit ?? 200);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(300, Math.floor(rawLimit))) : 200;
+    const rawBeforeCreatedAt =
+      typeof req.query.beforeCreatedAt === 'string' && req.query.beforeCreatedAt.trim()
+        ? req.query.beforeCreatedAt.trim()
+        : typeof req.query.before === 'string'
+          ? req.query.before.trim()
+          : '';
+    const beforeDate = parsePaginationCursorTimestamp(rawBeforeCreatedAt);
+    const beforeId =
+      typeof req.query.beforeId === 'string' && req.query.beforeId.trim()
+        ? req.query.beforeId.trim().slice(0, 140)
+        : '';
 
     try {
       const pool = getPool();
-      const rowsRes = Number.isFinite(beforeMs)
-        ? await pool.query<MessageRow>(
-            `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, created_at
-             FROM messages
-             WHERE user_id = $1 AND persona_id = $2 AND created_at < $3
-             ORDER BY created_at DESC, id DESC
-             LIMIT $4`,
-            [auth.userId, personaId, new Date(beforeMs), limit + 1]
-          )
-        : await pool.query<MessageRow>(
-            `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, created_at
-             FROM messages
-             WHERE user_id = $1 AND persona_id = $2
-             ORDER BY created_at DESC, id DESC
-             LIMIT $3`,
-            [auth.userId, personaId, limit + 1]
-          );
+      const [rowsRes, countRes] = await Promise.all([
+        beforeDate && beforeId
+          ? pool.query<MessageRow>(
+              `WITH cursor_ts AS (
+                 SELECT COALESCE(
+                   (SELECT created_at FROM messages WHERE user_id = $1 AND persona_id = $2 AND id = $4 LIMIT 1),
+                   $3::timestamptz
+                 ) AS ts
+               )
+               SELECT m.id, m.persona_id, m.role, m.text, m.image_data_url, m.input_mode, m.meta_json, m.created_at
+               FROM messages m, cursor_ts c
+               WHERE m.user_id = $1
+                 AND m.persona_id = $2
+                 AND (m.created_at, m.id) < (c.ts, $4::text)
+               ORDER BY m.created_at DESC, m.id DESC
+               LIMIT $5`,
+              [auth.userId, personaId, beforeDate, beforeId, limit + 1]
+            )
+          : beforeDate
+            ? pool.query<MessageRow>(
+                `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, created_at
+                 FROM messages
+                 WHERE user_id = $1 AND persona_id = $2 AND created_at < $3::timestamptz
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT $4`,
+                [auth.userId, personaId, beforeDate, limit + 1]
+              )
+            : pool.query<MessageRow>(
+                `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, created_at
+                 FROM messages
+                 WHERE user_id = $1 AND persona_id = $2
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT $3`,
+                [auth.userId, personaId, limit + 1]
+              ),
+        pool.query<{ non_divider_count: number }>(
+          `SELECT COUNT(*) FILTER (
+             WHERE role IN ('user', 'model')
+               AND COALESCE(meta_json->>'kind', 'message') <> 'divider'
+           )::int AS non_divider_count
+           FROM messages
+           WHERE user_id = $1 AND persona_id = $2`,
+          [auth.userId, personaId]
+        ),
+      ]);
 
       const hasMore = rowsRes.rows.length > limit;
       const pageRows = rowsRes.rows.slice(0, limit).reverse();
+      const totalCount = Math.max(0, Number(countRes.rows[0]?.non_divider_count) || 0);
       res.json({
         messages: pageRows.map(mapMessageRowToCaption),
         hasMore,
+        totalCount,
       });
     } catch {
       res.status(500).json({ error: 'Failed to load messages.' });

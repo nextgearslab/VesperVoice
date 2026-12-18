@@ -60,7 +60,15 @@ import type { CallNotice } from './hooks/useLiveVoiceCall';
 import { useUsageSessionTracker } from './hooks/useUsageSessionTracker';
 import { formatImportToastMessage } from './utils/backupTransfer';
 import type { MergeImportResult } from './utils/backupTransfer';
-import { deleteCaptionById, extractSpokenCaptions, formatCallDuration, isDividerEntry } from './utils/captions';
+import {
+  countNonDividerCaptions,
+  deleteCaptionById,
+  extractSpokenCaptions,
+  formatCallDuration,
+  getOldestPaginationCursor,
+  isDividerEntry,
+  prependOlderCaptions,
+} from './utils/captions';
 import type { CaptionEntry } from './utils/captions';
 import { computeContextWindowBoundary } from './utils/contextWindow';
 import { imageBlobToVisionFrame } from './utils/imageFrame';
@@ -161,6 +169,7 @@ import {
   fetchDbSettings,
   fetchDbStats,
   fetchHealth,
+  fetchOlderDbMessages,
   hasAcknowledgedLocalImport,
   logoutAccount,
   markLocalImportAcknowledged,
@@ -253,6 +262,9 @@ export default function App() {
   const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
   const [statsOpen, setStatsOpen] = useState(false);
   const [personaStatsOpen, setPersonaStatsOpen] = useState(false);
+  const [personaStatsTargetId, setPersonaStatsTargetId] = useState<string | null>(null);
+  const [loadingOlderPersonaIds, setLoadingOlderPersonaIds] = useState<string[]>([]);
+  const loadingOlderIdsRef = useRef<Set<string>>(new Set());
   const [visionTimelineOpen, setVisionTimelineOpen] = useState(false);
   const [visionHistoryByPersona, setVisionHistoryByPersona] = useState<VisionHistoryByPersona>({});
   const [cachedAllTimeStats, setCachedAllTimeStats] = useState<UserStatsResponse | null>(null);
@@ -867,7 +879,7 @@ export default function App() {
 
   // Track voice call usage sessions reliably in Postgres — strictly pinned to callPersonaId
   const activeSessionModel = isDuplexMode ? DUPLEX_MODEL_ID : activeLiveModel;
-  const { flushEndUsageSession } = useUsageSessionTracker({
+  const { flushEndUsageSession, markBaselineCaptionIds } = useUsageSessionTracker({
     authEnabled,
     isAuthenticated: Boolean(authUser),
     personaId: resolvedCallPersona.id,
@@ -1351,6 +1363,9 @@ export default function App() {
     setMemoryDrawerOpen(false);
     setStatsOpen(false);
     setPersonaStatsOpen(false);
+    setPersonaStatsTargetId(null);
+    loadingOlderIdsRef.current.clear();
+    setLoadingOlderPersonaIds([]);
     setVisionTimelineOpen(false);
     setVisionHistoryByPersona({});
     setCachedAllTimeStats(null);
@@ -1955,6 +1970,89 @@ export default function App() {
     [activePersona.id, authEnabled, authUser, dbHydrated, handleUpdatePersonaCaptions]
   );
 
+  const handleLoadOlderMessages = useCallback(
+    async (personaId: string): Promise<boolean> => {
+      if (!authEnabled || !authUser || !dbHydrated) return false;
+      if (loadingOlderIdsRef.current.has(personaId)) return false;
+
+      const targetPersona = personaStoreRef.current.personas.find((p) => p.id === personaId);
+      if (!targetPersona) return false;
+
+      const cursor = getOldestPaginationCursor(targetPersona.captions);
+      if (!cursor) return false;
+
+      const startResetGen = resetGenerationByPersonaRef.current.get(personaId) ?? 0;
+      loadingOlderIdsRef.current.add(personaId);
+      setLoadingOlderPersonaIds(Array.from(loadingOlderIdsRef.current));
+
+      try {
+        const res = await fetchOlderDbMessages(personaId, {
+          beforeCreatedAt: cursor.beforeCreatedAt,
+          beforeId: cursor.beforeId,
+          limit: 200,
+        });
+
+        // Discard if Clear Chat / Full Reset ran while the page fetch was in-flight
+        if ((resetGenerationByPersonaRef.current.get(personaId) ?? 0) !== startResetGen) {
+          return false;
+        }
+
+        const fetchedMessages = Array.isArray(res.messages) ? res.messages : [];
+        const fetchedIds = fetchedMessages.map((entry) => entry.id);
+
+        // Seed synced fingerprints BEFORE updating state so auto-sync never re-POSTs historical rows
+        for (const entry of fetchedMessages) {
+          if (entry.isFinal) {
+            syncedMessageFingerprintsRef.current.set(
+              `${personaId}::${entry.id}`,
+              buildSyncedMessageFingerprint(entry)
+            );
+          }
+        }
+
+        // Guard mid-call memory checkpoints & usage turn counters from counting prepended history
+        if (callStartSnapshotRef.current?.personaId === personaId) {
+          for (const id of fetchedIds) {
+            callStartSnapshotRef.current.existingIds.add(id);
+          }
+        }
+        markBaselineCaptionIds(personaId, fetchedIds);
+
+        let addedCount = 0;
+        setPersonaStore((prev) => {
+          const current = prev.personas.find((p) => p.id === personaId);
+          if (!current) return prev;
+          const merged = prependOlderCaptions(current.captions, fetchedMessages);
+          addedCount = Math.max(0, merged.length - current.captions.length);
+          const mergedLoadedCount = countNonDividerCaptions(merged);
+          const serverTotal = Math.max(
+            mergedLoadedCount,
+            Number.isFinite(res.totalCount) ? Math.floor(res.totalCount) : mergedLoadedCount
+          );
+          const nextHasOlder = Boolean(res.hasMore) && serverTotal > mergedLoadedCount;
+          return updatePersonaInStore(prev, personaId, {
+            captions: merged,
+            totalMessageCount: res.hasMore ? serverTotal : mergedLoadedCount,
+            hasOlderMessages: nextHasOlder,
+          });
+        });
+
+        return addedCount > 0;
+      } catch (err) {
+        pushToast({
+          title: 'Could not load older messages',
+          detail: err instanceof Error ? err.message : 'Please try again.',
+          severity: 'error',
+        });
+        return false;
+      } finally {
+        loadingOlderIdsRef.current.delete(personaId);
+        setLoadingOlderPersonaIds(Array.from(loadingOlderIdsRef.current));
+      }
+    },
+    [authEnabled, authUser, dbHydrated, markBaselineCaptionIds, pushToast]
+  );
+
   const handleChangeLiveModel = useCallback(
     (nextModel: LiveModelId) => {
       const saved = persistPrefs({ liveModel: nextModel });
@@ -2117,9 +2215,8 @@ export default function App() {
         const current = prev.personas.find((p) => p.id === targetPersonaId);
         if (!current) return prev;
         const combined = [...current.captions, optimisticEntry];
-        const capped = combined.length > 300 ? combined.slice(combined.length - 300) : combined;
         return updatePersonaInStore(prev, targetPersonaId, {
-          captions: capped,
+          captions: combined,
           lastMessageAt: optimisticEntry.createdAt,
         });
       });
@@ -2202,9 +2299,8 @@ export default function App() {
             const withBoth = hasUser
               ? [...replaced, finalModelEntry]
               : [...replaced, finalUserEntry, finalModelEntry];
-            const capped = withBoth.length > 300 ? withBoth.slice(withBoth.length - 300) : withBoth;
             return updatePersonaInStore(prev, targetPersonaId, {
-              captions: capped,
+              captions: withBoth,
               lastMessageAt: result.lastMessageAt,
             });
           });
@@ -2600,6 +2696,21 @@ export default function App() {
     activePersonaHeaderStats.totalDurationSeconds
   );
 
+  const statsModalPersona = useMemo(() => {
+    if (!personaStatsTargetId) return activePersona;
+    return personaStore.personas.find((p) => p.id === personaStatsTargetId) ?? activePersona;
+  }, [activePersona, personaStatsTargetId, personaStore.personas]);
+
+  const modalEditingPersonaStatsLabel = useMemo(() => {
+    const target = personaModalState.editing;
+    if (!target) return undefined;
+    const stats = extractActivePersonaStats(
+      isSyncedDbMode ? cachedAllTimeStats : localAllTimeStats,
+      target
+    );
+    return formatHeaderPersonaStatsLabel(stats.totalDurationSeconds);
+  }, [cachedAllTimeStats, isSyncedDbMode, localAllTimeStats, personaModalState.editing]);
+
   const activePersonaVisionFrames = getVisionHistoryForPersona(
     visionHistoryByPersona,
     activePersona.id
@@ -2794,7 +2905,7 @@ export default function App() {
         {/* Decluttered Top Header */}
         <header className="safe-area-top relative z-10 flex min-h-14 shrink-0 items-center justify-between gap-2 border-b border-hairline bg-canvas/75 px-3 backdrop-blur-md sm:gap-3 sm:px-6">
           {/* Left: Mobile Menu + Clickable Persona Identity + 1-Click Customize */}
-          <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
             <button
               type="button"
               onClick={() => setMobilePersonasOpen(true)}
@@ -2815,7 +2926,7 @@ export default function App() {
               onClick={openCustomizeActivePersona}
               data-testid="header-persona-identity"
               title={`Customize ${activePersona.name} (avatar, accent color, voice, mode & prompt)`}
-              className="group flex min-w-0 items-center gap-2.5 rounded-xl px-1.5 py-1 text-left transition-colors hover:bg-white/[0.05] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+              className="group flex min-w-0 items-center gap-2 rounded-xl px-1 py-1 text-left transition-colors hover:bg-white/[0.05] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] sm:gap-2.5 sm:px-1.5"
             >
               <PersonaAvatar
                 name={activePersona.name}
@@ -2829,14 +2940,14 @@ export default function App() {
                 <h1 className="truncate text-sm font-semibold tracking-tight text-[#F2F3F5] sm:text-[15px]">
                   {activePersona.name}
                 </h1>
-                <p className="flex items-center gap-1.5 truncate text-[11px] leading-tight text-[#8B909A]">
+                <p className="flex min-w-0 items-center gap-1.5 text-[11px] leading-tight text-[#8B909A]">
                   <span className="truncate">{activePersona.voiceName}</span>
-                  <span aria-hidden="true" className="text-white/20">
+                  <span aria-hidden="true" className="shrink-0 text-white/20">
                     ·
                   </span>
                   <span
                     data-testid="active-mode-badge"
-                    className={viewedIsDuplexMode ? 'font-medium text-[#B4BDFF]' : ''}
+                    className={`shrink-0 whitespace-nowrap ${viewedIsDuplexMode ? 'font-medium text-[#B4BDFF]' : ''}`}
                   >
                     {viewedIsDuplexMode ? 'Duplex 1' : 'Live 1'}
                   </span>
@@ -2850,7 +2961,7 @@ export default function App() {
               data-testid="header-customize-button"
               aria-label={`Customize ${activePersona.name}`}
               title={`Customize ${activePersona.name}`}
-              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-hairline bg-white/[0.03] px-2.5 text-xs font-medium text-[#B5BAC1] transition-colors hover:bg-white/[0.08] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center gap-1.5 rounded-full border border-hairline bg-white/[0.03] px-0 text-xs font-medium text-[#B5BAC1] transition-colors hover:bg-white/[0.08] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap sm:w-auto sm:px-2.5"
             >
               <SlidersHorizontal className="h-3.5 w-3.5 text-[#8B909A]" aria-hidden="true" />
               <span className="hidden sm:inline">Customize</span>
@@ -2858,7 +2969,10 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setPersonaStatsOpen(true)}
+              onClick={() => {
+                setPersonaStatsTargetId(activePersona.id);
+                setPersonaStatsOpen(true);
+              }}
               data-testid="header-persona-stats-button"
               aria-label={`View stats for ${activePersona.name}`}
               title={
@@ -2866,7 +2980,7 @@ export default function App() {
                   ? `${activePersona.name}: ${headerPersonaStatsLabel} talk time (${activePersonaHeaderStats.callCount} ${activePersonaHeaderStats.callCount === 1 ? 'call' : 'calls'}) — click for details`
                   : `View detailed stats for ${activePersona.name}`
               }
-              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-hairline bg-white/[0.03] px-2.5 text-xs font-medium text-[#B5BAC1] transition-colors hover:bg-white/[0.08] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
+              className="hidden h-8 shrink-0 items-center gap-1.5 rounded-full border border-hairline bg-white/[0.03] px-2.5 text-xs font-medium text-[#B5BAC1] transition-colors hover:bg-white/[0.08] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap sm:inline-flex"
             >
               <BarChart3 className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
               <span
@@ -3135,6 +3249,12 @@ export default function App() {
           <LiveCaptions
             persona={activePersona}
             captions={activePersona.captions}
+            totalMessageCount={activePersona.totalMessageCount}
+            hasOlderMessages={activePersona.hasOlderMessages}
+            isLoadingOlderMessages={loadingOlderPersonaIds.includes(activePersona.id)}
+            onLoadOlderMessages={
+              isSyncedDbMode ? () => handleLoadOlderMessages(activePersona.id) : undefined
+            }
             status={isViewingCallPersona ? status : 'idle'}
             voiceMode={isViewingCallPersona ? voiceMode : viewedVoiceMode}
             composerMode={composerMode}
@@ -3531,7 +3651,7 @@ export default function App() {
       <PersonaStatsModal
         isOpen={personaStatsOpen}
         isSyncedMode={isSyncedDbMode}
-        persona={activePersona}
+        persona={statsModalPersona}
         personas={personaStore.personas}
         memoryStore={memoryStore}
         cachedAllTimeStats={cachedAllTimeStats}
@@ -3587,6 +3707,12 @@ export default function App() {
         initialTab={personaModalState.initialTab}
         customTemplates={customTemplates}
         customApiKey={customApiKey}
+        personaStatsLabel={modalEditingPersonaStatsLabel}
+        onOpenPersonaStats={(targetPersona) => {
+          setPersonaModalState({ open: false, editing: null });
+          setPersonaStatsTargetId(targetPersona.id);
+          setPersonaStatsOpen(true);
+        }}
         onClose={() => setPersonaModalState({ open: false, editing: null })}
         onSave={handleSavePersonaModal}
         onSaveCustomTemplate={handleSaveCustomTemplate}

@@ -6,7 +6,11 @@ import {
 } from '../constants/personas.ts';
 import type { GeminiLiveVoiceName } from '../constants/personas.ts';
 import type { CaptionEntry } from './captions.ts';
-import { isDividerEntry, resolveCaptionTimestamp } from './captions.ts';
+import {
+  isDividerEntry,
+  reconcileTotalMessageCountOnCaptionsChange,
+  resolveCaptionTimestamp,
+} from './captions.ts';
 import { sanitizeAvatarIcon, sanitizeAvatarImageUrl } from './personaAvatar.ts';
 import type { PersonaAvatarIconId } from './personaAvatar.ts';
 import { SETTINGS_STORAGE_KEY } from './settingsStorage.ts';
@@ -30,6 +34,10 @@ export interface Persona {
   mode: PersonaMode;
   systemInstruction: string;
   captions: CaptionEntry[];
+  /** True Postgres count of non-divider messages for this persona (falls back to loaded count in local mode). */
+  totalMessageCount?: number;
+  /** True when Postgres holds older messages beyond the currently loaded `captions` array. */
+  hasOlderMessages?: boolean;
   resumptionHandle: string | null;
   pinned?: boolean;
   lastMessageAt?: string | null;
@@ -352,6 +360,31 @@ export function updatePersonaInStore(
           ? sanitizeAvatarImageUrl(patch.avatarImageUrl)
           : (persona.avatarImageUrl ?? null);
 
+      let nextTotalMessageCount = persona.totalMessageCount;
+      let nextHasOlderMessages = persona.hasOlderMessages;
+      if (patch.totalMessageCount !== undefined) {
+        nextTotalMessageCount = Number.isFinite(patch.totalMessageCount)
+          ? Math.max(0, Math.floor(patch.totalMessageCount))
+          : 0;
+        if (patch.hasOlderMessages !== undefined) {
+          nextHasOlderMessages = Boolean(patch.hasOlderMessages);
+        }
+      } else if (patch.hasOlderMessages !== undefined) {
+        nextHasOlderMessages = Boolean(patch.hasOlderMessages);
+      } else if (
+        patch.captions !== undefined &&
+        (persona.totalMessageCount !== undefined || persona.hasOlderMessages !== undefined)
+      ) {
+        const reconciled = reconcileTotalMessageCountOnCaptionsChange({
+          prevCaptions: persona.captions,
+          nextCaptions,
+          prevTotalMessageCount: persona.totalMessageCount,
+          prevHasOlderMessages: persona.hasOlderMessages,
+        });
+        nextTotalMessageCount = reconciled.totalMessageCount;
+        nextHasOlderMessages = reconciled.hasOlderMessages;
+      }
+
       const updated: Persona = {
         ...persona,
         name:
@@ -375,6 +408,12 @@ export function updatePersonaInStore(
             ? patch.systemInstruction
             : persona.systemInstruction,
         captions: nextCaptions,
+        ...(nextTotalMessageCount !== undefined
+          ? { totalMessageCount: nextTotalMessageCount }
+          : {}),
+        ...(nextHasOlderMessages !== undefined
+          ? { hasOlderMessages: nextHasOlderMessages }
+          : {}),
         resumptionHandle:
           patch.resumptionHandle !== undefined
             ? patch.resumptionHandle
@@ -462,6 +501,8 @@ export function clearPersonaChatInStore(
 ): PersonaStoreState {
   return updatePersonaInStore(state, id, {
     captions: [],
+    totalMessageCount: 0,
+    hasOlderMessages: false,
     resumptionHandle: null,
     lastMessageAt: null,
   });

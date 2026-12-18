@@ -15,7 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { extractSpokenCaptions } from '../utils/captions';
+import { computeHonestMessageCounts, formatMessageCount } from '../utils/captions';
 import {
   filterPersonasByQuery,
   formatRelativeLastActive,
@@ -260,7 +260,11 @@ export function PersonaSidebar({
             const isActive = persona.id === activePersonaId;
             const isLive = isCallActive && (callPersonaId ? persona.id === callPersonaId : isActive);
             const isPinned = Boolean(persona.pinned);
-            const spokenCount = extractSpokenCaptions(persona.captions, 300).length;
+            const { totalCount: spokenCount } = computeHonestMessageCounts({
+              captions: persona.captions,
+              totalMessageCount: persona.totalMessageCount,
+              hasOlderMessages: persona.hasOlderMessages,
+            });
             const lastActiveMs = resolvePersonaLastActiveMs(persona);
             const relativeTime = formatRelativeLastActive(lastActiveMs, nowMs);
             const confirmingDelete = confirmDeleteId === persona.id;
@@ -373,7 +377,7 @@ export function PersonaSidebar({
                         </span>
                       ) : spokenCount > 0 ? (
                         <span className="truncate tabular-nums">
-                          {spokenCount} {spokenCount === 1 ? 'msg' : 'msgs'}
+                          {formatMessageCount(spokenCount)} {spokenCount === 1 ? 'msg' : 'msgs'}
                         </span>
                       ) : (
                         <span className="truncate text-[#7E8594]">New</span>

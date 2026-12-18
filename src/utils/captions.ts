@@ -167,10 +167,7 @@ export function appendCaptionDelta(
     kind: 'message',
   };
 
-  // Cap in-memory transcript history to keep infinite multi-hour calls lightweight
-  const MAX_CAPTIONS = 300;
-  const combined = [...normalizedEntries, nextEntry];
-  return combined.length > MAX_CAPTIONS ? combined.slice(combined.length - MAX_CAPTIONS) : combined;
+  return [...normalizedEntries, nextEntry];
 }
 
 /**
@@ -264,7 +261,7 @@ export function appendUserTextCaption(
   const cleaned = text.trim();
   if (!cleaned) return entries;
   const finalized = entries.map((e) => (e.isFinal ? e : { ...e, isFinal: true }));
-  const combined: CaptionEntry[] = [
+  return [
     ...finalized,
     {
       id: createCaptionId('user', now),
@@ -277,7 +274,6 @@ export function appendUserTextCaption(
       kind: 'message',
     },
   ];
-  return combined.length > 300 ? combined.slice(combined.length - 300) : combined;
 }
 
 /**
@@ -291,7 +287,7 @@ export function appendUserImageCaption(
   fullDataUrl?: string
 ): CaptionEntry[] {
   const finalized = entries.map((e) => (e.isFinal ? e : { ...e, isFinal: true }));
-  const combined: CaptionEntry[] = [
+  return [
     ...finalized,
     {
       id: createCaptionId('user', now),
@@ -305,7 +301,6 @@ export function appendUserImageCaption(
       kind: 'message',
     },
   ];
-  return combined.length > 300 ? combined.slice(combined.length - 300) : combined;
 }
 
 /**
@@ -334,9 +329,7 @@ export function startTrackedCaption(
     ...(speaker === 'user' ? { inputMode: 'voice' as const } : {}),
     kind: 'message',
   };
-  const MAX_CAPTIONS = 300;
-  const combined = [...entries, nextEntry];
-  return combined.length > MAX_CAPTIONS ? combined.slice(combined.length - MAX_CAPTIONS) : combined;
+  return [...entries, nextEntry];
 }
 
 /**
@@ -416,9 +409,7 @@ export function appendTrackedCaption(
     ...(speaker === 'user' ? { inputMode: 'voice' as const } : {}),
     kind: 'message',
   };
-  const MAX_CAPTIONS = 300;
-  const combined = [...entries, nextEntry];
-  return combined.length > MAX_CAPTIONS ? combined.slice(combined.length - MAX_CAPTIONS) : combined;
+  return [...entries, nextEntry];
 }
 
 /**
@@ -940,4 +931,197 @@ export function shouldResumeAutoScrollOnScroll(params: {
 }): boolean {
   const repinThreshold = params.repinThresholdPx ?? AUTO_SCROLL_REPIN_DISTANCE_PX;
   return computeDistanceFromBottom(params) <= repinThreshold;
+}
+
+const MESSAGE_COUNT_FORMATTER = new Intl.NumberFormat('en-US');
+
+/**
+ * Formats integer message counts cleanly with thousands separators (e.g. `1,428`).
+ */
+export function formatMessageCount(count: number): string {
+  const safe = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
+  return MESSAGE_COUNT_FORMATTER.format(safe);
+}
+
+/**
+ * Counts non-divider user/model messages across the entire loaded caption list
+ * (never capped at 300), matching Postgres `role IN ('user', 'model')` message semantics.
+ */
+export function countNonDividerCaptions(entries: readonly CaptionEntry[]): number {
+  let count = 0;
+  for (const entry of entries) {
+    if (!entry || isDividerEntry(entry)) continue;
+    if (entry.speaker !== 'user' && entry.speaker !== 'model') continue;
+    if (
+      entry.text.trim().length > 0 ||
+      Boolean(entry.imageThumbnail?.trim() || entry.imageFullUrl?.trim())
+    ) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * Parses a keyset pagination timestamp query param accepting either numeric epoch ms
+ * (number or all-digit string) or an ISO-8601 date string.
+ */
+export function parsePaginationCursorTimestamp(raw: unknown): Date | null {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    const date = new Date(raw);
+    return Number.isFinite(date.getTime()) ? date : null;
+  }
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (/^\d{10,16}$/.test(trimmed)) {
+    const ms = Number(trimmed);
+    if (!Number.isFinite(ms) || ms <= 0) return null;
+    const date = new Date(ms);
+    return Number.isFinite(date.getTime()) ? date : null;
+  }
+
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs)) return null;
+  const date = new Date(parsedMs);
+  return Number.isFinite(date.getTime()) ? date : null;
+}
+
+export interface PaginationCursor {
+  beforeCreatedAt: string;
+  beforeId: string;
+}
+
+/**
+ * Returns the oldest loaded caption's `(beforeCreatedAt, beforeId)` keyset cursor
+ * for fetching the previous page from Postgres without skipping duplicate timestamps.
+ */
+export function getOldestPaginationCursor(
+  entries: readonly CaptionEntry[]
+): PaginationCursor | null {
+  if (entries.length === 0) return null;
+  let oldest = entries[0];
+  let oldestTs = resolveCaptionTimestamp(oldest);
+
+  for (let i = 1; i < entries.length; i += 1) {
+    const candidate = entries[i];
+    const candidateTs = resolveCaptionTimestamp(candidate);
+    if (candidateTs < oldestTs || (candidateTs === oldestTs && candidate.id < oldest.id)) {
+      oldest = candidate;
+      oldestTs = candidateTs;
+    }
+  }
+
+  const iso =
+    typeof oldest.createdAt === 'string' && Number.isFinite(Date.parse(oldest.createdAt))
+      ? oldest.createdAt
+      : new Date(oldestTs).toISOString();
+
+  return {
+    beforeCreatedAt: iso,
+    beforeId: oldest.id,
+  };
+}
+
+/**
+ * Non-destructively prepends an older page of captions ahead of existing loaded captions,
+ * deduplicating by `id` (keeping existing entries intact) and ordering older rows oldest → newest
+ * with deterministic `(timestamp, id)` tie-breaking.
+ */
+export function prependOlderCaptions(
+  existing: readonly CaptionEntry[],
+  olderPage: readonly CaptionEntry[]
+): CaptionEntry[] {
+  if (olderPage.length === 0) {
+    return existing as CaptionEntry[];
+  }
+  const existingIds = new Set(existing.map((entry) => entry.id));
+  const seenOlderIds = new Set<string>();
+  const uniqueOlder: CaptionEntry[] = [];
+
+  for (const entry of olderPage) {
+    if (!entry || !entry.id) continue;
+    if (existingIds.has(entry.id) || seenOlderIds.has(entry.id)) {
+      continue;
+    }
+    seenOlderIds.add(entry.id);
+    uniqueOlder.push(entry);
+  }
+
+  if (uniqueOlder.length === 0) {
+    return existing as CaptionEntry[];
+  }
+
+  uniqueOlder.sort((a, b) => {
+    const tsDiff = resolveCaptionTimestamp(a) - resolveCaptionTimestamp(b);
+    if (tsDiff !== 0) return tsDiff;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+
+  return [...uniqueOlder, ...existing];
+}
+
+export interface HonestMessageCounts {
+  loadedCount: number;
+  totalCount: number;
+  remainingCount: number;
+  hasOlder: boolean;
+}
+
+/**
+ * Computes honest loaded, total, and remaining message counts for sidebar and transcript UI.
+ * Falls back cleanly to `loadedCount` in local-only mode where no server total exists.
+ */
+export function computeHonestMessageCounts(params: {
+  captions: readonly CaptionEntry[];
+  totalMessageCount?: number | null;
+  hasOlderMessages?: boolean | null;
+}): HonestMessageCounts {
+  const loadedCount = countNonDividerCaptions(params.captions);
+  const rawTotal =
+    typeof params.totalMessageCount === 'number' && Number.isFinite(params.totalMessageCount)
+      ? Math.max(0, Math.floor(params.totalMessageCount))
+      : loadedCount;
+  const totalCount = Math.max(loadedCount, rawTotal);
+  const remainingCount = Math.max(0, totalCount - loadedCount);
+  const hasOlder = params.hasOlderMessages === false ? false : remainingCount > 0;
+
+  return {
+    loadedCount,
+    totalCount,
+    remainingCount,
+    hasOlder,
+  };
+}
+
+/**
+ * Keeps a persona's `totalMessageCount` and `hasOlderMessages` accurate when client captions
+ * grow (new voice/text turns) or shrink (deleted caption / failed optimistic rollback).
+ */
+export function reconcileTotalMessageCountOnCaptionsChange(params: {
+  prevCaptions: readonly CaptionEntry[];
+  nextCaptions: readonly CaptionEntry[];
+  prevTotalMessageCount?: number | null;
+  prevHasOlderMessages?: boolean | null;
+}): { totalMessageCount: number; hasOlderMessages: boolean } {
+  const prevLoaded = countNonDividerCaptions(params.prevCaptions);
+  const nextLoaded = countNonDividerCaptions(params.nextCaptions);
+  const delta = nextLoaded - prevLoaded;
+
+  const baseTotal =
+    typeof params.prevTotalMessageCount === 'number' &&
+    Number.isFinite(params.prevTotalMessageCount)
+      ? Math.max(prevLoaded, Math.floor(params.prevTotalMessageCount))
+      : prevLoaded;
+
+  const nextTotal = Math.max(nextLoaded, baseTotal + delta);
+  const nextHasOlder =
+    params.prevHasOlderMessages === false ? false : nextTotal > nextLoaded;
+
+  return {
+    totalMessageCount: nextTotal,
+    hasOlderMessages: nextHasOlder,
+  };
 }

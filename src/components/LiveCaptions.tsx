@@ -7,6 +7,7 @@ import {
   Eraser,
   Eye,
   Globe,
+  History,
   ImagePlus,
   Info,
   Loader2,
@@ -23,7 +24,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   FocusEvent as ReactFocusEvent,
   PointerEvent as ReactPointerEvent,
@@ -32,8 +33,9 @@ import type {
 import type { CallStatus } from '../hooks/useLiveVoiceCall';
 import {
   computeDistanceFromBottom,
-  extractSpokenCaptions,
+  computeHonestMessageCounts,
   formatCaptionTime,
+  formatMessageCount,
   groupCaptionsWithDayDividers,
   isDividerEntry,
   resolveCaptionTimestamp,
@@ -420,6 +422,10 @@ export interface StagedTextChatImage {
 interface LiveCaptionsProps {
   persona: Persona;
   captions: CaptionEntry[];
+  totalMessageCount?: number;
+  hasOlderMessages?: boolean;
+  isLoadingOlderMessages?: boolean;
+  onLoadOlderMessages?: () => Promise<boolean> | void;
   status: CallStatus;
   voiceMode?: VoiceEngineMode;
   composerMode?: ComposerChannelMode;
@@ -449,6 +455,10 @@ interface LiveCaptionsProps {
 export function LiveCaptions({
   persona,
   captions,
+  totalMessageCount,
+  hasOlderMessages,
+  isLoadingOlderMessages = false,
+  onLoadOlderMessages,
   status,
   voiceMode = 'live1',
   composerMode,
@@ -488,6 +498,13 @@ export function LiveCaptions({
   const programmaticScrollUntilRef = useRef<number>(0);
   const lastAutoScrollAtRef = useRef<number>(0);
   const touchStartYRef = useRef<number | null>(null);
+  const pendingPrependAnchorRef = useRef<{
+    personaId: string;
+    oldScrollHeight: number;
+    oldScrollTop: number;
+    prevFirstCaptionId: string | null;
+    prevLength: number;
+  } | null>(null);
 
   // Follow mode (default ON): separates explicit user pause vs. scroll-up history inspection
   const [followEnabled, setFollowEnabled] = useState(true);
@@ -506,7 +523,20 @@ export function LiveCaptions({
   const [searchQuery, setSearchQuery] = useState('');
   const [copiedCaptionId, setCopiedCaptionId] = useState<string | null>(null);
 
-  const spokenCount = extractSpokenCaptions(captions, 300).length;
+  const {
+    loadedCount: spokenCount,
+    totalCount: totalSpokenCount,
+    remainingCount: olderRemainingCount,
+    hasOlder: hasOlderToLoad,
+  } = useMemo(
+    () =>
+      computeHonestMessageCounts({
+        captions,
+        totalMessageCount,
+        hasOlderMessages,
+      }),
+    [captions, hasOlderMessages, totalMessageCount]
+  );
   const hasTranscript = captions.length > 0;
   const canResetAny = hasTranscript || hasPersonaMemory;
   const isCallActive = status !== 'idle';
@@ -593,6 +623,7 @@ export function LiveCaptions({
     setConfirmingReset(null);
     setConfirmingSwitchCall(false);
     setLightboxImage(null);
+    pendingPrependAnchorRef.current = null;
     // When switching personas, snap cleanly to the latest captions if Follow wasn't manually disabled
     if (pauseReasonRef.current !== 'manual_off') {
       setFollowEnabled(true);
@@ -770,6 +801,60 @@ export function LiveCaptions({
     setDraftText((curr) => (curr.trim().length > 0 ? curr : failedDraftRestore.text));
   }, [failedDraftRestore, persona.id]);
 
+  // Restore exact viewport scroll position synchronously before paint when older messages prepend
+  useLayoutEffect(() => {
+    const anchor = pendingPrependAnchorRef.current;
+    if (!anchor) return;
+    if (anchor.personaId !== persona.id) {
+      pendingPrependAnchorRef.current = null;
+      return;
+    }
+    const firstId = captions[0]?.id ?? null;
+    const didPrepend =
+      captions.length > anchor.prevLength ||
+      (firstId !== null && firstId !== anchor.prevFirstCaptionId);
+    if (!didPrepend) return;
+
+    const el = scrollContainerRef.current;
+    pendingPrependAnchorRef.current = null;
+    if (!el) return;
+
+    const heightDelta = el.scrollHeight - anchor.oldScrollHeight;
+    if (heightDelta > 0) {
+      programmaticScrollUntilRef.current = performance.now() + 200;
+      el.scrollTop = anchor.oldScrollTop + heightDelta;
+      lastScrollTopRef.current = el.scrollTop;
+    }
+  }, [captions, persona.id]);
+
+  const handleLoadOlderClick = useCallback(async () => {
+    if (!onLoadOlderMessages || isLoadingOlderMessages) return;
+    const el = scrollContainerRef.current;
+    if (el) {
+      pendingPrependAnchorRef.current = {
+        personaId: persona.id,
+        oldScrollHeight: el.scrollHeight,
+        oldScrollTop: el.scrollTop,
+        prevFirstCaptionId: captions[0]?.id ?? null,
+        prevLength: captions.length,
+      };
+    }
+    if (followEnabledRef.current) {
+      followEnabledRef.current = false;
+      pauseReasonRef.current = 'user_scroll';
+      setFollowEnabled(false);
+      setPauseReason('user_scroll');
+    }
+    try {
+      const added = await onLoadOlderMessages();
+      if (added === false) {
+        pendingPrependAnchorRef.current = null;
+      }
+    } catch {
+      pendingPrependAnchorRef.current = null;
+    }
+  }, [captions, isLoadingOlderMessages, onLoadOlderMessages, persona.id]);
+
   // Continuously follow new turns, streaming deltas, typing indicator, and call dividers when Follow is ON
   useEffect(() => {
     if (!followEnabled || isFiltering) return;
@@ -878,8 +963,13 @@ export function LiveCaptions({
                 <span aria-hidden="true" className="text-white/15">
                   ·
                 </span>
-                <span className="font-mono tabular-nums text-[#6E737E] whitespace-nowrap">
-                  {spokenCount} {spokenCount === 1 ? 'line' : 'lines'}
+                <span
+                  data-testid="transcript-line-count"
+                  className="font-mono tabular-nums text-[#6E737E] whitespace-nowrap"
+                >
+                  {hasOlderToLoad && totalSpokenCount > spokenCount
+                    ? `${formatMessageCount(spokenCount)} of ${formatMessageCount(totalSpokenCount)} lines`
+                    : `${formatMessageCount(spokenCount)} ${spokenCount === 1 ? 'line' : 'lines'}`}
                 </span>
               </>
             ) : hasPersonaMemory ? (
@@ -1134,17 +1224,18 @@ export function LiveCaptions({
         </div>
       )}
 
-      <div
-        ref={scrollContainerRef}
-        onScroll={handleScroll}
-        onWheel={handleWheelOnScroll}
-        onTouchStart={handleTouchStartOnScroll}
-        onTouchMove={handleTouchMoveOnScroll}
-        role="log"
-        aria-live="polite"
-        aria-relevant="additions text"
-        className="relative min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-1 py-4 sm:px-2"
-      >
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        <div
+          ref={scrollContainerRef}
+          onScroll={handleScroll}
+          onWheel={handleWheelOnScroll}
+          onTouchStart={handleTouchStartOnScroll}
+          onTouchMove={handleTouchMoveOnScroll}
+          role="log"
+          aria-live="polite"
+          aria-relevant="additions text"
+          className="relative min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-1 py-4 [overflow-anchor:none] sm:px-2"
+        >
         {captions.length === 0 ? (
           <div className="flex min-h-full items-center justify-center py-4">
             <div
@@ -1291,6 +1382,31 @@ export function LiveCaptions({
           </div>
         ) : (
           <div ref={contentWrapperRef} className="space-y-4">
+            {hasOlderToLoad && onLoadOlderMessages && !isFiltering && (
+              <div className="flex justify-center pt-0.5 pb-1">
+                <button
+                  type="button"
+                  onClick={() => void handleLoadOlderClick()}
+                  disabled={isLoadingOlderMessages}
+                  data-testid="load-older-messages-button"
+                  className="inline-flex h-8 items-center gap-2 rounded-full border border-hairline bg-elevated/90 px-3.5 text-xs font-medium text-[#C5CCFF] shadow-xs transition-colors hover:border-[#5865F2]/45 hover:bg-[#5865F2]/15 hover:text-white disabled:cursor-wait disabled:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
+                >
+                  {isLoadingOlderMessages ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#9BA6FA]" aria-hidden="true" />
+                      <span>Loading older messages...</span>
+                    </>
+                  ) : (
+                    <>
+                      <History className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
+                      <span>
+                        Load older messages ({formatMessageCount(olderRemainingCount)} earlier)
+                      </span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
             {timelineItems.map((item) => {
               if (item.kind === 'day_divider') {
                 return (
@@ -1513,25 +1629,22 @@ export function LiveCaptions({
             )}
           </div>
         )}
-      </div>
-
-      {!followEnabled && captions.length > 0 && !isFiltering && (
-        <div
-          className={`pointer-events-none absolute inset-x-0 z-20 flex justify-center ${
-            hideComposer ? 'bottom-4' : 'bottom-[4.5rem]'
-          }`}
-        >
-          <button
-            type="button"
-            onClick={jumpToLatest}
-            data-testid="latest-captions-button"
-            className="animate-stage-reveal pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-[#5865F2]/45 bg-elevated-2/95 px-3.5 py-1.5 text-xs font-medium text-[#F2F3F5] shadow-[0_8px_24px_rgba(0,0,0,0.5)] backdrop-blur-md transition-colors hover:bg-[#2A2F3A] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
-          >
-            <ArrowDown className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
-            <span>Latest captions</span>
-          </button>
         </div>
-      )}
+
+        {!followEnabled && captions.length > 0 && !isFiltering && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center">
+            <button
+              type="button"
+              onClick={jumpToLatest}
+              data-testid="latest-captions-button"
+              className="animate-stage-reveal pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-[#5865F2]/45 bg-elevated-2/95 px-3.5 py-1.5 text-xs font-medium text-[#F2F3F5] shadow-[0_8px_24px_rgba(0,0,0,0.5)] backdrop-blur-md transition-colors hover:bg-[#2A2F3A] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
+            >
+              <ArrowDown className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
+              <span>Latest captions</span>
+            </button>
+          </div>
+        )}
+      </div>
 
       <TranscriptImageLightbox
         image={lightboxImage}

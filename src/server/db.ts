@@ -96,6 +96,9 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_user_persona_created
   ON messages(user_id, persona_id, created_at DESC);
 
+CREATE INDEX IF NOT EXISTS idx_messages_user_persona_created_id
+  ON messages(user_id, persona_id, created_at DESC, id DESC);
+
 CREATE TABLE IF NOT EXISTS usage_sessions (
   id UUID PRIMARY KEY,
   user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,

@@ -300,6 +300,41 @@ export async function deleteDbCustomTemplate(id: string): Promise<void> {
   });
 }
 
+export interface OlderMessagesResponse {
+  messages: CaptionEntry[];
+  hasMore: boolean;
+  totalCount: number;
+}
+
+export async function fetchOlderDbMessages(
+  personaId: string,
+  options: {
+    beforeCreatedAt?: string | number | null;
+    beforeId?: string | null;
+    limit?: number;
+  } = {}
+): Promise<OlderMessagesResponse> {
+  const params = new URLSearchParams();
+  if (
+    options.beforeCreatedAt !== undefined &&
+    options.beforeCreatedAt !== null &&
+    String(options.beforeCreatedAt).trim().length > 0
+  ) {
+    params.set('beforeCreatedAt', String(options.beforeCreatedAt).trim());
+  }
+  if (typeof options.beforeId === 'string' && options.beforeId.trim().length > 0) {
+    params.set('beforeId', options.beforeId.trim());
+  }
+  if (typeof options.limit === 'number' && Number.isFinite(options.limit)) {
+    params.set('limit', String(Math.max(1, Math.min(300, Math.floor(options.limit)))));
+  }
+  const qs = params.toString();
+  const baseUrl = `/api/personas/${encodeURIComponent(personaId)}/messages`;
+  return apiJson<OlderMessagesResponse>(qs ? `${baseUrl}?${qs}` : baseUrl, {
+    method: 'GET',
+  });
+}
+
 export async function saveDbMessage(personaId: string, entry: CaptionEntry): Promise<void> {
   const imageDataUrl = entry.imageFullUrl ?? entry.imageThumbnail ?? null;
   const hasImage = Boolean(imageDataUrl);

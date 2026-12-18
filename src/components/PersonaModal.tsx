@@ -1,6 +1,7 @@
 import {
   AlertCircle,
   ArrowLeft,
+  BarChart3,
   BookmarkPlus,
   Check,
   ChevronDown,
@@ -78,6 +79,8 @@ interface PersonaModalProps {
   initialTab?: ModalTab;
   customTemplates?: CustomPersonaTemplate[];
   customApiKey: string;
+  personaStatsLabel?: string;
+  onOpenPersonaStats?: (persona: Persona) => void;
   onClose: () => void;
   onSave: (draft: PersonaDraftInput, editingId: string | null) => void;
   onSaveCustomTemplate?: (
@@ -107,6 +110,8 @@ export function PersonaModal({
   initialTab = 'custom',
   customTemplates = [],
   customApiKey,
+  personaStatsLabel,
+  onOpenPersonaStats,
   onClose,
   onSave,
   onSaveCustomTemplate,
@@ -756,14 +761,30 @@ export function PersonaModal({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close persona editor"
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[#949BA4] transition-colors hover:bg-white/10 hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
-          >
-            <X className="h-5 w-5" aria-hidden="true" />
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {editingPersona && !isEditingCustomTemplate && onOpenPersonaStats && (
+              <button
+                type="button"
+                onClick={() => onOpenPersonaStats(editingPersona)}
+                data-testid="persona-modal-stats-button"
+                aria-label={`View stats for ${editingPersona.name}`}
+                title={`View detailed stats for ${editingPersona.name}`}
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-hairline bg-canvas/70 px-2.5 text-xs font-medium text-[#DBDEE1] transition-colors hover:border-[#5865F2]/45 hover:bg-white/[0.09] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
+              >
+                <BarChart3 className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
+                <span className="font-mono tabular-nums">{personaStatsLabel || 'Stats'}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close persona editor"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[#949BA4] transition-colors hover:bg-white/10 hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+            >
+              <X className="h-5 w-5" aria-hidden="true" />
+            </button>
+          </div>
         </div>
 
         {/* Engine Mode selector (+ Create Tabs when creating a new persona) */}
