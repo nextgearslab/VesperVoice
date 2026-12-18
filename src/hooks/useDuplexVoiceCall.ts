@@ -220,6 +220,7 @@ export function useDuplexVoiceCall({
   const localSpeechStopTimerRef = useRef<number | null>(null);
   const modelLevelRef = useRef(0);
   const screenFramesSentRef = useRef(0);
+  const visionTransitionSourceRef = useRef<VisionWatchSource | null>(null);
   const frameSeqRef = useRef(0);
   const cameraFacingModeRef = useRef<CameraFacingMode>('user');
 
@@ -375,6 +376,7 @@ export function useDuplexVoiceCall({
   }, []);
 
   const stopScreenWatch = useCallback(() => {
+    visionTransitionSourceRef.current = null;
     screenWatchRef.current?.stop();
     clearWatchUiState();
   }, [clearWatchUiState]);
@@ -712,6 +714,7 @@ export function useDuplexVoiceCall({
 
     void requestWakeLock();
 
+    stopTimers();
     durationTimerRef.current = window.setInterval(() => {
       setDurationSeconds((sec) => sec + 1);
     }, 1000);
@@ -875,6 +878,9 @@ export function useDuplexVoiceCall({
       if (!callActiveRef.current || statusRef.current !== 'connected') {
         return;
       }
+      if (visionTransitionSourceRef.current === source) {
+        return;
+      }
       if (!screenWatchRef.current) {
         screenWatchRef.current = new ScreenWatchController();
       }
@@ -885,6 +891,7 @@ export function useDuplexVoiceCall({
       }
 
       const isCamera = source === 'camera';
+      visionTransitionSourceRef.current = source;
       try {
         screenFramesSentRef.current = 0;
         await controller.start({
@@ -929,6 +936,9 @@ export function useDuplexVoiceCall({
             logActivityEvent('vision', isCamera ? 'Camera share (1 FPS) ended' : 'Screen share (1 FPS) ended');
           },
         });
+        if (!controller.isWatching() || controller.getSource() !== source) {
+          return;
+        }
         setWatchSource(source);
         setWatchStream(controller.getStream());
         setWatchTrackLabel(controller.getTrackLabel());
@@ -969,6 +979,10 @@ export function useDuplexVoiceCall({
           detail: msg,
           severity: 'error',
         });
+      } finally {
+        if (visionTransitionSourceRef.current === source) {
+          visionTransitionSourceRef.current = null;
+        }
       }
     },
     [clearWatchUiState, logActivityEvent, pushNotice, sendImageFrame]
@@ -977,6 +991,7 @@ export function useDuplexVoiceCall({
   const toggleWatchScreen = useCallback(async (): Promise<void> => {
     const controller = screenWatchRef.current;
     if (controller?.isWatching() && controller.getSource() === 'screen') {
+      visionTransitionSourceRef.current = null;
       controller.stop();
       clearWatchUiState();
       logActivityEvent('vision', 'Stopped Sharing Screen (1 FPS)');
@@ -987,11 +1002,22 @@ export function useDuplexVoiceCall({
 
   const switchWatchScreen = useCallback(async (): Promise<void> => {
     const controller = screenWatchRef.current;
-    if (!controller || controller.getSource() !== 'screen' || !callActiveRef.current || statusRef.current !== 'connected') {
+    if (
+      visionTransitionSourceRef.current !== null ||
+      !controller ||
+      controller.getSource() !== 'screen' ||
+      !callActiveRef.current ||
+      statusRef.current !== 'connected'
+    ) {
       return;
     }
+    visionTransitionSourceRef.current = 'screen';
     try {
       await controller.switchScreen();
+      if (!controller.isWatching() || controller.getSource() !== 'screen') {
+        clearWatchUiState();
+        return;
+      }
       setWatchStream(controller.getStream());
       setWatchTrackLabel(controller.getTrackLabel());
       logActivityEvent('vision', 'Switched shared screen/window', controller.getTrackLabel() || undefined);
@@ -1014,12 +1040,17 @@ export function useDuplexVoiceCall({
         detail: msg,
         severity: 'error',
       });
+    } finally {
+      if (visionTransitionSourceRef.current === 'screen') {
+        visionTransitionSourceRef.current = null;
+      }
     }
-  }, [logActivityEvent, pushNotice]);
+  }, [clearWatchUiState, logActivityEvent, pushNotice]);
 
   const toggleWatchCamera = useCallback(async (): Promise<void> => {
     const controller = screenWatchRef.current;
     if (controller?.isWatching() && controller.getSource() === 'camera') {
+      visionTransitionSourceRef.current = null;
       controller.stop();
       clearWatchUiState();
       logActivityEvent('vision', 'Stopped Camera Share (1 FPS)');
@@ -1030,11 +1061,22 @@ export function useDuplexVoiceCall({
 
   const flipWatchCamera = useCallback(async (): Promise<void> => {
     const controller = screenWatchRef.current;
-    if (!controller || controller.getSource() !== 'camera' || !callActiveRef.current || statusRef.current !== 'connected') {
+    if (
+      visionTransitionSourceRef.current !== null ||
+      !controller ||
+      controller.getSource() !== 'camera' ||
+      !callActiveRef.current ||
+      statusRef.current !== 'connected'
+    ) {
       return;
     }
+    visionTransitionSourceRef.current = 'camera';
     try {
       const nextFacing = await controller.flipCamera();
+      if (!controller.isWatching() || controller.getSource() !== 'camera') {
+        clearWatchUiState();
+        return;
+      }
       cameraFacingModeRef.current = nextFacing;
       setCameraFacingMode(nextFacing);
       setWatchStream(controller.getStream());
@@ -1056,6 +1098,10 @@ export function useDuplexVoiceCall({
         detail: 'Only one camera may be available on this device.',
         severity: 'warning',
       });
+    } finally {
+      if (visionTransitionSourceRef.current === 'camera') {
+        visionTransitionSourceRef.current = null;
+      }
     }
   }, [clearWatchUiState, logActivityEvent, pushNotice]);
 

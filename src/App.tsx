@@ -70,6 +70,7 @@ import {
   hasAboutYouProfileContent,
   MAX_CONSOLIDATION_TRANSCRIPT_LINES,
   reconcileMemoryItemsWithRawText,
+  resolveClientTimeZone,
   resolveMemoryItems,
   rewritePersonaNameInMemoryItems,
   rewritePersonaNameInMemoryText,
@@ -183,11 +184,7 @@ function buildSyncedMessageFingerprint(entry: CaptionEntry): string {
 }
 
 function resolveBrowserTimeZone(): string {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-  } catch {
-    return 'UTC';
-  }
+  return resolveClientTimeZone() ?? 'UTC';
 }
 
 export default function App() {
@@ -612,6 +609,7 @@ export default function App() {
       baseInstruction: persona.systemInstruction,
       personaName: persona.name,
       now: new Date(),
+      timeZone: resolveClientTimeZone(),
       memoryEnabled: bundle.memory.memoryEnabled,
       globalMemory: currentMem.global.content,
       aboutYouProfile: currentMem.global.profile,
@@ -628,6 +626,7 @@ export default function App() {
         baseInstruction: callPersona.systemInstruction,
         personaName: callPersona.name,
         now: new Date(),
+        timeZone: resolveClientTimeZone(),
         memoryEnabled: callMemoryBundle.memory.memoryEnabled,
         globalMemory: memoryStore.global.content,
         aboutYouProfile: memoryStore.global.profile,
@@ -1618,6 +1617,7 @@ export default function App() {
               baseInstruction: draft.systemInstruction,
               personaName: trimmedNextName || prevPersona?.name,
               now: new Date(),
+              timeZone: resolveClientTimeZone(),
               memoryEnabled: latestBundle.memory.memoryEnabled,
               globalMemory: memoryStoreRef.current.global.content,
               aboutYouProfile: memoryStoreRef.current.global.profile,

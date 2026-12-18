@@ -1458,6 +1458,36 @@ export function formatBirthdayFact(
 }
 
 /**
+ * Returns true when `timeZone` is a valid non-empty IANA time zone identifier
+ * supported by `Intl.DateTimeFormat` (e.g. `"America/New_York"`).
+ */
+export function isValidIanaTimeZone(timeZone: unknown): timeZone is string {
+  if (typeof timeZone !== 'string') return false;
+  const trimmed = timeZone.trim();
+  if (!trimmed || trimmed.length > 100) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: trimmed });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves the client's real IANA time zone (e.g. `"America/New_York"`).
+ * Returns `undefined` if unavailable instead of forcing `"UTC"`, so browser-side
+ * formatters fall back to local system time rather than UTC.
+ */
+export function resolveClientTimeZone(): string | undefined {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return isValidIanaTimeZone(tz) ? tz.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Formats a Date into a clear local date, day of week, and time string for Start Call
  * (e.g. "Thursday, December 17, 2026, 1:15 PM EST").
  */
@@ -1468,6 +1498,7 @@ export function formatCurrentLocalDateTime(
   const date = resolveValidDate(now);
   if (!date) return '';
 
+  const safeTimeZone = isValidIanaTimeZone(timeZone) ? timeZone.trim() : undefined;
   const options: Intl.DateTimeFormatOptions = {
     weekday: 'long',
     month: 'long',
@@ -1477,7 +1508,7 @@ export function formatCurrentLocalDateTime(
     minute: '2-digit',
     hour12: true,
     timeZoneName: 'short',
-    ...(timeZone ? { timeZone } : {}),
+    ...(safeTimeZone ? { timeZone: safeTimeZone } : {}),
   };
 
   let parts: Intl.DateTimeFormatPart[];
@@ -1546,6 +1577,28 @@ export function ensureCurrentLocalDateTimeInInstruction(
   }
 
   return `${timeLine}\n\n${text}`;
+}
+
+/**
+ * Server-safe timestamp refresher for Live 1 initial connects, `goAway` rollovers,
+ * and reconnects:
+ * - Only refreshes `Current local date & time` when a valid client IANA `timeZone`
+ *   is provided, so a UTC Docker container can never overwrite client local time with UTC.
+ * - Replaces any existing timestamp line in-place so multi-hour calls never go stale.
+ */
+export function refreshSystemInstructionLocalTime(
+  instruction: string | null | undefined,
+  timeZone?: string | null,
+  now?: Date | number | string | null
+): string | null {
+  if (typeof instruction !== 'string') {
+    return instruction ?? null;
+  }
+  if (!isValidIanaTimeZone(timeZone)) {
+    return instruction;
+  }
+  const targetNow = resolveValidDate(now) ?? new Date();
+  return ensureCurrentLocalDateTimeInInstruction(instruction, targetNow, timeZone.trim());
 }
 
 /**

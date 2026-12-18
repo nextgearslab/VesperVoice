@@ -303,14 +303,60 @@ interface WatchRuntimeOptions {
   quality: number;
 }
 
+export interface IntervalTimerApi<THandle = number> {
+  setInterval: (callback: () => void, intervalMs: number) => THandle;
+  clearInterval: (handle: THandle) => void;
+}
+
+/**
+ * Single guarded interval slot: starting a new interval ALWAYS clears any
+ * existing timer first so overlapping capture loops can never accumulate.
+ */
+export class SingleIntervalGuard<THandle = number> {
+  private handle: THandle | null = null;
+  private readonly api: IntervalTimerApi<THandle>;
+
+  constructor(api?: IntervalTimerApi<THandle>) {
+    this.api = api ?? {
+      setInterval: (callback, intervalMs) =>
+        window.setInterval(callback, intervalMs) as unknown as THandle,
+      clearInterval: (handle) => {
+        window.clearInterval(handle as unknown as number);
+      },
+    };
+  }
+
+  start(callback: () => void, intervalMs: number): THandle {
+    this.clear();
+    const nextHandle = this.api.setInterval(callback, intervalMs);
+    this.handle = nextHandle;
+    return nextHandle;
+  }
+
+  clear(): void {
+    if (this.handle !== null) {
+      const prev = this.handle;
+      this.handle = null;
+      this.api.clearInterval(prev);
+    }
+  }
+
+  isActive(): boolean {
+    return this.handle !== null;
+  }
+}
+
 /**
  * Configurable Screen/Camera Watch controller: defaults to 1 scaled 768px JPEG frame every 8s
  * (0.125 FPS for Live 1), or 1 FPS (1000ms, quality 0.7) when configured for Duplex 1.
+ * Enforces a single guarded interval and monotonic async generation checks so overlapping
+ * starts, flips, screen switches, or stops can never leak duplicate timers.
  */
 export class ScreenWatchController {
   private stream: MediaStream | null = null;
   private video: HTMLVideoElement | null = null;
-  private intervalId: number | null = null;
+  private readonly captureInterval = new SingleIntervalGuard<number>();
+  private operationSeq = 0;
   private onStoppedCallback: (() => void) | null = null;
   private source: VisionWatchSource | null = null;
   private facingMode: CameraFacingMode = 'user';
@@ -340,10 +386,7 @@ export class ScreenWatchController {
   }
 
   private clearActiveMediaOnly(): void {
-    if (this.intervalId !== null) {
-      window.clearInterval(this.intervalId);
-      this.intervalId = null;
-    }
+    this.captureInterval.clear();
     if (this.video) {
       try {
         this.video.pause();
@@ -362,13 +405,34 @@ export class ScreenWatchController {
     }
   }
 
+  private disposeDetachedMedia(video: HTMLVideoElement, stream: MediaStream): void {
+    try {
+      video.pause();
+      video.srcObject = null;
+    } catch {
+      // Ignore video teardown errors
+    }
+    for (const track of stream.getTracks()) {
+      track.onended = null;
+    }
+    stopStreamTracks(stream);
+  }
+
   private async bindStreamAndCapture(
     stream: MediaStream,
     source: VisionWatchSource,
     facingMode: CameraFacingMode,
     runtime: WatchRuntimeOptions,
-    emitAsFirstFrame: boolean
-  ): Promise<void> {
+    emitAsFirstFrame: boolean,
+    opSeq: number
+  ): Promise<boolean> {
+    if (opSeq !== this.operationSeq) {
+      stopStreamTracks(stream);
+      return false;
+    }
+
+    this.captureInterval.clear();
+
     const video = document.createElement('video');
     video.muted = true;
     video.playsInline = true;
@@ -384,7 +448,7 @@ export class ScreenWatchController {
     const videoTrack = stream.getVideoTracks()[0];
     if (videoTrack) {
       videoTrack.onended = () => {
-        if (this.stream === stream) {
+        if (this.stream === stream && this.operationSeq === opSeq) {
           this.stop();
         }
       };
@@ -393,6 +457,10 @@ export class ScreenWatchController {
     try {
       await video.play();
       await waitForVideoReady(video);
+      if (opSeq !== this.operationSeq || this.stream !== stream) {
+        this.disposeDetachedMedia(video, stream);
+        return false;
+      }
       const firstFrame = encodeSourceToVisionFrame(
         video,
         video.videoWidth,
@@ -401,11 +469,24 @@ export class ScreenWatchController {
       );
       runtime.onFrame(firstFrame, emitAsFirstFrame);
     } catch (err) {
-      this.stop();
+      if (opSeq === this.operationSeq && this.stream === stream) {
+        this.stop();
+      } else {
+        this.disposeDetachedMedia(video, stream);
+      }
       throw err;
     }
 
-    this.intervalId = window.setInterval(() => {
+    if (opSeq !== this.operationSeq || this.stream !== stream) {
+      this.disposeDetachedMedia(video, stream);
+      return false;
+    }
+
+    this.captureInterval.start(() => {
+      if (opSeq !== this.operationSeq || this.stream !== stream) {
+        this.captureInterval.clear();
+        return;
+      }
       if (!this.video || this.video.videoWidth === 0 || this.video.videoHeight === 0) {
         return;
       }
@@ -421,6 +502,8 @@ export class ScreenWatchController {
         // Ignore transient frame draw errors
       }
     }, runtime.intervalMs);
+
+    return true;
   }
 
   async start(options: {
@@ -432,6 +515,7 @@ export class ScreenWatchController {
     facingMode?: CameraFacingMode;
   }): Promise<void> {
     this.stop();
+    const opSeq = ++this.operationSeq;
 
     const source: VisionWatchSource = options.source ?? 'screen';
     const facingMode: CameraFacingMode = options.facingMode ?? this.facingMode;
@@ -445,6 +529,10 @@ export class ScreenWatchController {
         : VISION_JPEG_QUALITY;
 
     const stream = await this.acquireStream(source, facingMode);
+    if (opSeq !== this.operationSeq) {
+      stopStreamTracks(stream);
+      return;
+    }
     await this.bindStreamAndCapture(
       stream,
       source,
@@ -455,7 +543,8 @@ export class ScreenWatchController {
         intervalMs,
         quality,
       },
-      true
+      true,
+      opSeq
     );
   }
 
@@ -467,10 +556,16 @@ export class ScreenWatchController {
     if (this.source !== 'screen' || !this.activeOptions) {
       return;
     }
+    const baseSeq = this.operationSeq;
     const runtime = this.activeOptions;
     const nextStream = await this.acquireStream('screen', this.facingMode);
+    if (this.operationSeq !== baseSeq || this.source !== 'screen' || !this.activeOptions) {
+      stopStreamTracks(nextStream);
+      return;
+    }
+    const opSeq = ++this.operationSeq;
     this.clearActiveMediaOnly();
-    await this.bindStreamAndCapture(nextStream, 'screen', this.facingMode, runtime, false);
+    await this.bindStreamAndCapture(nextStream, 'screen', this.facingMode, runtime, false, opSeq);
   }
 
   /**
@@ -481,6 +576,7 @@ export class ScreenWatchController {
     if (this.source !== 'camera' || !this.activeOptions) {
       return this.facingMode;
     }
+    const opSeq = ++this.operationSeq;
     const prevFacing = this.facingMode;
     const targetFacing: CameraFacingMode =
       nextFacingMode ?? (prevFacing === 'user' ? 'environment' : 'user');
@@ -489,15 +585,28 @@ export class ScreenWatchController {
     this.clearActiveMediaOnly();
     try {
       const nextStream = await this.acquireStream('camera', targetFacing);
-      await this.bindStreamAndCapture(nextStream, 'camera', targetFacing, runtime, false);
+      if (opSeq !== this.operationSeq) {
+        stopStreamTracks(nextStream);
+        return this.facingMode;
+      }
+      await this.bindStreamAndCapture(nextStream, 'camera', targetFacing, runtime, false, opSeq);
       return targetFacing;
     } catch (err) {
+      if (opSeq !== this.operationSeq) {
+        throw err;
+      }
       // Attempt to restore previous camera if flip failed (e.g. single-camera device)
       try {
         const fallbackStream = await this.acquireStream('camera', prevFacing);
-        await this.bindStreamAndCapture(fallbackStream, 'camera', prevFacing, runtime, false);
+        if (opSeq !== this.operationSeq) {
+          stopStreamTracks(fallbackStream);
+          throw err;
+        }
+        await this.bindStreamAndCapture(fallbackStream, 'camera', prevFacing, runtime, false, opSeq);
       } catch {
-        this.stop();
+        if (opSeq === this.operationSeq) {
+          this.stop();
+        }
       }
       throw err;
     }
@@ -524,6 +633,7 @@ export class ScreenWatchController {
   }
 
   stop(): void {
+    this.operationSeq += 1;
     const hadStream = this.stream !== null;
     this.clearActiveMediaOnly();
     this.source = null;

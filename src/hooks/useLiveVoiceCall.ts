@@ -35,6 +35,7 @@ import type {
   TransmittedVisionFrame,
   VisionWatchSource,
 } from '../utils/imageFrame';
+import { resolveClientTimeZone } from '../utils/memoryHelpers';
 import type { Persona } from '../utils/personaStorage';
 import {
   detectTokenCompressionDrop,
@@ -106,6 +107,7 @@ interface ServerWsMessage {
   reason?: string;
   willReconnect?: boolean;
   fallbackFresh?: boolean;
+  retryingHandle?: boolean;
   totalTokenCount?: number;
   queries?: string[];
   message?: string;
@@ -329,6 +331,7 @@ export function useLiveVoiceCall({
   const goAwayDeadlineRef = useRef<number | null>(null);
   const watchCountdownTimerRef = useRef<number | null>(null);
   const watchNextFrameAtRef = useRef<number | null>(null);
+  const visionTransitionSourceRef = useRef<VisionWatchSource | null>(null);
   const frameSeqRef = useRef(0);
   const cameraFacingModeRef = useRef<CameraFacingMode>('user');
   const noMicSignalTimerRef = useRef<number | null>(null);
@@ -548,13 +551,15 @@ export function useLiveVoiceCall({
     const nextAt = Date.now() + WATCH_SCREEN_INTERVAL_MS;
     watchNextFrameAtRef.current = nextAt;
     setWatchNextFrameSeconds(Math.ceil(WATCH_SCREEN_INTERVAL_MS / 1000));
-    if (watchCountdownTimerRef.current === null) {
-      watchCountdownTimerRef.current = window.setInterval(() => {
-        if (watchNextFrameAtRef.current === null) return;
-        const remaining = Math.max(1, Math.ceil((watchNextFrameAtRef.current - Date.now()) / 1000));
-        setWatchNextFrameSeconds(remaining);
-      }, 500);
+    if (watchCountdownTimerRef.current !== null) {
+      window.clearInterval(watchCountdownTimerRef.current);
+      watchCountdownTimerRef.current = null;
     }
+    watchCountdownTimerRef.current = window.setInterval(() => {
+      if (watchNextFrameAtRef.current === null) return;
+      const remaining = Math.max(1, Math.ceil((watchNextFrameAtRef.current - Date.now()) / 1000));
+      setWatchNextFrameSeconds(remaining);
+    }, 500);
   }, []);
 
   const sendAudioStreamEnd = useCallback(() => {
@@ -638,6 +643,7 @@ export function useLiveVoiceCall({
   }, [stopWatchCountdown]);
 
   const stopScreenWatch = useCallback(() => {
+    visionTransitionSourceRef.current = null;
     screenWatchRef.current?.stop();
     clearWatchUiState();
   }, [clearWatchUiState]);
@@ -799,7 +805,7 @@ export function useLiveVoiceCall({
         const isResumeCall = options.mode === 'resume_call';
         const seedCaptions =
           options.seedCaptions ??
-          (isReconnect ? extractSpokenCaptions(persona.captions, 20) : undefined);
+          (isReconnect ? extractSpokenCaptions(persona.captions, 30) : undefined);
 
         const selectedModel = liveModelRef.current;
         setActiveLiveModel(selectedModel);
@@ -822,11 +828,12 @@ export function useLiveVoiceCall({
               resolveSystemInstructionRef.current?.(targetPersonaId) ??
               composedSystemInstructionRef.current ??
               persona.systemInstruction,
+            timeZone: resolveClientTimeZone(),
             googleSearchEnabled: googleSearchEnabledRef.current,
             resumeHandle: isReconnect ? resumptionHandleRef.current : null,
             seedCaptions: seedCaptions && seedCaptions.length > 0 ? seedCaptions : undefined,
             seedMode: isResumeCall ? 'resume_call' : 'reconnect',
-            seedMaxLines: isResumeCall ? 30 : 20,
+            seedMaxLines: 30,
             expectReplyIfUserLast: isReconnect ? Boolean(options.expectReplyIfUserLast) : false,
           })
         );
@@ -853,7 +860,11 @@ export function useLiveVoiceCall({
               const count = typeof msg.seededLines === 'number' ? msg.seededLines : 0;
               setIsLoadingMemory(true);
               setLoadingMemoryLines(count);
-              logActivityEvent('memory', `Loading memory (${count} lines)...`);
+              logActivityEvent(
+                'memory',
+                `Loading memory (${count} lines)...`,
+                msg.fallbackFresh ? 'Fallback transcript re-seed after session reset' : undefined
+              );
             } else if (msg.status === 'connected') {
               const connectedModel = msg.model
                 ? normalizeLiveModelId(msg.model)
@@ -866,11 +877,21 @@ export function useLiveVoiceCall({
               stopGoAwayCountdown();
               armNoMicSignalCheck();
 
+              // Fresh / fallback sessions start a brand-new context window; clear prior
+              // token count baseline so the first usage packet isn't mislogged as compression.
+              if (!msg.resumed) {
+                lastTokenCountRef.current = null;
+              }
+
               if (typeof msg.seededLines === 'number' && msg.seededLines > 0) {
                 logActivityEvent(
                   'memory',
-                  `Seeded ${msg.seededLines} lines of past chat memory`,
-                  'turnComplete: false'
+                  msg.fallbackFresh
+                    ? `Re-seeded ${msg.seededLines} lines of live transcript into fresh session`
+                    : `Seeded ${msg.seededLines} lines of past chat memory`,
+                  msg.fallbackFresh
+                    ? 'Fallback memory recovery after handle reset'
+                    : 'turnComplete: false'
                 );
               }
               logActivityEvent(
@@ -945,8 +966,15 @@ export function useLiveVoiceCall({
             const codeLabel = code ? `code ${code}` : 'unknown code';
             logActivityEvent(
               willReconnect ? 'warning' : 'error',
-              `Upstream WebSocket closed (${codeLabel})${willReconnect ? ' — reconnecting' : ''}`,
-              reason || (msg.fallbackFresh ? 'Resumption rejected — falling back to fresh session with memory' : undefined)
+              msg.retryingHandle
+                ? `Upstream WebSocket closed (${codeLabel}) — retrying saved handle once`
+                : `Upstream WebSocket closed (${codeLabel})${willReconnect ? ' — reconnecting' : ''}`,
+              reason ||
+                (msg.retryingHandle
+                  ? 'Waiting briefly for previous upstream session to release'
+                  : msg.fallbackFresh
+                    ? 'Resumption rejected — falling back to fresh session with 30-line transcript re-seed'
+                    : undefined)
             );
             if (willReconnect) {
               const friendly = formatPlainEnglishError(reason, { code, willReconnect: true });
@@ -1221,11 +1249,11 @@ export function useLiveVoiceCall({
       'Manual reconnect requested (waiting 1.5s)',
       resumptionHandleRef.current
         ? `Using handle ${formatShortHandle(resumptionHandleRef.current)}`
-        : 'Opening fresh session with last 20 lines'
+        : 'Opening fresh session with last 30 lines'
     );
 
     // Cleanly close current WebSocket, wait 1.5s, then reconnect using latest handle
-    // (with automatic fresh-session + last-20-captions fallback if resumption is rejected).
+    // (with automatic fresh-session + last-30-captions fallback if resumption is rejected).
     closeCurrentWebSocketCleanly(true, 'Manual reconnect');
 
     const persona = activePersonaRef.current;
@@ -1244,7 +1272,7 @@ export function useLiveVoiceCall({
       }
       openWebSocket({
         mode: 'reconnect',
-        seedCaptions: extractSpokenCaptions(activePersonaRef.current.captions, 20),
+        seedCaptions: extractSpokenCaptions(activePersonaRef.current.captions, 30),
         expectReplyIfUserLast,
       });
     }, MANUAL_RECONNECT_WAIT_MS);
@@ -1396,6 +1424,7 @@ export function useLiveVoiceCall({
 
     void requestWakeLock();
 
+    stopTimers();
     durationTimerRef.current = window.setInterval(() => {
       setDurationSeconds((sec) => sec + 1);
     }, 1000);
@@ -1608,6 +1637,9 @@ export function useLiveVoiceCall({
       if (!callActiveRef.current || statusRef.current !== 'connected') {
         return;
       }
+      if (visionTransitionSourceRef.current === source) {
+        return;
+      }
       if (!screenWatchRef.current) {
         screenWatchRef.current = new ScreenWatchController();
       }
@@ -1619,6 +1651,7 @@ export function useLiveVoiceCall({
       }
 
       const isCamera = source === 'camera';
+      visionTransitionSourceRef.current = source;
       try {
         await controller.start({
           source,
@@ -1658,6 +1691,9 @@ export function useLiveVoiceCall({
             logActivityEvent('vision', isCamera ? 'Camera share ended' : 'Screen Watch ended');
           },
         });
+        if (!controller.isWatching() || controller.getSource() !== source) {
+          return;
+        }
         setWatchSource(source);
         setWatchStream(controller.getStream());
         setWatchTrackLabel(controller.getTrackLabel());
@@ -1690,6 +1726,10 @@ export function useLiveVoiceCall({
           detail: msg,
           severity: 'error',
         });
+      } finally {
+        if (visionTransitionSourceRef.current === source) {
+          visionTransitionSourceRef.current = null;
+        }
       }
     },
     [clearWatchUiState, logActivityEvent, pushNotice, resetWatchCountdown, sendImageFrame]
@@ -1698,6 +1738,7 @@ export function useLiveVoiceCall({
   const toggleWatchScreen = useCallback(async (): Promise<void> => {
     const controller = screenWatchRef.current;
     if (controller?.isWatching() && controller.getSource() === 'screen') {
+      visionTransitionSourceRef.current = null;
       controller.stop();
       clearWatchUiState();
       logActivityEvent('vision', 'Stopped Watch Screen (Low-FPS)');
@@ -1708,11 +1749,22 @@ export function useLiveVoiceCall({
 
   const switchWatchScreen = useCallback(async (): Promise<void> => {
     const controller = screenWatchRef.current;
-    if (!controller || controller.getSource() !== 'screen' || !callActiveRef.current || statusRef.current !== 'connected') {
+    if (
+      visionTransitionSourceRef.current !== null ||
+      !controller ||
+      controller.getSource() !== 'screen' ||
+      !callActiveRef.current ||
+      statusRef.current !== 'connected'
+    ) {
       return;
     }
+    visionTransitionSourceRef.current = 'screen';
     try {
       await controller.switchScreen();
+      if (!controller.isWatching() || controller.getSource() !== 'screen') {
+        clearWatchUiState();
+        return;
+      }
       setWatchStream(controller.getStream());
       setWatchTrackLabel(controller.getTrackLabel());
       logActivityEvent('vision', 'Switched shared screen/window', controller.getTrackLabel() || undefined);
@@ -1727,12 +1779,17 @@ export function useLiveVoiceCall({
         detail: msg,
         severity: 'error',
       });
+    } finally {
+      if (visionTransitionSourceRef.current === 'screen') {
+        visionTransitionSourceRef.current = null;
+      }
     }
-  }, [logActivityEvent, pushNotice]);
+  }, [clearWatchUiState, logActivityEvent, pushNotice]);
 
   const toggleWatchCamera = useCallback(async (): Promise<void> => {
     const controller = screenWatchRef.current;
     if (controller?.isWatching() && controller.getSource() === 'camera') {
+      visionTransitionSourceRef.current = null;
       controller.stop();
       clearWatchUiState();
       logActivityEvent('vision', 'Stopped Camera Share');
@@ -1743,11 +1800,22 @@ export function useLiveVoiceCall({
 
   const flipWatchCamera = useCallback(async (): Promise<void> => {
     const controller = screenWatchRef.current;
-    if (!controller || controller.getSource() !== 'camera' || !callActiveRef.current || statusRef.current !== 'connected') {
+    if (
+      visionTransitionSourceRef.current !== null ||
+      !controller ||
+      controller.getSource() !== 'camera' ||
+      !callActiveRef.current ||
+      statusRef.current !== 'connected'
+    ) {
       return;
     }
+    visionTransitionSourceRef.current = 'camera';
     try {
       const nextFacing = await controller.flipCamera();
+      if (!controller.isWatching() || controller.getSource() !== 'camera') {
+        clearWatchUiState();
+        return;
+      }
       cameraFacingModeRef.current = nextFacing;
       setCameraFacingMode(nextFacing);
       setWatchStream(controller.getStream());
@@ -1769,6 +1837,10 @@ export function useLiveVoiceCall({
         detail: 'Only one camera may be available on this device.',
         severity: 'warning',
       });
+    } finally {
+      if (visionTransitionSourceRef.current === 'camera') {
+        visionTransitionSourceRef.current = null;
+      }
     }
   }, [clearWatchUiState, logActivityEvent, pushNotice]);
 
@@ -1783,6 +1855,7 @@ export function useLiveVoiceCall({
         JSON.stringify({
           type: 'update_system_instruction',
           systemInstruction: instruction,
+          timeZone: resolveClientTimeZone(),
         })
       );
     }

@@ -41,6 +41,18 @@ import { createAdminRouter } from './src/server/adminRoutes.ts';
 import { getBuildInfo } from './src/server/buildInfo.ts';
 import { initDatabase, isDbConfigured, isDbConnected } from './src/server/db.ts';
 import { createStorageRouter } from './src/server/storageRoutes.ts';
+import {
+  ALREADY_CONNECTED_RETRY_DELAY_MS,
+  decideResumptionFailureAction,
+  LIVE_FALLBACK_SEED_MAX_LINES,
+  LiveRollingTranscript,
+  ROLLOVER_CLOSE_WAIT_TIMEOUT_MS,
+  ROLLOVER_PRE_CLOSE_SETTLE_MS,
+} from './src/utils/liveRollover.ts';
+import {
+  isValidIanaTimeZone,
+  refreshSystemInstructionLocalTime,
+} from './src/utils/memoryHelpers.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -207,6 +219,7 @@ interface ClientStartMessage {
   liveModel?: string;
   voiceName?: string;
   systemInstruction?: string;
+  timeZone?: string;
   googleSearchEnabled?: boolean;
   resumeHandle?: string | null;
   seedCaptions?: SeedCaptionLine[];
@@ -238,6 +251,7 @@ interface ClientVideoFrameMessage {
 interface ClientUpdateSystemInstructionMessage {
   type: 'update_system_instruction';
   systemInstruction: string;
+  timeZone?: string;
 }
 
 interface ClientStopMessage {
@@ -264,10 +278,13 @@ function attachLiveBridge(
   fallbackCustomApiKey?: string | null
 ): void {
   let activeSession: Session | null = null;
+  let activeSessionClosePromise: Promise<void> | null = null;
+  let resolveActiveSessionClose: (() => void) | null = null;
   let sessionGeneration = 0;
   let userEnded = false;
   let isReconnecting = false;
   let reconnectAttempt = 0;
+  let alreadyConnectedRetryCount = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let goAwayTimer: ReturnType<typeof setTimeout> | null = null;
   let goAwayPending = false;
@@ -277,16 +294,22 @@ function attachLiveBridge(
   let currentLiveModel: LiveModelId = DEFAULT_LIVE_MODEL_ID;
   let currentVoiceName: string | null = null;
   let currentSystemInstruction: string | null = null;
+  let currentClientTimeZone: string | null = null;
   let currentGoogleSearchEnabled = false;
   let latestResumptionHandle: string | null = null;
-  let fallbackSeedCaptions: SeedCaptionLine[] | null = null;
   let seedMemoryMode: SeedMemoryMode = 'reconnect';
-  let seedMemoryMaxLines = 20;
+  let seedMemoryMaxLines = LIVE_FALLBACK_SEED_MAX_LINES;
   let expectReplyIfUserLast = false;
+  const rollingTranscript = new LiveRollingTranscript(LIVE_FALLBACK_SEED_MAX_LINES);
 
   // Buffer mic audio chunks briefly during silent ~10-minute session handoffs
   const MAX_BUFFERED_CHUNKS = 240;
   const pendingAudioChunks: string[] = [];
+
+  const sleep = (ms: number): Promise<void> =>
+    new Promise((resolve) => {
+      setTimeout(resolve, ms);
+    });
 
   const clearTimers = () => {
     if (reconnectTimer) {
@@ -308,14 +331,44 @@ function attachLiveBridge(
     }
   };
 
+  const closeActiveSessionAndSettle = async (settleMs: number): Promise<void> => {
+    const prev = activeSession;
+    const prevClosePromise = activeSessionClosePromise;
+    const prevResolve = resolveActiveSessionClose;
+    activeSession = null;
+    activeSessionClosePromise = null;
+    resolveActiveSessionClose = null;
+    modelSpeaking = false;
+
+    if (!prev) {
+      return;
+    }
+
+    closeSessionQuietly(prev);
+    if (prevClosePromise) {
+      await Promise.race([prevClosePromise, sleep(ROLLOVER_CLOSE_WAIT_TIMEOUT_MS)]);
+    }
+    prevResolve?.();
+
+    if (settleMs > 0 && !userEnded && clientWs.readyState === WebSocket.OPEN) {
+      await sleep(settleMs);
+    }
+  };
+
   const cleanupAll = () => {
     userEnded = true;
     clearTimers();
     pendingAudioChunks.length = 0;
     const prev = activeSession;
+    const prevResolve = resolveActiveSessionClose;
     activeSession = null;
+    activeSessionClosePromise = null;
+    resolveActiveSessionClose = null;
     sessionGeneration += 1;
+    alreadyConnectedRetryCount = 0;
+    rollingTranscript.clear();
     closeSessionQuietly(prev);
+    prevResolve?.();
   };
 
   const flushPendingAudio = (session: Session) => {
@@ -335,11 +388,16 @@ function attachLiveBridge(
     }
   };
 
-  const scheduleReconnect = (reason: string, immediate = false, forceFresh = false) => {
+  const scheduleReconnect = (
+    reason: string,
+    immediate = false,
+    forceFresh = false,
+    customDelayMs?: number
+  ) => {
     if (userEnded || clientWs.readyState !== WebSocket.OPEN) {
       return;
     }
-    if (isReconnecting && !immediate && !forceFresh) {
+    if (isReconnecting && !immediate && !forceFresh && customDelayMs === undefined) {
       return;
     }
     isReconnecting = true;
@@ -347,6 +405,7 @@ function attachLiveBridge(
     clearTimers();
 
     if (forceFresh) {
+      alreadyConnectedRetryCount = 0;
       latestResumptionHandle = null;
       sendJson(clientWs, {
         type: 'resumption_handle',
@@ -362,9 +421,12 @@ function attachLiveBridge(
       reason,
     });
 
-    const delayMs = immediate || forceFresh
-      ? 150
-      : Math.min(4000, 400 * Math.pow(2, Math.min(reconnectAttempt, 4)));
+    const delayMs =
+      typeof customDelayMs === 'number' && Number.isFinite(customDelayMs) && customDelayMs >= 0
+        ? customDelayMs
+        : immediate || forceFresh
+          ? 150
+          : Math.min(4000, 400 * Math.pow(2, Math.min(reconnectAttempt, 4)));
     reconnectAttempt += 1;
 
     if (reconnectAttempt > 8) {
@@ -400,13 +462,34 @@ function attachLiveBridge(
     }
 
     const myGen = ++sessionGeneration;
-    const previousSession = activeSession;
+    rollingTranscript.finalizeAll();
+
+    // Explicitly close and await the previous upstream Gemini Live WebSocket (plus a brief
+    // settle pause) BEFORE opening the new upstream socket so sessionResumption never races
+    // Google's active session lock with code 1008 ("already connected to an existing client").
+    if (activeSession) {
+      await closeActiveSessionAndSettle(ROLLOVER_PRE_CLOSE_SETTLE_MS);
+      if (myGen !== sessionGeneration || userEnded || clientWs.readyState !== WebSocket.OPEN) {
+        return;
+      }
+    }
+
+    // Refresh "Current local date & time" using the client's real IANA timezone on every
+    // initial connect, goAway rollover, and reconnect (never overwriting with container UTC).
+    const refreshedInstruction = refreshSystemInstructionLocalTime(
+      currentSystemInstruction,
+      currentClientTimeZone,
+      new Date()
+    );
+    currentSystemInstruction = refreshedInstruction;
+
     const resumeHandleToUse = forceFresh ? null : latestResumptionHandle;
     const attemptingResumeWithHandle = Boolean(resumeHandleToUse);
-    const shouldSeedOnFreshSetup =
-      !attemptingResumeWithHandle &&
-      Array.isArray(fallbackSeedCaptions) &&
-      fallbackSeedCaptions.length > 0;
+    const isMidCallFreshFallback = isSilentResume && !attemptingResumeWithHandle;
+    const seedLinesForFreshSetup = !attemptingResumeWithHandle
+      ? rollingTranscript.getFallbackSeedLines(LIVE_FALLBACK_SEED_MAX_LINES)
+      : [];
+    const shouldSeedOnFreshSetup = seedLinesForFreshSetup.length > 0;
 
     const { model, config } = buildLiveConnectConfig({
       model: currentLiveModel,
@@ -417,13 +500,38 @@ function attachLiveBridge(
     });
 
     let settledSetup = false;
+    let finalizedConnected = false;
     let appliedFreshSeed = false;
     let fallbackTriggered = false;
+
+    let resolveThisSessionClose: (() => void) | null = null;
+    const thisSessionClosePromise = new Promise<void>((resolve) => {
+      resolveThisSessionClose = resolve;
+    });
+    const markThisSessionClosed = () => {
+      const fn = resolveThisSessionClose;
+      resolveThisSessionClose = null;
+      fn?.();
+    };
+
+    const triggerResumptionRetrySameHandle = (reason: string) => {
+      if (fallbackTriggered) return;
+      fallbackTriggered = true;
+      alreadyConnectedRetryCount += 1;
+      activeSession = null;
+      activeSessionClosePromise = null;
+      resolveActiveSessionClose = null;
+      modelSpeaking = false;
+      scheduleReconnect(reason, true, false, ALREADY_CONNECTED_RETRY_DELAY_MS);
+    };
 
     const triggerResumptionFallback = (reason: string) => {
       if (fallbackTriggered) return;
       fallbackTriggered = true;
+      alreadyConnectedRetryCount = 0;
       activeSession = null;
+      activeSessionClosePromise = null;
+      resolveActiveSessionClose = null;
       modelSpeaking = false;
       scheduleReconnect(reason, true, true);
     };
@@ -433,13 +541,20 @@ function attachLiveBridge(
         return 0;
       }
       appliedFreshSeed = true;
-      const payload = buildCaptionSeedTurns(fallbackSeedCaptions, {
-        maxLines: seedMemoryMaxLines,
-        promptReplyIfUserLast: expectReplyIfUserLast,
-        mode: seedMemoryMode,
+      const effectiveMode: SeedMemoryMode = isMidCallFreshFallback ? 'reconnect' : seedMemoryMode;
+      const effectiveMaxLines = isMidCallFreshFallback
+        ? LIVE_FALLBACK_SEED_MAX_LINES
+        : seedMemoryMaxLines;
+      const shouldPromptReply = isMidCallFreshFallback
+        ? !forceFresh && expectReplyIfUserLast
+        : expectReplyIfUserLast;
+
+      const payload = buildCaptionSeedTurns(seedLinesForFreshSetup, {
+        maxLines: effectiveMaxLines,
+        promptReplyIfUserLast: shouldPromptReply,
+        mode: effectiveMode,
       });
-      // Clear one-shot fallback captions after seeding
-      fallbackSeedCaptions = null;
+      // Reset one-shot manual-reconnect reply flag, while preserving rollingTranscript for future rollovers
       expectReplyIfUserLast = false;
       if (!payload) {
         return 0;
@@ -448,6 +563,7 @@ function attachLiveBridge(
         type: 'status',
         status: 'loading_memory',
         seededLines: payload.seededCount,
+        fallbackFresh: isMidCallFreshFallback,
       });
       try {
         session.sendClientContent({
@@ -458,6 +574,23 @@ function attachLiveBridge(
       } catch {
         return 0;
       }
+    };
+
+    const finalizeConnectedSession = (session: Session) => {
+      if (finalizedConnected) return;
+      finalizedConnected = true;
+      const seededLines = applyFreshSeedIfNeeded(session);
+      flushPendingAudio(session);
+      sendJson(clientWs, {
+        type: 'status',
+        status: 'connected',
+        resumed: isSilentResume && attemptingResumeWithHandle,
+        reseeded: seededLines > 0,
+        fallbackFresh: isMidCallFreshFallback,
+        seededLines,
+        keySource: source,
+        model,
+      });
     };
 
     try {
@@ -479,28 +612,18 @@ function attachLiveBridge(
               settledSetup = true;
               isReconnecting = false;
               reconnectAttempt = 0;
+              alreadyConnectedRetryCount = 0;
 
-              let seededLines = 0;
               if (activeSession) {
-                seededLines = applyFreshSeedIfNeeded(activeSession);
-                flushPendingAudio(activeSession);
+                finalizeConnectedSession(activeSession);
               }
-
-              sendJson(clientWs, {
-                type: 'status',
-                status: 'connected',
-                resumed: isSilentResume && attemptingResumeWithHandle,
-                reseeded: seededLines > 0,
-                seededLines,
-                keySource: source,
-                model,
-              });
             }
 
             if (message.sessionResumptionUpdate) {
               const update = message.sessionResumptionUpdate;
               if (update.newHandle && update.newHandle.trim().length > 0) {
                 latestResumptionHandle = update.newHandle.trim();
+                alreadyConnectedRetryCount = 0;
                 sendJson(clientWs, {
                   type: 'resumption_handle',
                   handle: latestResumptionHandle,
@@ -575,6 +698,7 @@ function attachLiveBridge(
 
               if (content.interrupted) {
                 modelSpeaking = false;
+                rollingTranscript.finalizeModelTurn();
                 sendJson(clientWs, { type: 'interrupted' });
               }
 
@@ -586,6 +710,10 @@ function attachLiveBridge(
               }
 
               if (content.inputTranscription?.text) {
+                rollingTranscript.appendInputTranscript(
+                  content.inputTranscription.text,
+                  Boolean(content.inputTranscription.finished)
+                );
                 sendJson(clientWs, {
                   type: 'input_transcript',
                   text: content.inputTranscription.text,
@@ -594,6 +722,10 @@ function attachLiveBridge(
               }
 
               if (content.outputTranscription?.text) {
+                rollingTranscript.appendOutputTranscript(
+                  content.outputTranscription.text,
+                  Boolean(content.outputTranscription.finished)
+                );
                 sendJson(clientWs, {
                   type: 'output_transcript',
                   text: content.outputTranscription.text,
@@ -620,6 +752,7 @@ function attachLiveBridge(
 
               if (content.turnComplete) {
                 modelSpeaking = false;
+                rollingTranscript.finalizeModelTurn();
                 sendJson(clientWs, { type: 'turn_complete' });
                 if (goAwayPending && !userEnded) {
                   scheduleReconnect('go_away_turn_complete', true, false);
@@ -635,7 +768,22 @@ function attachLiveBridge(
               errEvent && typeof errEvent === 'object' && 'message' in errEvent
                 ? String((errEvent as { message?: unknown }).message ?? '')
                 : 'Upstream Gemini Live connection error.';
-            if (shouldFallbackToFreshSession(attemptingResumeWithHandle && !settledSetup, undefined, errMessage)) {
+            const failureAction = decideResumptionFailureAction({
+              attemptingResumeWithHandle,
+              settledSetup,
+              reason: errMessage,
+              alreadyConnectedRetryCount,
+              shouldFallbackToFresh: shouldFallbackToFreshSession(
+                attemptingResumeWithHandle && !settledSetup,
+                undefined,
+                errMessage
+              ),
+            });
+            if (failureAction === 'retry_same_handle') {
+              triggerResumptionRetrySameHandle('resumption_already_connected_retry');
+              return;
+            }
+            if (failureAction === 'fallback_fresh') {
               triggerResumptionFallback('resumption_rejected');
               return;
             }
@@ -649,28 +797,51 @@ function attachLiveBridge(
             }
           },
           onclose: (closeEvent) => {
+            // Always resolve close waiter even when this generation was intentionally superseded
+            markThisSessionClosed();
             if (myGen !== sessionGeneration || userEnded) {
               return;
             }
             const code = closeEvent?.code;
             const reason = closeEvent?.reason ?? '';
 
-            // Fallback: if server rejects session resumption (e.g. close code 1011/1008)
-            // before the resumed session settles, open a fresh session and re-seed memory
-            // from the last 20 Live Captions lines via sendClientContent.
-            if (
-              shouldFallbackToFreshSession(
+            const failureAction = decideResumptionFailureAction({
+              attemptingResumeWithHandle,
+              settledSetup,
+              code,
+              reason,
+              alreadyConnectedRetryCount,
+              shouldFallbackToFresh: shouldFallbackToFreshSession(
                 attemptingResumeWithHandle && !settledSetup,
                 code,
                 reason
-              )
-            ) {
+              ),
+            });
+
+            if (failureAction === 'retry_same_handle') {
+              sendJson(clientWs, {
+                type: 'ws_close',
+                code: typeof code === 'number' ? code : null,
+                reason,
+                willReconnect: true,
+                fallbackFresh: false,
+                retryingHandle: true,
+              });
+              triggerResumptionRetrySameHandle('resumption_already_connected_retry');
+              return;
+            }
+
+            // Fallback: if server rejects session resumption (e.g. close code 1011/1008)
+            // before the resumed session settles, open a fresh session and re-seed memory
+            // from the last 30 live transcript lines via sendClientContent.
+            if (failureAction === 'fallback_fresh') {
               sendJson(clientWs, {
                 type: 'ws_close',
                 code: typeof code === 'number' ? code : null,
                 reason,
                 willReconnect: true,
                 fallbackFresh: true,
+                retryingHandle: false,
               });
               triggerResumptionFallback('resumption_rejected');
               return;
@@ -688,6 +859,7 @@ function attachLiveBridge(
                 reason: readable,
                 willReconnect: false,
                 fallbackFresh: false,
+                retryingHandle: false,
               });
               sendJson(clientWs, {
                 type: 'error',
@@ -706,8 +878,11 @@ function attachLiveBridge(
               reason,
               willReconnect: true,
               fallbackFresh: false,
+              retryingHandle: false,
             });
             activeSession = null;
+            activeSessionClosePromise = null;
+            resolveActiveSessionClose = null;
             modelSpeaking = false;
             scheduleReconnect('socket_closed', false, false);
           },
@@ -716,36 +891,40 @@ function attachLiveBridge(
 
       if (myGen !== sessionGeneration || userEnded) {
         closeSessionQuietly(nextSession);
+        markThisSessionClosed();
         return;
       }
 
       activeSession = nextSession;
-      if (previousSession && previousSession !== nextSession) {
-        closeSessionQuietly(previousSession);
-      }
+      activeSessionClosePromise = thisSessionClosePromise;
+      resolveActiveSessionClose = markThisSessionClosed;
 
       if (settledSetup) {
-        const seededLines = applyFreshSeedIfNeeded(nextSession);
-        if (seededLines > 0) {
-          sendJson(clientWs, {
-            type: 'status',
-            status: 'connected',
-            resumed: false,
-            reseeded: true,
-            seededLines,
-            keySource: source,
-            model,
-          });
-        }
-        flushPendingAudio(nextSession);
+        finalizeConnectedSession(nextSession);
       }
     } catch (err) {
+      markThisSessionClosed();
       if (myGen !== sessionGeneration || userEnded || fallbackTriggered) {
         return;
       }
       const message = err instanceof Error ? err.message : 'Failed to connect to Gemini Live.';
 
-      if (shouldFallbackToFreshSession(attemptingResumeWithHandle, undefined, message)) {
+      const failureAction = decideResumptionFailureAction({
+        attemptingResumeWithHandle,
+        settledSetup,
+        reason: message,
+        alreadyConnectedRetryCount,
+        shouldFallbackToFresh: shouldFallbackToFreshSession(
+          attemptingResumeWithHandle,
+          undefined,
+          message
+        ),
+      });
+      if (failureAction === 'retry_same_handle') {
+        triggerResumptionRetrySameHandle('resumption_already_connected_retry');
+        return;
+      }
+      if (failureAction === 'fallback_fresh') {
         triggerResumptionFallback('resumption_connect_failed');
         return;
       }
@@ -784,6 +963,7 @@ function attachLiveBridge(
       userEnded = false;
       isReconnecting = false;
       reconnectAttempt = 0;
+      alreadyConnectedRetryCount = 0;
       goAwayPending = false;
       currentCustomApiKey =
         typeof parsed.customApiKey === 'string' && parsed.customApiKey.trim().length > 0
@@ -796,6 +976,9 @@ function attachLiveBridge(
         typeof parsed.voiceName === 'string' && parsed.voiceName.trim().length > 0
           ? parsed.voiceName.trim()
           : null;
+      currentClientTimeZone = isValidIanaTimeZone(parsed.timeZone)
+        ? parsed.timeZone.trim()
+        : null;
       currentSystemInstruction =
         typeof parsed.systemInstruction === 'string' ? parsed.systemInstruction : null;
       currentGoogleSearchEnabled = parsed.googleSearchEnabled === true;
@@ -806,19 +989,18 @@ function attachLiveBridge(
       seedMemoryMode = parsed.seedMode === 'resume_call' ? 'resume_call' : 'reconnect';
       seedMemoryMaxLines =
         typeof parsed.seedMaxLines === 'number' && parsed.seedMaxLines > 0
-          ? Math.min(30, Math.floor(parsed.seedMaxLines))
-          : seedMemoryMode === 'resume_call'
-            ? 30
-            : 20;
-      fallbackSeedCaptions =
+          ? Math.min(LIVE_FALLBACK_SEED_MAX_LINES, Math.floor(parsed.seedMaxLines))
+          : LIVE_FALLBACK_SEED_MAX_LINES;
+      rollingTranscript.seedFromInitial(
         Array.isArray(parsed.seedCaptions) && parsed.seedCaptions.length > 0
           ? parsed.seedCaptions.slice(-seedMemoryMaxLines)
-          : null;
+          : null
+      );
       expectReplyIfUserLast =
         seedMemoryMode === 'resume_call' ? false : Boolean(parsed.expectReplyIfUserLast);
 
       const isReconnectFlow = Boolean(
-        latestResumptionHandle || (fallbackSeedCaptions && seedMemoryMode === 'reconnect')
+        latestResumptionHandle || (rollingTranscript.size() > 0 && seedMemoryMode === 'reconnect')
       );
       sendJson(clientWs, {
         type: 'status',
@@ -867,6 +1049,7 @@ function attachLiveBridge(
       if (userEnded || !text || !activeSession || isReconnecting) return;
       try {
         activeSession.sendRealtimeInput({ text });
+        rollingTranscript.appendUserText(text);
       } catch {
         // Ignore transient write errors
       }
@@ -890,14 +1073,23 @@ function attachLiveBridge(
     }
 
     if (parsed.type === 'update_system_instruction') {
-      currentSystemInstruction = parsed.systemInstruction;
+      if (isValidIanaTimeZone(parsed.timeZone)) {
+        currentClientTimeZone = parsed.timeZone.trim();
+      }
+      const nextInstruction =
+        refreshSystemInstructionLocalTime(
+          parsed.systemInstruction,
+          currentClientTimeZone,
+          new Date()
+        ) ?? parsed.systemInstruction;
+      currentSystemInstruction = nextInstruction;
       if (activeSession && !isReconnecting) {
         try {
           const maybeUpdate = activeSession as Session & {
             sendContextUpdate?: (params: { systemInstruction?: string }) => void;
           };
           if (typeof maybeUpdate.sendContextUpdate === 'function') {
-            maybeUpdate.sendContextUpdate({ systemInstruction: parsed.systemInstruction });
+            maybeUpdate.sendContextUpdate({ systemInstruction: nextInstruction });
           }
         } catch {
           // Will apply on next reconnect if live update is unavailable
