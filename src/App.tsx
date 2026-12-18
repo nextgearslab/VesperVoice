@@ -138,6 +138,10 @@ import {
   trimTextChatHistory,
 } from './utils/textChat';
 import {
+  formatPersonaMarkdownExport,
+  sanitizeMarkdownExportFilename,
+} from './utils/markdownExport';
+import {
   clearPersonaChatInStore,
   createPersonaInStore,
   createStarterPersonas,
@@ -191,6 +195,7 @@ import {
   deleteDbMessage,
   deleteDbPersona,
   detectLegacyLocalData,
+  exportDbPersonaMarkdown,
   fetchAuthMe,
   fetchDbCustomTemplates,
   fetchDbGlobalMemory,
@@ -2544,6 +2549,74 @@ export default function App() {
     [authEnabled, authUser, dbHydrated]
   );
 
+  const handleExportPersonaMarkdown = useCallback(
+    async (persona: Persona): Promise<void> => {
+      const target =
+        personaStoreRef.current.personas.find((p) => p.id === persona.id) ?? persona;
+      const timeZone = resolveClientTimeZone();
+      try {
+        let markdown: string;
+        let filename: string;
+        if (authEnabled && authUser && dbHydrated) {
+          const exported = await exportDbPersonaMarkdown(target.id, {
+            personaName: target.name,
+            timeZone,
+            includeGlobal: false,
+          });
+          markdown = exported.markdown;
+          filename = exported.filename;
+        } else {
+          const now = new Date();
+          const memBundle = getPersonaMemoryBundle(memoryStoreRef.current, target.id);
+          const localPins = pruneOrphanedLocalPins(
+            pinnedMessagesByPersonaRef.current[target.id] ?? [],
+            target.captions
+          );
+          markdown = formatPersonaMarkdownExport({
+            persona: {
+              id: target.id,
+              name: target.name,
+              voiceName: target.voiceName,
+              mode: target.mode,
+            },
+            exportedAt: now,
+            timeZone,
+            totalMessageCount: countNonDividerCaptions(target.captions),
+            includeGlobalMemory: false,
+            personaMemory: {
+              content: memBundle.memory.content,
+              items: memBundle.memory.items,
+              updatedAt: memBundle.memory.updatedAt,
+            },
+            pinnedMessages: localPins,
+            callSummaries: memBundle.summaries,
+            messages: target.captions,
+          });
+          filename = sanitizeMarkdownExportFilename(target.name, now, timeZone);
+        }
+
+        const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+        showToast(`Exported ${target.name} to ${filename}`);
+      } catch (err) {
+        pushToast({
+          title: `Could not export ${target.name}`,
+          detail: err instanceof Error ? err.message : 'Please try again.',
+          severity: 'error',
+        });
+      }
+    },
+    [authEnabled, authUser, dbHydrated, pushToast, showToast]
+  );
+
   const openCustomizeActivePersona = useCallback(() => {
     setPersonaModalState({ open: true, editing: activePersona, initialTab: 'custom' });
   }, [activePersona]);
@@ -4672,6 +4745,7 @@ export default function App() {
         onSave={handleSavePersonaModal}
         onSaveCustomTemplate={handleSaveCustomTemplate}
         onDeleteCustomTemplate={handleDeleteCustomTemplate}
+        onExportMarkdown={handleExportPersonaMarkdown}
         onNotifyToast={showToast}
       />
 

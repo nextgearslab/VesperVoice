@@ -40,6 +40,7 @@ import {
   hasAboutYouProfileContent,
   MAX_ABOUT_YOU_FIELD_CHARS,
   MAX_GLOBAL_MEMORY_CHARS,
+  MAX_MEMORY_ITEM_CHARS,
   MAX_PERSONA_MEMORY_CHARS,
   MAX_PERSONA_MEMORY_WORDS,
   parseBirthdayInput,
@@ -52,6 +53,8 @@ import {
   sortMemoryItemsForDisplay,
   syncAboutYouToGlobalMemory,
   togglePinMemoryItemById,
+  updateMemoryBulletItem,
+  updateMemoryItemTextById,
 } from '../utils/memoryHelpers';
 import type {
   AboutYouProfile,
@@ -70,6 +73,24 @@ import type { PersonaMemorySnapshot } from '../utils/memoryHistory';
 import type { Persona } from '../utils/personaStorage';
 
 type MemoryTab = 'persona' | 'global' | 'summaries';
+
+type InlineEditTarget =
+  | { layer: 'persona'; id: string }
+  | { layer: 'global'; index: number };
+
+function hasActiveTextSelection(): boolean {
+  if (typeof window === 'undefined' || typeof window.getSelection !== 'function') {
+    return false;
+  }
+  const selection = window.getSelection();
+  return Boolean(selection && !selection.isCollapsed && selection.toString().trim().length > 0);
+}
+
+function autoSizeInlineTextarea(el: HTMLTextAreaElement | null): void {
+  if (!el) return;
+  el.style.height = 'auto';
+  el.style.height = `${Math.min(144, Math.max(30, el.scrollHeight))}px`;
+}
 
 interface MemoryDrawerProps {
   isOpen: boolean;
@@ -179,11 +200,17 @@ export function MemoryDrawer({
   const [inlineError, setInlineError] = useState<string | null>(null);
   const [inlineNotice, setInlineNotice] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [editingTarget, setEditingTarget] = useState<InlineEditTarget | null>(null);
+  const [editingDraft, setEditingDraft] = useState('');
+  const [editingHint, setEditingHint] = useState<string | null>(null);
   const backdropMouseDownRef = useRef(false);
   const birthdayDatePickerRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const inlineEditTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const searchQueryRef = useRef(searchQuery);
   searchQueryRef.current = searchQuery;
+  const isInlineEditingRef = useRef(false);
+  isInlineEditingRef.current = editingTarget !== null;
 
   const savedProfile = useMemo(
     () => sanitizeAboutYouProfile(globalMemory.profile),
@@ -203,7 +230,33 @@ export function MemoryDrawer({
     setExpandedSnapshotIds({});
     setPreviewSnapshotIds({});
     setConfirmRestoreId(null);
+    setEditingTarget(null);
+    setEditingDraft('');
+    setEditingHint(null);
   }, [persona.id]);
+
+  useEffect(() => {
+    setEditingTarget(null);
+    setEditingDraft('');
+    setEditingHint(null);
+  }, [activeTab]);
+
+  useEffect(() => {
+    if (!editingTarget) return;
+    const rafId = window.requestAnimationFrame(() => {
+      const el = inlineEditTextareaRef.current;
+      if (!el) return;
+      el.focus();
+      const endPos = el.value.length;
+      try {
+        el.setSelectionRange(endPos, endPos);
+      } catch {
+        // Ignore selection range errors on unsupported controls
+      }
+      autoSizeInlineTextarea(el);
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [editingTarget]);
 
   useEffect(() => {
     if (!confirmRestoreId) return;
@@ -228,10 +281,20 @@ export function MemoryDrawer({
       setExpandedSnapshotIds({});
       setPreviewSnapshotIds({});
       setConfirmRestoreId(null);
+      setEditingTarget(null);
+      setEditingDraft('');
+      setEditingHint(null);
       return;
     }
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (isInlineEditingRef.current) {
+          e.preventDefault();
+          setEditingTarget(null);
+          setEditingDraft('');
+          setEditingHint(null);
+          return;
+        }
         if (
           document.activeElement === searchInputRef.current &&
           searchQueryRef.current.length > 0
@@ -382,7 +445,95 @@ export function MemoryDrawer({
     }
   };
 
+  const cancelInlineEdit = () => {
+    setEditingTarget(null);
+    setEditingDraft('');
+    setEditingHint(null);
+  };
+
+  const startInlineEditPersona = (item: MemoryItem) => {
+    if (savingPersona) return;
+    setInlineError(null);
+    setEditingHint(null);
+    setEditingTarget({ layer: 'persona', id: item.id });
+    setEditingDraft(item.text);
+  };
+
+  const startInlineEditGlobal = (index: number, text: string) => {
+    if (savingGlobal) return;
+    setInlineError(null);
+    setEditingHint(null);
+    setEditingTarget({ layer: 'global', index });
+    setEditingDraft(text);
+  };
+
+  const handleSaveInlinePersonaEdit = async (itemId: string) => {
+    if (savingPersona) return;
+    setInlineError(null);
+    const result = updateMemoryItemTextById(personaItems, itemId, editingDraft);
+    if (result.empty) {
+      setEditingHint('Bullet cannot be empty — press Esc or Cancel to discard.');
+      inlineEditTextareaRef.current?.focus();
+      return;
+    }
+    if (result.duplicate) {
+      setEditingHint('Another memory item already has this exact text.');
+      inlineEditTextareaRef.current?.focus();
+      return;
+    }
+    if (result.unchanged || !result.updated) {
+      cancelInlineEdit();
+      return;
+    }
+    setSavingPersona(true);
+    try {
+      await onSavePersonaMemory({ items: result.items, content: result.content });
+      cancelInlineEdit();
+    } catch (err) {
+      setInlineError(err instanceof Error ? err.message : 'Failed to save memory edit.');
+    } finally {
+      setSavingPersona(false);
+    }
+  };
+
+  const handleSaveInlineGlobalEdit = async (index: number) => {
+    if (savingGlobal) return;
+    setInlineError(null);
+    const result = updateMemoryBulletItem(
+      globalMemory.content,
+      index,
+      editingDraft,
+      MAX_GLOBAL_MEMORY_CHARS
+    );
+    if (result.empty) {
+      setEditingHint('Bullet cannot be empty — press Esc or Cancel to discard.');
+      inlineEditTextareaRef.current?.focus();
+      return;
+    }
+    if (result.duplicate) {
+      setEditingHint('Another global memory item already has this exact text.');
+      inlineEditTextareaRef.current?.focus();
+      return;
+    }
+    if (result.unchanged || !result.updated) {
+      cancelInlineEdit();
+      return;
+    }
+    setSavingGlobal(true);
+    try {
+      await onSaveGlobalMemory({ content: result.content });
+      cancelInlineEdit();
+    } catch (err) {
+      setInlineError(err instanceof Error ? err.message : 'Failed to save global memory edit.');
+    } finally {
+      setSavingGlobal(false);
+    }
+  };
+
   const handleRemovePersonaItem = async (itemId: string) => {
+    if (editingTarget?.layer === 'persona' && editingTarget.id === itemId) {
+      cancelInlineEdit();
+    }
     setSavingPersona(true);
     setInlineError(null);
     try {
@@ -449,6 +600,9 @@ export function MemoryDrawer({
   };
 
   const handleRemoveGlobalItem = async (index: number) => {
+    if (editingTarget?.layer === 'global' && editingTarget.index === index) {
+      cancelInlineEdit();
+    }
     setSavingGlobal(true);
     setInlineError(null);
     try {
@@ -569,6 +723,7 @@ export function MemoryDrawer({
   const handleTogglePersonaHistory = () => {
     setInlineError(null);
     setConfirmRestoreId(null);
+    cancelInlineEdit();
     setShowPersonaHistory((prev) => {
       const next = !prev;
       if (next) {
@@ -878,6 +1033,7 @@ export function MemoryDrawer({
                       <button
                         type="button"
                         onClick={() => {
+                          cancelInlineEdit();
                           setPersonaDraft(personaMemory.content);
                           setEditPersonaRaw((v) => !v);
                         }}
@@ -1338,14 +1494,18 @@ export function MemoryDrawer({
                       >
                         {filteredPersonaItems.map((item) => {
                           const meta = formatMemoryItemDisplayMeta(item);
+                          const isEditingThis =
+                            editingTarget?.layer === 'persona' && editingTarget.id === item.id;
                           return (
                             <li
                               key={item.id}
                               data-testid={`persona-memory-item-${item.id}`}
                               className={`group flex items-start justify-between gap-2 rounded-xl border px-3 py-2 text-xs leading-relaxed text-[#E3E5E8] transition-colors ${
-                                item.pinned
-                                  ? 'border-[#5865F2]/35 bg-[#161824]'
-                                  : 'border-hairline bg-[#131417]'
+                                isEditingThis
+                                  ? 'border-[#5865F2]/70 bg-[#181B29]'
+                                  : item.pinned
+                                    ? 'border-[#5865F2]/35 bg-[#161824]'
+                                    : 'border-hairline bg-[#131417]'
                               }`}
                             >
                               <div className="flex min-w-0 flex-1 items-start gap-2">
@@ -1356,9 +1516,55 @@ export function MemoryDrawer({
                                   }`}
                                 />
                                 <div className="min-w-0 flex-1">
-                                  <span className="block break-words">
-                                    {renderHighlightedText(item.text, trimmedSearch)}
-                                  </span>
+                                  {isEditingThis ? (
+                                    <div className="space-y-1">
+                                      <textarea
+                                        ref={inlineEditTextareaRef}
+                                        rows={1}
+                                        value={editingDraft}
+                                        maxLength={MAX_MEMORY_ITEM_CHARS}
+                                        disabled={savingPersona}
+                                        aria-label={`Edit memory item for ${persona.name}`}
+                                        data-testid={`persona-memory-inline-input-${item.id}`}
+                                        onChange={(e) => {
+                                          setEditingDraft(e.target.value);
+                                          if (editingHint) setEditingHint(null);
+                                          autoSizeInlineTextarea(e.currentTarget);
+                                        }}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter' && !e.shiftKey) {
+                                            e.preventDefault();
+                                            void handleSaveInlinePersonaEdit(item.id);
+                                          } else if (e.key === 'Escape') {
+                                            e.preventDefault();
+                                            e.stopPropagation();
+                                            cancelInlineEdit();
+                                          }
+                                        }}
+                                        className="block w-full resize-none overflow-y-auto rounded-lg border border-[#5865F2]/60 bg-canvas px-2.5 py-1.5 text-xs leading-relaxed text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none disabled:opacity-50"
+                                      />
+                                      {editingHint && (
+                                        <p
+                                          role="alert"
+                                          data-testid="memory-inline-edit-hint"
+                                          className="text-[10px] leading-snug text-[#FCE4B3]"
+                                        >
+                                          {editingHint}
+                                        </p>
+                                      )}
+                                    </div>
+                                  ) : (
+                                    <span
+                                      onClick={() => {
+                                        if (hasActiveTextSelection()) return;
+                                        startInlineEditPersona(item);
+                                      }}
+                                      title="Click to edit"
+                                      className="block cursor-text break-words rounded-sm transition-colors hover:text-white"
+                                    >
+                                      {renderHighlightedText(item.text, trimmedSearch)}
+                                    </span>
+                                  )}
                                   {(meta.compactLabel || item.mentions > 1 || item.pinned) && (
                                     <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] leading-none text-[#7E838F]">
                                       {meta.compactLabel && (
@@ -1393,39 +1599,83 @@ export function MemoryDrawer({
                                 </div>
                               </div>
                               <div className="flex shrink-0 items-center gap-0.5">
-                                <button
-                                  type="button"
-                                  onClick={() => void handleTogglePinPersonaItem(item.id)}
-                                  disabled={savingPersona}
-                                  aria-pressed={item.pinned}
-                                  aria-label={
-                                    item.pinned
-                                      ? `Unpin memory item: ${item.text}`
-                                      : `Pin memory item: ${item.text}`
-                                  }
-                                  title={
-                                    item.pinned
-                                      ? 'Pinned (protected from AI pruning) — click to unpin'
-                                      : 'Pin core memory (lock against AI pruning)'
-                                  }
-                                  className={`flex h-5 w-5 items-center justify-center rounded-md transition-colors disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
-                                    item.pinned
-                                      ? 'bg-[#5865F2]/20 text-[#9BA6FA] hover:bg-[#5865F2]/30 hover:text-[#D8DCFF]'
-                                      : 'text-[#6D717A] hover:bg-elevated-2 hover:text-[#DBDEE1]'
-                                  }`}
-                                >
-                                  <Pin className="h-3 w-3" aria-hidden="true" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => void handleRemovePersonaItem(item.id)}
-                                  disabled={savingPersona}
-                                  aria-label={`Delete memory item: ${item.text}`}
-                                  title="Remove item"
-                                  className="flex h-5 w-5 items-center justify-center rounded-md text-[#6D717A] transition-colors hover:bg-[#2E1A1C] hover:text-[#F2797D] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                                >
-                                  <X className="h-3.5 w-3.5" aria-hidden="true" />
-                                </button>
+                                {isEditingThis ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleSaveInlinePersonaEdit(item.id)}
+                                      disabled={savingPersona}
+                                      aria-label="Save memory edit"
+                                      title="Save (Enter)"
+                                      data-testid={`persona-memory-inline-save-${item.id}`}
+                                      className="flex h-6 w-6 items-center justify-center rounded-md bg-[#23A55A]/20 text-[#57F287] transition-colors hover:bg-[#23A55A]/35 hover:text-white disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                                    >
+                                      {savingPersona ? (
+                                        <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                                      ) : (
+                                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                                      )}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={cancelInlineEdit}
+                                      disabled={savingPersona}
+                                      aria-label="Cancel memory edit"
+                                      title="Cancel (Esc)"
+                                      data-testid={`persona-memory-inline-cancel-${item.id}`}
+                                      className="flex h-6 w-6 items-center justify-center rounded-md text-[#8B909A] transition-colors hover:bg-elevated-2 hover:text-white disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                                    >
+                                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => startInlineEditPersona(item)}
+                                      disabled={savingPersona}
+                                      aria-label={`Edit memory item: ${item.text}`}
+                                      title="Edit item"
+                                      data-testid={`persona-memory-edit-${item.id}`}
+                                      className="flex h-6 w-6 items-center justify-center rounded-md text-[#6D717A] transition-colors hover:bg-elevated-2 hover:text-[#DBDEE1] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                                    >
+                                      <Pencil className="h-3 w-3" aria-hidden="true" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleTogglePinPersonaItem(item.id)}
+                                      disabled={savingPersona}
+                                      aria-pressed={item.pinned}
+                                      aria-label={
+                                        item.pinned
+                                          ? `Unpin memory item: ${item.text}`
+                                          : `Pin memory item: ${item.text}`
+                                      }
+                                      title={
+                                        item.pinned
+                                          ? 'Pinned (protected from AI pruning) — click to unpin'
+                                          : 'Pin core memory (lock against AI pruning)'
+                                      }
+                                      className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
+                                        item.pinned
+                                          ? 'bg-[#5865F2]/20 text-[#9BA6FA] hover:bg-[#5865F2]/30 hover:text-[#D8DCFF]'
+                                          : 'text-[#6D717A] hover:bg-elevated-2 hover:text-[#DBDEE1]'
+                                      }`}
+                                    >
+                                      <Pin className="h-3 w-3" aria-hidden="true" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleRemovePersonaItem(item.id)}
+                                      disabled={savingPersona}
+                                      aria-label={`Delete memory item: ${item.text}`}
+                                      title="Remove item"
+                                      className="flex h-6 w-6 items-center justify-center rounded-md text-[#6D717A] transition-colors hover:bg-[#2E1A1C] hover:text-[#F2797D] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                                    >
+                                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                                    </button>
+                                  </>
+                                )}
                               </div>
                             </li>
                           );
@@ -1914,6 +2164,7 @@ export function MemoryDrawer({
                     <button
                       type="button"
                       onClick={() => {
+                        cancelInlineEdit();
                         setGlobalDraft(globalMemory.content);
                         setEditGlobalRaw((v) => !v);
                       }}
@@ -2002,32 +2253,134 @@ export function MemoryDrawer({
                         className="space-y-1.5"
                         data-testid="global-memory-items"
                       >
-                        {filteredGlobalItems.map((entry) => (
-                          <li
-                            key={`${entry.index}-${entry.text}`}
-                            className="group flex items-start justify-between gap-2 rounded-xl border border-hairline bg-[#131417] px-3 py-2 text-xs leading-relaxed text-[#E3E5E8]"
-                          >
-                            <div className="flex min-w-0 items-start gap-2">
-                              <span
-                                aria-hidden="true"
-                                className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-[#57F287]/75"
-                              />
-                              <span className="break-words">
-                                {renderHighlightedText(entry.text, trimmedSearch)}
-                              </span>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => void handleRemoveGlobalItem(entry.index)}
-                              disabled={savingGlobal}
-                              aria-label={`Delete global memory item: ${entry.text}`}
-                              title="Remove item"
-                              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[#6D717A] transition-colors hover:bg-[#2E1A1C] hover:text-[#F2797D] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                        {filteredGlobalItems.map((entry) => {
+                          const isEditingThis =
+                            editingTarget?.layer === 'global' &&
+                            editingTarget.index === entry.index;
+                          return (
+                            <li
+                              key={`${entry.index}-${entry.text}`}
+                              data-testid={`global-memory-item-${entry.index}`}
+                              className={`group flex items-start justify-between gap-2 rounded-xl border px-3 py-2 text-xs leading-relaxed text-[#E3E5E8] transition-colors ${
+                                isEditingThis
+                                  ? 'border-[#5865F2]/70 bg-[#181B29]'
+                                  : 'border-hairline bg-[#131417]'
+                              }`}
                             >
-                              <X className="h-3.5 w-3.5" aria-hidden="true" />
-                            </button>
-                          </li>
-                        ))}
+                              <div className="flex min-w-0 flex-1 items-start gap-2">
+                                <span
+                                  aria-hidden="true"
+                                  className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-[#57F287]/75"
+                                />
+                                {isEditingThis ? (
+                                  <div className="min-w-0 flex-1 space-y-1">
+                                    <textarea
+                                      ref={inlineEditTextareaRef}
+                                      rows={1}
+                                      value={editingDraft}
+                                      maxLength={MAX_MEMORY_ITEM_CHARS}
+                                      disabled={savingGlobal}
+                                      aria-label="Edit global memory item"
+                                      data-testid={`global-memory-inline-input-${entry.index}`}
+                                      onChange={(e) => {
+                                        setEditingDraft(e.target.value);
+                                        if (editingHint) setEditingHint(null);
+                                        autoSizeInlineTextarea(e.currentTarget);
+                                      }}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter' && !e.shiftKey) {
+                                          e.preventDefault();
+                                          void handleSaveInlineGlobalEdit(entry.index);
+                                        } else if (e.key === 'Escape') {
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          cancelInlineEdit();
+                                        }
+                                      }}
+                                      className="block w-full resize-none overflow-y-auto rounded-lg border border-[#5865F2]/60 bg-canvas px-2.5 py-1.5 text-xs leading-relaxed text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none disabled:opacity-50"
+                                    />
+                                    {editingHint && (
+                                      <p
+                                        role="alert"
+                                        data-testid="memory-inline-edit-hint"
+                                        className="text-[10px] leading-snug text-[#FCE4B3]"
+                                      >
+                                        {editingHint}
+                                      </p>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <span
+                                    onClick={() => {
+                                      if (hasActiveTextSelection()) return;
+                                      startInlineEditGlobal(entry.index, entry.text);
+                                    }}
+                                    title="Click to edit"
+                                    className="min-w-0 flex-1 cursor-text break-words rounded-sm transition-colors hover:text-white"
+                                  >
+                                    {renderHighlightedText(entry.text, trimmedSearch)}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex shrink-0 items-center gap-0.5">
+                                {isEditingThis ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleSaveInlineGlobalEdit(entry.index)}
+                                      disabled={savingGlobal}
+                                      aria-label="Save global memory edit"
+                                      title="Save (Enter)"
+                                      data-testid={`global-memory-inline-save-${entry.index}`}
+                                      className="flex h-6 w-6 items-center justify-center rounded-md bg-[#23A55A]/20 text-[#57F287] transition-colors hover:bg-[#23A55A]/35 hover:text-white disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                                    >
+                                      {savingGlobal ? (
+                                        <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                                      ) : (
+                                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                                      )}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={cancelInlineEdit}
+                                      disabled={savingGlobal}
+                                      aria-label="Cancel global memory edit"
+                                      title="Cancel (Esc)"
+                                      data-testid={`global-memory-inline-cancel-${entry.index}`}
+                                      className="flex h-6 w-6 items-center justify-center rounded-md text-[#8B909A] transition-colors hover:bg-elevated-2 hover:text-white disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                                    >
+                                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => startInlineEditGlobal(entry.index, entry.text)}
+                                      disabled={savingGlobal}
+                                      aria-label={`Edit global memory item: ${entry.text}`}
+                                      title="Edit item"
+                                      data-testid={`global-memory-edit-${entry.index}`}
+                                      className="flex h-6 w-6 items-center justify-center rounded-md text-[#6D717A] transition-colors hover:bg-elevated-2 hover:text-[#DBDEE1] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                                    >
+                                      <Pencil className="h-3 w-3" aria-hidden="true" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleRemoveGlobalItem(entry.index)}
+                                      disabled={savingGlobal}
+                                      aria-label={`Delete global memory item: ${entry.text}`}
+                                      title="Remove item"
+                                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[#6D717A] transition-colors hover:bg-[#2E1A1C] hover:text-[#F2797D] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                                    >
+                                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </li>
+                          );
+                        })}
                       </ul>
                     )}
 

@@ -46,6 +46,7 @@ import { estimatePaidApiCost } from '../utils/costEstimator.ts';
 import type { CallSummaryEntry, MemoryItem } from '../utils/memoryHelpers.ts';
 import {
   countWords,
+  isValidIanaTimeZone,
   MAX_GLOBAL_MEMORY_CHARS,
   MAX_PERSONA_MEMORY_CHARS,
   reconcileMemoryItemsWithRawText,
@@ -77,6 +78,12 @@ import {
 } from '../utils/personaTemplateStorage.ts';
 import type { CustomPersonaTemplate } from '../utils/personaTemplateStorage.ts';
 import type { PinnedMessageEntry } from '../utils/pinnedMessages.ts';
+import {
+  buildContentDispositionAttachment,
+  formatPersonaMarkdownExport,
+  sanitizeMarkdownExportFilename,
+} from '../utils/markdownExport.ts';
+import type { PersonaMarkdownExportMessage } from '../utils/markdownExport.ts';
 import {
   build24HourActivitySeries,
   buildDailyActivitySeries,
@@ -1845,6 +1852,192 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       res.json({ ok: true, messageId });
     } catch {
       res.status(500).json({ error: 'Failed to unpin message.' });
+    }
+  });
+
+  // ---- Per-Persona Full-History Markdown Export ----
+
+  router.get('/personas/:id/export/markdown', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    const personaId = String(req.params.id ?? '').trim().slice(0, 120);
+    if (!personaId) {
+      res.status(400).json({ error: 'Invalid persona ID.' });
+      return;
+    }
+
+    const rawTz = typeof req.query.tz === 'string' ? req.query.tz.trim() : '';
+    const timeZone = rawTz && isValidIanaTimeZone(rawTz) ? rawTz : 'UTC';
+    const rawIncludeGlobal = String(req.query.includeGlobal ?? '').trim().toLowerCase();
+    const includeGlobalMemory = rawIncludeGlobal === 'true' || rawIncludeGlobal === '1';
+
+    try {
+      const pool = getPool();
+      const personaRes = await pool.query<{
+        id: string;
+        name: string;
+        voice_name: string;
+        mode: string;
+      }>(
+        `SELECT id, name, voice_name, mode
+         FROM personas
+         WHERE user_id = $1 AND id = $2
+         LIMIT 1`,
+        [auth.userId, personaId]
+      );
+      const personaRow = personaRes.rows[0];
+      if (!personaRow) {
+        res.status(404).json({ error: 'Persona not found.' });
+        return;
+      }
+
+      const [memRes, globalRes, pinsRes, summariesRes, messagesRes] = await Promise.all([
+        pool.query<{
+          content: string;
+          items_json: unknown;
+          updated_at: Date | string | null;
+        }>(
+          `SELECT content, items_json, updated_at
+           FROM persona_memory
+           WHERE user_id = $1 AND persona_id = $2
+           LIMIT 1`,
+          [auth.userId, personaId]
+        ),
+        includeGlobalMemory
+          ? pool.query<{
+              content: string;
+              profile_json: Record<string, unknown> | null;
+            }>(
+              `SELECT content, profile_json
+               FROM user_global_memory
+               WHERE user_id = $1
+               LIMIT 1`,
+              [auth.userId]
+            )
+          : Promise.resolve({ rows: [] as Array<{ content: string; profile_json: Record<string, unknown> | null }> }),
+        pool.query<PinnedMessageRow>(
+          `SELECT
+             pm.message_id,
+             pm.pinned_at,
+             m.role,
+             m.text,
+             (m.has_image OR m.image_data_url IS NOT NULL) AS has_image,
+             m.created_at
+           FROM pinned_messages pm
+           INNER JOIN messages m
+             ON m.user_id = pm.user_id
+            AND m.persona_id = pm.persona_id
+            AND m.id = pm.message_id
+           WHERE pm.user_id = $1
+             AND pm.persona_id = $2
+             AND m.role IN ('user', 'model')
+             AND COALESCE(m.meta_json->>'kind', 'message') <> 'divider'
+           ORDER BY pm.pinned_at DESC, pm.message_id DESC`,
+          [auth.userId, personaId]
+        ),
+        pool.query<CallSummaryRow>(
+          `SELECT
+             id,
+             persona_id,
+             mode,
+             summary,
+             duration_seconds,
+             message_count,
+             start_message_id,
+             started_at,
+             created_at
+           FROM call_summaries
+           WHERE user_id = $1 AND persona_id = $2
+           ORDER BY created_at DESC`,
+          [auth.userId, personaId]
+        ),
+        // Pull complete chronological history (never capped at 300) without loading base64 image blobs into RAM
+        pool.query<{
+          id: string;
+          role: string;
+          text: string;
+          has_image: boolean;
+          input_mode: string | null;
+          meta_json: Record<string, unknown> | null;
+          created_at: Date | string;
+        }>(
+          `SELECT
+             id,
+             role,
+             text,
+             (has_image OR image_data_url IS NOT NULL) AS has_image,
+             input_mode,
+             meta_json,
+             created_at
+           FROM messages
+           WHERE user_id = $1
+             AND persona_id = $2
+             AND role IN ('user', 'model')
+             AND COALESCE(meta_json->>'kind', 'message') <> 'divider'
+           ORDER BY created_at ASC, id ASC`,
+          [auth.userId, personaId]
+        ),
+      ]);
+
+      const memRow = memRes.rows[0];
+      const memUpdatedIso = toIsoOrNull(memRow?.updated_at);
+      const resolvedItems = resolveMemoryItems(
+        memRow?.items_json,
+        memRow?.content,
+        memUpdatedIso
+      );
+
+      const globalRow = globalRes.rows[0];
+      const exportMessages: PersonaMarkdownExportMessage[] = messagesRes.rows.map((row) => {
+        const meta = row.meta_json && typeof row.meta_json === 'object' ? row.meta_json : {};
+        const linkPreview = sanitizeCaptionLinkPreview(meta.linkPreview);
+        const rawInputMode =
+          row.input_mode ?? (typeof meta.inputMode === 'string' ? meta.inputMode : null);
+        return {
+          id: row.id,
+          speaker: row.role === 'user' ? 'user' : 'model',
+          text: row.text,
+          createdAt: toIsoOrNull(row.created_at),
+          hasImage: Boolean(row.has_image),
+          inputMode: rawInputMode === 'voice' || rawInputMode === 'text' ? rawInputMode : null,
+          ...(linkPreview ? { linkPreview } : {}),
+          kind: 'message',
+        };
+      });
+
+      const exportedAt = new Date();
+      const markdown = formatPersonaMarkdownExport({
+        persona: {
+          id: personaRow.id,
+          name: personaRow.name,
+          voiceName: isValidVoiceName(personaRow.voice_name) ? personaRow.voice_name : 'Aoede',
+          mode: personaRow.mode === 'duplex' ? 'duplex' : 'live',
+        },
+        exportedAt,
+        timeZone,
+        totalMessageCount: exportMessages.length,
+        includeGlobalMemory,
+        aboutYouProfile: includeGlobalMemory ? sanitizeAboutYouProfile(globalRow?.profile_json) : null,
+        globalMemoryContent: includeGlobalMemory ? (globalRow?.content ?? '') : null,
+        personaMemory: {
+          content: memRow?.content ?? '',
+          items: resolvedItems,
+          updatedAt: memUpdatedIso,
+        },
+        pinnedMessages: pinsRes.rows.map(mapPinnedMessageRow),
+        callSummaries: summariesRes.rows.map(mapCallSummaryRow),
+        messages: exportMessages,
+      });
+
+      const filename = sanitizeMarkdownExportFilename(personaRow.name, exportedAt, timeZone);
+      res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+      res.setHeader('Content-Disposition', buildContentDispositionAttachment(filename));
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.status(200).send(markdown);
+    } catch {
+      res.status(500).json({ error: 'Failed to export persona markdown.' });
     }
   });
 

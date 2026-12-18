@@ -365,6 +365,79 @@ export function removeMemoryBulletItem(
   return serializeMemoryBulletItems(next, maxChars);
 }
 
+/**
+ * Updates a single plain-text bullet item by index (e.g. Global Memory) while cleanly
+ * rejecting empty or duplicate replacements and skipping no-op writes.
+ */
+export function updateMemoryBulletItem(
+  rawText: string,
+  index: number,
+  nextText: string,
+  maxChars = MAX_GLOBAL_MEMORY_CHARS
+): {
+  content: string;
+  updated: boolean;
+  unchanged: boolean;
+  empty: boolean;
+  duplicate: boolean;
+} {
+  const existing = parseMemoryBulletItems(rawText);
+  const canonicalExisting = serializeMemoryBulletItems(existing, maxChars);
+  if (index < 0 || index >= existing.length) {
+    return {
+      content: canonicalExisting,
+      updated: false,
+      unchanged: true,
+      empty: false,
+      duplicate: false,
+    };
+  }
+
+  const cleaned = sanitizeMemoryItemText(nextText);
+  if (!cleaned) {
+    return {
+      content: canonicalExisting,
+      updated: false,
+      unchanged: false,
+      empty: true,
+      duplicate: false,
+    };
+  }
+
+  if (cleaned === existing[index]) {
+    return {
+      content: canonicalExisting,
+      updated: false,
+      unchanged: true,
+      empty: false,
+      duplicate: false,
+    };
+  }
+
+  const candidateKey = normalizeBulletKey(cleaned);
+  const collidesWithOther = existing.some(
+    (item, idx) => idx !== index && normalizeBulletKey(item) === candidateKey
+  );
+  if (collidesWithOther) {
+    return {
+      content: canonicalExisting,
+      updated: false,
+      unchanged: false,
+      empty: false,
+      duplicate: true,
+    };
+  }
+
+  const next = existing.map((item, idx) => (idx === index ? cleaned : item));
+  return {
+    content: serializeMemoryBulletItems(next, maxChars),
+    updated: true,
+    unchanged: false,
+    empty: false,
+    duplicate: false,
+  };
+}
+
 // ---- Structured Per-Item Persona Memory Metadata & Smart Pruning ----
 
 function fnv1aHex(input: string): string {
@@ -805,6 +878,92 @@ export function togglePinMemoryItemById(
     content: serializeMemoryItemsToContent(nextItems),
     toggled,
     pinned,
+  };
+}
+
+/**
+ * Updates a single structured Persona MemoryItem's text by ID while strictly preserving
+ * `id`, `createdAt`, `lastReinforcedAt`, `mentions`, and `pinned` metadata.
+ */
+export function updateMemoryItemTextById(
+  existingItems: MemoryItem[],
+  itemId: string,
+  nextText: string
+): {
+  items: MemoryItem[];
+  content: string;
+  updated: boolean;
+  unchanged: boolean;
+  empty: boolean;
+  duplicate: boolean;
+} {
+  const canonicalExistingContent = serializeMemoryItemsToContent(existingItems);
+  const targetIndex = existingItems.findIndex((item) => item.id === itemId);
+  if (targetIndex < 0) {
+    return {
+      items: existingItems,
+      content: canonicalExistingContent,
+      updated: false,
+      unchanged: true,
+      empty: false,
+      duplicate: false,
+    };
+  }
+
+  const cleaned = sanitizeMemoryItemText(nextText);
+  if (!cleaned) {
+    return {
+      items: existingItems,
+      content: canonicalExistingContent,
+      updated: false,
+      unchanged: false,
+      empty: true,
+      duplicate: false,
+    };
+  }
+
+  if (cleaned === existingItems[targetIndex].text) {
+    return {
+      items: existingItems,
+      content: canonicalExistingContent,
+      updated: false,
+      unchanged: true,
+      empty: false,
+      duplicate: false,
+    };
+  }
+
+  const candidateKey = normalizeBulletKey(cleaned);
+  const collidesWithOther = existingItems.some(
+    (item) => item.id !== itemId && normalizeBulletKey(item.text) === candidateKey
+  );
+  if (collidesWithOther) {
+    return {
+      items: existingItems,
+      content: canonicalExistingContent,
+      updated: false,
+      unchanged: false,
+      empty: false,
+      duplicate: true,
+    };
+  }
+
+  const nextItems = existingItems.map((item) =>
+    item.id === itemId
+      ? {
+          ...item,
+          text: cleaned,
+        }
+      : item
+  );
+
+  return {
+    items: nextItems,
+    content: serializeMemoryItemsToContent(nextItems),
+    updated: true,
+    unchanged: false,
+    empty: false,
+    duplicate: false,
   };
 }
 

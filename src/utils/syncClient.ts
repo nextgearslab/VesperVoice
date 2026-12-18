@@ -31,6 +31,10 @@ import type {
   MessagesAroundResponse,
 } from './messageSearch';
 import type { PinnedMessageEntry, PinnedMessagesResponse } from './pinnedMessages';
+import {
+  parseFilenameFromContentDisposition,
+  sanitizeMarkdownExportFilename,
+} from './markdownExport';
 import type { StatsTimeframe, UserStatsResponse } from './statsHelpers';
 import type {
   UsageEngineType,
@@ -439,6 +443,48 @@ export async function unpinDbMessage(
     `/api/personas/${encodeURIComponent(personaId)}/pins/${encodeURIComponent(messageId)}`,
     { method: 'DELETE' }
   );
+}
+
+// ---- Per-Persona Full-History Markdown Export ----
+
+export async function exportDbPersonaMarkdown(
+  personaId: string,
+  options: {
+    personaName?: string;
+    timeZone?: string;
+    includeGlobal?: boolean;
+  } = {}
+): Promise<{ markdown: string; filename: string }> {
+  const params = new URLSearchParams();
+  if (options.timeZone?.trim()) {
+    params.set('tz', options.timeZone.trim());
+  }
+  if (options.includeGlobal === true) {
+    params.set('includeGlobal', 'true');
+  }
+  const qs = params.toString();
+  const baseUrl = `/api/personas/${encodeURIComponent(personaId)}/export/markdown`;
+  const res = await fetch(qs ? `${baseUrl}?${qs}` : baseUrl, {
+    method: 'GET',
+    credentials: 'include',
+  });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const errMsg =
+      typeof data.error === 'string' && data.error.trim()
+        ? data.error
+        : `Markdown export failed (${res.status})`;
+    throw new Error(errMsg);
+  }
+  const markdown = await res.text();
+  const filename =
+    parseFilenameFromContentDisposition(res.headers.get('content-disposition')) ??
+    sanitizeMarkdownExportFilename(
+      options.personaName ?? 'persona',
+      new Date(),
+      options.timeZone
+    );
+  return { markdown, filename };
 }
 
 export async function saveDbMessage(personaId: string, entry: CaptionEntry): Promise<void> {

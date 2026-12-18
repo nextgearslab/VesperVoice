@@ -8,6 +8,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Download,
   ImagePlus,
   Layers,
   Loader2,
@@ -88,6 +89,7 @@ interface PersonaModalProps {
     editingTemplateId?: string | null
   ) => Promise<CustomPersonaTemplate>;
   onDeleteCustomTemplate?: (templateId: string) => Promise<void>;
+  onExportMarkdown?: (persona: Persona) => Promise<void>;
   onNotifyToast?: (message: string) => void;
 }
 
@@ -116,6 +118,7 @@ export function PersonaModal({
   onSave,
   onSaveCustomTemplate,
   onDeleteCustomTemplate,
+  onExportMarkdown,
   onNotifyToast,
 }: PersonaModalProps) {
   const [activeTab, setActiveTab] = useState<ModalTab>('custom');
@@ -152,6 +155,7 @@ export function PersonaModal({
   const [isPreviewLoading, setIsPreviewLoading] = useState(false);
   const [isPreviewPlaying, setIsPreviewPlaying] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const [isExportingMarkdown, setIsExportingMarkdown] = useState(false);
 
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const templateTitleInputRef = useRef<HTMLInputElement | null>(null);
@@ -216,6 +220,7 @@ export function PersonaModal({
     setTemplateError(null);
     setConfirmDeleteTemplateId(null);
     setDeletingTemplateId(null);
+    setIsExportingMarkdown(false);
     stopVoicePreview();
 
     if (editingPersona) {
@@ -652,6 +657,16 @@ export function PersonaModal({
       );
     } finally {
       setDeletingTemplateId(null);
+    }
+  };
+
+  const handleExportMarkdownClick = async () => {
+    if (!editingPersona || !onExportMarkdown || isExportingMarkdown) return;
+    setIsExportingMarkdown(true);
+    try {
+      await onExportMarkdown(editingPersona);
+    } finally {
+      setIsExportingMarkdown(false);
     }
   };
 
@@ -1955,7 +1970,7 @@ export function PersonaModal({
             )}
 
             <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-hairline bg-sidebar px-5 py-3.5 sm:px-6">
-              <div>
+              <div className="flex flex-wrap items-center gap-2">
                 {!isEditingCustomTemplate && onSaveCustomTemplate && (
                   <button
                     type="button"
@@ -1971,6 +1986,25 @@ export function PersonaModal({
                   >
                     <BookmarkPlus className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
                     <span>Save as Template</span>
+                  </button>
+                )}
+
+                {editingPersona && !isEditingCustomTemplate && onExportMarkdown && (
+                  <button
+                    type="button"
+                    onClick={() => void handleExportMarkdownClick()}
+                    disabled={isExportingMarkdown}
+                    data-testid="persona-export-markdown-button"
+                    aria-label={`Export ${editingPersona.name} dossier as Markdown`}
+                    title={`Download complete ${editingPersona.name} memory, pins, recaps, and full transcript as .md`}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-elevated px-3 py-2 text-xs font-medium text-[#DBDEE1] transition-colors hover:border-[#5865F2]/45 hover:bg-elevated-2 hover:text-white disabled:cursor-not-allowed disabled:opacity-55 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
+                  >
+                    {isExportingMarkdown ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#9BA6FA]" aria-hidden="true" />
+                    ) : (
+                      <Download className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
+                    )}
+                    <span>{isExportingMarkdown ? 'Exporting...' : 'Export .md'}</span>
                   </button>
                 )}
               </div>

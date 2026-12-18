@@ -1396,8 +1396,11 @@ export function LiveCaptions({
       className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
     >
       {(hasTranscript || hasPersonaMemory || visionFrameCount > 0 || pinnedCount > 0) && (
-        <div className="flex min-h-[40px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-hairline px-1 pb-2 sm:px-2">
-          <div className="flex min-w-0 items-center gap-2 text-xs font-medium text-[#8B909A]">
+        <div
+          data-testid="transcript-toolbar"
+          className="flex min-h-[40px] shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-b border-hairline px-1 pb-2 sm:px-2"
+        >
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-medium text-[#8B909A]">
             <span className="whitespace-nowrap">Transcript</span>
             {spokenCount > 0 ? (
               <>
@@ -1423,7 +1426,10 @@ export function LiveCaptions({
             ) : null}
           </div>
 
-          <div className="flex items-center gap-1">
+          <div
+            data-testid="transcript-toolbar-actions"
+            className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1"
+          >
             {/* Persistent Auto-scroll / Follow Toggle */}
             {hasTranscript && (
               <button
@@ -1441,7 +1447,7 @@ export function LiveCaptions({
                     ? 'Auto-scroll: Following latest captions (click to pause)'
                     : 'Auto-scroll: Paused (click to follow latest captions)'
                 }
-                className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 ${
+                className={`inline-flex h-7 items-center gap-1 rounded-lg border px-1.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:px-2 ${
                   followEnabled
                     ? 'border-[#5865F2]/35 bg-[#5865F2]/15 text-[#C5CCFF] hover:bg-[#5865F2]/25'
                     : 'border-hairline bg-white/[0.03] text-[#8B909A] hover:bg-white/[0.07] hover:text-[#F2F3F5]'
@@ -1463,10 +1469,10 @@ export function LiveCaptions({
                 data-testid="transcript-vision-timeline-button"
                 aria-label={`Open What It Saw timeline (${visionFrameCount} captured ${visionFrameCount === 1 ? 'frame' : 'frames'})`}
                 title={`View ${visionFrameCount} captured Watch/Camera ${visionFrameCount === 1 ? 'frame' : 'frames'} (RAM only)`}
-                className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-white/[0.03] px-2 text-xs font-medium text-[#B5BAC1] transition-colors hover:border-[#5865F2]/40 hover:bg-[#5865F2]/15 hover:text-[#D8DCFF] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-white/[0.03] px-1.5 text-xs font-medium text-[#B5BAC1] transition-colors hover:border-[#5865F2]/40 hover:bg-[#5865F2]/15 hover:text-[#D8DCFF] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:px-2"
               >
                 <Eye className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
-                <span>Vision</span>
+                <span className="hidden sm:inline">Vision</span>
                 <span className="font-mono text-[11px] tabular-nums text-[#8B909A]">
                   ({visionFrameCount})
                 </span>
@@ -1484,7 +1490,7 @@ export function LiveCaptions({
                     ? `View ${pinnedCount} pinned ${pinnedCount === 1 ? 'message' : 'messages'} with ${personaName}`
                     : `View pinned messages for ${personaName}`
                 }
-                className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 ${
+                className={`inline-flex h-7 items-center gap-1 rounded-lg border px-1.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:px-2 ${
                   pinnedCount > 0
                     ? 'border-[#F0B232]/35 bg-[#F0B232]/10 text-[#FCE4B3] hover:border-[#F0B232]/55 hover:bg-[#F0B232]/18'
                     : 'border-hairline bg-white/[0.03] text-[#8B909A] hover:bg-white/[0.07] hover:text-[#F2F3F5]'
@@ -1509,8 +1515,8 @@ export function LiveCaptions({
             )}
 
             {searchOpen ? (
-              <div className="flex flex-wrap items-center gap-1">
-                <div className="flex items-center gap-1 rounded-full border border-hairline bg-elevated px-2.5 py-0.5">
+              <div className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1">
+                <div className="flex min-w-0 max-w-full items-center gap-1 rounded-full border border-hairline bg-elevated px-2.5 py-0.5">
                   <Search className="h-3.5 w-3.5 shrink-0 text-[#6E737E]" aria-hidden="true" />
                   <input
                     ref={searchInputRef}
@@ -1527,7 +1533,7 @@ export function LiveCaptions({
                     }}
                     placeholder="Search transcript..."
                     aria-label="Search captions"
-                    className="w-28 bg-transparent py-0.5 text-xs text-[#F2F3F5] placeholder-[#6E737E] focus:outline-none sm:w-44"
+                    className="min-w-0 w-28 bg-transparent py-0.5 text-xs text-[#F2F3F5] placeholder-[#6E737E] focus:outline-none sm:w-44"
                   />
                   {isFiltering && (
                     <span
@@ -1541,7 +1547,7 @@ export function LiveCaptions({
                     type="button"
                     onClick={closeSearch}
                     aria-label="Close caption search"
-                    className="flex h-5 w-5 items-center justify-center rounded-full text-[#8B909A] hover:bg-white/[0.08] hover:text-white"
+                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[#8B909A] hover:bg-white/[0.08] hover:text-white"
                   >
                     <X className="h-3 w-3" aria-hidden="true" />
                   </button>
@@ -1576,13 +1582,13 @@ export function LiveCaptions({
                 disabled={spokenCount === 0}
                 aria-label="Search captions"
                 title="Search transcript"
-                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[#8B909A] transition-colors hover:bg-white/[0.06] hover:text-[#F2F3F5] disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[#8B909A] transition-colors hover:bg-white/[0.06] hover:text-[#F2F3F5] disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
               >
                 <Search className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
             )}
 
-            <div ref={resetMenuContainerRef} className="relative">
+            <div ref={resetMenuContainerRef} className="relative shrink-0">
               <button
                 type="button"
                 data-testid="reset-menu-trigger"
@@ -1598,7 +1604,7 @@ export function LiveCaptions({
                 aria-expanded={resetMenuOpen}
                 aria-label={`Reset transcript or memory for ${personaName}`}
                 title="Clear Chat or Full Reset"
-                className={`inline-flex h-7 items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 ${
+                className={`inline-flex h-7 items-center gap-1 rounded-lg px-1.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:px-2 ${
                   resetMenuOpen
                     ? 'bg-white/[0.08] text-[#F2F3F5]'
                     : 'text-[#8B909A] hover:bg-white/[0.06] hover:text-[#F2F3F5]'
