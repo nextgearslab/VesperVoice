@@ -149,12 +149,15 @@ import {
   sanitizeMarkdownExportFilename,
 } from './utils/markdownExport';
 import {
+  buildClonedPersona,
+  buildUniqueCloneName,
   clearPersonaChatInStore,
   createPersonaInStore,
   createStarterPersonas,
   deletePersonaInStore,
   duplicatePersonaInStore,
   getActivePersona,
+  insertClonedPersonaInStore,
   loadPersonaStore,
   savePersonaStore,
   updatePersonaInStore,
@@ -194,6 +197,7 @@ import {
 import type { UserStatsResponse } from './utils/statsHelpers';
 import {
   bulkImportToDb,
+  cloneDbPersona,
   consolidatePersonaMemory,
   createDbCustomTemplate,
   createDbPersona,
@@ -2653,6 +2657,152 @@ export default function App() {
     [authEnabled, authUser, dbHydrated, pushToast, showToast]
   );
 
+  const handleClonePersona = useCallback(
+    async (
+      sourcePersona: Persona,
+      options: { copyMemory: boolean }
+    ): Promise<void> => {
+      const currentStore = personaStoreRef.current;
+      const source =
+        currentStore.personas.find((p) => p.id === sourcePersona.id) ?? sourcePersona;
+      const existingNames = currentStore.personas.map((p) => p.name);
+      const suggestedName = buildUniqueCloneName(source.name, existingNames);
+      const isDbMode = Boolean(authEnabled && authUser && dbHydrated);
+
+      let clonedPersona: Persona;
+      let memoryCopied = false;
+
+      if (isDbMode) {
+        const res = await cloneDbPersona(source.id, {
+          name: suggestedName,
+          copyMemory: options.copyMemory,
+        });
+        clonedPersona = {
+          ...res.persona,
+          captions: [],
+          totalMessageCount: 0,
+          hasOlderMessages: false,
+          resumptionHandle: null,
+        };
+        memoryCopied = Boolean(res.memoryCopied);
+
+        if (memoryCopied) {
+          try {
+            const bundle = await fetchDbPersonaMemory(clonedPersona.id);
+            setMemoryStore((prev) => ({
+              ...prev,
+              byPersona: {
+                ...prev.byPersona,
+                [clonedPersona.id]: bundle,
+              },
+            }));
+          } catch {
+            // Active-persona memory effect will hydrate on switch
+          }
+        } else {
+          setMemoryStore((prev) => ({
+            ...prev,
+            byPersona: {
+              ...prev.byPersona,
+              [clonedPersona.id]: {
+                memory: createDefaultPersonaMemory(clonedPersona.id),
+                summaries: [],
+              },
+            },
+          }));
+        }
+
+        void saveDbSettings({ settings: { activePersonaId: clonedPersona.id } }).catch(() => {});
+      } else {
+        clonedPersona = buildClonedPersona(source, {
+          name: suggestedName,
+          existingNames,
+        });
+
+        if (options.copyMemory) {
+          const sourceBundle = getPersonaMemoryBundle(memoryStoreRef.current, source.id);
+          const sourceItems = resolveMemoryItems(
+            sourceBundle.memory.items,
+            sourceBundle.memory.content,
+            sourceBundle.memory.updatedAt
+          );
+          const copiedContent =
+            sourceItems.length > 0
+              ? serializeMemoryItemsToContent(sourceItems)
+              : sourceBundle.memory.content;
+          const hasSourceMemoryToCopy =
+            copiedContent.trim().length > 0 ||
+            sourceItems.length > 0 ||
+            !sourceBundle.memory.memoryEnabled ||
+            !sourceBundle.memory.autoUpdate ||
+            !sourceBundle.memory.useGlobalMemory ||
+            sourceBundle.memory.injectRecaps;
+          memoryCopied = hasSourceMemoryToCopy;
+          const nowIso = new Date().toISOString();
+
+          setMemoryStore((prev) => ({
+            ...prev,
+            byPersona: {
+              ...prev.byPersona,
+              [clonedPersona.id]: {
+                memory: {
+                  personaId: clonedPersona.id,
+                  content: copiedContent,
+                  items: sourceItems.map((item) => ({ ...item })),
+                  memoryEnabled: sourceBundle.memory.memoryEnabled,
+                  autoUpdate: sourceBundle.memory.autoUpdate,
+                  useGlobalMemory: sourceBundle.memory.useGlobalMemory,
+                  injectRecaps: sourceBundle.memory.injectRecaps,
+                  updatedAt: hasSourceMemoryToCopy ? nowIso : null,
+                },
+                summaries: [],
+                snapshots: [],
+              },
+            },
+          }));
+        } else {
+          setMemoryStore((prev) => ({
+            ...prev,
+            byPersona: {
+              ...prev.byPersona,
+              [clonedPersona.id]: {
+                memory: createDefaultPersonaMemory(clonedPersona.id),
+                summaries: [],
+                snapshots: [],
+              },
+            },
+          }));
+        }
+      }
+
+      if (
+        shouldExitHistoricalJumpViewOnEvent(historicalJumpViewRef.current, {
+          type: 'persona_switch',
+          nextPersonaId: clonedPersona.id,
+        })
+      ) {
+        exitHistoricalJumpView();
+        setJumpHighlight(null);
+      }
+
+      setPinnedMessagesByPersona((prev) => ({
+        ...prev,
+        [clonedPersona.id]: [],
+      }));
+
+      // Insert clone and switch viewed activePersonaId without disrupting any active voice call
+      setPersonaStore((prev) => insertClonedPersonaInStore(prev, clonedPersona, source.id));
+      setPersonaModalState({ open: false, editing: null });
+
+      showToast(
+        memoryCopied
+          ? `Cloned "${source.name}" as "${clonedPersona.name}" (Living Memory copied, fresh chat).`
+          : `Cloned "${source.name}" as "${clonedPersona.name}" (fresh chat).`
+      );
+    },
+    [authEnabled, authUser, dbHydrated, exitHistoricalJumpView, showToast]
+  );
+
   const openCustomizeActivePersona = useCallback(() => {
     setPersonaModalState({ open: true, editing: activePersona, initialTab: 'custom' });
   }, [activePersona]);
@@ -4974,6 +5124,7 @@ export default function App() {
         editingPersona={personaModalState.editing}
         initialTab={personaModalState.initialTab}
         customTemplates={customTemplates}
+        existingPersonaNames={personaStore.personas.map((p) => p.name)}
         customApiKey={customApiKey}
         personaStatsLabel={modalEditingPersonaStatsLabel}
         onOpenPersonaStats={(targetPersona) => {
@@ -4986,6 +5137,7 @@ export default function App() {
         onSaveCustomTemplate={handleSaveCustomTemplate}
         onDeleteCustomTemplate={handleDeleteCustomTemplate}
         onExportMarkdown={handleExportPersonaMarkdown}
+        onClonePersona={handleClonePersona}
         onNotifyToast={showToast}
       />
 

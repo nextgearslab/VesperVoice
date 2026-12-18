@@ -270,6 +270,34 @@ export async function updateDbPersona(
   );
 }
 
+export interface ClonePersonaOptions {
+  name?: string;
+  copyMemory?: boolean;
+}
+
+export interface ClonePersonaResponse {
+  persona: Persona;
+  memoryCopied: boolean;
+}
+
+export async function cloneDbPersona(
+  personaId: string,
+  options: ClonePersonaOptions = {}
+): Promise<ClonePersonaResponse> {
+  return apiJson<ClonePersonaResponse>(
+    `/api/personas/${encodeURIComponent(personaId)}/clone`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...(typeof options.name === 'string' && options.name.trim().length > 0
+          ? { name: options.name.trim() }
+          : {}),
+        copyMemory: Boolean(options.copyMemory),
+      }),
+    }
+  );
+}
+
 export async function deleteDbPersona(id: string): Promise<void> {
   await apiJson(`/api/personas/${encodeURIComponent(id)}`, {
     method: 'DELETE',

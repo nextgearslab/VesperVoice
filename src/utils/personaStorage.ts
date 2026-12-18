@@ -18,6 +18,7 @@ import { SETTINGS_STORAGE_KEY } from './settingsStorage.ts';
 import type { StorageLike } from './settingsStorage.ts';
 
 export const PERSONAS_STORAGE_KEY = 'vesper_personas_state_v1';
+export const MAX_PERSONA_NAME_CHARS = 60;
 
 export type PersonaMode = 'live' | 'duplex';
 
@@ -439,6 +440,155 @@ export function updatePersonaInStore(
       }
       return updated;
     }),
+  };
+}
+
+export interface BuildClonedPersonaOptions {
+  /** Explicit clone name override; if omitted or blank, generated via `buildUniqueCloneName`. */
+  name?: string;
+  /** Existing persona names used for case-insensitive collision checks when generating a clone name. */
+  existingNames?: Iterable<string>;
+  /** Optional explicit id override (defaults to a newly generated persona id). */
+  id?: string;
+  /** Optional explicit sortOrder for the clone. */
+  sortOrder?: number;
+  /** Optional ISO timestamp override for `createdAt` / `updatedAt`. */
+  createdAt?: string;
+}
+
+/**
+ * Generates a unique clone name such as `<Name> (Copy)`, `<Name> (Copy 2)`, `<Name> (Copy 3)`, etc.
+ * Uses trimmed, case-insensitive collision checks against `existingNames` and respects `maxLength`.
+ */
+export function buildUniqueCloneName(
+  baseName: string,
+  existingNames: Iterable<string> = [],
+  maxLength: number = MAX_PERSONA_NAME_CHARS
+): string {
+  const safeMax = Number.isFinite(maxLength)
+    ? Math.max(12, Math.floor(maxLength))
+    : MAX_PERSONA_NAME_CHARS;
+  const trimmedBase =
+    typeof baseName === 'string' ? baseName.trim().replace(/\s+/g, ' ') : '';
+  const strippedStem = trimmedBase.replace(/\s*\(copy(?:\s+\d+)?\)\s*$/i, '').trim();
+  const rootName = strippedStem || trimmedBase || 'Persona';
+
+  const normalizedExisting = new Set<string>();
+  for (const name of existingNames) {
+    if (typeof name !== 'string') continue;
+    const normalized = name.trim().replace(/\s+/g, ' ').toLowerCase();
+    if (normalized) {
+      normalizedExisting.add(normalized);
+    }
+  }
+
+  const formatCandidate = (copyIndex: number): string => {
+    const suffix = copyIndex === 1 ? ' (Copy)' : ` (Copy ${copyIndex})`;
+    const maxStemLen = Math.max(1, safeMax - suffix.length);
+    const stem =
+      rootName.length > maxStemLen
+        ? rootName.slice(0, maxStemLen).trimEnd() || rootName.slice(0, maxStemLen)
+        : rootName;
+    return `${stem}${suffix}`;
+  };
+
+  let copyIndex = 1;
+  while (copyIndex < 10_000) {
+    const candidate = formatCandidate(copyIndex);
+    if (!normalizedExisting.has(candidate.toLowerCase())) {
+      return candidate;
+    }
+    copyIndex += 1;
+  }
+
+  return formatCandidate(copyIndex);
+}
+
+/**
+ * Builds a clean cloned Persona copying config fields (`systemInstruction`, `voiceName`, `mode`,
+ * `avatarColor`, `avatarIcon`, `avatarImageUrl`) while starting with an empty transcript and zero counts.
+ * Never mutates `source`.
+ */
+export function buildClonedPersona(
+  source: Persona,
+  options: BuildClonedPersonaOptions = {}
+): Persona {
+  const requestedName =
+    typeof options.name === 'string' ? options.name.trim().replace(/\s+/g, ' ') : '';
+  const name = requestedName
+    ? requestedName.slice(0, MAX_PERSONA_NAME_CHARS)
+    : buildUniqueCloneName(source.name, options.existingNames ?? []);
+
+  const avatarColor = /^#[0-9a-fA-F]{6}$/.test(source.avatarColor)
+    ? source.avatarColor
+    : AVATAR_COLOR_OPTIONS[0].hex;
+  const avatarIcon = sanitizeAvatarIcon(source.avatarIcon);
+  const avatarImageUrl = sanitizeAvatarImageUrl(source.avatarImageUrl);
+  const voiceName: GeminiLiveVoiceName = isValidVoiceName(source.voiceName)
+    ? source.voiceName
+    : 'Aoede';
+  const mode = normalizePersonaMode(source.mode);
+  const systemInstruction =
+    typeof source.systemInstruction === 'string' && source.systemInstruction.trim().length > 0
+      ? source.systemInstruction
+      : DEFAULT_SYSTEM_INSTRUCTIONS;
+  const nowIso =
+    typeof options.createdAt === 'string' && Number.isFinite(Date.parse(options.createdAt))
+      ? options.createdAt
+      : new Date().toISOString();
+  const id =
+    typeof options.id === 'string' && options.id.trim().length > 0
+      ? options.id.trim()
+      : generatePersonaId(name);
+
+  return {
+    id,
+    name,
+    avatarColor,
+    ...(avatarIcon ? { avatarIcon } : {}),
+    ...(avatarImageUrl ? { avatarImageUrl } : {}),
+    voiceName,
+    mode,
+    systemInstruction,
+    captions: [],
+    totalMessageCount: 0,
+    hasOlderMessages: false,
+    resumptionHandle: null,
+    pinned: false,
+    lastMessageAt: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    ...(typeof options.sortOrder === 'number' && Number.isFinite(options.sortOrder)
+      ? { sortOrder: Math.floor(options.sortOrder) }
+      : {}),
+  };
+}
+
+/**
+ * Inserts a newly cloned persona into the store (right after `afterSourceId` when present,
+ * otherwise at the end) and switches `activePersonaId` to the clone.
+ */
+export function insertClonedPersonaInStore(
+  state: PersonaStoreState,
+  clonedPersona: Persona,
+  afterSourceId?: string | null
+): PersonaStoreState {
+  const withoutExisting = state.personas.filter((p) => p.id !== clonedPersona.id);
+  const sourceIdx = afterSourceId
+    ? withoutExisting.findIndex((p) => p.id === afterSourceId)
+    : -1;
+  const nextList =
+    sourceIdx >= 0
+      ? [
+          ...withoutExisting.slice(0, sourceIdx + 1),
+          clonedPersona,
+          ...withoutExisting.slice(sourceIdx + 1),
+        ]
+      : [...withoutExisting, clonedPersona];
+
+  return {
+    personas: nextList,
+    activePersonaId: clonedPersona.id,
   };
 }
 

@@ -66,6 +66,10 @@ import {
 import type { MemorySnapshotReason, PersonaMemorySnapshot } from '../utils/memoryHistory.ts';
 import { sanitizeAvatarIcon, sanitizeAvatarImageUrl } from '../utils/personaAvatar.ts';
 import {
+  buildUniqueCloneName,
+  MAX_PERSONA_NAME_CHARS,
+} from '../utils/personaStorage.ts';
+import {
   clampAroundWindowCount,
   escapeSqlLikePattern,
   MIN_SEARCH_QUERY_LENGTH,
@@ -1101,6 +1105,186 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       });
     } catch {
       res.status(500).json({ error: 'Failed to update persona.' });
+    }
+  });
+
+  router.post('/personas/:id/clone', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    const sourceId = String(req.params.id ?? '').trim().slice(0, 120);
+    if (!sourceId) {
+      res.status(400).json({ error: 'Invalid persona ID.' });
+      return;
+    }
+
+    const body =
+      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const requestedName =
+      typeof body.name === 'string'
+        ? body.name.trim().replace(/\s+/g, ' ').slice(0, MAX_PERSONA_NAME_CHARS)
+        : '';
+    const copyMemory = body.copyMemory === true;
+
+    const pool = getPool();
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const sourceRes = await client.query<PersonaRow>(
+        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
+         FROM personas
+         WHERE user_id = $1 AND id = $2
+         LIMIT 1`,
+        [auth.userId, sourceId]
+      );
+      const source = sourceRes.rows[0];
+      if (!source) {
+        await client.query('ROLLBACK');
+        res.status(404).json({ error: 'Persona not found.' });
+        return;
+      }
+
+      let cloneName = requestedName;
+      if (!cloneName) {
+        const namesRes = await client.query<{ name: string }>(
+          'SELECT name FROM personas WHERE user_id = $1',
+          [auth.userId]
+        );
+        cloneName = buildUniqueCloneName(
+          source.name,
+          namesRes.rows.map((row) => row.name),
+          MAX_PERSONA_NAME_CHARS
+        );
+      }
+
+      const sortRes = await client.query<{ next_sort: number }>(
+        'SELECT (COALESCE(MAX(sort_order), -1) + 1)::int AS next_sort FROM personas WHERE user_id = $1',
+        [auth.userId]
+      );
+      const nextSortOrder = Math.max(0, Number(sortRes.rows[0]?.next_sort) || 0);
+
+      const slug = cloneName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 20);
+      const cloneId = `persona-${slug || 'clone'}-${crypto.randomUUID().slice(0, 12)}`;
+
+      const avatarColor = /^#[0-9a-fA-F]{6}$/.test(source.avatar_color)
+        ? source.avatar_color
+        : AVATAR_COLOR_OPTIONS[0].hex;
+      const avatarIcon = sanitizeAvatarIcon(source.avatar_icon);
+      const avatarImageUrl = sanitizeAvatarImageUrl(source.avatar_image_url);
+      const voiceName = isValidVoiceName(source.voice_name) ? source.voice_name : 'Aoede';
+      const mode = source.mode === 'duplex' ? 'duplex' : 'live';
+      const systemInstruction =
+        typeof source.system_instruction === 'string' && source.system_instruction.trim().length > 0
+          ? source.system_instruction.slice(0, 64_000)
+          : DEFAULT_SYSTEM_INSTRUCTIONS;
+
+      const insertRes = await client.query<PersonaRow>(
+        `INSERT INTO personas (
+           id, user_id, name, avatar_color, avatar_icon, avatar_image_url,
+           voice_name, mode, system_instruction, sort_order, pinned, last_message_at,
+           created_at, updated_at
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, false, NULL, NOW(), NOW())
+         RETURNING id, name, avatar_color, avatar_icon, avatar_image_url, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at`,
+        [
+          cloneId,
+          auth.userId,
+          cloneName,
+          avatarColor,
+          avatarIcon,
+          avatarImageUrl,
+          voiceName,
+          mode,
+          systemInstruction,
+          nextSortOrder,
+        ]
+      );
+      const created = insertRes.rows[0];
+
+      let memoryCopied = false;
+      if (copyMemory) {
+        const memRes = await client.query<{
+          content: string;
+          items_json: unknown;
+          memory_enabled: boolean;
+          auto_update: boolean;
+          use_global_memory: boolean;
+          inject_recaps: boolean;
+          updated_at: Date | string;
+        }>(
+          `SELECT content, items_json, memory_enabled, auto_update, use_global_memory, inject_recaps, updated_at
+           FROM persona_memory
+           WHERE user_id = $1 AND persona_id = $2
+           LIMIT 1`,
+          [auth.userId, sourceId]
+        );
+        const srcMem = memRes.rows[0];
+        if (srcMem) {
+          const resolvedItems = resolveMemoryItems(
+            srcMem.items_json,
+            srcMem.content,
+            toIsoOrNull(srcMem.updated_at)
+          );
+          const copiedContent =
+            resolvedItems.length > 0
+              ? serializeMemoryItemsToContent(resolvedItems, MAX_PERSONA_MEMORY_CHARS)
+              : sanitizeMemoryText(srcMem.content, MAX_PERSONA_MEMORY_CHARS);
+
+          await client.query(
+            `INSERT INTO persona_memory (
+               user_id, persona_id, content, items_json,
+               memory_enabled, auto_update, use_global_memory, inject_recaps, updated_at
+             )
+             VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, NOW())`,
+            [
+              auth.userId,
+              cloneId,
+              copiedContent,
+              JSON.stringify(resolvedItems),
+              srcMem.memory_enabled !== false,
+              Boolean(srcMem.auto_update),
+              Boolean(srcMem.use_global_memory),
+              Boolean(srcMem.inject_recaps),
+            ]
+          );
+          memoryCopied = true;
+        }
+      }
+
+      await client.query('COMMIT');
+
+      res.status(201).json({
+        persona: {
+          id: created.id,
+          name: created.name,
+          avatarColor: created.avatar_color,
+          ...(avatarIcon ? { avatarIcon } : {}),
+          ...(avatarImageUrl ? { avatarImageUrl } : {}),
+          voiceName,
+          mode,
+          systemInstruction: created.system_instruction,
+          captions: [],
+          totalMessageCount: 0,
+          hasOlderMessages: false,
+          resumptionHandle: null,
+          pinned: false,
+          lastMessageAt: null,
+          updatedAt: toIsoOrNull(created.updated_at),
+          createdAt: toIsoOrNull(created.created_at),
+          sortOrder: created.sort_order,
+        },
+        memoryCopied,
+      });
+    } catch {
+      await client.query('ROLLBACK').catch(() => {});
+      res.status(500).json({ error: 'Failed to clone persona.' });
+    } finally {
+      client.release();
     }
   });
 
