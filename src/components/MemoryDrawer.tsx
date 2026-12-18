@@ -10,19 +10,24 @@ import {
   Pin,
   Plus,
   Save,
+  Search,
   Sparkles,
   Trash2,
   User,
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { FormEvent } from 'react';
-import { formatCallDuration } from '../utils/captions';
+import type { FormEvent, ReactNode } from 'react';
+import { formatCallDuration, splitTextByHighlightQuery } from '../utils/captions';
 import {
   addMemoryBulletItem,
   addMemoryItem,
   countWords,
   DEFAULT_MAX_INJECTED_SUMMARIES,
+  filterCallSummaries,
+  filterGlobalMemoryItems,
+  filterPersonaMemoryItems,
+  findMatchingAboutYouFields,
   formatBirthdayFact,
   formatMemoryItemDisplayMeta,
   hasAboutYouProfileContent,
@@ -78,15 +83,22 @@ interface MemoryDrawerProps {
   onConsolidateNow: () => Promise<void>;
 }
 
-function formatSummaryDate(iso: string): string {
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return '';
-  return new Intl.DateTimeFormat('en-US', {
-    month: 'short',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-  }).format(new Date(ms));
+function renderHighlightedText(text: string, query: string): ReactNode {
+  if (!text) return null;
+  if (!query.trim()) return text;
+  const segments = splitTextByHighlightQuery(text, query);
+  return segments.map((seg, idx) =>
+    seg.matched ? (
+      <mark
+        key={idx}
+        className="rounded bg-[#5865F2]/40 px-0.5 text-white"
+      >
+        {seg.text}
+      </mark>
+    ) : (
+      <span key={idx}>{seg.text}</span>
+    )
+  );
 }
 
 function profilesEqual(a: AboutYouProfile, b: AboutYouProfile): boolean {
@@ -134,8 +146,12 @@ export function MemoryDrawer({
   const [deletingSummaryId, setDeletingSummaryId] = useState<string | null>(null);
   const [inlineError, setInlineError] = useState<string | null>(null);
   const [inlineNotice, setInlineNotice] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
   const backdropMouseDownRef = useRef(false);
   const birthdayDatePickerRef = useRef<HTMLInputElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const searchQueryRef = useRef(searchQuery);
+  searchQueryRef.current = searchQuery;
 
   const savedProfile = useMemo(
     () => sanitizeAboutYouProfile(globalMemory.profile),
@@ -150,6 +166,10 @@ export function MemoryDrawer({
   }, [persona.id, personaMemory.content, personaMemory.updatedAt]);
 
   useEffect(() => {
+    setSearchQuery('');
+  }, [persona.id]);
+
+  useEffect(() => {
     setGlobalDraft(globalMemory.content);
     setProfileDraft(sanitizeAboutYouProfile(globalMemory.profile));
   }, [globalMemory.content, globalMemory.profile, globalMemory.updatedAt]);
@@ -159,10 +179,19 @@ export function MemoryDrawer({
       setInlineError(null);
       setInlineNotice(null);
       setProfileFeedback(null);
+      setSearchQuery('');
       return;
     }
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (
+          document.activeElement === searchInputRef.current &&
+          searchQueryRef.current.length > 0
+        ) {
+          e.preventDefault();
+          setSearchQuery('');
+          return;
+        }
         onClose();
       }
     };
@@ -182,6 +211,26 @@ export function MemoryDrawer({
   const globalItems = useMemo(
     () => parseMemoryBulletItems(globalMemory.content),
     [globalMemory.content]
+  );
+  const filteredPersonaItems = useMemo(
+    () => filterPersonaMemoryItems(displayedPersonaItems, searchQuery),
+    [displayedPersonaItems, searchQuery]
+  );
+  const filteredGlobalItems = useMemo(
+    () => filterGlobalMemoryItems(globalItems, searchQuery),
+    [globalItems, searchQuery]
+  );
+  const matchedAboutYouFields = useMemo(
+    () => findMatchingAboutYouFields(profileDraft, searchQuery),
+    [profileDraft, searchQuery]
+  );
+  const matchedAboutYouFieldSet = useMemo(
+    () => new Set(matchedAboutYouFields),
+    [matchedAboutYouFields]
+  );
+  const filteredSummaries = useMemo(
+    () => filterCallSummaries(summaries, searchQuery),
+    [summaries, searchQuery]
   );
   const missingProfileSyncPreview = useMemo(
     () => syncAboutYouToGlobalMemory(globalMemory.content, profileDraft),
@@ -209,6 +258,31 @@ export function MemoryDrawer({
   const pendingProfileSyncCount =
     missingProfileSyncPreview.addedItems.length + missingProfileSyncPreview.updatedItems.length;
   const hasPendingProfileSync = missingProfileSyncPreview.changed;
+  const trimmedSearch = searchQuery.trim();
+  const isFiltering = trimmedSearch.length > 0;
+  const isRawEditorActive =
+    (activeTab === 'persona' && editPersonaRaw) || (activeTab === 'global' && editGlobalRaw);
+
+  const searchPlaceholder =
+    activeTab === 'persona'
+      ? `Search ${persona.name}'s memories...`
+      : activeTab === 'global'
+        ? 'Search Global memory & About You...'
+        : 'Search call recaps...';
+
+  const activeSearchCountLabel =
+    activeTab === 'persona'
+      ? `${filteredPersonaItems.length} of ${displayedPersonaItems.length}`
+      : activeTab === 'global'
+        ? `${filteredGlobalItems.length} of ${globalItems.length}${
+            matchedAboutYouFields.length > 0 ? ' + Profile' : ''
+          }`
+        : `${filteredSummaries.length} of ${summaries.length}`;
+
+  const handleClearSearch = () => {
+    setSearchQuery('');
+    searchInputRef.current?.focus();
+  };
 
   const flashNotice = (msg: string) => {
     setInlineNotice(msg);
@@ -573,6 +647,52 @@ export function MemoryDrawer({
           </button>
         </div>
 
+        {/* Unified Search / Filter Bar (hidden cleanly in Raw editor mode) */}
+        {!isRawEditorActive && (
+          <div className="shrink-0 border-b border-hairline bg-sidebar px-4 py-2">
+            <div className="flex h-8 w-full items-center gap-1.5 rounded-lg border border-hairline bg-canvas px-2.5 transition-colors focus-within:border-[#5865F2]">
+              <Search
+                className="h-3.5 w-3.5 shrink-0 text-[#6E737E]"
+                aria-hidden="true"
+              />
+              <input
+                ref={searchInputRef}
+                type="text"
+                inputMode="search"
+                enterKeyHint="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                disabled={isLoading}
+                placeholder={searchPlaceholder}
+                aria-label="Filter living memory"
+                data-testid="memory-search-input"
+                className="min-w-0 flex-1 bg-transparent text-xs text-[#F2F3F5] placeholder-[#6D717A] focus:outline-none disabled:opacity-50"
+              />
+              {isFiltering && (
+                <span
+                  data-testid="memory-search-count"
+                  aria-live="polite"
+                  className="shrink-0 whitespace-nowrap rounded-md bg-elevated-2/90 px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums text-[#B5BAC1]"
+                >
+                  {activeSearchCountLabel}
+                </span>
+              )}
+              {searchQuery.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleClearSearch}
+                  aria-label="Clear memory search"
+                  title="Clear search"
+                  data-testid="memory-search-clear"
+                  className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[#8B909A] transition-colors hover:bg-white/[0.08] hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                >
+                  <X className="h-3 w-3" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Inline Error / Notice Banner */}
         {inlineError && (
           <div
@@ -680,17 +800,35 @@ export function MemoryDrawer({
                   </div>
                 ) : (
                   <div className="space-y-2">
-                    {personaItems.length === 0 ? (
+                    {personaItems.length === 0 && !isFiltering ? (
                       <div className="rounded-xl border border-dashed border-hairline bg-[#131417] px-4 py-5 text-center text-xs text-[#80848E]">
                         No durable facts saved for {persona.name} yet. Add one below or finish a
                         call to distill notes.
+                      </div>
+                    ) : isFiltering && filteredPersonaItems.length === 0 ? (
+                      <div
+                        data-testid="persona-memory-no-matches"
+                        className="flex flex-col items-center justify-center rounded-xl border border-dashed border-hairline bg-[#131417] px-4 py-6 text-center"
+                      >
+                        <Search className="h-4 w-4 text-[#6D717A]" aria-hidden="true" />
+                        <p className="mt-2 text-xs font-medium text-[#B5BAC1]">
+                          No matches for &ldquo;{trimmedSearch}&rdquo;
+                        </p>
+                        <button
+                          type="button"
+                          onClick={handleClearSearch}
+                          className="mt-2.5 inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2.5 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                        >
+                          <X className="h-3 w-3" aria-hidden="true" />
+                          <span>Clear search</span>
+                        </button>
                       </div>
                     ) : (
                       <ul
                         className="space-y-1.5"
                         data-testid="persona-memory-items"
                       >
-                        {displayedPersonaItems.map((item) => {
+                        {filteredPersonaItems.map((item) => {
                           const meta = formatMemoryItemDisplayMeta(item);
                           return (
                             <li
@@ -710,7 +848,9 @@ export function MemoryDrawer({
                                   }`}
                                 />
                                 <div className="min-w-0 flex-1">
-                                  <span className="block break-words">{item.text}</span>
+                                  <span className="block break-words">
+                                    {renderHighlightedText(item.text, trimmedSearch)}
+                                  </span>
                                   {(meta.compactLabel || item.mentions > 1 || item.pinned) && (
                                     <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] leading-none text-[#7E838F]">
                                       {meta.compactLabel && (
@@ -719,7 +859,7 @@ export function MemoryDrawer({
                                           title={meta.tooltip}
                                           className="font-mono tabular-nums whitespace-nowrap"
                                         >
-                                          {meta.compactLabel}
+                                          {renderHighlightedText(meta.compactLabel, trimmedSearch)}
                                         </time>
                                       )}
                                       {item.mentions > 1 && (
@@ -737,7 +877,7 @@ export function MemoryDrawer({
                                           title="Locked against AI pruning or rewriting"
                                           className="inline-flex items-center rounded-full bg-[#5865F2]/12 px-1.5 py-0.5 text-[10px] font-medium leading-none text-[#9BA6FA]"
                                         >
-                                          Pinned
+                                          {renderHighlightedText('Pinned', trimmedSearch)}
                                         </span>
                                       )}
                                     </div>
@@ -1001,11 +1141,27 @@ export function MemoryDrawer({
               <section
                 aria-label="About You profile"
                 data-testid="about-you-profile"
-                className="space-y-3 rounded-xl border border-hairline bg-[#131417] p-3.5"
+                className={`space-y-3 rounded-xl border p-3.5 transition-colors ${
+                  isFiltering && matchedAboutYouFields.length > 0
+                    ? 'border-[#5865F2]/45 bg-[#151724]'
+                    : 'border-hairline bg-[#131417]'
+                }`}
               >
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <h3 className="text-xs font-semibold text-[#F2F3F5]">About You</h3>
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-xs font-semibold text-[#F2F3F5]">About You</h3>
+                      {isFiltering && matchedAboutYouFields.length > 0 && (
+                        <span
+                          data-testid="about-you-search-match"
+                          className="inline-flex items-center rounded-full bg-[#5865F2]/25 px-1.5 py-0.5 text-[10px] font-medium leading-none text-[#D8DCFF]"
+                        >
+                          {matchedAboutYouFields.length === 1
+                            ? '1 match'
+                            : `${matchedAboutYouFields.length} matches`}
+                        </span>
+                      )}
+                    </div>
                     <p className="text-[11px] text-[#80848E]">
                       Optional profile shared when <em>Include Global &amp; About You</em> is on.
                     </p>
@@ -1036,7 +1192,11 @@ export function MemoryDrawer({
                         setProfileDraft((prev) => ({ ...prev, name: e.target.value }))
                       }
                       placeholder="e.g. Alex"
-                      className="h-8 w-full rounded-lg border border-hairline bg-canvas px-2.5 text-xs text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
+                      className={`h-8 w-full rounded-lg border px-2.5 text-xs text-[#F2F3F5] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none ${
+                        isFiltering && matchedAboutYouFieldSet.has('name')
+                          ? 'border-[#5865F2]/70 bg-[#1B1F38]/80'
+                          : 'border-hairline bg-canvas'
+                      }`}
                     />
                   </div>
 
@@ -1053,7 +1213,7 @@ export function MemoryDrawer({
                           data-testid="about-you-calculated-age"
                           className="rounded bg-[#23A55A]/15 px-1.5 py-0.5 font-mono text-[10px] font-medium leading-none text-[#57F287]"
                         >
-                          Age {birthdayFactPreview.age}
+                          {renderHighlightedText(`Age ${birthdayFactPreview.age}`, trimmedSearch)}
                         </span>
                       )}
                     </div>
@@ -1069,7 +1229,11 @@ export function MemoryDrawer({
                         }
                         placeholder="e.g. Jan 1, 1999 or Oct 12"
                         title="Enter YYYY-MM-DD, Jan 1, 1999, or Oct 12 (birth year optional — age auto-calculates when year is included)"
-                        className="h-8 w-full rounded-lg border border-hairline bg-canvas pr-8 pl-2.5 text-xs text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
+                        className={`h-8 w-full rounded-lg border pr-8 pl-2.5 text-xs text-[#F2F3F5] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none ${
+                          isFiltering && matchedAboutYouFieldSet.has('birthdayOrAge')
+                            ? 'border-[#5865F2]/70 bg-[#1B1F38]/80'
+                            : 'border-hairline bg-canvas'
+                        }`}
                       />
                       <input
                         ref={birthdayDatePickerRef}
@@ -1134,7 +1298,11 @@ export function MemoryDrawer({
                         setProfileDraft((prev) => ({ ...prev, gender: e.target.value }))
                       }
                       placeholder="Optional"
-                      className="h-8 w-full rounded-lg border border-hairline bg-canvas px-2.5 text-xs text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
+                      className={`h-8 w-full rounded-lg border px-2.5 text-xs text-[#F2F3F5] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none ${
+                        isFiltering && matchedAboutYouFieldSet.has('gender')
+                          ? 'border-[#5865F2]/70 bg-[#1B1F38]/80'
+                          : 'border-hairline bg-canvas'
+                      }`}
                     />
                   </div>
 
@@ -1155,7 +1323,11 @@ export function MemoryDrawer({
                         setProfileDraft((prev) => ({ ...prev, location: e.target.value }))
                       }
                       placeholder="e.g. Toronto, EST"
-                      className="h-8 w-full rounded-lg border border-hairline bg-canvas px-2.5 text-xs text-[#F2F3F5] placeholder-[#6D717A] focus:border-[#5865F2] focus:outline-none"
+                      className={`h-8 w-full rounded-lg border px-2.5 text-xs text-[#F2F3F5] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none ${
+                        isFiltering && matchedAboutYouFieldSet.has('location')
+                          ? 'border-[#5865F2]/70 bg-[#1B1F38]/80'
+                          : 'border-hairline bg-canvas'
+                      }`}
                     />
                   </div>
                 </div>
@@ -1283,19 +1455,44 @@ export function MemoryDrawer({
                   </div>
                 ) : (
                   <div className="space-y-2">
-                    {globalItems.length === 0 ? (
+                    {globalItems.length === 0 && !isFiltering ? (
                       <div className="rounded-xl border border-dashed border-hairline bg-[#131417] px-4 py-5 text-center text-xs text-[#80848E]">
                         No global memory items yet. Add durable cross-persona facts below (e.g.,
                         hardware, work, pets, preferences).
+                      </div>
+                    ) : isFiltering && filteredGlobalItems.length === 0 ? (
+                      <div
+                        data-testid="global-memory-no-matches"
+                        className="flex flex-col items-center justify-center rounded-xl border border-dashed border-hairline bg-[#131417] px-4 py-6 text-center"
+                      >
+                        <Search className="h-4 w-4 text-[#6D717A]" aria-hidden="true" />
+                        <p className="mt-2 text-xs font-medium text-[#B5BAC1]">
+                          {matchedAboutYouFields.length > 0
+                            ? `No Global Memory items match "${trimmedSearch}"`
+                            : `No matches for "${trimmedSearch}"`}
+                        </p>
+                        {matchedAboutYouFields.length > 0 && (
+                          <p className="mt-1 text-[11px] text-[#80848E]">
+                            Matched in About You above.
+                          </p>
+                        )}
+                        <button
+                          type="button"
+                          onClick={handleClearSearch}
+                          className="mt-2.5 inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2.5 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                        >
+                          <X className="h-3 w-3" aria-hidden="true" />
+                          <span>Clear search</span>
+                        </button>
                       </div>
                     ) : (
                       <ul
                         className="space-y-1.5"
                         data-testid="global-memory-items"
                       >
-                        {globalItems.map((item, idx) => (
+                        {filteredGlobalItems.map((entry) => (
                           <li
-                            key={`${idx}-${item}`}
+                            key={`${entry.index}-${entry.text}`}
                             className="group flex items-start justify-between gap-2 rounded-xl border border-hairline bg-[#131417] px-3 py-2 text-xs leading-relaxed text-[#E3E5E8]"
                           >
                             <div className="flex min-w-0 items-start gap-2">
@@ -1303,13 +1500,15 @@ export function MemoryDrawer({
                                 aria-hidden="true"
                                 className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-[#57F287]/75"
                               />
-                              <span className="break-words">{item}</span>
+                              <span className="break-words">
+                                {renderHighlightedText(entry.text, trimmedSearch)}
+                              </span>
                             </div>
                             <button
                               type="button"
-                              onClick={() => void handleRemoveGlobalItem(idx)}
+                              onClick={() => void handleRemoveGlobalItem(entry.index)}
                               disabled={savingGlobal}
-                              aria-label={`Delete global memory item: ${item}`}
+                              aria-label={`Delete global memory item: ${entry.text}`}
                               title="Remove item"
                               className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[#6D717A] transition-colors hover:bg-[#2E1A1C] hover:text-[#F2797D] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
                             >
@@ -1387,7 +1586,7 @@ export function MemoryDrawer({
                 </button>
               </div>
 
-              {summaries.length === 0 ? (
+              {summaries.length === 0 && !isFiltering ? (
                 <div className="flex min-h-[180px] flex-col items-center justify-center rounded-xl border border-dashed border-hairline bg-[#131417] px-5 py-8 text-center">
                   <Clock className="h-6 w-6 text-[#6D717A]" aria-hidden="true" />
                   <p className="mt-2.5 text-sm font-medium text-[#B5BAC1]">No call recaps yet</p>
@@ -1396,9 +1595,27 @@ export function MemoryDrawer({
                     Persona tab to save a crisp 1-sentence recap.
                   </p>
                 </div>
+              ) : isFiltering && filteredSummaries.length === 0 ? (
+                <div
+                  data-testid="call-summaries-no-matches"
+                  className="flex min-h-[160px] flex-col items-center justify-center rounded-xl border border-dashed border-hairline bg-[#131417] px-5 py-8 text-center"
+                >
+                  <Search className="h-5 w-5 text-[#6D717A]" aria-hidden="true" />
+                  <p className="mt-2 text-xs font-medium text-[#B5BAC1]">
+                    No matches for &ldquo;{trimmedSearch}&rdquo;
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleClearSearch}
+                    className="mt-2.5 inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2.5 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                  >
+                    <X className="h-3 w-3" aria-hidden="true" />
+                    <span>Clear search</span>
+                  </button>
+                </div>
               ) : (
                 <ul className="space-y-2.5" data-testid="call-summaries-list">
-                  {summaries.map((item, idx) => (
+                  {filteredSummaries.map(({ summary: item, originalIndex, dateLabel, modeLabel }) => (
                     <li
                       key={item.id}
                       className="group rounded-xl border border-hairline bg-[#131417] p-3.5"
@@ -1406,7 +1623,7 @@ export function MemoryDrawer({
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#80848E]">
                           <time dateTime={item.createdAt} className="font-medium text-[#B5BAC1]">
-                            {formatSummaryDate(item.createdAt)}
+                            {renderHighlightedText(dateLabel, trimmedSearch)}
                           </time>
                           <span aria-hidden="true">·</span>
                           <span
@@ -1416,7 +1633,7 @@ export function MemoryDrawer({
                                 : 'bg-elevated-2 text-[#B5BAC1]'
                             }`}
                           >
-                            {item.mode === 'duplex' ? 'Duplex 1' : 'Live 1'}
+                            {renderHighlightedText(modeLabel, trimmedSearch)}
                           </span>
                           {item.durationSeconds > 0 && (
                             <>
@@ -1434,7 +1651,7 @@ export function MemoryDrawer({
                           )}
                           {memoryEnabled &&
                             personaMemory.injectRecaps &&
-                            idx < DEFAULT_MAX_INJECTED_SUMMARIES && (
+                            originalIndex < DEFAULT_MAX_INJECTED_SUMMARIES && (
                               <span
                                 title="Included in next Start Call memory"
                                 className="rounded bg-[#23A55A]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#57F287]"
@@ -1460,7 +1677,9 @@ export function MemoryDrawer({
                         </button>
                       </div>
 
-                      <p className="mt-2 text-xs leading-relaxed text-[#DBDEE1]">{item.summary}</p>
+                      <p className="mt-2 text-xs leading-relaxed text-[#DBDEE1]">
+                        {renderHighlightedText(item.summary, trimmedSearch)}
+                      </p>
                     </li>
                   ))}
                 </ul>

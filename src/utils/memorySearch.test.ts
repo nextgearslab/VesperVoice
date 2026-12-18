@@ -1,0 +1,239 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { splitTextByHighlightQuery } from './captions.ts';
+import {
+  DEFAULT_MAX_INJECTED_SUMMARIES,
+  filterCallSummaries,
+  filterGlobalMemoryItems,
+  filterPersonaMemoryItems,
+  findMatchingAboutYouFields,
+  formatCallSummaryDateLabel,
+  parseMemoryBulletItems,
+  removeMemoryBulletItem,
+  removeMemoryItemById,
+  sortMemoryItemsForDisplay,
+  togglePinMemoryItemById,
+} from './memoryHelpers.ts';
+import type { AboutYouProfile, CallSummaryEntry, MemoryItem } from './memoryHelpers.ts';
+
+const SAMPLE_PERSONA_ITEMS: MemoryItem[] = [
+  {
+    id: 'm_banter',
+    text: 'You appreciate a playful, banter-heavy dynamic without sleep policing',
+    createdAt: '2026-12-17T22:37:00.000Z',
+    lastReinforcedAt: '2026-12-17T22:37:00.000Z',
+    mentions: 22,
+    pinned: true,
+  },
+  {
+    id: 'm_armagetron',
+    text: 'You play retro-style games like Armagetron with local smart bots',
+    createdAt: '2026-12-15T19:44:00.000Z',
+    lastReinforcedAt: '2026-12-15T19:44:00.000Z',
+    mentions: 1,
+    pinned: false,
+  },
+  {
+    id: 'm_flstudio',
+    text: 'You use FL Studio for music production and testing audio routing',
+    createdAt: '2026-12-17T20:27:00.000Z',
+    lastReinforcedAt: '2026-12-17T20:27:00.000Z',
+    mentions: 2,
+    pinned: false,
+  },
+];
+
+test('filterPersonaMemoryItems matches bullet text, Pinned label, and formatted date/time case-insensitively', () => {
+  const now = '2026-12-17T23:00:00.000Z';
+  const tz = 'America/New_York';
+
+  assert.equal(
+    filterPersonaMemoryItems(SAMPLE_PERSONA_ITEMS, '   ', { now, timeZone: tz }).length,
+    3
+  );
+
+  // Bullet text match (case-insensitive)
+  const flMatches = filterPersonaMemoryItems(SAMPLE_PERSONA_ITEMS, 'fl studio', {
+    now,
+    timeZone: tz,
+  });
+  assert.deepEqual(
+    flMatches.map((i) => i.id),
+    ['m_flstudio']
+  );
+
+  // Pinned label match
+  const pinnedMatches = filterPersonaMemoryItems(SAMPLE_PERSONA_ITEMS, 'PINNED', {
+    now,
+    timeZone: tz,
+  });
+  assert.deepEqual(
+    pinnedMatches.map((i) => i.id),
+    ['m_banter']
+  );
+
+  // Formatted date/time label match (Dec 15 -> only m_armagetron)
+  const dec15Matches = filterPersonaMemoryItems(SAMPLE_PERSONA_ITEMS, 'dec 15', {
+    now,
+    timeZone: tz,
+  });
+  assert.deepEqual(
+    dec15Matches.map((i) => i.id),
+    ['m_armagetron']
+  );
+
+  // Time match (3:27 pm EST = 20:27 UTC)
+  const timeMatches = filterPersonaMemoryItems(SAMPLE_PERSONA_ITEMS, '3:27 pm', {
+    now,
+    timeZone: tz,
+  });
+  assert.deepEqual(
+    timeMatches.map((i) => i.id),
+    ['m_flstudio']
+  );
+
+  // No matches
+  assert.deepEqual(
+    filterPersonaMemoryItems(SAMPLE_PERSONA_ITEMS, 'nonexistent-query', { now, timeZone: tz }),
+    []
+  );
+});
+
+test('Persona Pin/Unpin and Delete while filtered mutate by exact item.id, never by filtered index', () => {
+  const sorted = sortMemoryItemsForDisplay(SAMPLE_PERSONA_ITEMS);
+  const filtered = filterPersonaMemoryItems(sorted, 'fl studio');
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].id, 'm_flstudio');
+
+  // Pin the single filtered item (which is at filtered index 0, but original index 2)
+  const pinResult = togglePinMemoryItemById(SAMPLE_PERSONA_ITEMS, filtered[0].id);
+  assert.equal(pinResult.toggled, true);
+  assert.equal(pinResult.pinned, true);
+  assert.equal(pinResult.items.find((i) => i.id === 'm_flstudio')?.pinned, true);
+  assert.equal(pinResult.items.find((i) => i.id === 'm_banter')?.pinned, true);
+  assert.equal(pinResult.items.find((i) => i.id === 'm_armagetron')?.pinned, false);
+
+  // Delete the single filtered item by ID — leaves the first two items untouched
+  const delResult = removeMemoryItemById(SAMPLE_PERSONA_ITEMS, filtered[0].id);
+  assert.equal(delResult.removed, true);
+  assert.deepEqual(
+    delResult.items.map((i) => i.id),
+    ['m_banter', 'm_armagetron']
+  );
+});
+
+test('filterGlobalMemoryItems preserves exact original index so deleting while filtered removes the right bullet', () => {
+  const rawGlobal = [
+    '- Lives in Toronto, EST',
+    '- Daily driver is a Galaxy S25 Ultra',
+    '- Uses FL Studio for audio routing tests',
+    '- Prefers dark mode Discord workbenches',
+  ].join('\n');
+
+  const allItems = parseMemoryBulletItems(rawGlobal);
+  assert.equal(allItems.length, 4);
+
+  // Filter matches only original index 2 (shown at filtered position 0)
+  const filtered = filterGlobalMemoryItems(allItems, 'FL STUDIO');
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].index, 2);
+  assert.equal(filtered[0].text, 'Uses FL Studio for audio routing tests');
+
+  // Deleting via entry.index removes original index 2, NOT original index 0
+  const nextRaw = removeMemoryBulletItem(rawGlobal, filtered[0].index);
+  const remaining = parseMemoryBulletItems(nextRaw);
+  assert.deepEqual(remaining, [
+    'Lives in Toronto, EST',
+    'Daily driver is a Galaxy S25 Ultra',
+    'Prefers dark mode Discord workbenches',
+  ]);
+});
+
+test('findMatchingAboutYouFields matches profile fields and auto-calculated age case-insensitively', () => {
+  const profile: AboutYouProfile = {
+    name: 'Alex',
+    birthdayOrAge: 'Jan 1, 1999',
+    gender: 'Male',
+    location: 'Toronto, EST',
+    syncToGlobalMemory: true,
+  };
+  const now = '2026-12-17T21:00:00.000Z';
+
+  assert.deepEqual(findMatchingAboutYouFields(profile, '', { now }), []);
+  assert.deepEqual(findMatchingAboutYouFields(profile, 'alex', { now }), ['name']);
+  assert.deepEqual(findMatchingAboutYouFields(profile, 'toronto', { now }), ['location']);
+  assert.deepEqual(findMatchingAboutYouFields(profile, 'age 27', { now, timeZone: 'UTC' }), [
+    'birthdayOrAge',
+  ]);
+  assert.deepEqual(findMatchingAboutYouFields(profile, '1999', { now, timeZone: 'UTC' }), [
+    'birthdayOrAge',
+  ]);
+  assert.deepEqual(findMatchingAboutYouFields(profile, 'no-match', { now }), []);
+});
+
+test('filterCallSummaries matches summary, formatted date, and mode while preserving originalIndex and id', () => {
+  const summaries: CallSummaryEntry[] = Array.from({ length: 6 }, (_, i) => ({
+    id: `sum_${i}`,
+    personaId: 'p_maya',
+    mode: i === 5 ? 'duplex' : 'live',
+    summary:
+      i === 5
+        ? 'Tested 1 FPS camera framing and Armagetron grid bots together.'
+        : `Regular Live 1 hangout session #${i + 1}.`,
+    durationSeconds: 180 + i * 30,
+    messageCount: 10 + i,
+    createdAt:
+      i === 5
+        ? '2026-12-12T17:15:00.000Z'
+        : `2026-12-17T2${Math.min(i, 3)}:00:00.000Z`,
+  }));
+
+  // Filter by mode ("Duplex 1") — matches only the 6th recap (originalIndex = 5)
+  const duplexOnly = filterCallSummaries(summaries, 'duplex 1', {
+    timeZone: 'America/New_York',
+  });
+  assert.equal(duplexOnly.length, 1);
+  assert.equal(duplexOnly[0].summary.id, 'sum_5');
+  assert.equal(duplexOnly[0].originalIndex, 5);
+  // Ensure the 6th recap is NOT treated as Injected even though it's at filtered index 0
+  assert.equal(duplexOnly[0].originalIndex < DEFAULT_MAX_INJECTED_SUMMARIES, false);
+
+  // Filter by summary text
+  const textMatches = filterCallSummaries(summaries, 'armagetron', {
+    timeZone: 'America/New_York',
+  });
+  assert.deepEqual(
+    textMatches.map((e) => e.summary.id),
+    ['sum_5']
+  );
+
+  // Filter by formatted date label
+  const dateLabel = formatCallSummaryDateLabel('2026-12-12T17:15:00.000Z', 'America/New_York');
+  assert.match(dateLabel, /^Dec 12/);
+  const dateMatches = filterCallSummaries(summaries, 'dec 12', {
+    timeZone: 'America/New_York',
+  });
+  assert.deepEqual(
+    dateMatches.map((e) => e.summary.id),
+    ['sum_5']
+  );
+});
+
+test('splitTextByHighlightQuery highlights literal case-insensitive substrings safely', () => {
+  const segments = splitTextByHighlightQuery('Uses FL Studio (v21) + FL routing', '  fl ');
+  assert.deepEqual(segments, [
+    { text: 'Uses ', matched: false },
+    { text: 'FL', matched: true },
+    { text: ' Studio (v21) + ', matched: false },
+    { text: 'FL', matched: true },
+    { text: ' routing', matched: false },
+  ]);
+
+  // Regex metacharacters are treated literally without throwing
+  const metaSegments = splitTextByHighlightQuery('Price ($0) on Free Tier', '($0)');
+  assert.deepEqual(metaSegments, [
+    { text: 'Price ', matched: false },
+    { text: '($0)', matched: true },
+    { text: ' on Free Tier', matched: false },
+  ]);
+});

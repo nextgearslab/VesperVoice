@@ -2083,3 +2083,151 @@ export function shouldRunPostCallConsolidation(input: CallConsolidationGuardInpu
   return true;
 }
 
+// ---- Living Memory Drawer Search & Filter Helpers ----
+
+export type AboutYouFieldKey = 'name' | 'birthdayOrAge' | 'gender' | 'location';
+
+export interface IndexedGlobalMemoryItem {
+  /** Exact 0-based index in the unfiltered `parseMemoryBulletItems(globalMemory.content)` list. */
+  index: number;
+  text: string;
+}
+
+export interface FilteredCallSummaryItem {
+  summary: CallSummaryEntry;
+  /** Exact 0-based index in the unfiltered `summaries` list (preserves `Injected` badge accuracy). */
+  originalIndex: number;
+  dateLabel: string;
+  modeLabel: string;
+}
+
+export function normalizeMemorySearchQuery(query: string): string {
+  return (query ?? '').trim().toLowerCase();
+}
+
+export function formatCallSummaryDateLabel(
+  iso: string,
+  timeZone?: string
+): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '';
+  return formatWithSafeZone(
+    new Date(ms),
+    {
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+    },
+    timeZone
+  );
+}
+
+export function formatCallSummaryModeLabel(mode: CallSummaryEntry['mode']): string {
+  return mode === 'duplex' ? 'Duplex 1' : 'Live 1';
+}
+
+/**
+ * Case-insensitively filters Persona memory items against visible card text:
+ * bullet text, formatted date/time label, and `"Pinned"` when pinned.
+ * Preserves input order and exact `MemoryItem.id` references for safe mutations.
+ */
+export function filterPersonaMemoryItems(
+  items: MemoryItem[],
+  query: string,
+  options: { now?: Date | number | string | null; timeZone?: string } = {}
+): MemoryItem[] {
+  const needle = normalizeMemorySearchQuery(query);
+  if (!needle) return items;
+
+  return items.filter((item) => {
+    if (item.text.toLowerCase().includes(needle)) return true;
+    if (item.pinned && 'pinned'.includes(needle)) return true;
+    const meta = formatMemoryItemDisplayMeta(item, options.now, options.timeZone);
+    if (meta.compactLabel && meta.compactLabel.toLowerCase().includes(needle)) return true;
+    return false;
+  });
+}
+
+/**
+ * Case-insensitively filters Global Memory bullet items while preserving each item's
+ * exact original index so delete actions never remove the wrong item while filtered.
+ */
+export function filterGlobalMemoryItems(
+  items: string[],
+  query: string
+): IndexedGlobalMemoryItem[] {
+  const indexed: IndexedGlobalMemoryItem[] = items.map((text, index) => ({ index, text }));
+  const needle = normalizeMemorySearchQuery(query);
+  if (!needle) return indexed;
+  return indexed.filter((entry) => entry.text.toLowerCase().includes(needle));
+}
+
+/**
+ * Returns which `About You` profile fields match the search query case-insensitively
+ * (including formatted birthday + auto-calculated age).
+ */
+export function findMatchingAboutYouFields(
+  profile: AboutYouProfile | null | undefined,
+  query: string,
+  options: { now?: Date | number | string | null; timeZone?: string } = {}
+): AboutYouFieldKey[] {
+  const needle = normalizeMemorySearchQuery(query);
+  if (!needle || !profile) return [];
+
+  const matched: AboutYouFieldKey[] = [];
+  if (profile.name.trim().toLowerCase().includes(needle)) {
+    matched.push('name');
+  }
+  const birthdayRaw = profile.birthdayOrAge.trim();
+  if (birthdayRaw) {
+    const birthdayFact = formatBirthdayFact(birthdayRaw, options.now, options.timeZone);
+    const birthdayHaystack = [
+      birthdayRaw,
+      birthdayFact?.value ?? '',
+      birthdayFact?.age !== null && birthdayFact?.age !== undefined ? `Age ${birthdayFact.age}` : '',
+    ]
+      .join(' ')
+      .toLowerCase();
+    if (birthdayHaystack.includes(needle)) {
+      matched.push('birthdayOrAge');
+    }
+  }
+  if (profile.gender.trim().toLowerCase().includes(needle)) {
+    matched.push('gender');
+  }
+  if (profile.location.trim().toLowerCase().includes(needle)) {
+    matched.push('location');
+  }
+  return matched;
+}
+
+/**
+ * Case-insensitively filters Call Recaps against summary text, formatted date/time label,
+ * and voice mode label (`Live 1` / `Duplex 1`), preserving exact original indices & IDs.
+ */
+export function filterCallSummaries(
+  summaries: CallSummaryEntry[],
+  query: string,
+  options: { timeZone?: string } = {}
+): FilteredCallSummaryItem[] {
+  const needle = normalizeMemorySearchQuery(query);
+  const mapped: FilteredCallSummaryItem[] = summaries.map((summary, originalIndex) => ({
+    summary,
+    originalIndex,
+    dateLabel: formatCallSummaryDateLabel(summary.createdAt, options.timeZone),
+    modeLabel: formatCallSummaryModeLabel(summary.mode),
+  }));
+
+  if (!needle) return mapped;
+
+  return mapped.filter((entry) => {
+    if (entry.summary.summary.toLowerCase().includes(needle)) return true;
+    if (entry.dateLabel && entry.dateLabel.toLowerCase().includes(needle)) return true;
+    if (entry.modeLabel.toLowerCase().includes(needle)) return true;
+    if (entry.summary.mode.toLowerCase().includes(needle)) return true;
+    return false;
+  });
+}
+
+
