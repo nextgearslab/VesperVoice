@@ -27,7 +27,21 @@ import {
 import {
   buildVoicePreviewRequest,
   extractVoicePreviewAudio,
+  VOICE_PREVIEW_MODEL,
+  VOICE_PREVIEW_SAMPLE_TEXT,
 } from './src/server/voicePreview.ts';
+import {
+  getStoredVoicePreview,
+  listStoredVoicePreviewStatus,
+  saveStoredVoicePreview,
+} from './src/server/voicePreviewStore.ts';
+import { GEMINI_LIVE_VOICES } from './src/constants/personas.ts';
+import {
+  buildVoicePreviewCacheKey,
+  parseForceRefreshFlag,
+  validateVoicePreviewAudioBytes,
+  VoicePreviewRefreshLimiter,
+} from './src/utils/voicePreviewCache.ts';
 import { attachDuplexBridge } from './src/server/duplexBridge.ts';
 import {
   authenticateWsUpgrade,
@@ -1221,12 +1235,77 @@ async function startServer(): Promise<void> {
     }
   });
 
+  const voicePreviewRefreshLimiter = new VoicePreviewRefreshLimiter();
+
+  app.get('/api/voices/preview/status', requireAuth, async (_req: RequestWithAuth, res) => {
+    try {
+      const status = await listStoredVoicePreviewStatus(
+        VOICE_PREVIEW_MODEL,
+        VOICE_PREVIEW_SAMPLE_TEXT
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ...status,
+        totalVoices: GEMINI_LIVE_VOICES.length,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to read voice preview cache status.';
+      console.warn(`[Vesper Voice Preview] Status read failed: ${message}`);
+      res.status(500).json({ error: 'Could not read voice preview cache status.' });
+    }
+  });
+
   app.post('/api/voices/preview', requireAuth, async (req: RequestWithAuth, res) => {
     const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
     const previewReq = buildVoicePreviewRequest(body.voiceName);
     if (!previewReq) {
       res.status(400).json({ error: 'Select a valid Gemini Live voice to preview.' });
       return;
+    }
+
+    const forceRefresh = parseForceRefreshFlag(req.query.refresh, body.forceRefresh);
+    const cacheKey = buildVoicePreviewCacheKey(
+      previewReq.voiceName,
+      previewReq.model,
+      VOICE_PREVIEW_SAMPLE_TEXT
+    );
+
+    if (!forceRefresh && cacheKey) {
+      try {
+        const cached = await getStoredVoicePreview(cacheKey);
+        if (cached) {
+          res.setHeader('X-Voice-Preview-Cache', 'hit');
+          res.setHeader('Cache-Control', 'no-store');
+          res.json({
+            voiceName: cached.voiceName,
+            audioBase64: cached.audioBytes.toString('base64'),
+            mimeType: cached.mimeType,
+            model: cached.model,
+            cacheStatus: 'hit',
+            updatedAt: cached.updatedAt,
+            keySource: 'cache',
+          });
+          return;
+        }
+      } catch (cacheErr) {
+        const cacheMsg = cacheErr instanceof Error ? cacheErr.message : String(cacheErr);
+        console.warn(`[Vesper Voice Preview] Cache lookup skipped (${previewReq.voiceName}): ${cacheMsg}`);
+      }
+    }
+
+    if (forceRefresh) {
+      const actorKey = req.authUser?.id ?? req.ip ?? 'local';
+      const limit = voicePreviewRefreshLimiter.checkAndRecord(actorKey, previewReq.voiceName);
+      if (!limit.allowed) {
+        res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+        res.status(429).json({
+          error:
+            limit.reason === 'voice_cooldown'
+              ? `Just refreshed ${previewReq.voiceName} — wait ${limit.retryAfterSeconds}s before refreshing again.`
+              : `Too many live voice refreshes — wait ${limit.retryAfterSeconds}s and try again.`,
+        });
+        return;
+      }
     }
 
     const clientCustomApiKey =
@@ -1257,11 +1336,40 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      const audioBytes = Buffer.from(audio.audioBase64, 'base64');
+      const validation = validateVoicePreviewAudioBytes(audioBytes, audio.mimeType);
+      if (!validation.ok) {
+        res.status(502).json({
+          error: 'Voice preview returned invalid audio. Please try again.',
+        });
+        return;
+      }
+
+      let updatedAt = new Date().toISOString();
+      try {
+        const stored = await saveStoredVoicePreview({
+          voiceName: previewReq.voiceName,
+          model: previewReq.model,
+          sampleText: VOICE_PREVIEW_SAMPLE_TEXT,
+          mimeType: validation.mimeType,
+          audioBytes,
+        });
+        updatedAt = stored.updatedAt;
+      } catch (saveErr) {
+        const saveMsg = saveErr instanceof Error ? saveErr.message : String(saveErr);
+        console.warn(`[Vesper Voice Preview] Cache write failed (${previewReq.voiceName}): ${saveMsg}`);
+      }
+
+      const cacheStatus = forceRefresh ? 'refresh' : 'miss';
+      res.setHeader('X-Voice-Preview-Cache', cacheStatus);
+      res.setHeader('Cache-Control', 'no-store');
       res.json({
         voiceName: previewReq.voiceName,
         audioBase64: audio.audioBase64,
-        mimeType: audio.mimeType,
+        mimeType: validation.mimeType,
         model: previewReq.model,
+        cacheStatus,
+        updatedAt,
         keySource: source,
       });
     } catch (err) {

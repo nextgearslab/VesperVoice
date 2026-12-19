@@ -1,9 +1,11 @@
-import { isValidVoiceName } from '../constants/personas.ts';
 import type { GeminiLiveVoiceName } from '../constants/personas.ts';
+import {
+  validateVoicePreviewName,
+  VOICE_PREVIEW_MODEL,
+  VOICE_PREVIEW_SAMPLE_TEXT,
+} from '../utils/voicePreviewCache.ts';
 
-export const VOICE_PREVIEW_MODEL = 'gemini-3.8-flash-lite-tts';
-export const VOICE_PREVIEW_SAMPLE_TEXT =
-  "Hey, what's up? This is how I'll sound when we're hanging out on a call.";
+export { VOICE_PREVIEW_MODEL, VOICE_PREVIEW_SAMPLE_TEXT };
 
 export interface VoicePreviewRequestPayload {
   model: string;
@@ -31,17 +33,14 @@ export interface VoicePreviewRequestPayload {
 export function buildVoicePreviewRequest(
   rawVoiceName: unknown
 ): VoicePreviewRequestPayload | null {
-  if (typeof rawVoiceName !== 'string') {
-    return null;
-  }
-  const trimmed = rawVoiceName.trim();
-  if (!isValidVoiceName(trimmed)) {
+  const voiceName = validateVoicePreviewName(rawVoiceName);
+  if (!voiceName) {
     return null;
   }
 
   return {
     model: VOICE_PREVIEW_MODEL,
-    voiceName: trimmed,
+    voiceName,
     contents: [
       {
         role: 'user',
@@ -53,7 +52,7 @@ export function buildVoicePreviewRequest(
       speechConfig: {
         voiceConfig: {
           prebuiltVoiceConfig: {
-            voiceName: trimmed,
+            voiceName,
           },
         },
       },

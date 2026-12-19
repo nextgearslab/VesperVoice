@@ -16,6 +16,7 @@ import {
   Pencil,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   Save,
   Sparkles,
@@ -72,6 +73,9 @@ import type { VoiceGenderFilter } from '../utils/voiceCatalog';
 import {
   createPlayableAudioBlob,
   getCachedVoicePreview,
+  listPersistedVoicePreviewNames,
+  loadPersistedVoicePreview,
+  savePersistedVoicePreview,
   setCachedVoicePreview,
 } from '../utils/voicePreviewCache';
 import { PERSONA_ICON_COMPONENTS, PersonaAvatar } from './PersonaAvatar';
@@ -159,8 +163,12 @@ export function PersonaModal({
   const [deletingTemplateId, setDeletingTemplateId] = useState<string | null>(null);
 
   const [isPreviewLoading, setIsPreviewLoading] = useState(false);
+  const [isRefreshingPreview, setIsRefreshingPreview] = useState(false);
   const [isPreviewPlaying, setIsPreviewPlaying] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const [cachedVoicesSet, setCachedVoicesSet] = useState<Set<GeminiLiveVoiceName>>(
+    () => new Set()
+  );
   const [isExportingMarkdown, setIsExportingMarkdown] = useState(false);
   const [clonePanelOpen, setClonePanelOpen] = useState(false);
   const [cloneCopyMemory, setCloneCopyMemory] = useState(true);
@@ -176,8 +184,11 @@ export function PersonaModal({
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const previewObjectUrlRef = useRef<string | null>(null);
   const autoPreviewTimerRef = useRef<number | null>(null);
+  const previewRequestIdRef = useRef(0);
+  const serverUpdatedAtByVoiceRef = useRef<Record<string, string>>({});
 
   const stopVoicePreview = useCallback(() => {
+    previewRequestIdRef.current += 1;
     if (autoPreviewTimerRef.current !== null) {
       window.clearTimeout(autoPreviewTimerRef.current);
       autoPreviewTimerRef.current = null;
@@ -196,6 +207,7 @@ export function PersonaModal({
       previewObjectUrlRef.current = null;
     }
     setIsPreviewLoading(false);
+    setIsRefreshingPreview(false);
     setIsPreviewPlaying(false);
   }, []);
 
@@ -271,6 +283,69 @@ export function PersonaModal({
     }, 20);
   }, [isOpen, editingPersona, initialTab, stopVoicePreview]);
 
+  // Hydrate persistent voice preview cache status on modal open (no audio bytes fetched)
+  useEffect(() => {
+    if (!isOpen) return;
+    const controller = new AbortController();
+    let cancelled = false;
+
+    void (async () => {
+      try {
+        const res = await fetch('/api/voices/preview/status', {
+          method: 'GET',
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const data = (await res.json()) as {
+          cachedVoices?: string[];
+          updatedAtByVoice?: Record<string, string>;
+          persistent?: boolean;
+        };
+        if (cancelled) return;
+
+        const nextSet = new Set<GeminiLiveVoiceName>();
+        if (Array.isArray(data.cachedVoices)) {
+          for (const voice of data.cachedVoices) {
+            if (isValidVoiceName(voice)) {
+              nextSet.add(voice);
+            }
+          }
+        }
+        serverUpdatedAtByVoiceRef.current =
+          data.updatedAtByVoice && typeof data.updatedAtByVoice === 'object'
+            ? data.updatedAtByVoice
+            : {};
+
+        // In local-only dev mode (non-DB), also include browser IndexedDB cached voices
+        if (!data.persistent) {
+          const localCached = await listPersistedVoicePreviewNames();
+          if (cancelled) return;
+          for (const voice of localCached) {
+            nextSet.add(voice);
+          }
+        }
+
+        setCachedVoicesSet(nextSet);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
+        if (cancelled) return;
+        const localCached = await listPersistedVoicePreviewNames();
+        if (!cancelled && localCached.length > 0) {
+          setCachedVoicesSet(new Set(localCached));
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [isOpen]);
+
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -323,6 +398,9 @@ export function PersonaModal({
   const femaleVoices = filterVoicesByGender('female');
   const maleVoices = filterVoicesByGender('male');
   const voicePosition = getVoicePositionInFilter(voiceName, voiceGenderFilter);
+  const isSelectedVoiceCached =
+    cachedVoicesSet.has(voiceName) ||
+    Boolean(getCachedVoicePreview(voiceName, serverUpdatedAtByVoiceRef.current[voiceName] ?? null));
 
   const handleAvatarFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -398,8 +476,15 @@ export function PersonaModal({
     }
   };
 
-  const playCachedPreviewAudio = async (audioBase64: string, mimeType: string) => {
-    stopVoicePreview();
+  const playCachedPreviewAudio = async (
+    audioBase64: string,
+    mimeType: string,
+    requestId: number
+  ) => {
+    if (previewRequestIdRef.current !== requestId) {
+      return;
+    }
+
     const blob = createPlayableAudioBlob(audioBase64, mimeType);
     const objectUrl = URL.createObjectURL(blob);
     previewObjectUrlRef.current = objectUrl;
@@ -409,32 +494,60 @@ export function PersonaModal({
     setIsPreviewPlaying(true);
 
     audio.onended = () => {
-      stopVoicePreview();
+      if (previewRequestIdRef.current === requestId) {
+        stopVoicePreview();
+      }
     };
     audio.onerror = () => {
-      stopVoicePreview();
-      setPreviewError('Could not play voice sample in this browser.');
+      if (previewRequestIdRef.current === requestId) {
+        stopVoicePreview();
+        setPreviewError('Could not play voice sample in this browser.');
+      }
     };
 
     try {
       await audio.play();
+      if (previewRequestIdRef.current !== requestId) {
+        audio.pause();
+        audio.src = '';
+        URL.revokeObjectURL(objectUrl);
+      }
     } catch {
-      stopVoicePreview();
-      setPreviewError('Playback was blocked by the browser. Click Preview again.');
+      if (previewRequestIdRef.current === requestId) {
+        stopVoicePreview();
+        setPreviewError('Playback was blocked by the browser. Click Preview again.');
+      } else {
+        audio.pause();
+        audio.src = '';
+        URL.revokeObjectURL(objectUrl);
+      }
     }
   };
 
-  const fetchAndPlayVoicePreview = async (targetVoice: GeminiLiveVoiceName) => {
+  const fetchAndPlayVoicePreview = async (
+    targetVoice: GeminiLiveVoiceName,
+    options: { forceRefresh?: boolean; requestId: number }
+  ) => {
+    const { forceRefresh = false, requestId } = options;
+    if (previewRequestIdRef.current !== requestId) {
+      return;
+    }
+
     const controller = new AbortController();
     previewAbortRef.current = controller;
     setIsPreviewLoading(true);
+    setIsRefreshingPreview(forceRefresh);
 
     try {
-      const response = await fetch('/api/voices/preview', {
+      const endpoint = forceRefresh
+        ? '/api/voices/preview?refresh=1'
+        : '/api/voices/preview';
+      const response = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           voiceName: targetVoice,
+          forceRefresh: forceRefresh || undefined,
           customApiKey: customApiKey.trim() || undefined,
         }),
         signal: controller.signal,
@@ -443,6 +556,7 @@ export function PersonaModal({
       const payload = (await response.json().catch(() => ({}))) as {
         audioBase64?: string;
         mimeType?: string;
+        updatedAt?: string;
         error?: string;
       };
 
@@ -451,26 +565,48 @@ export function PersonaModal({
       }
 
       const mimeType = payload.mimeType || 'audio/wav';
-      setCachedVoicePreview({
+      const updatedAt =
+        typeof payload.updatedAt === 'string' && payload.updatedAt.trim().length > 0
+          ? payload.updatedAt.trim()
+          : null;
+
+      const cacheEntry = {
         voiceName: targetVoice,
         audioBase64: payload.audioBase64,
         mimeType,
+        updatedAt,
+      };
+      setCachedVoicePreview(cacheEntry);
+      void savePersistedVoicePreview(cacheEntry);
+      if (updatedAt) {
+        serverUpdatedAtByVoiceRef.current[targetVoice] = updatedAt;
+      }
+      setCachedVoicesSet((prev) => {
+        if (prev.has(targetVoice)) return prev;
+        const next = new Set(prev);
+        next.add(targetVoice);
+        return next;
       });
 
-      if (previewAbortRef.current !== controller) {
+      if (previewRequestIdRef.current !== requestId || previewAbortRef.current !== controller) {
         return;
       }
       previewAbortRef.current = null;
       setIsPreviewLoading(false);
-      await playCachedPreviewAudio(payload.audioBase64, mimeType);
+      setIsRefreshingPreview(false);
+      await playCachedPreviewAudio(payload.audioBase64, mimeType, requestId);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      if (previewRequestIdRef.current !== requestId) {
         return;
       }
       if (previewAbortRef.current === controller) {
         previewAbortRef.current = null;
       }
       setIsPreviewLoading(false);
+      setIsRefreshingPreview(false);
       setIsPreviewPlaying(false);
       setPreviewError(
         err instanceof Error ? err.message : 'Could not preview this voice right now.'
@@ -480,27 +616,51 @@ export function PersonaModal({
 
   const startVoicePreviewFor = (
     targetVoice: GeminiLiveVoiceName,
-    options?: { debounceMs?: number }
+    options?: { debounceMs?: number; forceRefresh?: boolean }
   ) => {
     stopVoicePreview();
+    const requestId = previewRequestIdRef.current;
     setPreviewError(null);
 
-    const cached = getCachedVoicePreview(targetVoice);
-    if (cached) {
-      void playCachedPreviewAudio(cached.audioBase64, cached.mimeType);
-      return;
+    const forceRefresh = options?.forceRefresh === true;
+    const serverUpdatedAt = serverUpdatedAtByVoiceRef.current[targetVoice] ?? null;
+
+    if (!forceRefresh) {
+      const memCached = getCachedVoicePreview(targetVoice, serverUpdatedAt);
+      if (memCached) {
+        void playCachedPreviewAudio(memCached.audioBase64, memCached.mimeType, requestId);
+        return;
+      }
     }
 
-    const debounceMs = options?.debounceMs ?? 0;
+    const executeLoad = async () => {
+      if (previewRequestIdRef.current !== requestId) {
+        return;
+      }
+      if (!forceRefresh) {
+        const persisted = await loadPersistedVoicePreview(targetVoice, serverUpdatedAt);
+        if (previewRequestIdRef.current !== requestId) {
+          return;
+        }
+        if (persisted) {
+          setCachedVoicePreview(persisted);
+          await playCachedPreviewAudio(persisted.audioBase64, persisted.mimeType, requestId);
+          return;
+        }
+      }
+      await fetchAndPlayVoicePreview(targetVoice, { forceRefresh, requestId });
+    };
+
+    const debounceMs = forceRefresh ? 0 : (options?.debounceMs ?? 0);
     if (debounceMs > 0) {
       autoPreviewTimerRef.current = window.setTimeout(() => {
         autoPreviewTimerRef.current = null;
-        void fetchAndPlayVoicePreview(targetVoice);
+        void executeLoad();
       }, debounceMs);
       return;
     }
 
-    void fetchAndPlayVoicePreview(targetVoice);
+    void executeLoad();
   };
 
   const handleToggleVoicePreview = () => {
@@ -511,13 +671,21 @@ export function PersonaModal({
     startVoicePreviewFor(voiceName);
   };
 
+  const handleForceRefreshVoicePreview = () => {
+    if (isPreviewLoading) return;
+    startVoicePreviewFor(voiceName, { forceRefresh: true });
+  };
+
   const handleStepVoice = (direction: -1 | 1) => {
     const stepped = stepVoiceInFilter(voiceName, direction, voiceGenderFilter);
     if (!stepped) return;
     setVoiceName(stepped.voice.id);
     setPreviewError(null);
     if (autoPreviewOnStep) {
-      startVoicePreviewFor(stepped.voice.id, { debounceMs: 220 });
+      const isKnownCached = cachedVoicesSet.has(stepped.voice.id);
+      startVoicePreviewFor(stepped.voice.id, {
+        debounceMs: isKnownCached ? 100 : 260,
+      });
     } else {
       stopVoicePreview();
     }
@@ -1433,6 +1601,19 @@ export function PersonaModal({
                         ? `${voicePosition.index + 1} / ${voicePosition.total}`
                         : `Outside filter · press ▶ for ${voiceGenderFilter} (${voicePosition.total})`}
                     </span>
+                    {isSelectedVoiceCached && (
+                      <span
+                        data-testid="voice-cache-status"
+                        title={`Saved in voice cache (${Math.max(cachedVoicesSet.size, 1)}/${GEMINI_LIVE_VOICES.length} cached) — plays instantly with 0 API calls`}
+                        className="inline-flex items-center gap-1 rounded-full border border-[#23A55A]/30 bg-[#23A55A]/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-[#7BD89E]"
+                      >
+                        <span
+                          className="h-1.5 w-1.5 rounded-full bg-[#3BA55D]"
+                          aria-hidden="true"
+                        />
+                        <span>Cached</span>
+                      </span>
+                    )}
                   </div>
 
                   {/* All (30) | Female (14) | Male (16) Segmented Filter */}
@@ -1551,7 +1732,7 @@ export function PersonaModal({
                     )}
                   </select>
 
-                  {/* Rapid Auditioning Controls: Prev/Next Stepper + Preview + Auto-preview */}
+                  {/* Rapid Auditioning Controls: Prev/Next Stepper + Preview + Auto-preview + Force Refresh */}
                   <div className="flex shrink-0 items-center gap-1.5">
                     <div
                       role="group"
@@ -1564,7 +1745,7 @@ export function PersonaModal({
                         data-testid="voice-prev-button"
                         aria-label={`Previous ${voiceGenderFilter === 'all' ? '' : `${voiceGenderFilter} `}voice`}
                         title="Previous voice"
-                        className="flex h-full w-9 items-center justify-center text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
+                        className="flex h-full w-8 items-center justify-center text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2] sm:w-9"
                       >
                         <ChevronLeft className="h-4 w-4" aria-hidden="true" />
                       </button>
@@ -1575,7 +1756,7 @@ export function PersonaModal({
                         data-testid="voice-next-button"
                         aria-label={`Next ${voiceGenderFilter === 'all' ? '' : `${voiceGenderFilter} `}voice`}
                         title="Next voice"
-                        className="flex h-full w-9 items-center justify-center text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
+                        className="flex h-full w-8 items-center justify-center text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2] sm:w-9"
                       >
                         <ChevronRight className="h-4 w-4" aria-hidden="true" />
                       </button>
@@ -1593,9 +1774,11 @@ export function PersonaModal({
                       title={
                         isPreviewPlaying
                           ? 'Stop preview'
-                          : `Hear a short sample of ${voiceName} (cached after first play)`
+                          : isSelectedVoiceCached
+                            ? `Play cached sample of ${voiceName} (instant, 0 API calls)`
+                            : `Hear a short sample of ${voiceName} (cached after first play)`
                       }
-                      className={`inline-flex h-[42px] flex-1 shrink-0 items-center justify-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap sm:flex-none ${
+                      className={`inline-flex h-[42px] flex-1 shrink-0 items-center justify-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap sm:flex-none sm:px-3 ${
                         isPreviewPlaying
                           ? 'border-[#23A55A]/60 bg-[#1B3324] text-[#B8F5CC] hover:bg-[#23402D]'
                           : 'border-hairline bg-elevated text-[#DBDEE1] hover:bg-elevated-2 hover:text-white'
@@ -1635,7 +1818,7 @@ export function PersonaModal({
                           ? 'Auto-preview ON: stepping ◀ / ▶ plays each voice automatically'
                           : 'Auto-preview OFF: stepping ◀ / ▶ switches silently until you click Preview'
                       }
-                      className={`inline-flex h-[42px] shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap ${
+                      className={`inline-flex h-[42px] shrink-0 items-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap sm:px-2.5 ${
                         autoPreviewOnStep
                           ? 'border-[#5865F2]/55 bg-[#5865F2]/18 text-[#DCE0FF] hover:bg-[#5865F2]/26'
                           : 'border-hairline bg-elevated text-[#80848E] hover:bg-elevated-2 hover:text-[#DBDEE1]'
@@ -1647,6 +1830,21 @@ export function PersonaModal({
                         <VolumeX className="h-3.5 w-3.5" aria-hidden="true" />
                       )}
                       <span>Auto</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleForceRefreshVoicePreview}
+                      disabled={isPreviewLoading}
+                      data-testid="voice-refresh-preview-button"
+                      aria-label={`Re-fetch live sample for ${voiceName} (bypass cache)`}
+                      title="Re-fetch live sample (bypass cache)"
+                      className="inline-flex h-[42px] w-9 shrink-0 items-center justify-center rounded-lg border border-hairline bg-elevated text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${isRefreshingPreview ? 'animate-spin text-[#9BA6FA]' : ''}`}
+                        aria-hidden="true"
+                      />
                     </button>
                   </div>
                 </div>

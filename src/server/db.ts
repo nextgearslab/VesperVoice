@@ -354,6 +354,20 @@ CREATE TABLE IF NOT EXISTS message_embeddings (
 
 CREATE INDEX IF NOT EXISTS idx_message_embeddings_user_model
   ON message_embeddings(user_id, model);
+
+CREATE TABLE IF NOT EXISTS voice_preview_cache (
+  cache_key TEXT PRIMARY KEY,
+  voice_name TEXT NOT NULL,
+  model TEXT NOT NULL,
+  prompt_hash TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  audio_bytes BYTEA NOT NULL,
+  byte_size INTEGER NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_voice_preview_cache_model_prompt
+  ON voice_preview_cache(model, prompt_hash);
 `;
 
 export async function initDatabase(): Promise<{ configured: boolean; connected: boolean }> {
