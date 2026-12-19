@@ -783,7 +783,7 @@ export function MemoryDrawer({
         className="flex h-full w-full max-w-lg flex-col border-l border-hairline bg-sidebar text-[#F2F3F5] shadow-2xl"
       >
         {/* Header */}
-        <div className="flex items-center justify-between gap-3 border-b border-hairline px-5 py-4 safe-area-top">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-hairline px-5 pt-[calc(1rem+env(safe-area-inset-top,0px))] pb-4">
           <div className="flex min-w-0 items-center gap-2.5">
             <Brain
               className={`h-4 w-4 shrink-0 ${memoryEnabled ? 'text-[#9BA6FA]' : 'text-[#F0B232]'}`}
