@@ -1445,7 +1445,7 @@ export function VisionPreviewStage({
             {displayedFrameMeta ? (
               <div
                 data-testid="vision-modal-frame-meta"
-                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] tabular-nums transition-colors duration-200 ${
+                className={`inline-flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] tabular-nums transition-colors duration-200 ${
                   isInspectingHistory
                     ? 'border-[#5865F2]/60 bg-[#181B2C] text-[#D8DCFF]'
                     : framePulseActive
@@ -1463,7 +1463,7 @@ export function VisionPreviewStage({
                         : 'bg-[#23A55A]'
                   }`}
                 />
-                <span>{displayedFrameMeta}</span>
+                <span className="truncate">{displayedFrameMeta}</span>
               </div>
             ) : (
               <span className="font-mono text-[11px] text-[#80848E]">

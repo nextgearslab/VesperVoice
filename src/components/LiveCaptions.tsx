@@ -2671,7 +2671,7 @@ export function LiveCaptions({
                         <time
                           dateTime={entry.createdAt ?? new Date(entryTs).toISOString()}
                           title={new Date(entryTs).toLocaleString()}
-                          className="font-mono text-xs tabular-nums text-[#6D717A]"
+                          className="whitespace-nowrap font-mono text-xs tabular-nums text-[#6D717A]"
                         >
                           {formatCaptionTime(entryTs)}
                         </time>

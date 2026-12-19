@@ -153,9 +153,17 @@ test('stepVisionFrameScrub supports arrow-key scrubbing in both Live-return and 
   assert.equal(clampedEnd, frames[3].id);
 });
 
-test('formatVisionFrameMeta renders exact #N · Camera/Screen · HH:MM:SS · WxH · KB format', () => {
+test('formatVisionFrameMeta renders exact #N · Camera/Screen · h:mm:ss AM/PM · WxH · KB format', () => {
   const ts = new Date(2026, 11, 18, 9, 5, 7).getTime();
-  assert.equal(formatVisionFrameTime(ts), '09:05:07');
+  assert.equal(formatVisionFrameTime(ts), '9:05:07 AM');
+  assert.equal(formatVisionFrameTime(ts, { includeSeconds: false }), '9:05 AM');
+  assert.equal(formatVisionFrameTime(new Date(2026, 11, 18, 0, 0, 0).getTime()), '12:00:00 AM');
+  assert.equal(formatVisionFrameTime(new Date(2026, 11, 18, 12, 0, 0).getTime()), '12:00:00 PM');
+  assert.equal(formatVisionFrameTime(new Date(2026, 11, 18, 13, 57, 0).getTime()), '1:57:00 PM');
+  assert.equal(
+    formatVisionFrameTime(new Date(2026, 11, 18, 13, 57, 0).getTime(), { includeSeconds: false }),
+    '1:57 PM'
+  );
 
   const frame: VisionHistoryFrame = {
     id: 'vf-68',
@@ -168,10 +176,10 @@ test('formatVisionFrameMeta renders exact #N · Camera/Screen · HH:MM:SS · WxH
     byteLength: 43_520, // 42.5 KB
   };
 
-  assert.equal(formatVisionFrameMeta(frame), '#68 · Camera · 09:05:07 · 768×432 · 42.5 KB');
+  assert.equal(formatVisionFrameMeta(frame), '#68 · Camera · 9:05:07 AM · 768×432 · 42.5 KB');
   assert.equal(
     formatVisionFrameMeta({ ...frame, frameNumber: 12, source: 'screen', byteLength: 102_400 }),
-    '#12 · Screen · 09:05:07 · 768×432 · 100 KB'
+    '#12 · Screen · 9:05:07 AM · 768×432 · 100 KB'
   );
 });
 

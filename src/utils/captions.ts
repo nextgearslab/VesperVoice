@@ -561,13 +561,15 @@ export function formatCallDuration(totalSeconds: number): string {
 }
 
 /**
- * Formats a caption timestamp as compact 24-hour HH:MM time.
+ * Formats a caption timestamp as compact 12-hour AM/PM time with no leading hour zero (e.g. "1:57 PM").
  */
 export function formatCaptionTime(timestamp: number): string {
   const date = new Date(timestamp);
-  const hh = String(date.getHours()).padStart(2, '0');
+  const rawHours = date.getHours();
+  const period = rawHours >= 12 ? 'PM' : 'AM';
+  const hour12 = rawHours % 12 || 12;
   const mm = String(date.getMinutes()).padStart(2, '0');
-  return `${hh}:${mm}`;
+  return `${hour12}:${mm} ${period}`;
 }
 
 /**

@@ -308,15 +308,26 @@ export function stepVisionFrameScrub(options: {
 }
 
 /**
- * Formats a frame timestamp as zero-padded 24-hour local `HH:MM:SS`.
+ * Formats a frame timestamp as 12-hour local `h:mm:ss AM/PM` (or `h:mm AM/PM` when `includeSeconds` is false).
  */
-export function formatVisionFrameTime(timestamp: number): string {
+export function formatVisionFrameTime(
+  timestamp: number,
+  options?: { includeSeconds?: boolean }
+): string {
+  const includeSeconds = options?.includeSeconds ?? true;
   const date = new Date(timestamp);
-  if (!Number.isFinite(date.getTime())) return '00:00:00';
-  const hh = String(date.getHours()).padStart(2, '0');
+  if (!Number.isFinite(date.getTime())) {
+    return includeSeconds ? '--:--:--' : '--:--';
+  }
+  const rawHours = date.getHours();
+  const period = rawHours >= 12 ? 'PM' : 'AM';
+  const hour12 = rawHours % 12 || 12;
   const mm = String(date.getMinutes()).padStart(2, '0');
+  if (!includeSeconds) {
+    return `${hour12}:${mm} ${period}`;
+  }
   const ss = String(date.getSeconds()).padStart(2, '0');
-  return `${hh}:${mm}:${ss}`;
+  return `${hour12}:${mm}:${ss} ${period}`;
 }
 
 export function formatVisionFrameSourceLabel(source: VisionFrameSource): string {
@@ -325,7 +336,7 @@ export function formatVisionFrameSourceLabel(source: VisionFrameSource): string 
 
 /**
  * Formats complete single-line vision frame metadata:
- * e.g. `#68 · Camera · 14:05:22 · 768×432 · 38.4 KB`
+ * e.g. `#68 · Camera · 2:05:22 PM · 768×432 · 38.4 KB`
  */
 export function formatVisionFrameMeta(frame: VisionHistoryFrame): string {
   return `#${frame.frameNumber} · ${formatVisionFrameSourceLabel(frame.source)} · ${formatVisionFrameTime(frame.timestamp)} · ${frame.width}×${frame.height} · ${formatByteSizeKb(frame.byteLength)}`;

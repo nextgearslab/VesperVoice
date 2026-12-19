@@ -229,13 +229,13 @@ test('formatPersonaMarkdownExport renders pinned/metadata Persona Memory, Pinned
   assert.match(md, /### Dec 17, 2026/);
   assert.match(md, /### Dec 18, 2026/);
   assert.equal(md.includes('New call started (memory loaded)'), false);
-  assert.match(md, /- \*\*\[16:41\] You:\*\* Check this guide https:\/\/example\.com\/docker_\(v2\)/);
+  assert.match(md, /- \*\*\[4:41 PM\] You:\*\* Check this guide https:\/\/example\.com\/docker_\(v2\)/);
   assert.match(
     md,
     / {2}> Link: \[Docker \\\[Compose\\\] Guide\]\(https:\/\/example\.com\/docker_%28v2%29\) · example\.com/
   );
-  assert.match(md, /- \*\*\[16:42\] Aoede:\*\* Never deploy on Friday without checking Docker logs\./);
-  assert.match(md, /- \*\*\[09:05\] You:\*\* Wiring diagram \[Image attached\]/);
+  assert.match(md, /- \*\*\[4:42 PM\] Aoede:\*\* Never deploy on Friday without checking Docker logs\./);
+  assert.match(md, /- \*\*\[9:05 AM\] You:\*\* Wiring diagram \[Image attached\]/);
   assert.equal(md.includes('SHOULD_NEVER_BE_IN_MARKDOWN'), false);
 });
 

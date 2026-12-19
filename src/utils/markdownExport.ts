@@ -118,26 +118,25 @@ function getDateStampYmd(date: Date, timeZone?: string): string {
   return `${yyyy}-${mm}-${dd}`;
 }
 
-function formatLocal24HourTime(date: Date, timeZone?: string): string {
+function formatLocal12HourTime(date: Date, timeZone?: string): string {
   const safeZone = resolveSafeZone(timeZone);
   try {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      ...(safeZone ? { timeZone: safeZone } : {}),
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-      hourCycle: 'h23',
-    }).formatToParts(date);
-    let hh = parts.find((p) => p.type === 'hour')?.value ?? '';
-    const mm = parts.find((p) => p.type === 'minute')?.value ?? '';
-    if (hh === '24') hh = '00';
-    if (hh && mm) {
-      return `${hh.padStart(2, '0')}:${mm.padStart(2, '0')}`;
-    }
+    return normalizeFormattedSpaces(
+      new Intl.DateTimeFormat('en-US', {
+        ...(safeZone ? { timeZone: safeZone } : {}),
+        hour: 'numeric',
+        minute: '2-digit',
+        hour12: true,
+      }).format(date)
+    );
   } catch {
     // Fall back to local Date methods below
   }
-  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+  const rawHours = date.getHours();
+  const period = rawHours >= 12 ? 'PM' : 'AM';
+  const hour12 = rawHours % 12 || 12;
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  return `${hour12}:${mm} ${period}`;
 }
 
 function formatFullDateTimeLabel(date: Date, timeZone?: string): string {
@@ -430,7 +429,7 @@ export function formatPersonaMarkdownExport(input: PersonaMarkdownExportInput): 
         transcriptLines.push('', `### ${heading}`, '');
       }
 
-      const timeStr = msgDate ? formatLocal24HourTime(msgDate, safeZone) : '--:--';
+      const timeStr = msgDate ? formatLocal12HourTime(msgDate, safeZone) : '--:--';
       const speakerLabel =
         msg.speaker === 'user'
           ? 'You'

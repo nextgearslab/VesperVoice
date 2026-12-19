@@ -187,7 +187,7 @@ export function ActivityLogDrawer({
                     <div className="flex items-baseline gap-2">
                       <time
                         dateTime={new Date(event.timestamp).toISOString()}
-                        className="shrink-0 font-mono text-[11px] tabular-nums text-[#6D717A]"
+                        className="shrink-0 whitespace-nowrap font-mono text-[11px] tabular-nums text-[#6D717A]"
                       >
                         {formatActivityTime(event.timestamp)}
                       </time>
@@ -201,7 +201,7 @@ export function ActivityLogDrawer({
                       </span>
                     </div>
                     {event.detail && (
-                      <p className="mt-1 pl-[58px] break-words text-[11px] leading-relaxed text-[#80848E]">
+                      <p className="mt-1 pl-0 sm:pl-[82px] break-words text-[11px] leading-relaxed text-[#80848E]">
                         {event.detail}
                       </p>
                     )}

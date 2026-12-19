@@ -7,6 +7,7 @@ import {
   appendCallMemoryDivider,
   appendCaptionDelta,
   extractSpokenCaptions,
+  formatCaptionTime,
   isDividerEntry,
 } from './captions';
 import {
@@ -162,6 +163,13 @@ test('appendCallMemoryDivider and extractSpokenCaptions manage dividers cleanly'
   assert.equal(spoken.length, 2);
   assert.deepEqual(spoken[0], { speaker: 'user', text: 'Yo what game tonight?' });
   assert.deepEqual(spoken[1], { speaker: 'model', text: 'Counter-Strike or nothing.' });
+});
+
+test('formatCaptionTime renders 12-hour AM/PM with no leading zero on hours', () => {
+  assert.equal(formatCaptionTime(new Date(2026, 11, 19, 0, 0).getTime()), '12:00 AM');
+  assert.equal(formatCaptionTime(new Date(2026, 11, 19, 0, 5).getTime()), '12:05 AM');
+  assert.equal(formatCaptionTime(new Date(2026, 11, 19, 12, 0).getTime()), '12:00 PM');
+  assert.equal(formatCaptionTime(new Date(2026, 11, 19, 13, 57).getTime()), '1:57 PM');
 });
 
 test('buildLiveConnectConfig honors persona voiceName and resume_call seeds up to 30 lines silently', () => {

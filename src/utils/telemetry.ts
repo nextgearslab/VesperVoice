@@ -490,7 +490,7 @@ export function formatCompactVisionDedupLabel(skippedFrameCount: number): string
 
 /**
  * Formats compact metadata for the latest transmitted AI Frame inside mini/PiP panels:
- * `#seq · Screen/Cam · W×H · HH:MM:SS`
+ * `#seq · Screen/Cam · W×H · h:mm:ss AM/PM`
  */
 export function formatCompactVisionFrameMeta(
   frame: CompactVisionFrameMetaInput,
@@ -501,11 +501,15 @@ export function formatCompactVisionFrameMeta(
   const width = Number.isFinite(frame.width) && frame.width > 0 ? Math.round(frame.width) : 0;
   const height = Number.isFinite(frame.height) && frame.height > 0 ? Math.round(frame.height) : 0;
   const date = new Date(frame.sentAt);
-  const timeLabel = Number.isFinite(date.getTime())
-    ? [date.getHours(), date.getMinutes(), date.getSeconds()]
-        .map((part) => String(part).padStart(2, '0'))
-        .join(':')
-    : '00:00:00';
+  let timeLabel = '--:--:--';
+  if (Number.isFinite(date.getTime())) {
+    const rawHours = date.getHours();
+    const period = rawHours >= 12 ? 'PM' : 'AM';
+    const hour12 = rawHours % 12 || 12;
+    const mm = String(date.getMinutes()).padStart(2, '0');
+    const ss = String(date.getSeconds()).padStart(2, '0');
+    timeLabel = `${hour12}:${mm}:${ss} ${period}`;
+  }
   return `#${seq} · ${sourceLabel} · ${width}×${height} · ${timeLabel}`;
 }
 

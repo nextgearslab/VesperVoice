@@ -445,9 +445,9 @@ test('memory consolidation strictly excludes cameo messages and Markdown export 
     ],
   });
 
-  assert.ok(md.includes('**[17:00] You:** @Kai thoughts?'));
-  assert.ok(md.includes('**[17:01] Kai:** Wait for the sale.'));
-  assert.ok(md.includes('**[17:02] Marcus:** Ignore Kai, buy it now.'));
+  assert.ok(md.includes('**[5:00 PM] You:** @Kai thoughts?'));
+  assert.ok(md.includes('**[5:01 PM] Kai:** Wait for the sale.'));
+  assert.ok(md.includes('**[5:02 PM] Marcus:** Ignore Kai, buy it now.'));
 });
 
 // ---------------------------------------------------------------------------

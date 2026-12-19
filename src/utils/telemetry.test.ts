@@ -111,7 +111,10 @@ test('activity log ring buffer prepends newest events and caps strictly at 60', 
   assert.equal(events.length, MAX_ACTIVITY_EVENTS);
   assert.equal(events[0].message, 'Event 75');
   assert.equal(events[59].message, 'Event 16');
-  assert.match(formatActivityTime(events[0].timestamp), /^\d{2}:\d{2}:\d{2}$/);
+  assert.match(formatActivityTime(events[0].timestamp), /^(1[0-2]|[1-9]):\d{2}:\d{2} (AM|PM)$/);
+  assert.equal(formatActivityTime(new Date(2026, 11, 19, 0, 0, 0).getTime()), '12:00:00 AM');
+  assert.equal(formatActivityTime(new Date(2026, 11, 19, 12, 0, 0).getTime()), '12:00:00 PM');
+  assert.equal(formatActivityTime(new Date(2026, 11, 19, 13, 57, 9).getTime()), '1:57:09 PM');
   assert.equal(formatShortHandle('handle-1234567890abcdef'), '…90abcdef');
 });
 
@@ -381,14 +384,14 @@ test('compact call debug summary & vision frame meta format engine, latency, res
       { seq: 14, width: 768, height: 432, sentAt: sampleTime },
       'screen'
     ),
-    '#14 · Screen · 768×432 · 14:05:09'
+    '#14 · Screen · 768×432 · 2:05:09 PM'
   );
   assert.equal(
     formatCompactVisionFrameMeta(
       { seq: 3, width: 432, height: 768, sentAt: sampleTime },
       'camera'
     ),
-    '#3 · Cam · 432×768 · 14:05:09'
+    '#3 · Cam · 432×768 · 2:05:09 PM'
   );
 
   assert.deepEqual(

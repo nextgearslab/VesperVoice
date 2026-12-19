@@ -543,7 +543,7 @@ export function VisionTimelineDialog({
                   }}
                   aria-pressed={isSelected}
                   title={formatVisionFrameMeta(frame)}
-                  className={`group relative flex h-14 w-[84px] shrink-0 overflow-hidden rounded-lg border bg-[#08090B] transition-all focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
+                  className={`group relative flex h-14 w-[96px] shrink-0 overflow-hidden rounded-lg border bg-[#08090B] transition-all focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
                     isSelected
                       ? 'border-[#5865F2] ring-2 ring-[#5865F2]/55'
                       : 'border-white/10 opacity-75 hover:border-white/25 hover:opacity-100'
@@ -564,8 +564,8 @@ export function VisionTimelineDialog({
                   </span>
                   <span className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between bg-gradient-to-t from-black/85 via-black/60 to-transparent px-1.5 pt-2 pb-0.5 font-mono text-[10px] tabular-nums text-[#F2F3F5]">
                     <span>#{frame.frameNumber}</span>
-                    <span className="text-[9px] text-[#B5BAC1]">
-                      {formatVisionFrameTime(frame.timestamp).slice(0, 5)}
+                    <span className="whitespace-nowrap text-[9px] text-[#B5BAC1]">
+                      {formatVisionFrameTime(frame.timestamp, { includeSeconds: false })}
                     </span>
                   </span>
                 </button>
@@ -578,14 +578,14 @@ export function VisionTimelineDialog({
             <div className="flex min-w-0 items-center gap-2">
               <div
                 data-testid="vision-timeline-meta"
-                className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-canvas px-2.5 py-1 font-mono text-[11px] tabular-nums text-[#DBDEE1]"
+                className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-hairline bg-canvas px-2.5 py-1 font-mono text-[11px] tabular-nums text-[#DBDEE1]"
               >
                 {activeFrame.source === 'camera' ? (
                   <Camera className="h-3 w-3 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
                 ) : (
                   <Monitor className="h-3 w-3 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
                 )}
-                <span>{formatVisionFrameMeta(activeFrame)}</span>
+                <span className="truncate">{formatVisionFrameMeta(activeFrame)}</span>
               </div>
               <span className="hidden text-[11px] text-[#6D717A] lg:inline">
                 ←/→ scrub · Scroll or pinch to zoom · Drag to pan · Esc to close

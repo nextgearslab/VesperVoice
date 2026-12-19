@@ -117,14 +117,16 @@ export function filterActivityEvents(
 }
 
 /**
- * Formats an event timestamp as HH:MM:SS in 24-hour tabular format.
+ * Formats an event timestamp as 12-hour h:mm:ss AM/PM tabular format (e.g. "2:20:57 PM").
  */
 export function formatActivityTime(timestamp: number): string {
   const date = new Date(timestamp);
-  const hh = String(date.getHours()).padStart(2, '0');
+  const rawHours = date.getHours();
+  const period = rawHours >= 12 ? 'PM' : 'AM';
+  const hour12 = rawHours % 12 || 12;
   const mm = String(date.getMinutes()).padStart(2, '0');
   const ss = String(date.getSeconds()).padStart(2, '0');
-  return `${hh}:${mm}:${ss}`;
+  return `${hour12}:${mm}:${ss} ${period}`;
 }
 
 /**
