@@ -10,6 +10,10 @@ import {
   isDocumentPipSupported,
   MIC_ALERT_PIP_HEIGHT,
   PIP_BASE_BODY_CLASSES,
+  PIP_VISION_DEBUG_PREVIEW_EXTRA_HEIGHT,
+  PIP_VISION_DEBUG_TELEMETRY_EXTRA_HEIGHT,
+  resizePipWindowSafely,
+  type PipResizableWindowLike,
   type PipSourceDocumentLike,
   type PipTargetDocumentLike,
 } from './documentPip';
@@ -102,6 +106,92 @@ test('buildPipWindowOptions returns compact dimensions, expands for mic alerts, 
     width: 380,
     height: 191,
   });
+
+  // Vision & Debug expanded heights (telemetry-only vs with active AI Frame preview + mic alert)
+  assert.deepEqual(
+    buildPipWindowOptions({ isVisionDebugExpanded: true, hasVisionPreview: false }),
+    {
+      width: DEFAULT_PIP_WIDTH,
+      height: DEFAULT_PIP_HEIGHT + PIP_VISION_DEBUG_TELEMETRY_EXTRA_HEIGHT,
+    }
+  );
+
+  assert.deepEqual(
+    buildPipWindowOptions({ isVisionDebugExpanded: true, hasVisionPreview: true }),
+    {
+      width: DEFAULT_PIP_WIDTH,
+      height: DEFAULT_PIP_HEIGHT + PIP_VISION_DEBUG_PREVIEW_EXTRA_HEIGHT,
+    }
+  );
+
+  assert.deepEqual(
+    buildPipWindowOptions({
+      hasMicHealthAlert: true,
+      isVisionDebugExpanded: true,
+      hasVisionPreview: true,
+    }),
+    {
+      width: DEFAULT_PIP_WIDTH,
+      height: MIC_ALERT_PIP_HEIGHT + PIP_VISION_DEBUG_PREVIEW_EXTRA_HEIGHT,
+    }
+  );
+});
+
+test('resizePipWindowSafely prefers resizeBy, falls back to resizeTo, and swallows errors', () => {
+  assert.equal(resizePipWindowSafely(null, { width: 340, height: 264 }), false);
+  assert.equal(resizePipWindowSafely({ closed: true }, { width: 340, height: 264 }), false);
+
+  const calls: Array<{ method: string; a: number; b: number }> = [];
+  const byWin: PipResizableWindowLike = {
+    closed: false,
+    innerWidth: 340,
+    innerHeight: 176,
+    resizeBy(dx, dy) {
+      calls.push({ method: 'resizeBy', a: dx, b: dy });
+    },
+    resizeTo(w, h) {
+      calls.push({ method: 'resizeTo', a: w, b: h });
+    },
+  };
+  assert.equal(resizePipWindowSafely(byWin, { width: 340, height: 412 }), true);
+  assert.deepEqual(calls, [{ method: 'resizeBy', a: 0, b: 236 }]);
+
+  // Shrink back to compact
+  calls.length = 0;
+  byWin.innerHeight = 412;
+  assert.equal(resizePipWindowSafely(byWin, { width: 340, height: 176 }), true);
+  assert.deepEqual(calls, [{ method: 'resizeBy', a: 0, b: -236 }]);
+
+  // Fallback to resizeTo when resizeBy throws (preserving current user innerWidth + chrome)
+  calls.length = 0;
+  const fallbackWin: PipResizableWindowLike = {
+    closed: false,
+    innerWidth: 380,
+    innerHeight: 176,
+    outerWidth: 396,
+    outerHeight: 214,
+    resizeBy() {
+      throw new Error('Blocked');
+    },
+    resizeTo(w, h) {
+      calls.push({ method: 'resizeTo', a: w, b: h });
+    },
+  };
+  assert.equal(resizePipWindowSafely(fallbackWin, { width: 340, height: 264 }), true);
+  assert.deepEqual(calls, [{ method: 'resizeTo', a: 396, b: 302 }]);
+
+  // Returns false cleanly when both fail
+  const blockedWin: PipResizableWindowLike = {
+    closed: false,
+    innerHeight: 176,
+    resizeBy() {
+      throw new Error('Blocked');
+    },
+    resizeTo() {
+      throw new Error('Blocked');
+    },
+  };
+  assert.equal(resizePipWindowSafely(blockedWin, { width: 340, height: 264 }), false);
 });
 
 test('formatPipWindowTitle formats persona name and live call status cleanly', () => {

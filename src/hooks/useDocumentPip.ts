@@ -3,6 +3,7 @@ import {
   buildPipWindowOptions,
   copyStylesToPipDocument,
   isDocumentPipSupported,
+  resizePipWindowSafely,
   type WindowWithDocumentPip,
 } from '../utils/documentPip';
 
@@ -23,6 +24,7 @@ export interface UseDocumentPipOptions {
   title?: string;
   isActive?: boolean;
   hasMicHealthAlert?: boolean;
+  hasVisionPreview?: boolean;
   width?: number;
   height?: number;
 }
@@ -34,6 +36,7 @@ export interface UseDocumentPipResult {
   openPip: () => Promise<OpenPipResult>;
   closePip: () => void;
   togglePip: () => Promise<TogglePipResult>;
+  resizePipForVisionDebug: (expanded: boolean, hasVisionPreviewOverride?: boolean) => void;
   focusMainWindow: () => void;
   focusPipWindow: () => void;
 }
@@ -63,21 +66,25 @@ export function useDocumentPip(options?: UseDocumentPipOptions): UseDocumentPipR
   const title = options?.title ?? 'Vesper Voice';
   const isActive = options?.isActive ?? true;
   const hasMicHealthAlert = Boolean(options?.hasMicHealthAlert);
+  const hasVisionPreview = Boolean(options?.hasVisionPreview);
   const customWidth = options?.width;
   const customHeight = options?.height;
 
   const isSupported = isDocumentPipSupported();
   const [pipContainer, setPipContainer] = useState<HTMLElement | null>(null);
   const pipWindowRef = useRef<Window | null>(null);
+  const visionDebugExpandedRef = useRef<boolean>(false);
 
   const cleanupPipState = useCallback(() => {
     pipWindowRef.current = null;
+    visionDebugExpandedRef.current = false;
     setPipContainer(null);
   }, []);
 
   const closePip = useCallback(() => {
     const win = pipWindowRef.current;
     pipWindowRef.current = null;
+    visionDebugExpandedRef.current = false;
     setPipContainer(null);
     if (win && !win.closed) {
       try {
@@ -143,6 +150,7 @@ export function useDocumentPip(options?: UseDocumentPipOptions): UseDocumentPipR
       const openedWindow = await api.requestWindow(dims);
       pipWindow = openedWindow;
       pipWindowRef.current = openedWindow;
+      visionDebugExpandedRef.current = false;
       openedWindow.document.title = title;
 
       copyStylesToPipDocument(document, openedWindow.document);
@@ -195,6 +203,23 @@ export function useDocumentPip(options?: UseDocumentPipOptions): UseDocumentPipR
     };
   }, [closePip, openPip]);
 
+  const resizePipForVisionDebug = useCallback(
+    (expanded: boolean, hasVisionPreviewOverride?: boolean) => {
+      visionDebugExpandedRef.current = expanded;
+      const win = pipWindowRef.current;
+      if (!win || win.closed) return;
+      const target = buildPipWindowOptions({
+        hasMicHealthAlert,
+        isVisionDebugExpanded: expanded,
+        hasVisionPreview: hasVisionPreviewOverride ?? hasVisionPreview,
+        width: customWidth,
+        height: customHeight,
+      });
+      resizePipWindowSafely(win, target);
+    },
+    [customHeight, customWidth, hasMicHealthAlert, hasVisionPreview]
+  );
+
   // Keep PiP window title live-synced as persona or call status changes
   useEffect(() => {
     const win = pipWindowRef.current;
@@ -203,25 +228,19 @@ export function useDocumentPip(options?: UseDocumentPipOptions): UseDocumentPipR
     }
   }, [pipContainer, title]);
 
-  // Adjust pop-out height gently if micHealth banner appears/clears while already open
+  // Adjust pop-out height gently if micHealth banner or vision preview changes while open
   useEffect(() => {
     const win = pipWindowRef.current;
     if (!win || win.closed) return;
     const target = buildPipWindowOptions({
       hasMicHealthAlert,
+      isVisionDebugExpanded: visionDebugExpandedRef.current,
+      hasVisionPreview,
       width: customWidth,
       height: customHeight,
     });
-    try {
-      const chromeWidth = Math.max(0, (win.outerWidth || target.width) - (win.innerWidth || target.width));
-      const chromeHeight = Math.max(0, (win.outerHeight || target.height) - (win.innerHeight || target.height));
-      if (typeof win.resizeTo === 'function') {
-        win.resizeTo(target.width + chromeWidth, target.height + chromeHeight);
-      }
-    } catch {
-      // Ignore if browser disallows programmatic resize
-    }
-  }, [customHeight, customWidth, hasMicHealthAlert, pipContainer]);
+    resizePipWindowSafely(win, target);
+  }, [customHeight, customWidth, hasMicHealthAlert, hasVisionPreview, pipContainer]);
 
   // Automatically close pop-out when the active call ends
   useEffect(() => {
@@ -249,6 +268,7 @@ export function useDocumentPip(options?: UseDocumentPipOptions): UseDocumentPipR
     openPip,
     closePip,
     togglePip,
+    resizePipForVisionDebug,
     focusMainWindow,
     focusPipWindow,
   };

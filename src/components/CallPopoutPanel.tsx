@@ -1,7 +1,11 @@
 import {
+  Activity,
   AlertTriangle,
   ArrowUpRight,
   Camera,
+  ChevronDown,
+  ChevronUp,
+  Eye,
   Loader2,
   Mic,
   MicOff,
@@ -13,9 +17,10 @@ import {
   VideoOff,
   Zap,
 } from 'lucide-react';
+import { useId, useState } from 'react';
 import type { CallPhase, CallStatus } from '../hooks/useLiveVoiceCall';
 import { formatPipCallDuration } from '../utils/documentPip';
-import type { VisionWatchSource } from '../utils/imageFrame';
+import type { TransmittedVisionFrame, VisionWatchSource } from '../utils/imageFrame';
 import type { MicHealthWarning } from '../utils/micWatchdog';
 import { formatMiniCallStatus } from '../utils/persistentCall';
 import type { Persona } from '../utils/personaStorage';
@@ -26,6 +31,7 @@ import {
   MODEL_AUDIBLE_THRESHOLD,
 } from '../utils/telemetry';
 import { hexToRgba } from '../utils/visualizerMath';
+import { CompactVisionDebugDrawer } from './CompactVisionDebugDrawer';
 import { PersonaAvatar } from './PersonaAvatar';
 
 export interface CallPopoutPanelProps {
@@ -37,6 +43,13 @@ export interface CallPopoutPanelProps {
   pushToTalkEnabled: boolean;
   isPttHolding: boolean;
   watchSource: VisionWatchSource | null;
+  lastSentFrame?: TransmittedVisionFrame | null;
+  skippedVisionFrames?: number;
+  lastResponseLatencyMs?: number | null;
+  hasResumptionHandle?: boolean;
+  goAwaySecondsLeft?: number | null;
+  lastServerPacketAgoSec?: number | null;
+  lastServerPacketTone?: 'dim' | 'normal' | 'amber';
   isSnappingScreen: boolean;
   userLevel: number;
   userClipping: boolean;
@@ -45,6 +58,7 @@ export interface CallPopoutPanelProps {
   micHealth?: MicHealthWarning | null;
   isReconnectingMic?: boolean;
   onReconnectMic?: () => void;
+  onResizeForVisionDebug?: (expanded: boolean, hasVisionPreview: boolean) => void;
   onToggleMute: () => void;
   onSetPttHolding: (holding: boolean) => void;
   onSnapScreen: () => void;
@@ -68,6 +82,13 @@ export function CallPopoutPanel({
   pushToTalkEnabled,
   isPttHolding,
   watchSource,
+  lastSentFrame = null,
+  skippedVisionFrames = 0,
+  lastResponseLatencyMs = null,
+  hasResumptionHandle = false,
+  goAwaySecondsLeft = null,
+  lastServerPacketAgoSec = null,
+  lastServerPacketTone = 'dim',
   isSnappingScreen,
   userLevel,
   userClipping,
@@ -76,6 +97,7 @@ export function CallPopoutPanel({
   micHealth = null,
   isReconnectingMic = false,
   onReconnectMic,
+  onResizeForVisionDebug,
   onToggleMute,
   onSetPttHolding,
   onSnapScreen,
@@ -84,6 +106,9 @@ export function CallPopoutPanel({
   onFocusMainWindow,
   onEndCall,
 }: CallPopoutPanelProps) {
+  const [isVisionDebugExpanded, setIsVisionDebugExpanded] = useState(false);
+  const debugDrawerId = useId();
+
   const isDuplex = voiceMode === 'duplex1';
   const personaTalking = modelLevel > MODEL_AUDIBLE_THRESHOLD;
   const userTalking = !isMuted && userLevel >= MIC_SPEECH_THRESHOLD;
@@ -93,7 +118,14 @@ export function CallPopoutPanel({
   const isWatchingScreen = watchSource === 'screen';
   const isWatchingCamera = watchSource === 'camera';
   const isVisionActive = watchSource !== null;
+  const hasVisionPreview = isVisionActive && lastSentFrame !== null;
   const canUseVision = status === 'connected';
+
+  const handleToggleVisionDebug = () => {
+    const nextExpanded = !isVisionDebugExpanded;
+    setIsVisionDebugExpanded(nextExpanded);
+    onResizeForVisionDebug?.(nextExpanded, hasVisionPreview);
+  };
 
   const modelPercent = Math.min(100, Math.max(0, Math.round(modelLevel * 100)));
   const userPercent = !isMuted ? Math.min(100, Math.max(0, Math.round(userLevel * 100))) : 0;
@@ -155,8 +187,8 @@ export function CallPopoutPanel({
       }}
       className="flex h-full w-full flex-col justify-between gap-2 overflow-y-auto bg-[#141517] p-3 text-[#F2F3F5] select-none"
     >
-      {/* Top Row: Persona Avatar + Live Status + HH:MM:SS Duration */}
-      <div className="flex items-center justify-between gap-2">
+      {/* Top Row: Persona Avatar + Live Status + Vision/Debug Toggle + HH:MM:SS Duration */}
+      <div className="flex shrink-0 items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2.5">
           <div className="relative flex h-9 w-9 shrink-0 items-center justify-center">
             <div
@@ -229,16 +261,44 @@ export function CallPopoutPanel({
           </div>
         </div>
 
-        <span
-          data-testid="popout-duration"
-          className="shrink-0 rounded-md border border-white/[0.06] bg-[#1E1F22] px-2 py-1 font-mono text-[11px] font-medium tabular-nums text-[#B5BAC1] whitespace-nowrap"
-        >
-          {durationLabel}
-        </span>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={handleToggleVisionDebug}
+            aria-expanded={isVisionDebugExpanded}
+            aria-controls={debugDrawerId}
+            aria-label={isVisionDebugExpanded ? 'Hide Vision and Debug' : 'Show Vision and Debug'}
+            title="Vision & Debug"
+            data-testid="popout-vision-debug-toggle"
+            className={`inline-flex h-[26px] shrink-0 items-center gap-0.5 rounded-md border px-1.5 text-[10px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
+              isVisionDebugExpanded
+                ? 'border-[#5865F2]/55 bg-[#1D2030] text-[#E3E7FF]'
+                : 'border-white/[0.06] bg-[#1E1F22] text-[#B5BAC1] hover:bg-[#2B2D31] hover:text-white'
+            }`}
+          >
+            {isVisionActive ? (
+              <Eye className="h-3 w-3 shrink-0 text-[#57F287]" aria-hidden="true" />
+            ) : (
+              <Activity className="h-3 w-3 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+            )}
+            {isVisionDebugExpanded ? (
+              <ChevronUp className="h-3 w-3 shrink-0 text-[#949BA4]" aria-hidden="true" />
+            ) : (
+              <ChevronDown className="h-3 w-3 shrink-0 text-[#949BA4]" aria-hidden="true" />
+            )}
+          </button>
+
+          <span
+            data-testid="popout-duration"
+            className="shrink-0 rounded-md border border-white/[0.06] bg-[#1E1F22] px-2 py-1 font-mono text-[11px] font-medium tabular-nums text-[#B5BAC1] whitespace-nowrap"
+          >
+            {durationLabel}
+          </span>
+        </div>
       </div>
 
       {/* Subtle Live Audio Level Strip (AI Output + Mic Input) */}
-      <div className="grid grid-cols-2 gap-2 rounded-xl border border-white/[0.06] bg-[#1E1F22]/90 px-2.5 py-1.5">
+      <div className="grid shrink-0 grid-cols-2 gap-2 rounded-xl border border-white/[0.06] bg-[#1E1F22]/90 px-2.5 py-1.5">
         <div className="flex items-center gap-1.5">
           <span className="shrink-0 text-[10px] font-medium text-[#8B909A]">AI</span>
           <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#2B2D31]">
@@ -269,7 +329,7 @@ export function CallPopoutPanel({
           role="status"
           aria-live="polite"
           data-testid="popout-mic-health-banner"
-          className="flex items-center justify-between gap-2 rounded-xl border border-[#F0B232]/40 bg-[#262014] px-2.5 py-1.5 text-[11px] text-[#FCE4B3]"
+          className="flex shrink-0 items-center justify-between gap-2 rounded-xl border border-[#F0B232]/40 bg-[#262014] px-2.5 py-1.5 text-[11px] text-[#FCE4B3]"
         >
           <div className="flex min-w-0 items-center gap-1.5">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[#F0B232]" aria-hidden="true" />
@@ -292,8 +352,25 @@ export function CallPopoutPanel({
         </div>
       )}
 
+      {/* Collapsed-by-Default Vision & Debug Drawer */}
+      {isVisionDebugExpanded && (
+        <CompactVisionDebugDrawer
+          id={debugDrawerId}
+          testIdPrefix="popout"
+          voiceMode={voiceMode}
+          watchSource={watchSource}
+          lastSentFrame={lastSentFrame}
+          skippedVisionFrames={skippedVisionFrames}
+          lastResponseLatencyMs={lastResponseLatencyMs}
+          hasResumptionHandle={hasResumptionHandle}
+          goAwaySecondsLeft={goAwaySecondsLeft}
+          lastServerPacketAgoSec={lastServerPacketAgoSec}
+          lastServerPacketTone={lastServerPacketTone}
+        />
+      )}
+
       {/* Compact 5-Action Control Row */}
-      <div className="grid grid-cols-5 gap-1.5">
+      <div className="grid shrink-0 grid-cols-5 gap-1.5">
         {/* Mute / Unmute / Push-to-Talk */}
         <button
           type="button"

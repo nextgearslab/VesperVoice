@@ -20,8 +20,20 @@ export interface PipWindowOptions {
 
 export interface PipWindowOptionsInput {
   hasMicHealthAlert?: boolean;
+  isVisionDebugExpanded?: boolean;
+  hasVisionPreview?: boolean;
   width?: number;
   height?: number;
+}
+
+export interface PipResizableWindowLike {
+  closed?: boolean;
+  innerWidth?: number;
+  innerHeight?: number;
+  outerWidth?: number;
+  outerHeight?: number;
+  resizeBy?: (deltaX: number, deltaY: number) => void;
+  resizeTo?: (width: number, height: number) => void;
 }
 
 export interface PipCssRuleLike {
@@ -78,6 +90,8 @@ export interface CopyStylesResult {
 export const DEFAULT_PIP_WIDTH = 340;
 export const DEFAULT_PIP_HEIGHT = 176;
 export const MIC_ALERT_PIP_HEIGHT = 220;
+export const PIP_VISION_DEBUG_TELEMETRY_EXTRA_HEIGHT = 88;
+export const PIP_VISION_DEBUG_PREVIEW_EXTRA_HEIGHT = 236;
 
 const MIN_PIP_WIDTH = 280;
 const MAX_PIP_WIDTH = 640;
@@ -133,15 +147,21 @@ export function isDocumentPipSupported(
 
 /**
  * Returns compact floating strip dimensions for `documentPictureInPicture.requestWindow`.
- * Expands slightly when a hardware mic health alert is active so the inline
- * Reconnect Mic bar fits cleanly without clipping.
+ * Expands cleanly when a hardware mic health alert or the Vision & Debug drawer is open
+ * so content fits without clipping.
  */
 export function buildPipWindowOptions(
   input?: PipWindowOptionsInput
 ): PipWindowOptions {
-  const defaultHeight = input?.hasMicHealthAlert
+  let defaultHeight = input?.hasMicHealthAlert
     ? MIC_ALERT_PIP_HEIGHT
     : DEFAULT_PIP_HEIGHT;
+
+  if (input?.isVisionDebugExpanded) {
+    defaultHeight += input.hasVisionPreview
+      ? PIP_VISION_DEBUG_PREVIEW_EXTRA_HEIGHT
+      : PIP_VISION_DEBUG_TELEMETRY_EXTRA_HEIGHT;
+  }
 
   const rawWidth = input?.width ?? DEFAULT_PIP_WIDTH;
   const rawHeight = input?.height ?? defaultHeight;
@@ -150,6 +170,63 @@ export function buildPipWindowOptions(
     width: clampInt(rawWidth, MIN_PIP_WIDTH, MAX_PIP_WIDTH),
     height: clampInt(rawHeight, MIN_PIP_HEIGHT, MAX_PIP_HEIGHT),
   };
+}
+
+/**
+ * Smoothly adjusts an open Document PiP window height inside a user gesture or
+ * state transition, preferring `resizeBy(0, deltaY)` to preserve user-chosen width
+ * and OS window chrome, falling back to `resizeTo`, and swallowing browser clamp errors.
+ */
+export function resizePipWindowSafely(
+  win: PipResizableWindowLike | null | undefined,
+  target: PipWindowOptions
+): boolean {
+  if (!win || win.closed) {
+    return false;
+  }
+
+  const hasValidInnerHeight =
+    typeof win.innerHeight === 'number' &&
+    Number.isFinite(win.innerHeight) &&
+    win.innerHeight > 0;
+
+  if (typeof win.resizeBy === 'function' && hasValidInnerHeight) {
+    const deltaY = Math.round(target.height - (win.innerHeight as number));
+    if (deltaY === 0) {
+      return true;
+    }
+    try {
+      win.resizeBy(0, deltaY);
+      return true;
+    } catch {
+      // Fall through to resizeTo fallback
+    }
+  }
+
+  if (typeof win.resizeTo === 'function') {
+    try {
+      const currentInnerW =
+        typeof win.innerWidth === 'number' &&
+        Number.isFinite(win.innerWidth) &&
+        win.innerWidth > 0
+          ? win.innerWidth
+          : target.width;
+      const currentInnerH = hasValidInnerHeight
+        ? (win.innerHeight as number)
+        : target.height;
+      const chromeWidth = Math.max(0, (win.outerWidth || currentInnerW) - currentInnerW);
+      const chromeHeight = Math.max(0, (win.outerHeight || currentInnerH) - currentInnerH);
+      win.resizeTo(
+        Math.round(currentInnerW + chromeWidth),
+        Math.round(target.height + chromeHeight)
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
 }
 
 /**

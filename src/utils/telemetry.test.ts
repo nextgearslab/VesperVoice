@@ -21,10 +21,13 @@ import {
   VISION_ZOOM_MIN,
 } from './imageFrame';
 import {
+  buildCompactCallDebugSummary,
   classifyMicMeterZone,
   detectTokenCompressionDrop,
   evaluateLastServerPacketState,
   evaluateWaitingOnGoogleState,
+  formatCompactVisionDedupLabel,
+  formatCompactVisionFrameMeta,
   formatContextGaugeLabel,
   formatLatencyMs,
   formatPlainEnglishError,
@@ -366,4 +369,91 @@ test('fullscreen vision zoom and pan helpers clamp smoothly across Fit/100%..400
     x: -120,
     y: 80,
   });
+});
+
+test('compact call debug summary & vision frame meta format engine, latency, resume, packet, and dedup stats', () => {
+  assert.equal(formatCompactVisionDedupLabel(0), 'Skipped 0 · ~0 tok saved');
+  assert.equal(formatCompactVisionDedupLabel(12), 'Skipped 12 · ~3.1k tok saved');
+
+  const sampleTime = new Date(2026, 11, 19, 14, 5, 9).getTime();
+  assert.equal(
+    formatCompactVisionFrameMeta(
+      { seq: 14, width: 768, height: 432, sentAt: sampleTime },
+      'screen'
+    ),
+    '#14 · Screen · 768×432 · 14:05:09'
+  );
+  assert.equal(
+    formatCompactVisionFrameMeta(
+      { seq: 3, width: 432, height: 768, sentAt: sampleTime },
+      'camera'
+    ),
+    '#3 · Cam · 432×768 · 14:05:09'
+  );
+
+  assert.deepEqual(
+    buildCompactCallDebugSummary({
+      voiceMode: 'live1',
+      lastResponseLatencyMs: 410,
+      hasResumptionHandle: true,
+      goAwaySecondsLeft: null,
+      lastServerPacketAgoSec: 2,
+      lastServerPacketTone: 'dim',
+      watchSource: 'screen',
+      skippedVisionFrames: 12,
+    }),
+    {
+      engineLabel: 'Live 1',
+      latencyLabel: '410ms',
+      sessionStatusLabel: 'Resume Ready',
+      sessionStatusTone: 'good',
+      packetAgeLabel: 'Packet 2s',
+      packetTone: 'dim',
+      visionDedupLabel: 'Skipped 12 · ~3.1k tok saved',
+    }
+  );
+
+  assert.deepEqual(
+    buildCompactCallDebugSummary({
+      voiceMode: 'live1',
+      lastResponseLatencyMs: null,
+      hasResumptionHandle: false,
+      goAwaySecondsLeft: 18,
+      lastServerPacketAgoSec: 11,
+      lastServerPacketTone: 'amber',
+      watchSource: null,
+      skippedVisionFrames: 9,
+    }),
+    {
+      engineLabel: 'Live 1',
+      latencyLabel: '—',
+      sessionStatusLabel: 'Rollover 18s',
+      sessionStatusTone: 'amber',
+      packetAgeLabel: 'Packet 11s',
+      packetTone: 'amber',
+      visionDedupLabel: null,
+    }
+  );
+
+  assert.deepEqual(
+    buildCompactCallDebugSummary({
+      voiceMode: 'duplex1',
+      lastResponseLatencyMs: 1250,
+      hasResumptionHandle: false,
+      goAwaySecondsLeft: null,
+      lastServerPacketAgoSec: null,
+      lastServerPacketTone: 'dim',
+      watchSource: 'camera',
+      skippedVisionFrames: 0,
+    }),
+    {
+      engineLabel: 'Duplex 1',
+      latencyLabel: '1.3s',
+      sessionStatusLabel: '15m cap',
+      sessionStatusTone: 'muted',
+      packetAgeLabel: 'Packet —',
+      packetTone: 'dim',
+      visionDedupLabel: 'Skipped 0 · ~0 tok saved',
+    }
+  );
 });

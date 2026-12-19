@@ -1,8 +1,10 @@
 import {
+  Activity,
   AlertTriangle,
   ArrowUpRight,
   ChevronDown,
   ChevronUp,
+  Eye,
   GripVertical,
   Loader2,
   Mic,
@@ -15,6 +17,7 @@ import {
 import {
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -24,7 +27,7 @@ import {
 } from 'react';
 import type { CallPhase } from '../hooks/useLiveVoiceCall';
 import { formatCallDuration } from '../utils/captions';
-import type { VisionWatchSource } from '../utils/imageFrame';
+import type { TransmittedVisionFrame, VisionWatchSource } from '../utils/imageFrame';
 import type { MicHealthWarning } from '../utils/micWatchdog';
 import {
   clampMiniCallPanelPosition,
@@ -37,8 +40,10 @@ import {
 } from '../utils/miniCallPanel';
 import { formatMiniCallStatus } from '../utils/persistentCall';
 import type { Persona } from '../utils/personaStorage';
+import type { VoiceEngineMode } from '../utils/settingsStorage';
 import { MIC_SPEECH_THRESHOLD, MODEL_AUDIBLE_THRESHOLD } from '../utils/telemetry';
 import { hexToRgba } from '../utils/visualizerMath';
+import { CompactVisionDebugDrawer } from './CompactVisionDebugDrawer';
 import { PersonaAvatar } from './PersonaAvatar';
 
 interface DragSession {
@@ -55,6 +60,7 @@ interface DragSession {
 
 export interface ActiveCallMiniPanelProps {
   persona: Persona;
+  voiceMode?: VoiceEngineMode;
   callPhase: CallPhase;
   isMuted: boolean;
   pushToTalkEnabled: boolean;
@@ -63,6 +69,13 @@ export interface ActiveCallMiniPanelProps {
   modelLevel: number;
   durationSeconds: number;
   watchSource: VisionWatchSource | null;
+  lastSentFrame?: TransmittedVisionFrame | null;
+  skippedVisionFrames?: number;
+  lastResponseLatencyMs?: number | null;
+  hasResumptionHandle?: boolean;
+  goAwaySecondsLeft?: number | null;
+  lastServerPacketAgoSec?: number | null;
+  lastServerPacketTone?: 'dim' | 'normal' | 'amber';
   micHealth?: MicHealthWarning | null;
   isReconnectingMic?: boolean;
   onReconnectMic?: () => void;
@@ -81,6 +94,7 @@ export interface ActiveCallMiniPanelProps {
  */
 export function ActiveCallMiniPanel({
   persona,
+  voiceMode = 'live1',
   callPhase,
   isMuted,
   pushToTalkEnabled,
@@ -89,6 +103,13 @@ export function ActiveCallMiniPanel({
   modelLevel,
   durationSeconds,
   watchSource,
+  lastSentFrame = null,
+  skippedVisionFrames = 0,
+  lastResponseLatencyMs = null,
+  hasResumptionHandle = false,
+  goAwaySecondsLeft = null,
+  lastServerPacketAgoSec = null,
+  lastServerPacketTone = 'dim',
   micHealth = null,
   isReconnectingMic = false,
   onReconnectMic,
@@ -99,6 +120,9 @@ export function ActiveCallMiniPanel({
 }: ActiveCallMiniPanelProps) {
   const [panelState, setPanelState] = useState<MiniCallPanelState>(() => loadMiniCallPanelState());
   const [isDragging, setIsDragging] = useState(false);
+  const [isVisionDebugExpanded, setIsVisionDebugExpanded] = useState(false);
+  const desktopDebugDrawerId = useId();
+  const mobileDebugDrawerId = useId();
 
   const panelRef = useRef<HTMLElement | null>(null);
   const dragSessionRef = useRef<DragSession | null>(null);
@@ -134,10 +158,30 @@ export function ActiveCallMiniPanel({
     }
   }, []);
 
-  // Re-clamp on mount and whenever panel dimensions change (collapse/expand or mic alert)
+  // Re-clamp on mount and whenever panel dimensions change (collapse/expand, Vision & Debug drawer, or mic alert)
   useLayoutEffect(() => {
     clampCurrentPositionToViewport();
-  }, [panelState.collapsed, micHealth !== null, clampCurrentPositionToViewport]);
+  }, [
+    panelState.collapsed,
+    isVisionDebugExpanded,
+    watchSource !== null,
+    lastSentFrame?.seq ?? 0,
+    micHealth !== null,
+    clampCurrentPositionToViewport,
+  ]);
+
+  // Observe card box size changes (e.g. expanded drawer / loaded AI frame thumbnail) so a dragged
+  // panel near the bottom edge always stays cleanly clamped inside the viewport
+  useEffect(() => {
+    const el = panelRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (dragSessionRef.current?.isDragging) return;
+      clampCurrentPositionToViewport();
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [clampCurrentPositionToViewport]);
 
   // Re-clamp strictly within viewport on window resize
   useEffect(() => {
@@ -571,16 +615,63 @@ export function ActiveCallMiniPanel({
               </div>
             )}
 
-            {/* Dedicated 1-Click Return to Call Action */}
-            <button
-              type="button"
-              onClick={onReturnToCall}
-              data-testid="mini-call-return-button"
-              className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-xl border border-[#23A55A]/35 bg-[#182B20]/90 px-3 text-xs font-semibold text-[#B8F5CC] transition-colors hover:border-[#23A55A]/55 hover:bg-[#1E3628] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#23A55A]"
-            >
-              <span>Return to Call</span>
-              <ArrowUpRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            </button>
+            {/* Dedicated 1-Click Return to Call + Collapsed-by-Default Vision & Debug Toggle */}
+            <div className="flex items-center gap-1.5" data-no-drag="true">
+              <button
+                type="button"
+                onClick={onReturnToCall}
+                data-testid="mini-call-return-button"
+                className="inline-flex h-8 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-xl border border-[#23A55A]/35 bg-[#182B20]/90 px-3 text-xs font-semibold text-[#B8F5CC] transition-colors hover:border-[#23A55A]/55 hover:bg-[#1E3628] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#23A55A]"
+              >
+                <span className="truncate">Return to Call</span>
+                <ArrowUpRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsVisionDebugExpanded((prev) => !prev)}
+                aria-expanded={isVisionDebugExpanded}
+                aria-controls={desktopDebugDrawerId}
+                aria-label={
+                  isVisionDebugExpanded ? 'Hide Vision and Debug' : 'Show Vision and Debug'
+                }
+                title="Vision & Debug"
+                data-testid="mini-call-vision-debug-toggle"
+                className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap ${
+                  isVisionDebugExpanded
+                    ? 'border-[#5865F2]/55 bg-[#1D2030] text-[#E3E7FF]'
+                    : 'border-hairline bg-elevated/90 text-[#B5BAC1] hover:bg-elevated-2 hover:text-white'
+                }`}
+              >
+                {watchSource !== null ? (
+                  <Eye className="h-3.5 w-3.5 shrink-0 text-[#57F287]" aria-hidden="true" />
+                ) : (
+                  <Activity className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                )}
+                <span>{watchSource !== null ? 'Vision' : 'Debug'}</span>
+                {isVisionDebugExpanded ? (
+                  <ChevronUp className="h-3 w-3 shrink-0 text-[#949BA4]" aria-hidden="true" />
+                ) : (
+                  <ChevronDown className="h-3 w-3 shrink-0 text-[#949BA4]" aria-hidden="true" />
+                )}
+              </button>
+            </div>
+
+            {isVisionDebugExpanded && (
+              <CompactVisionDebugDrawer
+                id={desktopDebugDrawerId}
+                testIdPrefix="mini-call"
+                voiceMode={voiceMode}
+                watchSource={watchSource}
+                lastSentFrame={lastSentFrame}
+                skippedVisionFrames={skippedVisionFrames}
+                lastResponseLatencyMs={lastResponseLatencyMs}
+                hasResumptionHandle={hasResumptionHandle}
+                goAwaySecondsLeft={goAwaySecondsLeft}
+                lastServerPacketAgoSec={lastServerPacketAgoSec}
+                lastServerPacketTone={lastServerPacketTone}
+              />
+            )}
           </>
         )}
       </aside>
@@ -601,6 +692,21 @@ export function ActiveCallMiniPanel({
         }}
         className="vesper-frost-dock animate-stage-reveal safe-area-bottom relative z-20 flex shrink-0 flex-col gap-2 border-t bg-sidebar/95 px-3 pt-2 backdrop-blur-xl md:hidden"
       >
+        {isVisionDebugExpanded && (
+          <CompactVisionDebugDrawer
+            id={mobileDebugDrawerId}
+            testIdPrefix="mini-bar"
+            voiceMode={voiceMode}
+            watchSource={watchSource}
+            lastSentFrame={lastSentFrame}
+            skippedVisionFrames={skippedVisionFrames}
+            lastResponseLatencyMs={lastResponseLatencyMs}
+            hasResumptionHandle={hasResumptionHandle}
+            goAwaySecondsLeft={goAwaySecondsLeft}
+            lastServerPacketAgoSec={lastServerPacketAgoSec}
+            lastServerPacketTone={lastServerPacketTone}
+          />
+        )}
         {micHealth !== null && onReconnectMic && (
           <div
             role="status"
@@ -696,6 +802,27 @@ export function ActiveCallMiniPanel({
         </button>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setIsVisionDebugExpanded((prev) => !prev)}
+            aria-expanded={isVisionDebugExpanded}
+            aria-controls={mobileDebugDrawerId}
+            aria-label={isVisionDebugExpanded ? 'Hide Vision and Debug' : 'Show Vision and Debug'}
+            title="Vision & Debug"
+            data-testid="mini-bar-vision-debug-toggle"
+            className={`inline-flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+              isVisionDebugExpanded
+                ? 'border-[#5865F2]/55 bg-[#1D2030] text-[#E3E7FF]'
+                : 'border-hairline bg-elevated text-[#B5BAC1] hover:bg-elevated-2 hover:text-white'
+            }`}
+          >
+            {watchSource !== null ? (
+              <Eye className="h-3.5 w-3.5 text-[#57F287]" aria-hidden="true" />
+            ) : (
+              <Activity className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
+            )}
+          </button>
+
           <button
             type="button"
             onClick={onReturnToCall}

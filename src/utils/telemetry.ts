@@ -444,3 +444,119 @@ export function formatPlainEnglishError(
     action: 'reconnect',
   };
 }
+
+const COMPACT_VISION_TOKENS_PER_FRAME = 258;
+
+export interface CompactCallDebugInput {
+  voiceMode: 'live1' | 'duplex1';
+  lastResponseLatencyMs: number | null;
+  hasResumptionHandle: boolean;
+  goAwaySecondsLeft: number | null;
+  lastServerPacketAgoSec: number | null;
+  lastServerPacketTone: 'dim' | 'normal' | 'amber';
+  watchSource: 'screen' | 'camera' | null;
+  skippedVisionFrames: number;
+}
+
+export interface CompactCallDebugSummary {
+  engineLabel: 'Live 1' | 'Duplex 1';
+  latencyLabel: string;
+  sessionStatusLabel: string;
+  sessionStatusTone: 'good' | 'amber' | 'muted';
+  packetAgeLabel: string;
+  packetTone: 'dim' | 'normal' | 'amber';
+  visionDedupLabel: string | null;
+}
+
+export interface CompactVisionFrameMetaInput {
+  seq: number;
+  width: number;
+  height: number;
+  sentAt: number;
+}
+
+/**
+ * Formats a concise single-line dedup readout for mini/PiP Vision & Debug panels,
+ * e.g. `Skipped 12 · ~3.1k tok saved` or `Skipped 0 · ~0 tok saved`.
+ */
+export function formatCompactVisionDedupLabel(skippedFrameCount: number): string {
+  const safeCount =
+    Number.isFinite(skippedFrameCount) && skippedFrameCount > 0
+      ? Math.floor(skippedFrameCount)
+      : 0;
+  const savedTokens = safeCount * COMPACT_VISION_TOKENS_PER_FRAME;
+  return `Skipped ${safeCount} · ~${formatCompactTokenCount(savedTokens)} tok saved`;
+}
+
+/**
+ * Formats compact metadata for the latest transmitted AI Frame inside mini/PiP panels:
+ * `#seq · Screen/Cam · W×H · HH:MM:SS`
+ */
+export function formatCompactVisionFrameMeta(
+  frame: CompactVisionFrameMetaInput,
+  watchSource: 'screen' | 'camera' | null
+): string {
+  const seq = Number.isFinite(frame.seq) && frame.seq > 0 ? Math.floor(frame.seq) : 1;
+  const sourceLabel = watchSource === 'camera' ? 'Cam' : 'Screen';
+  const width = Number.isFinite(frame.width) && frame.width > 0 ? Math.round(frame.width) : 0;
+  const height = Number.isFinite(frame.height) && frame.height > 0 ? Math.round(frame.height) : 0;
+  const date = new Date(frame.sentAt);
+  const timeLabel = Number.isFinite(date.getTime())
+    ? [date.getHours(), date.getMinutes(), date.getSeconds()]
+        .map((part) => String(part).padStart(2, '0'))
+        .join(':')
+    : '00:00:00';
+  return `#${seq} · ${sourceLabel} · ${width}×${height} · ${timeLabel}`;
+}
+
+/**
+ * Builds a concise 1-2 line telemetry summary reusing existing live call state
+ * for the collapsed-by-default Vision & Debug drawer in mini and PiP call panels.
+ */
+export function buildCompactCallDebugSummary(
+  input: CompactCallDebugInput
+): CompactCallDebugSummary {
+  const isDuplex = input.voiceMode === 'duplex1';
+  const engineLabel = isDuplex ? 'Duplex 1' : 'Live 1';
+  const latencyLabel = formatLatencyMs(input.lastResponseLatencyMs) ?? '—';
+
+  let sessionStatusLabel: string;
+  let sessionStatusTone: 'good' | 'amber' | 'muted';
+
+  if (isDuplex) {
+    sessionStatusLabel = '15m cap';
+    sessionStatusTone = 'muted';
+  } else if (
+    input.goAwaySecondsLeft !== null &&
+    Number.isFinite(input.goAwaySecondsLeft)
+  ) {
+    sessionStatusLabel = `Rollover ${Math.max(0, Math.round(input.goAwaySecondsLeft))}s`;
+    sessionStatusTone = 'amber';
+  } else if (input.hasResumptionHandle) {
+    sessionStatusLabel = 'Resume Ready';
+    sessionStatusTone = 'good';
+  } else {
+    sessionStatusLabel = 'Resume pending';
+    sessionStatusTone = 'muted';
+  }
+
+  const packetAgeLabel =
+    input.lastServerPacketAgoSec !== null && Number.isFinite(input.lastServerPacketAgoSec)
+      ? `Packet ${Math.max(0, Math.floor(input.lastServerPacketAgoSec))}s`
+      : 'Packet —';
+
+  const visionDedupLabel =
+    input.watchSource !== null
+      ? formatCompactVisionDedupLabel(input.skippedVisionFrames)
+      : null;
+
+  return {
+    engineLabel,
+    latencyLabel,
+    sessionStatusLabel,
+    sessionStatusTone,
+    packetAgeLabel,
+    packetTone: input.lastServerPacketTone,
+    visionDedupLabel,
+  };
+}

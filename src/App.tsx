@@ -1111,6 +1111,7 @@ export default function App() {
   const documentPip = useDocumentPip({
     title: formatPipWindowTitle(resolvedCallPersona.name, callPhase),
     hasMicHealthAlert: micHealth !== null,
+    hasVisionPreview: watchSource !== null && lastSentFrame !== null,
     isActive: isCallActive,
   });
 
@@ -5124,6 +5125,7 @@ export default function App() {
         {isBrowsingOtherDuringCall && (
           <ActiveCallMiniPanel
             persona={resolvedCallPersona}
+            voiceMode={voiceMode}
             callPhase={callPhase}
             isMuted={isMuted}
             pushToTalkEnabled={pushToTalkEnabled}
@@ -5132,6 +5134,13 @@ export default function App() {
             modelLevel={modelLevel}
             durationSeconds={durationSeconds}
             watchSource={watchSource}
+            lastSentFrame={lastSentFrame}
+            skippedVisionFrames={skippedVisionFrames}
+            lastResponseLatencyMs={lastResponseLatencyMs}
+            hasResumptionHandle={hasResumptionHandle}
+            goAwaySecondsLeft={goAwaySecondsLeft}
+            lastServerPacketAgoSec={lastServerPacketAgoSec}
+            lastServerPacketTone={lastServerPacketTone}
             micHealth={micHealth}
             isReconnectingMic={isReconnectingMic}
             onReconnectMic={() => void reconnectMic()}
@@ -5642,6 +5651,13 @@ export default function App() {
             pushToTalkEnabled={pushToTalkEnabled}
             isPttHolding={isPttHolding}
             watchSource={watchSource}
+            lastSentFrame={lastSentFrame}
+            skippedVisionFrames={skippedVisionFrames}
+            lastResponseLatencyMs={lastResponseLatencyMs}
+            hasResumptionHandle={hasResumptionHandle}
+            goAwaySecondsLeft={goAwaySecondsLeft}
+            lastServerPacketAgoSec={lastServerPacketAgoSec}
+            lastServerPacketTone={lastServerPacketTone}
             isSnappingScreen={isSnappingScreen}
             userLevel={userLevel}
             userClipping={userClipping}
@@ -5650,6 +5666,7 @@ export default function App() {
             micHealth={micHealth}
             isReconnectingMic={isReconnectingMic}
             onReconnectMic={() => void reconnectMic()}
+            onResizeForVisionDebug={documentPip.resizePipForVisionDebug}
             onToggleMute={toggleMute}
             onSetPttHolding={setPttHolding}
             onSnapScreen={() => void handleSnapScreenClick()}
