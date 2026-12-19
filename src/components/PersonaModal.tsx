@@ -13,6 +13,8 @@ import {
   ImagePlus,
   Layers,
   Loader2,
+  Mic,
+  MicOff,
   Pencil,
   Play,
   Plus,
@@ -114,6 +116,115 @@ interface GeneratePersonaResponse {
   error?: string;
 }
 
+const AI_PROMPT_MAX_LENGTH = 600;
+
+interface SpeechRecognitionAlternativeLike {
+  readonly transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  readonly isFinal: boolean;
+  readonly length: number;
+  [index: number]: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionResultListLike {
+  readonly length: number;
+  [index: number]: SpeechRecognitionResultLike;
+}
+
+interface SpeechRecognitionEventLike extends Event {
+  readonly resultIndex: number;
+  readonly results: SpeechRecognitionResultListLike;
+}
+
+interface SpeechRecognitionErrorEventLike extends Event {
+  readonly error: string;
+  readonly message?: string;
+}
+
+interface SpeechRecognitionInstanceLike {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onstart: (() => void) | null;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
+
+type SpeechRecognitionConstructorLike = new () => SpeechRecognitionInstanceLike;
+
+function getSpeechRecognitionConstructor(): SpeechRecognitionConstructorLike | null {
+  if (typeof window === 'undefined') return null;
+  const win = window as Window & {
+    SpeechRecognition?: SpeechRecognitionConstructorLike;
+    webkitSpeechRecognition?: SpeechRecognitionConstructorLike;
+  };
+  return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
+}
+
+function appendDictatedTranscript(
+  basePrompt: string,
+  spokenTranscript: string,
+  maxLength = AI_PROMPT_MAX_LENGTH
+): string {
+  const cleanedSpoken = spokenTranscript.replace(/\s+/g, ' ').trim();
+  if (!cleanedSpoken) {
+    return basePrompt.slice(0, maxLength);
+  }
+  const trimmedRightBase = basePrompt.replace(/\s+$/, '');
+  if (!trimmedRightBase) {
+    return cleanedSpoken.slice(0, maxLength);
+  }
+  return `${trimmedRightBase} ${cleanedSpoken}`.slice(0, maxLength);
+}
+
+function formatSpeechRecognitionError(errorCode: string): string | null {
+  switch (errorCode) {
+    case 'aborted':
+      return null;
+    case 'not-allowed':
+    case 'service-not-allowed':
+      return 'Microphone permission denied. Allow mic access in your browser to dictate.';
+    case 'audio-capture':
+      return 'Microphone is unavailable or busy right now.';
+    case 'no-speech':
+      return 'No speech detected — tap the mic and try again.';
+    case 'network':
+      return 'Speech recognition network error. Try again or type your prompt.';
+    default:
+      return 'Voice dictation stopped unexpectedly. Try again or type your prompt.';
+  }
+}
+
+function extractClipboardImageFile(clipboardData: DataTransfer | null): File | null {
+  if (!clipboardData) return null;
+  const items = clipboardData.items;
+  if (items) {
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) return file;
+      }
+    }
+  }
+  const files = clipboardData.files;
+  if (files) {
+    for (let i = 0; i < files.length; i += 1) {
+      const file = files[i];
+      if (file && file.type.startsWith('image/')) {
+        return file;
+      }
+    }
+  }
+  return null;
+}
+
 export function PersonaModal({
   isOpen,
   editingPersona,
@@ -150,6 +261,8 @@ export function PersonaModal({
   const [isGenerating, setIsGenerating] = useState(false);
   const [generateError, setGenerateError] = useState<string | null>(null);
   const [generateSuccess, setGenerateSuccess] = useState<string | null>(null);
+  const [isDictating, setIsDictating] = useState(false);
+  const [dictationError, setDictationError] = useState<string | null>(null);
   const [expandedTemplateId, setExpandedTemplateId] = useState<string | null>(null);
 
   // Custom Template save/edit/delete state
@@ -186,6 +299,67 @@ export function PersonaModal({
   const autoPreviewTimerRef = useRef<number | null>(null);
   const previewRequestIdRef = useRef(0);
   const serverUpdatedAtByVoiceRef = useRef<Record<string, string>>({});
+  const modalSessionIdRef = useRef(0);
+  const recognitionRef = useRef<SpeechRecognitionInstanceLike | null>(null);
+  const aiPromptRef = useRef(aiPrompt);
+  aiPromptRef.current = aiPrompt;
+  const dictationBasePromptRef = useRef('');
+  const isSpeechRecognitionSupported = getSpeechRecognitionConstructor() !== null;
+
+  const stopDictation = useCallback((options?: { abort?: boolean }) => {
+    const recognition = recognitionRef.current;
+    if (!recognition) {
+      setIsDictating(false);
+      return;
+    }
+    if (options?.abort) {
+      recognition.onstart = null;
+      recognition.onresult = null;
+      recognition.onerror = null;
+      recognition.onend = null;
+      recognitionRef.current = null;
+      setIsDictating(false);
+      try {
+        recognition.abort();
+      } catch {
+        // Ignore abort errors if recognition already stopped
+      }
+      return;
+    }
+
+    setIsDictating(false);
+    try {
+      recognition.stop();
+    } catch {
+      recognition.onstart = null;
+      recognition.onresult = null;
+      recognition.onerror = null;
+      recognition.onend = null;
+      recognitionRef.current = null;
+    }
+  }, []);
+
+  const processAvatarImageFile = useCallback(async (file: File) => {
+    const sessionId = modalSessionIdRef.current;
+    setAvatarMode('image');
+    setAvatarUploadError(null);
+    setIsProcessingAvatar(true);
+    try {
+      const dataUrl = await resizeAvatarImageFile(file);
+      if (modalSessionIdRef.current !== sessionId) return;
+      setAvatarImageUrl(dataUrl);
+      setAvatarMode('image');
+    } catch (err) {
+      if (modalSessionIdRef.current !== sessionId) return;
+      setAvatarUploadError(
+        err instanceof Error ? err.message : 'Could not process image. Try PNG, JPEG, or WebP.'
+      );
+    } finally {
+      if (modalSessionIdRef.current === sessionId) {
+        setIsProcessingAvatar(false);
+      }
+    }
+  }, []);
 
   const stopVoicePreview = useCallback(() => {
     previewRequestIdRef.current += 1;
@@ -214,14 +388,17 @@ export function PersonaModal({
   useEffect(() => {
     return () => {
       stopVoicePreview();
+      stopDictation({ abort: true });
     };
-  }, [stopVoicePreview]);
+  }, [stopDictation, stopVoicePreview]);
 
   useEffect(() => {
+    modalSessionIdRef.current += 1;
     if (!isOpen) {
       abortRef.current?.abort();
       abortRef.current = null;
       stopVoicePreview();
+      stopDictation({ abort: true });
       return;
     }
     setActiveTab(editingPersona ? 'custom' : initialTab);
@@ -229,6 +406,8 @@ export function PersonaModal({
     setIsGenerating(false);
     setGenerateError(null);
     setGenerateSuccess(null);
+    setDictationError(null);
+    stopDictation({ abort: true });
     setVoiceGenderFilter('all');
     setPreviewError(null);
     setAvatarUploadError(null);
@@ -281,7 +460,35 @@ export function PersonaModal({
     window.setTimeout(() => {
       nameInputRef.current?.focus();
     }, 20);
-  }, [isOpen, editingPersona, initialTab, stopVoicePreview]);
+  }, [isOpen, editingPersona, initialTab, stopDictation, stopVoicePreview]);
+
+  // Stop voice dictation cleanly if user leaves the Custom/Edit persona form
+  useEffect(() => {
+    if (!isOpen) return;
+    if ((!editingPersona && activeTab === 'templates') || editingTemplate) {
+      stopDictation({ abort: true });
+    }
+  }, [activeTab, editingPersona, editingTemplate, isOpen, stopDictation]);
+
+  // Global Ctrl+V clipboard image paste for Avatar while PersonaModal form is open
+  // Only intercepts image/* clipboard items — never blocks normal text paste in inputs/textareas
+  useEffect(() => {
+    if (!isOpen) return;
+    const isShowingTemplatesList = !editingPersona && !editingTemplate && activeTab === 'templates';
+    if (isShowingTemplatesList) return;
+
+    const handlePaste = (event: ClipboardEvent) => {
+      const imageFile = extractClipboardImageFile(event.clipboardData);
+      if (!imageFile) {
+        return;
+      }
+      event.preventDefault();
+      void processAvatarImageFile(imageFile);
+    };
+
+    window.addEventListener('paste', handlePaste);
+    return () => window.removeEventListener('paste', handlePaste);
+  }, [activeTab, editingPersona, editingTemplate, isOpen, processAvatarImageFile]);
 
   // Hydrate persistent voice preview cache status on modal open (no audio bytes fetched)
   useEffect(() => {
@@ -406,23 +613,88 @@ export function PersonaModal({
     const file = event.target.files?.[0];
     event.target.value = '';
     if (!file) return;
+    await processAvatarImageFile(file);
+  };
 
-    setAvatarUploadError(null);
-    setIsProcessingAvatar(true);
+  const handleToggleDictation = () => {
+    if (isGenerating) return;
+    if (isDictating) {
+      stopDictation();
+      return;
+    }
+
+    const SpeechRecognitionCtor = getSpeechRecognitionConstructor();
+    if (!SpeechRecognitionCtor) return;
+
+    stopDictation({ abort: true });
+    setDictationError(null);
+    setGenerateError(null);
+    dictationBasePromptRef.current = aiPromptRef.current;
+
     try {
-      const dataUrl = await resizeAvatarImageFile(file);
-      setAvatarImageUrl(dataUrl);
-      setAvatarMode('image');
-    } catch (err) {
-      setAvatarUploadError(
-        err instanceof Error ? err.message : 'Could not process image. Try PNG, JPEG, or WebP.'
-      );
-    } finally {
-      setIsProcessingAvatar(false);
+      const recognition = new SpeechRecognitionCtor();
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      if (typeof navigator !== 'undefined' && navigator.language) {
+        recognition.lang = navigator.language;
+      }
+
+      recognition.onstart = () => {
+        if (recognitionRef.current !== recognition) return;
+        setIsDictating(true);
+      };
+
+      recognition.onresult = (event) => {
+        if (recognitionRef.current !== recognition) return;
+        const finalParts: string[] = [];
+        const interimParts: string[] = [];
+        for (let i = 0; i < event.results.length; i += 1) {
+          const result = event.results[i];
+          const transcript = (result?.[0]?.transcript ?? '').trim();
+          if (!transcript) continue;
+          if (result.isFinal) {
+            finalParts.push(transcript);
+          } else {
+            interimParts.push(transcript);
+          }
+        }
+        const combined = appendDictatedTranscript(
+          dictationBasePromptRef.current,
+          [...finalParts, ...interimParts].join(' ')
+        );
+        setAiPrompt(combined);
+      };
+
+      recognition.onerror = (event) => {
+        if (recognitionRef.current !== recognition) return;
+        const message = formatSpeechRecognitionError(event.error);
+        if (message) {
+          setDictationError(message);
+        }
+        recognitionRef.current = null;
+        setIsDictating(false);
+      };
+
+      recognition.onend = () => {
+        if (recognitionRef.current === recognition) {
+          recognitionRef.current = null;
+        }
+        setIsDictating(false);
+      };
+
+      recognitionRef.current = recognition;
+      setIsDictating(true);
+      recognition.start();
+    } catch {
+      recognitionRef.current = null;
+      setIsDictating(false);
+      setDictationError('Could not start voice dictation. Check microphone permissions or availability.');
     }
   };
 
   const handleGenerateWithAi = async () => {
+    stopDictation({ abort: true });
+    setDictationError(null);
     const description = aiPrompt.trim();
     if (!description || isGenerating) return;
 
@@ -1489,12 +1761,20 @@ export function PersonaModal({
                   data-testid="ai-persona-generator"
                   className="rounded-xl border border-[#2C2F3E] bg-[#14151B] p-3"
                 >
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5 sm:gap-2">
                     <Sparkles className="h-4 w-4 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
                     <input
                       type="text"
                       value={aiPrompt}
-                      onChange={(e) => setAiPrompt(e.target.value)}
+                      onChange={(e) => {
+                        if (isDictating) {
+                          stopDictation({ abort: true });
+                        }
+                        if (dictationError) {
+                          setDictationError(null);
+                        }
+                        setAiPrompt(e.target.value);
+                      }}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') {
                           e.preventDefault();
@@ -1502,17 +1782,55 @@ export function PersonaModal({
                         }
                       }}
                       disabled={isGenerating}
-                      maxLength={600}
-                      placeholder="Describe any vibe, character, or dynamic..."
+                      maxLength={AI_PROMPT_MAX_LENGTH}
+                      placeholder={
+                        isDictating
+                          ? 'Listening... describe your persona...'
+                          : 'Describe any vibe, character, or dynamic...'
+                      }
                       aria-label="Describe persona to generate with AI"
                       className="min-w-0 flex-1 bg-transparent text-sm text-[#F2F3F5] placeholder-[#6D717A] focus:outline-none disabled:opacity-60"
                     />
+                    {isSpeechRecognitionSupported && (
+                      <button
+                        type="button"
+                        onClick={handleToggleDictation}
+                        disabled={isGenerating}
+                        aria-pressed={isDictating}
+                        aria-label={
+                          isDictating ? 'Stop voice dictation' : 'Dictate persona prompt with voice'
+                        }
+                        title={
+                          isDictating
+                            ? 'Listening... click to stop dictation'
+                            : 'Dictate prompt with voice'
+                        }
+                        data-testid="ai-dictate-button"
+                        className={`relative inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] disabled:cursor-not-allowed disabled:opacity-50 ${
+                          isDictating
+                            ? 'border-[#DA373C]/70 bg-[#2E1A1C] text-[#F8D0D2] hover:bg-[#3A2023]'
+                            : 'border-hairline bg-elevated text-[#B5BAC1] hover:border-[#5865F2]/50 hover:bg-elevated-2 hover:text-white'
+                        }`}
+                      >
+                        {isDictating && (
+                          <span
+                            aria-hidden="true"
+                            className="absolute top-1 right-1 h-1.5 w-1.5 animate-pulse rounded-full bg-[#F2797D]"
+                          />
+                        )}
+                        {isDictating ? (
+                          <MicOff className="h-3.5 w-3.5" aria-hidden="true" />
+                        ) : (
+                          <Mic className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => void handleGenerateWithAi()}
                       disabled={isGenerating || aiPrompt.trim().length === 0}
                       data-testid="ai-generate-button"
-                      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[#5865F2] px-3 text-xs font-medium text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-[#262834] disabled:text-[#6D717A] whitespace-nowrap"
+                      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[#5865F2] px-2.5 text-xs font-medium text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-[#262834] disabled:text-[#6D717A] whitespace-nowrap sm:px-3"
                     >
                       {isGenerating ? (
                         <>
@@ -1527,6 +1845,18 @@ export function PersonaModal({
                       )}
                     </button>
                   </div>
+
+                  {dictationError && (
+                    <p
+                      role="status"
+                      aria-live="polite"
+                      data-testid="ai-dictate-error"
+                      className="mt-2 flex items-start gap-1.5 text-[11px] leading-snug text-[#F0B232]"
+                    >
+                      <AlertCircle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+                      <span>{dictationError}</span>
+                    </p>
+                  )}
 
                   {generateError && (
                     <p
@@ -1869,7 +2199,7 @@ export function PersonaModal({
                       Avatar &amp; Room Theme
                     </span>
                     <p className="text-[11px] text-[#80848E]">
-                      Choose a letter, crisp icon, or uploaded photo — accent color tints the room glow.
+                      Choose a letter, crisp icon, or uploaded photo (or Ctrl+V to paste) — accent color tints the room glow.
                     </p>
                   </div>
 
@@ -1998,7 +2328,7 @@ export function PersonaModal({
                           <p className="truncate text-xs font-medium text-[#F2F3F5]">
                             {avatarImageUrl
                               ? `Custom image ready (${uploadedKb ?? 1} KB · 256×256)`
-                              : 'Upload a square or portrait photo'}
+                              : 'Upload or press Ctrl+V to paste a photo'}
                           </p>
                           <p className="text-[11px] text-[#80848E]">
                             Auto center-cropped &amp; compressed under 60 KB for instant sync.
