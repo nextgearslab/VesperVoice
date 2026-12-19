@@ -183,6 +183,7 @@ import {
   trimTextChatHistory,
 } from './utils/textChat';
 import { formatTextChatModelLabel } from './utils/textChatCascade';
+import { buildLocalInboundBlock, buildLocalOutboundBlock } from './utils/cameoContinuity';
 import { parseComposerSlashCommand } from './utils/composerCommands';
 import {
   formatPersonaMarkdownExport,
@@ -879,6 +880,9 @@ export default function App() {
     memoryDrawerOpen,
   ]);
 
+  const isDbModeRef = useRef(false);
+  isDbModeRef.current = Boolean(authEnabled && authUser && dbHydrated);
+
   const buildSystemInstructionForPersona = useCallback(
     (personaId?: string, options?: { includeConversationGap?: boolean }) => {
       const store = personaStoreRef.current;
@@ -890,7 +894,7 @@ export default function App() {
       const lastMessageAt = options?.includeConversationGap
         ? getLatestSavedMessageTimestamp(persona.captions)
         : null;
-      return composeSystemInstructionWithMemory({
+      const composed = composeSystemInstructionWithMemory({
         baseInstruction: persona.systemInstruction,
         personaName: persona.name,
         now: new Date(),
@@ -904,6 +908,15 @@ export default function App() {
         injectRecaps: bundle.memory.injectRecaps,
         recentSummaries: bundle.summaries,
       });
+      // Local-only mode: derive read-only outbound cameo continuity on fresh starts from memory.
+      // (DB mode fetches it from Postgres via `/cameo-continuity` inside the live call hook.)
+      if (options?.includeConversationGap && !isDbModeRef.current) {
+        const localBlock = buildLocalOutboundBlock(store.personas, persona.id, {
+          timeZone: resolveClientTimeZone(),
+        });
+        if (localBlock) return `${composed}\n\n${localBlock}`;
+      }
+      return composed;
     },
     []
   );
@@ -3470,6 +3483,15 @@ export default function App() {
                       systemInstruction: targetPersona.systemInstruction,
                       history: localHistory,
                       lastMessageAt: localLastMessageAt,
+                      ...(() => {
+                        const localPersonas = personaStoreRef.current.personas;
+                        const block = target.isCameo
+                          ? buildLocalInboundBlock(localPersonas, target.personaId)
+                          : buildLocalOutboundBlock(localPersonas, target.personaId, {
+                              timeZone: resolveBrowserTimeZone(),
+                            });
+                        return block ? { continuityBlocks: [block] } : {};
+                      })(),
                       ...(isFollowupTurn
                         ? { existingLinkPreview: persistedUserEntry?.linkPreview ?? null }
                         : {}),

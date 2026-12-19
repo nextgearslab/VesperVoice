@@ -695,6 +695,8 @@ export interface TextChatRequest {
     cameoSpeaker?: CaptionCameoSpeaker | null;
   }>;
   lastMessageAt?: number | string | null;
+  /** Local-only mode: read-only cross-room continuity blocks (ignored by the server in DB mode). */
+  continuityBlocks?: string[];
   memoryContext?: {
     memoryEnabled: boolean;
     useGlobalMemory: boolean;
@@ -749,8 +751,29 @@ export async function sendPersonaTextChat(
       ...(payload.history !== undefined ? { history: payload.history } : {}),
       ...(payload.lastMessageAt !== undefined ? { lastMessageAt: payload.lastMessageAt } : {}),
       ...(payload.memoryContext !== undefined ? { memoryContext: payload.memoryContext } : {}),
+      ...(payload.continuityBlocks?.length ? { continuityBlocks: payload.continuityBlocks } : {}),
     }),
   });
+}
+
+export async function fetchCameoContinuity(
+  personaId: string,
+  options: { timeZone?: string; timeoutMs?: number } = {}
+): Promise<string> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 1500);
+  try {
+    const tz = options.timeZone ? `?tz=${encodeURIComponent(options.timeZone)}` : '';
+    const data = await apiJson<{ block?: unknown }>(
+      `/api/personas/${encodeURIComponent(personaId)}/cameo-continuity${tz}`,
+      { method: 'GET', signal: controller.signal }
+    );
+    return typeof data.block === 'string' ? data.block.trim().slice(0, 800) : '';
+  } catch {
+    return '';
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function deleteDbMessage(personaId: string, messageId: string): Promise<void> {

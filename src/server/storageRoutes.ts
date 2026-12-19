@@ -119,6 +119,14 @@ import type {
   StatsTimeframe,
 } from '../utils/statsHelpers.ts';
 import { sanitizeCameoSpeaker } from '../utils/cameoMentions.ts';
+import {
+  formatInboundOwnRoomBlock,
+  formatOutboundCameoBlock,
+  MAX_INBOUND_OWN_ROOM_MESSAGES,
+  MAX_OUTBOUND_CAMEO_APPEARANCES,
+  sanitizeClientContinuityBlocks,
+} from '../utils/cameoContinuity.ts';
+import type { OwnRoomExcerptRow } from '../utils/cameoContinuity.ts';
 import type { CaptionCameoSpeaker } from '../utils/cameoMentions.ts';
 import {
   sanitizeRecallContext,
@@ -265,6 +273,111 @@ function getActiveSessionSecret(): string {
     hasDatabaseUrl: isDbConfigured(),
     isProduction: process.env.NODE_ENV === 'production',
   });
+}
+
+type ContinuityPool = ReturnType<typeof getPool>;
+
+/**
+ * Read-only Inbound cameo continuity: B's own room, last 6 non-divider messages within 24h.
+ * Strictly `user_id`-scoped. Never mutates anything.
+ */
+async function loadInboundOwnRoomBlock(
+  pool: ContinuityPool,
+  userId: string,
+  cameoPersonaId: string,
+  cameoPersonaName: string
+): Promise<string> {
+  const res = await pool.query<{
+    role: string;
+    text: string;
+    meta_json: Record<string, unknown> | null;
+    created_at: Date | string;
+  }>(
+    `SELECT role, text, meta_json, created_at
+     FROM (
+       SELECT role, text, meta_json, created_at, id
+       FROM messages
+       WHERE user_id = $1
+         AND persona_id = $2
+         AND role IN ('user', 'model')
+         AND COALESCE(meta_json->>'kind', 'message') <> 'divider'
+         AND created_at > now() - interval '24 hours'
+       ORDER BY created_at DESC, id DESC
+       LIMIT $3
+     ) recent
+     ORDER BY created_at ASC, id ASC`,
+    [userId, cameoPersonaId, MAX_INBOUND_OWN_ROOM_MESSAGES]
+  );
+  const rows: OwnRoomExcerptRow[] = res.rows.map((row) => {
+    const meta = row.meta_json && typeof row.meta_json === 'object' ? row.meta_json : {};
+    return {
+      role: row.role === 'user' ? 'user' : 'model',
+      text: row.text,
+      createdAt: row.created_at,
+      cameoSpeaker:
+        row.role === 'model' ? sanitizeCameoSpeaker((meta as Record<string, unknown>).cameoSpeaker) : null,
+    };
+  });
+  return formatInboundOwnRoomBlock(rows, { selfName: cameoPersonaName });
+}
+
+/**
+ * Read-only Outbound cameo continuity: B's last 6 cameo appearances in OTHER rooms within 48h,
+ * each with the immediately preceding user message. Strictly `user_id`-scoped on messages + personas.
+ */
+async function loadOutboundCameoBlock(
+  pool: ContinuityPool,
+  userId: string,
+  personaId: string,
+  timeZone: string | undefined
+): Promise<string> {
+  const res = await pool.query<{
+    room_persona_id: string;
+    room_persona_name: string;
+    reply_text: string;
+    created_at: Date | string;
+    user_text: string | null;
+  }>(
+    `SELECT m.persona_id AS room_persona_id,
+            p.name AS room_persona_name,
+            m.text AS reply_text,
+            m.created_at,
+            prev.text AS user_text
+     FROM messages m
+     INNER JOIN personas p
+       ON p.user_id = $1 AND p.id = m.persona_id
+     LEFT JOIN LATERAL (
+       SELECT u.text
+       FROM messages u
+       WHERE u.user_id = $1
+         AND u.persona_id = m.persona_id
+         AND u.role = 'user'
+         AND COALESCE(u.meta_json->>'kind', 'message') <> 'divider'
+         AND (u.created_at, u.id) < (m.created_at, m.id)
+       ORDER BY u.created_at DESC, u.id DESC
+       LIMIT 1
+     ) prev ON TRUE
+     WHERE m.user_id = $1
+       AND m.persona_id <> $2
+       AND m.role = 'model'
+       AND m.meta_json->'cameoSpeaker'->>'personaId' = $2
+       AND COALESCE(m.meta_json->>'kind', 'message') <> 'divider'
+       AND m.created_at > now() - interval '48 hours'
+     ORDER BY m.created_at DESC, m.id DESC
+     LIMIT $3`,
+    [userId, personaId, MAX_OUTBOUND_CAMEO_APPEARANCES]
+  );
+  if (res.rows.length === 0) return '';
+  return formatOutboundCameoBlock(
+    res.rows.map((row) => ({
+      roomPersonaId: row.room_persona_id,
+      roomPersonaName: row.room_persona_name,
+      at: row.created_at,
+      userText: row.user_text,
+      replyText: row.reply_text,
+    })),
+    { timeZone }
+  );
 }
 
 function requireAuthedDbUser(req: RequestWithAuth, res: Response): { userId: string } | null {
@@ -2092,6 +2205,36 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
   // ---- Discord-Style Pinned Messages (per persona) ----
 
+  // Read-only Live 1 fresh-start cameo continuity (Outbound). Never mutates anything.
+  router.get('/personas/:id/cameo-continuity', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    const personaId = String(req.params.id ?? '').trim().slice(0, 120);
+    if (!personaId) {
+      res.status(400).json({ error: 'Invalid persona ID.' });
+      return;
+    }
+
+    try {
+      const pool = getPool();
+      const ownRes = await pool.query<{ id: string }>(
+        'SELECT id FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1',
+        [auth.userId, personaId]
+      );
+      if (!ownRes.rows[0]) {
+        res.status(404).json({ error: 'Persona not found.' });
+        return;
+      }
+      const safeTz = await resolveSafePostgresTimeZone(pool, req.query.tz);
+      const block = await loadOutboundCameoBlock(pool, auth.userId, personaId, safeTz);
+      res.json({ block });
+    } catch (err) {
+      console.error('Cameo continuity error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Failed to load cameo continuity.' });
+    }
+  });
+
   router.get('/personas/:id/pins', async (req: RequestWithAuth, res: Response) => {
     const auth = requireAuthedDbUser(req, res);
     if (!auth) return;
@@ -2584,6 +2727,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       let recentSummaries: Array<{ summary: string; createdAt?: string | null }> = [];
       let historyItems: TextChatHistoryItem[] = [];
       let lastMessageAt: Date | number | string | null = null;
+      let continuityBlocks: string[] = [];
       let latestHistoryCreatedAtMs = 0;
       let existingUserRow: MessageRow | null = null;
       let reusedLinkPreview: CaptionLinkPreview | null = null;
@@ -2741,6 +2885,19 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         });
         lastMessageAt = getLatestSavedMessageTimestamp(histRes.rows);
         resolvedTimeZone = safeTz;
+
+        // Read-only cross-room cameo continuity (DB mode ignores any client-supplied blocks).
+        try {
+          const continuityBlock = isCameoRequest
+            ? await loadInboundOwnRoomBlock(pool, userId, responderPersonaId, personaName)
+            : await loadOutboundCameoBlock(pool, userId, personaId, safeTz);
+          if (continuityBlock) continuityBlocks = [continuityBlock];
+        } catch (err) {
+          console.warn(
+            'Cameo continuity skipped:',
+            err instanceof Error ? err.message : String(err)
+          );
+        }
       } else {
         const rawCameoObj =
           isCameoRequest && body.cameoPersona && typeof body.cameoPersona === 'object'
@@ -2797,6 +2954,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         if (reuseExistingUserMessage) {
           reusedLinkPreview = sanitizeCaptionLinkPreview(body.existingLinkPreview);
         }
+        continuityBlocks = sanitizeClientContinuityBlocks(body.continuityBlocks);
       }
 
       const cameoContext: TextChatCameoContext | null = cameoSpeaker
@@ -2822,6 +2980,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         injectRecaps,
         recentSummaries,
         cameoContext,
+        continuityBlocks,
       });
 
       prepMs = Date.now() - reqStartMs;

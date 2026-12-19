@@ -122,9 +122,15 @@ export function parseImageDataUrl(
 export function buildTextDmSystemInstruction(
   input: ComposeMemoryInstructionInput & {
     cameoContext?: Pick<TextChatCameoContext, 'roomPersonaName' | 'cameoPersonaName'> | null;
+    /** Read-only cross-room continuity blocks; placed BEFORE the DM hint so Ollama trimming drops them first. */
+    continuityBlocks?: readonly string[] | null;
   }
 ): string {
-  const baseWithMemory = composeSystemInstructionWithMemory(input).trim();
+  const composedBase = composeSystemInstructionWithMemory(input).trim();
+  const blocks = (input.continuityBlocks ?? []).map((b) => b.trim()).filter(Boolean);
+  const baseWithMemory = blocks.length
+    ? [composedBase, ...blocks].filter(Boolean).join('\n\n')
+    : composedBase;
   const baseWithHint = baseWithMemory
     ? `${baseWithMemory}\n\n${TEXT_DM_SYSTEM_HINT}`
     : TEXT_DM_SYSTEM_HINT;

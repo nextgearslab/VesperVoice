@@ -38,7 +38,7 @@ import {
   formatLinkPreviewForModel,
   toCaptionLinkPreview,
 } from '../utils/linkPreview';
-import { fetchLinkPreview } from '../utils/syncClient';
+import { fetchCameoContinuity, fetchLinkPreview } from '../utils/syncClient';
 import {
   advanceLiveContextOnCompression,
   createEmptyLiveContextState,
@@ -330,6 +330,7 @@ export function useLiveVoiceCall({
   const composedSystemInstructionRef = useRef<string | undefined>(composedSystemInstruction);
   composedSystemInstructionRef.current = composedSystemInstruction;
 
+  const cameoContinuityPromiseRef = useRef<Promise<string> | null>(null);
   const resolveSystemInstructionRef = useRef<
     ((personaId?: string, options?: { includeConversationGap?: boolean }) => string) | undefined
   >(resolveSystemInstruction);
@@ -1082,7 +1083,7 @@ export function useLiveVoiceCall({
       const ws = new WebSocket(getLiveWebSocketUrl());
       wsRef.current = ws;
 
-      ws.onopen = () => {
+      ws.onopen = async () => {
         if (userEndedRef.current || wsRef.current !== ws) {
           ws.close();
           return;
@@ -1092,6 +1093,25 @@ export function useLiveVoiceCall({
 
         const isReconnect = options.mode === 'reconnect';
         const isResumeCall = options.mode === 'resume_call';
+
+        // Fresh Live 1 start only: await the prefetched read-only cameo continuity (<= 1.5s, never throws).
+        let cameoContinuityBlock = '';
+        const prefetchedContinuity = cameoContinuityPromiseRef.current;
+        cameoContinuityPromiseRef.current = null;
+        if (options.mode === 'fresh' && prefetchedContinuity) {
+          try {
+            cameoContinuityBlock = (await prefetchedContinuity).trim();
+          } catch {
+            cameoContinuityBlock = '';
+          }
+          if (
+            wsRef.current !== ws ||
+            userEndedRef.current ||
+            ws.readyState !== WebSocket.OPEN
+          ) {
+            return;
+          }
+        }
         const seedCaptions =
           options.seedCaptions ??
           (isReconnect ? extractSpokenCaptions(persona.captions, 30) : undefined);
@@ -1113,12 +1133,17 @@ export function useLiveVoiceCall({
             customApiKey: customApiKeyRef.current,
             liveModel: selectedModel,
             voiceName: persona.voiceName,
-            systemInstruction:
-              resolveSystemInstructionRef.current?.(targetPersonaId, {
-                includeConversationGap: !isReconnect,
-              }) ??
-              composedSystemInstructionRef.current ??
-              persona.systemInstruction,
+            systemInstruction: (() => {
+              const baseInstruction =
+                resolveSystemInstructionRef.current?.(targetPersonaId, {
+                  includeConversationGap: !isReconnect,
+                }) ??
+                composedSystemInstructionRef.current ??
+                persona.systemInstruction;
+              return cameoContinuityBlock
+                ? `${baseInstruction}\n\n${cameoContinuityBlock}`
+                : baseInstruction;
+            })(),
             timeZone: resolveClientTimeZone(),
             googleSearchEnabled: googleSearchEnabledRef.current,
             resumeHandle: isReconnect ? resumptionHandleRef.current : null,
@@ -1711,6 +1736,11 @@ export function useLiveVoiceCall({
 
     let boundMicTrack: MediaStreamTrack | null = null;
     let boundMicDeviceId = '';
+    // Prefetch read-only cross-room cameo continuity alongside mic acquisition (1.5s timeout, never throws).
+    cameoContinuityPromiseRef.current = fetchCameoContinuity(persona.id, {
+      timeZone: resolveClientTimeZone(),
+      timeoutMs: 1500,
+    }).catch(() => '');
     try {
       const { micLabel, deviceId, track } = await engine.start(micDeviceIdRef.current);
       boundMicTrack = track;
