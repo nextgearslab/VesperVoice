@@ -22,6 +22,9 @@ export const DEFAULT_TEXT_CHAT_MODEL_CHAIN = [
 ] as const;
 
 export const DEFAULT_OLLAMA_FALLBACK_MODEL = 'qwen3.5:9b';
+export const DEFAULT_GEMINI_ATTEMPT_TIMEOUT_MS = 14_000;
+export const MIN_GEMINI_ATTEMPT_TIMEOUT_MS = 3_000;
+export const MAX_GEMINI_ATTEMPT_TIMEOUT_MS = 60_000;
 export const OLLAMA_FALLBACK_TIMEOUT_MS = 45_000;
 export const OLLAMA_MAX_CONTEXT_CHARS = 10_000;
 export const OLLAMA_MAX_SYSTEM_CHARS = 4_200;
@@ -310,7 +313,12 @@ export function classifyCascadeError(err: unknown, nowMs = Date.now()): Classifi
   const lower = rawMessage.toLowerCase();
   const status = extractErrorHttpStatus(err, rawMessage);
   const retryAfterMs = parseRetryAfterMs(err, rawMessage, nowMs);
-  const errName = err instanceof Error ? err.name.toLowerCase() : '';
+  const errName =
+    err instanceof Error
+      ? err.name.toLowerCase()
+      : err && typeof err === 'object' && typeof (err as Record<string, unknown>).name === 'string'
+        ? String((err as Record<string, unknown>).name).toLowerCase()
+        : '';
 
   // 1. Auth errors (401/403): never burn through the chain
   if (
@@ -811,4 +819,184 @@ export function formatTextChatModelLabel(
 
   const withoutPrefix = trimmed.replace(/^gemini-/i, '');
   return withoutPrefix.length <= 24 ? withoutPrefix : `${withoutPrefix.slice(0, 23)}…`;
+}
+
+// ---- Per-Attempt Timeout & Structured [TextDM] Log Formatting ----
+
+/**
+ * Resolves the per-attempt cloud Gemini timeout (ms) for Text DM cascade attempts.
+ * Defaults to 14s (clamped 3s–60s) so a stalled cloud model falls through cleanly
+ * without cutting off normal slow responses or affecting local Ollama generation.
+ */
+export function resolveGeminiAttemptTimeoutMs(envTimeoutMs?: unknown): number {
+  const raw =
+    typeof envTimeoutMs === 'number'
+      ? envTimeoutMs
+      : typeof envTimeoutMs === 'string' && envTimeoutMs.trim()
+        ? Number(envTimeoutMs.trim())
+        : NaN;
+  if (!Number.isFinite(raw) || raw <= 0) {
+    return DEFAULT_GEMINI_ATTEMPT_TIMEOUT_MS;
+  }
+  return Math.min(
+    MAX_GEMINI_ATTEMPT_TIMEOUT_MS,
+    Math.max(MIN_GEMINI_ATTEMPT_TIMEOUT_MS, Math.round(raw))
+  );
+}
+
+/**
+ * Returns true when an error was caused by an attempt timeout or abort.
+ */
+export function isCascadeTimeoutError(err: unknown): boolean {
+  if (!err) return false;
+  const rawMessage = extractRawErrorMessage(err);
+  const lower = rawMessage.toLowerCase();
+  const status = extractErrorHttpStatus(err, rawMessage);
+  const errName =
+    err instanceof Error
+      ? err.name.toLowerCase()
+      : typeof err === 'object' && typeof (err as Record<string, unknown>).name === 'string'
+        ? String((err as Record<string, unknown>).name).toLowerCase()
+        : '';
+
+  return (
+    status === 408 ||
+    status === 504 ||
+    errName === 'aborterror' ||
+    errName === 'timeouterror' ||
+    lower.includes('timeout') ||
+    lower.includes('timed out') ||
+    lower.includes('deadline_exceeded') ||
+    lower.includes('etimedout') ||
+    lower.includes('aborted')
+  );
+}
+
+/**
+ * Maps a classified cascade error into a crisp single-token outcome label
+ * (`timeout` or `HTTP_<status>`).
+ */
+export function formatCascadeAttemptOutcome(
+  classified: ClassifiedCascadeError,
+  err?: unknown
+): string {
+  if (
+    classified.category === 'transient' &&
+    (isCascadeTimeoutError(err) || classified.reason.toLowerCase().includes('timeout'))
+  ) {
+    return 'timeout';
+  }
+  if (Number.isInteger(classified.httpStatus) && classified.httpStatus >= 100 && classified.httpStatus <= 599) {
+    return `HTTP_${classified.httpStatus}`;
+  }
+  return 'error';
+}
+
+function sanitizeLogToken(value: string, maxLen = 96): string {
+  const cleaned = value
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/"/g, "'")
+    .trim();
+  if (!cleaned) return 'unknown';
+  return cleaned.length <= maxLen ? cleaned : `${cleaned.slice(0, maxLen - 1)}…`;
+}
+
+/**
+ * Formats a crisp single-line `[TextDM]` start log (never includes API keys, auth headers, URLs, or user text).
+ */
+export function formatTextDmStartLog(input: {
+  reqId: string;
+  personaId: string;
+  chain: readonly string[];
+  hasImage: boolean;
+  hasUrl: boolean;
+  ollamaModel?: string | null;
+  attemptTimeoutMs: number;
+}): string {
+  const parts = [
+    `[TextDM] start`,
+    `req=${sanitizeLogToken(input.reqId, 16)}`,
+    `persona=${sanitizeLogToken(input.personaId, 64)}`,
+    `image=${input.hasImage ? 'true' : 'false'}`,
+    `url=${input.hasUrl ? 'true' : 'false'}`,
+    `timeout=${Math.max(0, Math.round(input.attemptTimeoutMs))}ms`,
+    `chain=${input.chain.map((m) => sanitizeLogToken(m, 64)).join(',') || 'none'}`,
+    `ollama=${input.ollamaModel ? sanitizeLogToken(input.ollamaModel, 64) : 'off'}`,
+  ];
+  return parts.join(' ');
+}
+
+/**
+ * Formats a crisp single-line `[TextDM]` per-attempt log (ok / timeout / HTTP_<status> / skipped_cooldown).
+ */
+export function formatTextDmAttemptLog(input: {
+  reqId: string;
+  model: string;
+  outcome: string;
+  elapsedMs: number;
+  cooldownSec?: number | null;
+  retryInSec?: number | null;
+  reason?: string | null;
+  next?: string | null;
+  tokens?: { inputTokens: number; outputTokens: number } | null;
+}): string {
+  const parts = [
+    `[TextDM] attempt`,
+    `req=${sanitizeLogToken(input.reqId, 16)}`,
+    `model=${sanitizeLogToken(input.model, 80)}`,
+    `outcome=${sanitizeLogToken(input.outcome, 32)}`,
+    `elapsed=${Math.max(0, Math.round(input.elapsedMs))}ms`,
+  ];
+  if (typeof input.cooldownSec === 'number' && input.cooldownSec > 0) {
+    parts.push(`cooldown=${Math.round(input.cooldownSec)}s`);
+  }
+  if (typeof input.retryInSec === 'number' && input.retryInSec > 0) {
+    parts.push(`retryIn=${Math.round(input.retryInSec)}s`);
+  }
+  if (input.tokens && (input.tokens.inputTokens > 0 || input.tokens.outputTokens > 0)) {
+    parts.push(
+      `tokens=${Math.max(0, Math.round(input.tokens.inputTokens))}/${Math.max(0, Math.round(input.tokens.outputTokens))}`
+    );
+  }
+  if (input.reason && input.reason.trim()) {
+    parts.push(`reason="${sanitizeLogToken(input.reason, 80)}"`);
+  }
+  if (input.next && input.next.trim()) {
+    parts.push(`next=${sanitizeLogToken(input.next, 80)}`);
+  }
+  return parts.join(' ');
+}
+
+/**
+ * Formats a crisp single-line `[TextDM]` final summary log.
+ */
+export function formatTextDmSummaryLog(input: {
+  reqId: string;
+  personaId: string;
+  status: number;
+  winner: string;
+  attempts: number;
+  skipped?: number;
+  prepMs: number;
+  linkMs?: number | null;
+  totalMs: number;
+  memCheckpoint: boolean;
+}): string {
+  const parts = [
+    `[TextDM] done`,
+    `req=${sanitizeLogToken(input.reqId, 16)}`,
+    `persona=${sanitizeLogToken(input.personaId, 64)}`,
+    `status=${Math.round(input.status)}`,
+    `winner=${sanitizeLogToken(input.winner, 80)}`,
+    `attempts=${Math.max(0, Math.round(input.attempts))}`,
+    `skipped=${Math.max(0, Math.round(input.skipped ?? 0))}`,
+    `prep=${Math.max(0, Math.round(input.prepMs))}ms`,
+  ];
+  if (typeof input.linkMs === 'number' && Number.isFinite(input.linkMs) && input.linkMs >= 0) {
+    parts.push(`link=${Math.round(input.linkMs)}ms`);
+  }
+  parts.push(`total=${Math.max(0, Math.round(input.totalMs))}ms`);
+  parts.push(`memCheckpoint=${input.memCheckpoint ? 'true' : 'false'}`);
+  return parts.join(' ');
 }

@@ -131,10 +131,16 @@ import {
   buildOllamaRequestBody,
   classifyCascadeError,
   extractOllamaReplyText,
+  formatCascadeAttemptOutcome,
+  formatTextDmAttemptLog,
+  formatTextDmStartLog,
+  formatTextDmSummaryLog,
+  isCascadeTimeoutError,
   isThinkingConfigUnsupportedError,
   ModelCooldownTracker,
   OLLAMA_FALLBACK_TIMEOUT_MS,
   parseTextChatModelChain,
+  resolveGeminiAttemptTimeoutMs,
   resolveOllamaFallbackConfig,
   resolveThinkingLevelForModel,
   TRANSIENT_ERROR_COOLDOWN_MS,
@@ -2425,11 +2431,16 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
     const clientCustomApiKey =
       typeof body.customApiKey === 'string' ? body.customApiKey.trim().slice(0, 256) : '';
+    const reqStartMs = Date.now();
+    const reqId = crypto.randomUUID().slice(0, 6);
     const modelChain = parseTextChatModelChain({
       envChain: process.env.TEXT_CHAT_MODEL_CHAIN,
       requestedModel: body.model,
       legacyEnvModel: process.env.TEXT_CHAT_MODEL,
     });
+    const geminiAttemptTimeoutMs = resolveGeminiAttemptTimeoutMs(
+      process.env.TEXT_CHAT_ATTEMPT_TIMEOUT_MS
+    );
     const ollamaConfig = resolveOllamaFallbackConfig(
       process.env.OLLAMA_FALLBACK_URL,
       process.env.OLLAMA_FALLBACK_MODEL
@@ -2442,21 +2453,63 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     // Kick off SSRF-safe server-side link preview in parallel with DB lookups (never blocks/fails DM)
     const detectedUrl = extractFirstHttpUrl(cleanedText);
     const linkPreviewPromise = detectedUrl
-      ? fetchSafeLinkPreview(detectedUrl, {
-          rateLimitKey: userId ?? req.ip ?? 'local',
-        }).catch(() => null)
+      ? (async () => {
+          const linkStartMs = Date.now();
+          const result = await fetchSafeLinkPreview(detectedUrl, {
+            rateLimitKey: userId ?? req.ip ?? 'local',
+          }).catch(() => null);
+          return { result, elapsedMs: Date.now() - linkStartMs };
+        })()
       : Promise.resolve(null);
+
+    let prepMs = 0;
+    let linkMs: number | null = null;
+    let attemptCount = 0;
+    let skippedCount = 0;
+
+    console.log(
+      formatTextDmStartLog({
+        reqId,
+        personaId,
+        chain: modelChain,
+        hasImage: Boolean(parsedImage),
+        hasUrl: Boolean(detectedUrl),
+        ollamaModel: ollamaConfig?.model ?? null,
+        attemptTimeoutMs: geminiAttemptTimeoutMs,
+      })
+    );
+
+    const logSummary = (status: number, winner: string) => {
+      console.log(
+        formatTextDmSummaryLog({
+          reqId,
+          personaId,
+          status,
+          winner,
+          attempts: attemptCount,
+          skipped: skippedCount,
+          prepMs,
+          linkMs,
+          totalMs: Date.now() - reqStartMs,
+          memCheckpoint: false,
+        })
+      );
+    };
 
     try {
       const rawCustomApiKey =
         clientCustomApiKey || (userId ? await getUserDecryptedApiKey(userId) : null) || '';
       const resolver = options.getTextClient;
       if (!resolver && !ollamaConfig) {
+        prepMs = Date.now() - reqStartMs;
+        logSummary(500, 'none');
         res.status(500).json({ error: 'Text chat client is not configured.' });
         return;
       }
       const { client } = resolver ? resolver(rawCustomApiKey) : { client: null };
       if (!client && !ollamaConfig) {
+        prepMs = Date.now() - reqStartMs;
+        logSummary(400, 'none');
         res.status(400).json({
           error: 'No Gemini API key configured. Open Settings to paste your Custom API Key.',
         });
@@ -2497,6 +2550,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         );
         const personaRow = personaRes.rows[0];
         if (!personaRow) {
+          prepMs = Date.now() - reqStartMs;
+          logSummary(404, 'none');
           res.status(404).json({ error: 'Persona not found.' });
           return;
         }
@@ -2618,7 +2673,13 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         recentSummaries,
       });
 
-      const resolvedLinkResult = await linkPreviewPromise;
+      prepMs = Date.now() - reqStartMs;
+
+      const resolvedLinkBundle = await linkPreviewPromise;
+      const resolvedLinkResult = resolvedLinkBundle?.result ?? null;
+      if (resolvedLinkBundle) {
+        linkMs = resolvedLinkBundle.elapsedMs;
+      }
       let linkContext: string | null = null;
       let storedLinkPreview: CaptionLinkPreview | null = null;
       if (resolvedLinkResult && resolvedLinkResult.ok) {
@@ -2645,10 +2706,11 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       let lastCascadeErrorMsg = '';
 
       if (client) {
-        const { active: activeModels, skippedCoolingDown } = textChatCooldowns.selectCandidates(
+        const { skippedCoolingDown } = textChatCooldowns.selectCandidates(
           modelChain,
           cooldownScope
         );
+        const skippedMap = new Map(skippedCoolingDown.map((entry) => [entry.model, entry]));
         if (skippedCoolingDown.length > 0) {
           sawRateLimit = skippedCoolingDown.some((entry) => entry.reason.includes('429'));
         }
@@ -2666,6 +2728,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             contents,
             config: {
               systemInstruction,
+              httpOptions: {
+                timeout: geminiAttemptTimeoutMs,
+              },
               ...(thinkingLevel
                 ? {
                     thinkingConfig: {
@@ -2677,7 +2742,33 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           });
         };
 
-        for (const candidateModel of activeModels) {
+        const resolveNextTarget = (idx: number): string => {
+          if (idx + 1 < modelChain.length) return modelChain[idx + 1];
+          return ollamaConfig ? `ollama:${ollamaConfig.model}` : 'none';
+        };
+
+        for (let idx = 0; idx < modelChain.length; idx += 1) {
+          const candidateModel = modelChain[idx];
+          const nextTarget = resolveNextTarget(idx);
+          const skipped = skippedMap.get(candidateModel);
+          if (skipped) {
+            skippedCount += 1;
+            console.log(
+              formatTextDmAttemptLog({
+                reqId,
+                model: candidateModel,
+                outcome: 'skipped_cooldown',
+                elapsedMs: 0,
+                retryInSec: skipped.retryInSec,
+                reason: skipped.reason,
+                next: nextTarget,
+              })
+            );
+            continue;
+          }
+
+          attemptCount += 1;
+          let activeAttemptStartMs = Date.now();
           try {
             let response;
             try {
@@ -2688,14 +2779,24 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
                 isThinkingConfigUnsupportedError(firstErr)
               ) {
                 console.warn(
-                  `[Vesper TextDM] ${candidateModel} rejected thinkingConfig — retrying without thinkingConfig`
+                  formatTextDmAttemptLog({
+                    reqId,
+                    model: candidateModel,
+                    outcome: 'HTTP_400',
+                    elapsedMs: Date.now() - activeAttemptStartMs,
+                    reason: 'thinkingConfig not supported by model',
+                    next: 'retry_no_thinking',
+                  })
                 );
+                attemptCount += 1;
+                activeAttemptStartMs = Date.now();
                 response = await runGeminiModel(candidateModel, false);
               } else {
                 throw firstErr;
               }
             }
 
+            const elapsedMs = Date.now() - activeAttemptStartMs;
             const candidateText = (response.text ?? '').trim().slice(0, 32_000);
             if (!candidateText) {
               textChatCooldowns.markCooldown(
@@ -2706,6 +2807,17 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
                 'transient'
               );
               lastCascadeErrorMsg = `${candidateModel} returned an empty reply.`;
+              console.warn(
+                formatTextDmAttemptLog({
+                  reqId,
+                  model: candidateModel,
+                  outcome: 'HTTP_502',
+                  elapsedMs,
+                  cooldownSec: Math.round(TRANSIENT_ERROR_COOLDOWN_MS / 1000),
+                  reason: 'Empty reply (502)',
+                  next: nextTarget,
+                })
+              );
               continue;
             }
 
@@ -2714,16 +2826,49 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             usedModel = candidateModel;
             usedFallback = null;
             tokenUsage = extractGeminiUsageMetadata(response.usageMetadata);
+            console.log(
+              formatTextDmAttemptLog({
+                reqId,
+                model: candidateModel,
+                outcome: 'ok',
+                elapsedMs,
+                tokens: tokenUsage,
+              })
+            );
             break;
           } catch (modelErr) {
+            const elapsedMs = Date.now() - activeAttemptStartMs;
             const classified = classifyCascadeError(modelErr);
+            const outcome = formatCascadeAttemptOutcome(classified, modelErr);
             if (classified.category === 'auth') {
+              console.warn(
+                formatTextDmAttemptLog({
+                  reqId,
+                  model: candidateModel,
+                  outcome,
+                  elapsedMs,
+                  reason: classified.reason,
+                  next: 'abort',
+                })
+              );
+              logSummary(401, 'none');
               res.status(401).json({
                 error: 'API key rejected — check your Custom API Key in Settings.',
               });
               return;
             }
             if (classified.category === 'bad_request') {
+              console.warn(
+                formatTextDmAttemptLog({
+                  reqId,
+                  model: candidateModel,
+                  outcome,
+                  elapsedMs,
+                  reason: classified.reason,
+                  next: 'abort',
+                })
+              );
+              logSummary(400, 'none');
               res.status(400).json({
                 error: classified.rawMessage || 'Invalid request payload.',
               });
@@ -2744,7 +2889,15 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
               classified.category
             );
             console.warn(
-              `[Vesper TextDM] ${candidateModel} failed (${classified.reason}); cooling down ${Math.round(classified.cooldownMs / 1000)}s and falling through`
+              formatTextDmAttemptLog({
+                reqId,
+                model: candidateModel,
+                outcome,
+                elapsedMs,
+                cooldownSec: Math.round(classified.cooldownMs / 1000),
+                reason: classified.reason,
+                next: nextTarget,
+              })
             );
           }
         }
@@ -2752,6 +2905,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
       // Strictly opt-in local Ollama last-resort fallback when ALL Gemini models failed/cooled down
       if (!replyText && ollamaConfig) {
+        attemptCount += 1;
+        const ollamaStartMs = Date.now();
+        const ollamaModelTag = `ollama:${ollamaConfig.model}`;
+        let ollamaHttpStatus: number | null = null;
         try {
           const ollamaBuilt = buildOllamaChatMessages({
             systemInstruction,
@@ -2779,11 +2936,13 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             ollamaRes = await runOllamaRequest(false);
           }
           if (!ollamaRes.ok) {
+            ollamaHttpStatus = ollamaRes.status;
             throw new Error(`Ollama fallback returned HTTP ${ollamaRes.status}`);
           }
           const ollamaJson = (await ollamaRes.json().catch(() => null)) as unknown;
           const ollamaText = extractOllamaReplyText(ollamaJson);
           if (!ollamaText) {
+            ollamaHttpStatus = 502;
             throw new Error('Ollama fallback returned an empty reply.');
           }
           replyText = ollamaText;
@@ -2791,9 +2950,39 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           usedFallback = 'ollama';
           imageOmittedByFallback = ollamaBuilt.imageOmitted;
           tokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+          console.log(
+            formatTextDmAttemptLog({
+              reqId,
+              model: ollamaModelTag,
+              outcome: 'ok',
+              elapsedMs: Date.now() - ollamaStartMs,
+            })
+          );
         } catch (ollamaErr) {
           const msg = ollamaErr instanceof Error ? ollamaErr.message : String(ollamaErr);
-          console.warn(`[Vesper TextDM] Local Ollama fallback failed (${ollamaConfig.model}):`, msg);
+          const timedOut = isCascadeTimeoutError(ollamaErr);
+          const ollamaOutcome = timedOut
+            ? 'timeout'
+            : ollamaHttpStatus
+              ? `HTTP_${ollamaHttpStatus}`
+              : 'error';
+          const ollamaReason = timedOut
+            ? `Ollama timed out (${Math.round(OLLAMA_FALLBACK_TIMEOUT_MS / 1000)}s)`
+            : ollamaHttpStatus === 502
+              ? 'Ollama empty reply'
+              : ollamaHttpStatus
+                ? `Ollama returned HTTP ${ollamaHttpStatus}`
+                : 'Ollama request failed';
+          console.warn(
+            formatTextDmAttemptLog({
+              reqId,
+              model: ollamaModelTag,
+              outcome: ollamaOutcome,
+              elapsedMs: Date.now() - ollamaStartMs,
+              reason: ollamaReason,
+              next: 'none',
+            })
+          );
           lastCascadeErrorMsg = lastCascadeErrorMsg || msg;
         }
       }
@@ -2836,11 +3025,13 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           const retrySec = textChatCooldowns.getSoonestRetrySeconds(modelChain, cooldownScope);
           const retryHint =
             retrySec && retrySec > 0 ? ` Try again in ~${retrySec}s` : ' Wait briefly';
+          logSummary(429, 'none');
           res.status(429).json({
             error: `All Gemini text models are currently rate-limited (429).${retryHint} or check your Custom API Key in Settings.`,
           });
           return;
         }
+        logSummary(502, 'none');
         res.status(502).json({
           error: lastCascadeErrorMsg || 'No reply was returned. Please try again.',
         });
@@ -2848,6 +3039,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       }
 
       if ((resetEpochByKey.get(lockKey) ?? 0) !== startResetEpoch) {
+        logSummary(409, 'none');
         res.status(409).json({
           error: 'Persona was reset while generating reply.',
           code: 'reset_in_progress',
@@ -2961,6 +3153,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         created_at: modelCreatedAt,
       });
 
+      logSummary(201, usedFallback === 'ollama' ? `ollama(${usedModel})` : usedModel);
       res.status(201).json({
         userMessage,
         modelMessage,
@@ -2978,6 +3171,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         lower.includes('quota') ||
         lower.includes('resource_exhausted')
       ) {
+        logSummary(429, 'none');
         res.status(429).json({
           error: 'Rate limit hit (429) — wait briefly or check your Custom API Key in Settings.',
         });
@@ -2990,11 +3184,13 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         lower.includes('403') ||
         lower.includes('401')
       ) {
+        logSummary(401, 'none');
         res.status(401).json({
           error: 'API key rejected — check your Custom API Key in Settings.',
         });
         return;
       }
+      logSummary(500, 'none');
       res.status(500).json({
         error: rawMessage || 'Could not send message. Please try again.',
       });
@@ -3959,6 +4155,17 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         typeof body.customApiKey === 'string' ? body.customApiKey.trim().slice(0, 256) : '';
 
       inFlightConsolidations.add(lockKey);
+      const consolidateStartMs = Date.now();
+      const rawTriggerForLog =
+        typeof body.trigger === 'string' ? body.trigger.trim().toLowerCase() : '';
+      const consolidateOpForLog =
+        rawTriggerForLog === 'checkpoint' || body.skipCallSummary === true
+          ? 'memory_checkpoint'
+          : rawTriggerForLog === 'manual'
+            ? 'memory_manual'
+            : rawTriggerForLog === 'auto'
+              ? 'memory_auto'
+              : 'memory_consolidate';
       const startResetEpoch = resetEpochByKey.get(lockKey) ?? 0;
       try {
         let personaName =
@@ -4314,11 +4521,15 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       } catch (err) {
         const rawMessage = err instanceof Error ? err.message : 'Memory consolidation failed.';
         const lower = rawMessage.toLowerCase();
+        const elapsedMs = Date.now() - consolidateStartMs;
         if (
           lower.includes('429') ||
           lower.includes('quota') ||
           lower.includes('resource_exhausted')
         ) {
+          console.warn(
+            `[Memory] error persona=${personaId} op=${consolidateOpForLog} model=${MEMORY_CONSOLIDATION_MODEL} status=429 elapsed=${elapsedMs}ms`
+          );
           res.status(429).json({
             error: 'Rate limit hit (429) — memory update skipped for now. Try again shortly.',
           });
@@ -4331,11 +4542,17 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           lower.includes('403') ||
           lower.includes('401')
         ) {
+          console.warn(
+            `[Memory] error persona=${personaId} op=${consolidateOpForLog} model=${MEMORY_CONSOLIDATION_MODEL} status=401 elapsed=${elapsedMs}ms`
+          );
           res.status(401).json({
             error: 'API key rejected — check your Custom API Key in Settings.',
           });
           return;
         }
+        console.warn(
+          `[Memory] error persona=${personaId} op=${consolidateOpForLog} model=${MEMORY_CONSOLIDATION_MODEL} status=500 elapsed=${elapsedMs}ms`
+        );
         res.status(500).json({
           error: rawMessage || 'Could not consolidate memory. Please try again.',
         });

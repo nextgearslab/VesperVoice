@@ -7,15 +7,24 @@ import {
   BURST_RATE_LIMIT_COOLDOWN_MS,
   classifyCascadeError,
   DAILY_QUOTA_COOLDOWN_MS,
+  DEFAULT_GEMINI_ATTEMPT_TIMEOUT_MS,
   DEFAULT_OLLAMA_FALLBACK_MODEL,
   DEFAULT_TEXT_CHAT_MODEL_CHAIN,
   extractOllamaReplyText,
+  formatCascadeAttemptOutcome,
   formatTextChatModelLabel,
+  formatTextDmAttemptLog,
+  formatTextDmStartLog,
+  formatTextDmSummaryLog,
+  isCascadeTimeoutError,
   isThinkingConfigUnsupportedError,
+  MAX_GEMINI_ATTEMPT_TIMEOUT_MS,
+  MIN_GEMINI_ATTEMPT_TIMEOUT_MS,
   MODEL_UNAVAILABLE_COOLDOWN_MS,
   ModelCooldownTracker,
   parseRetryAfterMs,
   parseTextChatModelChain,
+  resolveGeminiAttemptTimeoutMs,
   resolveOllamaFallbackConfig,
   resolveThinkingLevelForModel,
   stripThinkingTags,
@@ -317,4 +326,122 @@ test('formatTextChatModelLabel and calculateTextModelCost format quiet labels an
   // Local Ollama fallback never counts toward Paid-API Gemini cost
   assert.equal(calculateTextModelCost('qwen3.5:9b', 50_000, 10_000), 0);
   assert.ok(calculateTextModelCost('gemini-4-hydrogen', 1_000_000, 1_000_000) > 0);
+});
+
+// ---------------------------------------------------------------------------
+// 5. Per-Attempt Cloud Timeout & Structured [TextDM] Log Formatting
+// ---------------------------------------------------------------------------
+
+test('resolveGeminiAttemptTimeoutMs defaults to 14s and clamps valid overrides cleanly', () => {
+  assert.equal(DEFAULT_GEMINI_ATTEMPT_TIMEOUT_MS, 14_000);
+  assert.equal(resolveGeminiAttemptTimeoutMs(undefined), DEFAULT_GEMINI_ATTEMPT_TIMEOUT_MS);
+  assert.equal(resolveGeminiAttemptTimeoutMs(''), DEFAULT_GEMINI_ATTEMPT_TIMEOUT_MS);
+  assert.equal(resolveGeminiAttemptTimeoutMs('not-a-number'), DEFAULT_GEMINI_ATTEMPT_TIMEOUT_MS);
+  assert.equal(resolveGeminiAttemptTimeoutMs(-500), DEFAULT_GEMINI_ATTEMPT_TIMEOUT_MS);
+  assert.equal(resolveGeminiAttemptTimeoutMs('12000'), 12_000);
+  assert.equal(resolveGeminiAttemptTimeoutMs(500), MIN_GEMINI_ATTEMPT_TIMEOUT_MS);
+  assert.equal(resolveGeminiAttemptTimeoutMs(180_000), MAX_GEMINI_ATTEMPT_TIMEOUT_MS);
+});
+
+test('isCascadeTimeoutError and formatCascadeAttemptOutcome distinguish timeout vs HTTP statuses', () => {
+  const abortErr = new DOMException('The operation was aborted', 'AbortError');
+  assert.equal(isCascadeTimeoutError(abortErr), true);
+  assert.equal(formatCascadeAttemptOutcome(classifyCascadeError(abortErr), abortErr), 'timeout');
+
+  const timeoutObj = { name: 'TimeoutError', message: 'The operation timed out' };
+  assert.equal(isCascadeTimeoutError(timeoutObj), true);
+  assert.equal(formatCascadeAttemptOutcome(classifyCascadeError(timeoutObj), timeoutObj), 'timeout');
+
+  const err504 = Object.assign(new Error('504 DEADLINE_EXCEEDED'), { status: 504 });
+  assert.equal(isCascadeTimeoutError(err504), true);
+  assert.equal(formatCascadeAttemptOutcome(classifyCascadeError(err504), err504), 'timeout');
+
+  const err503 = Object.assign(new Error('503 UNAVAILABLE'), { status: 503 });
+  assert.equal(isCascadeTimeoutError(err503), false);
+  assert.equal(formatCascadeAttemptOutcome(classifyCascadeError(err503), err503), 'HTTP_503');
+
+  const err429 = Object.assign(new Error('429 RESOURCE_EXHAUSTED'), { status: 429 });
+  assert.equal(formatCascadeAttemptOutcome(classifyCascadeError(err429), err429), 'HTTP_429');
+
+  const err404 = Object.assign(new Error('404 NOT_FOUND'), { status: 404 });
+  assert.equal(formatCascadeAttemptOutcome(classifyCascadeError(err404), err404), 'HTTP_404');
+
+  const err401 = Object.assign(new Error('401 API_KEY_INVALID'), { status: 401 });
+  assert.equal(formatCascadeAttemptOutcome(classifyCascadeError(err401), err401), 'HTTP_401');
+});
+
+test('TextDM log formatters produce crisp single-line logs without newlines or leaks', () => {
+  const startLine = formatTextDmStartLog({
+    reqId: 'a1b2c3',
+    personaId: 'persona-vesper',
+    chain: ['gemini-4-hydrogen', 'gemini-3.8-flash'],
+    hasImage: true,
+    hasUrl: false,
+    ollamaModel: 'qwen3.5:9b',
+    attemptTimeoutMs: 14_000,
+  });
+  assert.equal(startLine.includes('\n'), false);
+  assert.equal(
+    startLine,
+    '[TextDM] start req=a1b2c3 persona=persona-vesper image=true url=false timeout=14000ms chain=gemini-4-hydrogen,gemini-3.8-flash ollama=qwen3.5:9b'
+  );
+
+  const skippedLine = formatTextDmAttemptLog({
+    reqId: 'a1b2c3',
+    model: 'gemini-4-hydrogen',
+    outcome: 'skipped_cooldown',
+    elapsedMs: 0,
+    retryInSec: 45,
+    reason: 'Rate limited (429)',
+    next: 'gemini-3.8-flash',
+  });
+  assert.equal(
+    skippedLine,
+    '[TextDM] attempt req=a1b2c3 model=gemini-4-hydrogen outcome=skipped_cooldown elapsed=0ms retryIn=45s reason="Rate limited (429)" next=gemini-3.8-flash'
+  );
+
+  const timeoutLine = formatTextDmAttemptLog({
+    reqId: 'a1b2c3',
+    model: 'gemini-4-hydrogen',
+    outcome: 'timeout',
+    elapsedMs: 14_004,
+    cooldownSec: 60,
+    reason: 'Transient error\n("timeout")',
+    next: 'gemini-3.8-flash',
+  });
+  assert.equal(timeoutLine.includes('\n'), false);
+  assert.equal(
+    timeoutLine,
+    '[TextDM] attempt req=a1b2c3 model=gemini-4-hydrogen outcome=timeout elapsed=14004ms cooldown=60s reason="Transient error (\'timeout\')" next=gemini-3.8-flash'
+  );
+
+  const okLine = formatTextDmAttemptLog({
+    reqId: 'a1b2c3',
+    model: 'gemini-3.8-flash',
+    outcome: 'ok',
+    elapsedMs: 1_842,
+    tokens: { inputTokens: 312, outputTokens: 84 },
+  });
+  assert.equal(
+    okLine,
+    '[TextDM] attempt req=a1b2c3 model=gemini-3.8-flash outcome=ok elapsed=1842ms tokens=312/84'
+  );
+
+  const summaryLine = formatTextDmSummaryLog({
+    reqId: 'a1b2c3',
+    personaId: 'persona-vesper',
+    status: 201,
+    winner: 'ollama(qwen3.5:9b)',
+    attempts: 3,
+    skipped: 2,
+    prepMs: 14,
+    linkMs: 520,
+    totalMs: 19_420,
+    memCheckpoint: false,
+  });
+  assert.equal(summaryLine.includes('\n'), false);
+  assert.equal(
+    summaryLine,
+    '[TextDM] done req=a1b2c3 persona=persona-vesper status=201 winner=ollama(qwen3.5:9b) attempts=3 skipped=2 prep=14ms link=520ms total=19420ms memCheckpoint=false'
+  );
 });
