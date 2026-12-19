@@ -4,12 +4,17 @@ import {
   appendVisionHistoryForPersona,
   appendVisionHistoryFrame,
   clearVisionHistoryForPersona,
+  computeHorizontalWheelScrollDelta,
   EMPTY_VISION_HISTORY,
+  FILMSTRIP_NEAR_END_THRESHOLD_PX,
+  FILMSTRIP_WHEEL_LINE_PX,
   formatVisionFrameMeta,
   formatVisionFrameTime,
   getVisionHistoryForPersona,
+  isFilmstripNearEnd,
   MAX_VISION_HISTORY,
   resolveSelectedVisionFrame,
+  shouldAutoScrollFilmstripOnNewFrame,
   stepVisionFrameScrub,
 } from './visionHistory.ts';
 import type { VisionHistoryByPersona, VisionHistoryFrame } from './visionHistory.ts';
@@ -168,4 +173,165 @@ test('formatVisionFrameMeta renders exact #N · Camera/Screen · HH:MM:SS · WxH
     formatVisionFrameMeta({ ...frame, frameNumber: 12, source: 'screen', byteLength: 102_400 }),
     '#12 · Screen · 09:05:07 · 768×432 · 100 KB'
   );
+});
+
+test('computeHorizontalWheelScrollDelta normalizes vertical wheel modes and preserves native gestures', () => {
+  // Pixel mode: wheel down -> scroll right (+), wheel up -> scroll left (-)
+  assert.equal(
+    computeHorizontalWheelScrollDelta({
+      deltaX: 0,
+      deltaY: 120,
+      deltaMode: 0,
+      shiftKey: false,
+      scrollWidth: 1600,
+      clientWidth: 480,
+    }),
+    120
+  );
+  assert.equal(
+    computeHorizontalWheelScrollDelta({
+      deltaX: 2,
+      deltaY: -80,
+      deltaMode: 0,
+      shiftKey: false,
+      scrollWidth: 1600,
+      clientWidth: 480,
+    }),
+    -80
+  );
+
+  // Line mode (DOM_DELTA_LINE = 1) -> ~16px per line
+  assert.equal(
+    computeHorizontalWheelScrollDelta({
+      deltaX: 0,
+      deltaY: 3,
+      deltaMode: 1,
+      shiftKey: false,
+      scrollWidth: 1600,
+      clientWidth: 480,
+    }),
+    3 * FILMSTRIP_WHEEL_LINE_PX
+  );
+
+  // Page mode (DOM_DELTA_PAGE = 2) -> clientWidth per page
+  assert.equal(
+    computeHorizontalWheelScrollDelta({
+      deltaX: 0,
+      deltaY: -1,
+      deltaMode: 2,
+      shiftKey: false,
+      scrollWidth: 1600,
+      clientWidth: 480,
+    }),
+    -480
+  );
+
+  // Ignored cases: no overflow, horizontal trackpad swipe, Shift+Wheel, Ctrl/Cmd+Wheel, zero delta
+  assert.equal(
+    computeHorizontalWheelScrollDelta({
+      deltaX: 0,
+      deltaY: 100,
+      deltaMode: 0,
+      shiftKey: false,
+      scrollWidth: 480,
+      clientWidth: 480,
+    }),
+    null
+  );
+  assert.equal(
+    computeHorizontalWheelScrollDelta({
+      deltaX: 60,
+      deltaY: 15,
+      deltaMode: 0,
+      shiftKey: false,
+      scrollWidth: 1600,
+      clientWidth: 480,
+    }),
+    null
+  );
+  assert.equal(
+    computeHorizontalWheelScrollDelta({
+      deltaX: 0,
+      deltaY: 100,
+      deltaMode: 0,
+      shiftKey: true,
+      scrollWidth: 1600,
+      clientWidth: 480,
+    }),
+    null
+  );
+  assert.equal(
+    computeHorizontalWheelScrollDelta({
+      deltaX: 0,
+      deltaY: 100,
+      deltaMode: 0,
+      shiftKey: false,
+      ctrlKey: true,
+      scrollWidth: 1600,
+      clientWidth: 480,
+    }),
+    null
+  );
+  assert.equal(
+    computeHorizontalWheelScrollDelta({
+      deltaX: 0,
+      deltaY: 0,
+      deltaMode: 0,
+      shiftKey: false,
+      scrollWidth: 1600,
+      clientWidth: 480,
+    }),
+    null
+  );
+});
+
+test('isFilmstripNearEnd and shouldAutoScrollFilmstripOnNewFrame never fight manual browsing or inspection', () => {
+  // Non-overflowing strip is always near live end
+  assert.equal(isFilmstripNearEnd(0, 500, 320), true);
+
+  // Overflowing strip (maxScrollLeft = 1000)
+  assert.equal(isFilmstripNearEnd(1000, 500, 1500), true);
+  assert.equal(isFilmstripNearEnd(1000 - FILMSTRIP_NEAR_END_THRESHOLD_PX, 500, 1500), true);
+  assert.equal(isFilmstripNearEnd(1000 - FILMSTRIP_NEAR_END_THRESHOLD_PX - 1, 500, 1500), false);
+  assert.equal(isFilmstripNearEnd(200, 500, 1500), false);
+
+  // Auto-scroll only when in Live mode (selectedFrameId === null) AND already near live end
+  assert.equal(
+    shouldAutoScrollFilmstripOnNewFrame({ selectedFrameId: null, wasNearLiveEnd: true }),
+    true
+  );
+  assert.equal(
+    shouldAutoScrollFilmstripOnNewFrame({ selectedFrameId: null, wasNearLiveEnd: false }),
+    false
+  );
+  assert.equal(
+    shouldAutoScrollFilmstripOnNewFrame({ selectedFrameId: 'vf-345-1', wasNearLiveEnd: true }),
+    false
+  );
+  assert.equal(
+    shouldAutoScrollFilmstripOnNewFrame({ selectedFrameId: 'vf-345-1', wasNearLiveEnd: false }),
+    false
+  );
+});
+
+test('selected frame stays locked to stable frame.id across 40-frame FIFO eviction shifts', () => {
+  let frames: VisionHistoryFrame[] = [];
+  for (let i = 1; i <= 35; i += 1) {
+    frames = appendVisionHistoryFrame(frames, makeInput(i));
+  }
+  const target = frames.find((f) => f.frameNumber === 25);
+  assert.ok(target);
+
+  // Append 15 more frames so the 40-frame FIFO ring buffer evicts #1..#10 and shifts all array indices
+  for (let i = 36; i <= 50; i += 1) {
+    frames = appendVisionHistoryFrame(frames, makeInput(i));
+  }
+  assert.equal(frames.length, 40);
+  assert.equal(frames[0].frameNumber, 11);
+
+  const resolved = resolveSelectedVisionFrame(frames, target.id);
+  assert.equal(resolved.wasEvicted, false);
+  assert.equal(resolved.frame?.id, target.id);
+  assert.equal(resolved.frame?.frameNumber, 25);
+  assert.equal(frames[resolved.index].id, target.id);
 });

@@ -38,10 +38,13 @@ import type {
 } from '../utils/imageFrame';
 import type { VoiceEngineMode } from '../utils/settingsStorage';
 import {
+  computeHorizontalWheelScrollDelta,
   EMPTY_VISION_HISTORY,
   formatVisionFrameMeta,
   formatVisionFrameTime,
+  isFilmstripNearEnd,
   resolveSelectedVisionFrame,
+  shouldAutoScrollFilmstripOnNewFrame,
   stepVisionFrameScrub,
 } from '../utils/visionHistory';
 import type { VisionHistoryFrame } from '../utils/visionHistory';
@@ -108,6 +111,8 @@ export function VisionPreviewStage({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const inlineFilmstripRef = useRef<HTMLDivElement | null>(null);
   const modalFilmstripRef = useRef<HTMLDivElement | null>(null);
+  const inlineNearEndRef = useRef<boolean>(true);
+  const modalNearEndRef = useRef<boolean>(true);
   const lastSeqRef = useRef<number>(0);
 
   // Live refs for smooth pointer drag & pinch-to-zoom without re-binding listeners
@@ -127,8 +132,25 @@ export function VisionPreviewStage({
   const activeHistoryFrame = resolvedSelection.frame;
   const isInspectingHistory =
     viewMode === 'ai-frame' && selectedFrameId !== null && activeHistoryFrame !== null;
-  const latestHistoryFrame =
-    visionFrames.length > 0 ? visionFrames[visionFrames.length - 1] : null;
+  const hasVisionFrames = visionFrames.length > 0;
+  const latestHistoryFrame = hasVisionFrames ? visionFrames[visionFrames.length - 1] : null;
+  const latestHistoryFrameId = latestHistoryFrame?.id ?? null;
+  const activeHistoryFrameIdRef = useRef<string | null>(activeHistoryFrame?.id ?? null);
+  activeHistoryFrameIdRef.current = activeHistoryFrame?.id ?? null;
+  const liveFollowStateRef = useRef({
+    selectedFrameId,
+    viewMode,
+    effectiveMinimized,
+    filmstripExpanded,
+    isExpanded,
+  });
+  liveFollowStateRef.current = {
+    selectedFrameId,
+    viewMode,
+    effectiveMinimized,
+    filmstripExpanded,
+    isExpanded,
+  };
   const displayedFrameDataUrl = activeHistoryFrame?.dataUrl ?? lastSentFrame?.dataUrl ?? null;
   const displayedFrameAlt = activeHistoryFrame
     ? `Transmitted ${activeHistoryFrame.width} by ${activeHistoryFrame.height} JPEG frame #${activeHistoryFrame.frameNumber}`
@@ -148,28 +170,156 @@ export function VisionPreviewStage({
     }
   }, [isDockedRight]);
 
-  // Auto-keep newest frame scrolled into view when pinned to Live; keep inspected tile visible when scrubbing
+  // Clear stale selection if vision history is emptied externally
   useEffect(() => {
-    const scrollStrip = (strip: HTMLDivElement | null) => {
+    if (!hasVisionFrames && selectedFrameId !== null) {
+      setSelectedFrameId(null);
+    }
+  }, [hasVisionFrames, selectedFrameId]);
+
+  const scrollStripToSelection = useCallback(
+    (strip: HTMLDivElement | null, nearEndRef: { current: boolean }) => {
       if (!strip) return;
       if (selectedFrameId === null) {
         strip.scrollLeft = strip.scrollWidth;
-      } else if (activeHistoryFrame) {
-        const tile = strip.querySelector<HTMLElement>(
-          `[data-vision-tile-id="${activeHistoryFrame.id}"]`
-        );
-        if (tile && typeof tile.scrollIntoView === 'function') {
-          tile.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-        }
+        nearEndRef.current = true;
+        return;
       }
+      const targetId = activeHistoryFrameIdRef.current;
+      if (!targetId) return;
+      const escapedId =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(targetId)
+          : targetId;
+      const tile = strip.querySelector<HTMLElement>(`[data-vision-tile-id="${escapedId}"]`);
+      if (tile && typeof tile.scrollIntoView === 'function') {
+        tile.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
+      nearEndRef.current = isFilmstripNearEnd(strip.scrollLeft, strip.clientWidth, strip.scrollWidth);
+    },
+    [selectedFrameId]
+  );
+
+  // Scroll inline filmstrip only on explicit navigation/open/mode changes (never on background frame arrivals)
+  useEffect(() => {
+    if (!effectiveMinimized && viewMode === 'ai-frame' && filmstripExpanded && hasVisionFrames) {
+      scrollStripToSelection(inlineFilmstripRef.current, inlineNearEndRef);
+    }
+  }, [
+    effectiveMinimized,
+    filmstripExpanded,
+    hasVisionFrames,
+    scrollStripToSelection,
+    viewMode,
+  ]);
+
+  // Scroll fullscreen modal filmstrip only on explicit navigation/open/mode changes
+  useEffect(() => {
+    if (isExpanded && viewMode === 'ai-frame' && hasVisionFrames) {
+      scrollStripToSelection(modalFilmstripRef.current, modalNearEndRef);
+    }
+  }, [hasVisionFrames, isExpanded, scrollStripToSelection, viewMode]);
+
+  // On new live frame arrival, only follow the rightmost live end if NOT inspecting history AND already near live end
+  useEffect(() => {
+    if (!latestHistoryFrameId) return;
+    const state = liveFollowStateRef.current;
+    if (state.viewMode !== 'ai-frame') return;
+
+    if (!state.effectiveMinimized && state.filmstripExpanded) {
+      const strip = inlineFilmstripRef.current;
+      if (
+        strip &&
+        shouldAutoScrollFilmstripOnNewFrame({
+          selectedFrameId: state.selectedFrameId,
+          wasNearLiveEnd: inlineNearEndRef.current,
+        })
+      ) {
+        strip.scrollLeft = strip.scrollWidth;
+      }
+    }
+
+    if (state.isExpanded) {
+      const strip = modalFilmstripRef.current;
+      if (
+        strip &&
+        shouldAutoScrollFilmstripOnNewFrame({
+          selectedFrameId: state.selectedFrameId,
+          wasNearLiveEnd: modalNearEndRef.current,
+        })
+      ) {
+        strip.scrollLeft = strip.scrollWidth;
+      }
+    }
+  }, [latestHistoryFrameId]);
+
+  // Translate vertical mouse wheel into horizontal scrolling on the inline filmstrip
+  useEffect(() => {
+    if (effectiveMinimized || viewMode !== 'ai-frame' || !filmstripExpanded || !hasVisionFrames) {
+      return;
+    }
+    const strip = inlineFilmstripRef.current;
+    if (!strip) return;
+
+    const handleWheel = (event: WheelEvent) => {
+      const delta = computeHorizontalWheelScrollDelta({
+        deltaX: event.deltaX,
+        deltaY: event.deltaY,
+        deltaMode: event.deltaMode,
+        shiftKey: event.shiftKey,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+        scrollWidth: strip.scrollWidth,
+        clientWidth: strip.clientWidth,
+      });
+      if (delta === null) return;
+      event.preventDefault();
+      strip.scrollLeft += delta;
+      inlineNearEndRef.current = isFilmstripNearEnd(
+        strip.scrollLeft,
+        strip.clientWidth,
+        strip.scrollWidth
+      );
     };
-    if (!effectiveMinimized && viewMode === 'ai-frame' && filmstripExpanded) {
-      scrollStrip(inlineFilmstripRef.current);
-    }
-    if (isExpanded && viewMode === 'ai-frame') {
-      scrollStrip(modalFilmstripRef.current);
-    }
-  }, [activeHistoryFrame, effectiveMinimized, filmstripExpanded, isExpanded, selectedFrameId, viewMode, visionFrames.length]);
+
+    strip.addEventListener('wheel', handleWheel, { passive: false });
+    return () => {
+      strip.removeEventListener('wheel', handleWheel);
+    };
+  }, [effectiveMinimized, filmstripExpanded, hasVisionFrames, viewMode]);
+
+  // Translate vertical mouse wheel into horizontal scrolling on the fullscreen modal filmstrip
+  useEffect(() => {
+    if (!isExpanded || viewMode !== 'ai-frame' || !hasVisionFrames) return;
+    const strip = modalFilmstripRef.current;
+    if (!strip) return;
+
+    const handleWheel = (event: WheelEvent) => {
+      const delta = computeHorizontalWheelScrollDelta({
+        deltaX: event.deltaX,
+        deltaY: event.deltaY,
+        deltaMode: event.deltaMode,
+        shiftKey: event.shiftKey,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+        scrollWidth: strip.scrollWidth,
+        clientWidth: strip.clientWidth,
+      });
+      if (delta === null) return;
+      event.preventDefault();
+      strip.scrollLeft += delta;
+      modalNearEndRef.current = isFilmstripNearEnd(
+        strip.scrollLeft,
+        strip.clientWidth,
+        strip.scrollWidth
+      );
+    };
+
+    strip.addEventListener('wheel', handleWheel, { passive: false });
+    return () => {
+      strip.removeEventListener('wheel', handleWheel);
+    };
+  }, [hasVisionFrames, isExpanded, viewMode]);
 
   const getStageDimensions = useCallback(() => {
     const el = stageRef.current;
@@ -820,11 +970,12 @@ export function VisionPreviewStage({
                       e.stopPropagation();
                       setSelectedFrameId(null);
                     }}
+                    title="Return to latest live AI frame"
                     data-testid="vision-jump-live-inline"
                     className="inline-flex items-center gap-1 rounded-md border border-[#23A55A]/60 bg-[#14261B]/95 px-2 py-0.5 text-[10px] font-semibold text-[#57F287] backdrop-blur-md transition-colors hover:bg-[#1B3324]"
                   >
                     <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[#57F287]" />
-                    <span>Live</span>
+                    <span>Jump to Live</span>
                   </button>
                 )}
               </div>
@@ -895,13 +1046,21 @@ export function VisionPreviewStage({
                 {filmstripExpanded && (
                   <div
                     ref={inlineFilmstripRef}
-                    className="flex items-center gap-1.5 overflow-x-auto px-3 pb-2"
+                    onScroll={(e) => {
+                      const el = e.currentTarget;
+                      inlineNearEndRef.current = isFilmstripNearEnd(
+                        el.scrollLeft,
+                        el.clientWidth,
+                        el.scrollWidth
+                      );
+                    }}
+                    className="flex select-none items-center gap-1.5 overflow-x-auto px-3 pb-2"
                   >
                     {visionFrames.map((frame, idx) => {
                       const isNewest = idx === visionFrames.length - 1;
                       const isSelected =
-                        (isNewest && selectedFrameId === null) ||
-                        (selectedFrameId !== null && activeHistoryFrame?.id === frame.id);
+                        activeHistoryFrame !== null && activeHistoryFrame.id === frame.id;
+                      const isLiveSelected = isSelected && selectedFrameId === null && isNewest;
                       return (
                         <button
                           key={frame.id}
@@ -912,7 +1071,7 @@ export function VisionPreviewStage({
                           title={formatVisionFrameMeta(frame)}
                           className={`relative flex h-11 w-[72px] shrink-0 overflow-hidden rounded-md border bg-[#08090B] transition-all focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
                             isSelected
-                              ? isNewest && selectedFrameId === null
+                              ? isLiveSelected
                                 ? 'border-[#23A55A] ring-1 ring-[#23A55A]/70'
                                 : 'border-[#5865F2] ring-1 ring-[#5865F2]/80'
                               : 'border-white/10 opacity-70 hover:border-white/25 hover:opacity-100'
@@ -1212,13 +1371,21 @@ export function VisionPreviewStage({
 
             <div
               ref={modalFilmstripRef}
-              className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto py-0.5"
+              onScroll={(e) => {
+                const el = e.currentTarget;
+                modalNearEndRef.current = isFilmstripNearEnd(
+                  el.scrollLeft,
+                  el.clientWidth,
+                  el.scrollWidth
+                );
+              }}
+              className="flex min-w-0 flex-1 select-none items-center gap-1.5 overflow-x-auto py-0.5"
             >
               {visionFrames.map((frame, idx) => {
                 const isNewest = idx === visionFrames.length - 1;
                 const isSelected =
-                  (isNewest && selectedFrameId === null) ||
-                  (selectedFrameId !== null && activeHistoryFrame?.id === frame.id);
+                  activeHistoryFrame !== null && activeHistoryFrame.id === frame.id;
+                const isLiveSelected = isSelected && selectedFrameId === null && isNewest;
                 return (
                   <button
                     key={frame.id}
@@ -1233,7 +1400,7 @@ export function VisionPreviewStage({
                     title={formatVisionFrameMeta(frame)}
                     className={`relative flex h-12 w-[76px] shrink-0 overflow-hidden rounded-md border bg-[#08090B] transition-all focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
                       isSelected
-                        ? isNewest && selectedFrameId === null
+                        ? isLiveSelected
                           ? 'border-[#23A55A] ring-2 ring-[#23A55A]/60'
                           : 'border-[#5865F2] ring-2 ring-[#5865F2]/65'
                         : 'border-white/10 opacity-70 hover:border-white/25 hover:opacity-100'

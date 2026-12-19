@@ -4,6 +4,103 @@ import type { VisionWatchSource } from './imageFrame.ts';
 /** Maximum number of transmitted vision frames retained per persona in client RAM (never persisted). */
 export const MAX_VISION_HISTORY = 40;
 
+/** Approximate pixel height per line when translating DOM_DELTA_LINE wheel events horizontally. */
+export const FILMSTRIP_WHEEL_LINE_PX = 16;
+
+/** Distance (px) from the rightmost edge of the filmstrip considered "pinned near Live". */
+export const FILMSTRIP_NEAR_END_THRESHOLD_PX = 48;
+
+export interface HorizontalWheelScrollInput {
+  deltaX: number;
+  deltaY: number;
+  deltaMode: number;
+  shiftKey: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  scrollWidth: number;
+  clientWidth: number;
+}
+
+/**
+ * Translates a primarily vertical wheel gesture over an overflowing horizontal filmstrip into a
+ * horizontal pixel scroll delta. Returns `null` when native browser scrolling/zooming should be
+ * left untouched (no overflow, horizontal trackpad swipe, Shift+Wheel, or Ctrl/Cmd+Wheel).
+ */
+export function computeHorizontalWheelScrollDelta(
+  input: HorizontalWheelScrollInput
+): number | null {
+  const {
+    deltaX,
+    deltaY,
+    deltaMode,
+    shiftKey,
+    ctrlKey = false,
+    metaKey = false,
+    scrollWidth,
+    clientWidth,
+  } = input;
+
+  if (
+    !Number.isFinite(scrollWidth) ||
+    !Number.isFinite(clientWidth) ||
+    scrollWidth <= clientWidth
+  ) {
+    return null;
+  }
+  if (shiftKey || ctrlKey || metaKey) return null;
+  if (!Number.isFinite(deltaY) || !Number.isFinite(deltaX)) return null;
+  if (Math.abs(deltaY) <= Math.abs(deltaX)) return null;
+
+  let multiplier = 1;
+  if (deltaMode === 1) {
+    // DOM_DELTA_LINE
+    multiplier = FILMSTRIP_WHEEL_LINE_PX;
+  } else if (deltaMode === 2) {
+    // DOM_DELTA_PAGE
+    multiplier = Math.max(1, clientWidth);
+  }
+
+  const delta = deltaY * multiplier;
+  return delta === 0 ? null : delta;
+}
+
+/**
+ * Returns true when a horizontal filmstrip is scrolled at or near its live (rightmost) end,
+ * or when it does not overflow horizontally.
+ */
+export function isFilmstripNearEnd(
+  scrollLeft: number,
+  clientWidth: number,
+  scrollWidth: number,
+  thresholdPx = FILMSTRIP_NEAR_END_THRESHOLD_PX
+): boolean {
+  if (
+    !Number.isFinite(scrollLeft) ||
+    !Number.isFinite(clientWidth) ||
+    !Number.isFinite(scrollWidth)
+  ) {
+    return true;
+  }
+  const maxScrollLeft = Math.max(0, scrollWidth - clientWidth);
+  if (maxScrollLeft === 0) return true;
+  const safeThreshold =
+    Number.isFinite(thresholdPx) && thresholdPx >= 0
+      ? thresholdPx
+      : FILMSTRIP_NEAR_END_THRESHOLD_PX;
+  return maxScrollLeft - scrollLeft <= safeThreshold;
+}
+
+/**
+ * Decides whether a newly arrived live frame should auto-scroll the filmstrip to the live end.
+ * Never auto-scrolls when inspecting a past frame or when the user has manually scrolled left.
+ */
+export function shouldAutoScrollFilmstripOnNewFrame(options: {
+  selectedFrameId: string | null;
+  wasNearLiveEnd: boolean;
+}): boolean {
+  return options.selectedFrameId === null && options.wasNearLiveEnd;
+}
+
 export type VisionFrameSource = VisionWatchSource;
 
 export interface VisionHistoryFrame {

@@ -25,6 +25,7 @@ import {
 } from '../utils/imageFrame';
 import type { VisionPanOffset } from '../utils/imageFrame';
 import {
+  computeHorizontalWheelScrollDelta,
   formatVisionFrameMeta,
   formatVisionFrameTime,
   MAX_VISION_HISTORY,
@@ -82,7 +83,9 @@ export function VisionTimelineDialog({
 
   const resolved = resolveSelectedVisionFrame(frames, selectedFrameId);
   const activeFrame = resolved.frame;
+  const activeFrameId = activeFrame?.id ?? null;
   const activeIndex = resolved.index;
+  const hasFrames = frames.length > 0;
 
   const getStageDimensions = useCallback(() => {
     const el = stageRef.current;
@@ -160,14 +163,46 @@ export function VisionTimelineDialog({
 
   // Keep selected thumbnail scrolled into view inside the filmstrip
   useEffect(() => {
-    if (!isOpen || !activeFrame) return;
+    if (!isOpen || !activeFrameId) return;
     const strip = filmstripRef.current;
     if (!strip) return;
-    const tile = strip.querySelector<HTMLElement>(`[data-vision-tile-id="${activeFrame.id}"]`);
+    const escapedId =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(activeFrameId)
+        : activeFrameId;
+    const tile = strip.querySelector<HTMLElement>(`[data-vision-tile-id="${escapedId}"]`);
     if (tile && typeof tile.scrollIntoView === 'function') {
       tile.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
-  }, [activeFrame, isOpen]);
+  }, [activeFrameId, isOpen]);
+
+  // Translate vertical mouse wheel into horizontal scrolling on the timeline filmstrip
+  useEffect(() => {
+    if (!isOpen || !hasFrames) return;
+    const strip = filmstripRef.current;
+    if (!strip) return;
+
+    const handleWheel = (event: WheelEvent) => {
+      const delta = computeHorizontalWheelScrollDelta({
+        deltaX: event.deltaX,
+        deltaY: event.deltaY,
+        deltaMode: event.deltaMode,
+        shiftKey: event.shiftKey,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+        scrollWidth: strip.scrollWidth,
+        clientWidth: strip.clientWidth,
+      });
+      if (delta === null) return;
+      event.preventDefault();
+      strip.scrollLeft += delta;
+    };
+
+    strip.addEventListener('wheel', handleWheel, { passive: false });
+    return () => {
+      strip.removeEventListener('wheel', handleWheel);
+    };
+  }, [hasFrames, isOpen]);
 
   // Non-passive mouse-wheel zoom inside stage
   useEffect(() => {
@@ -492,7 +527,7 @@ export function VisionTimelineDialog({
             ref={filmstripRef}
             data-testid="vision-timeline-filmstrip"
             aria-label="Captured vision frames"
-            className="flex shrink-0 items-center gap-2 overflow-x-auto border-t border-hairline bg-[#111216] px-3.5 py-2.5 sm:px-5"
+            className="flex shrink-0 select-none items-center gap-2 overflow-x-auto border-t border-hairline bg-[#111216] px-3.5 py-2.5 sm:px-5"
           >
             {frames.map((frame) => {
               const isSelected = frame.id === activeFrame.id;
