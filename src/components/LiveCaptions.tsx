@@ -2252,6 +2252,49 @@ export function LiveCaptions({
               const entryTs = resolveCaptionTimestamp(entry);
 
               if (isDividerEntry(entry)) {
+                const recalledMoment = entry.recalledMoment;
+                if (recalledMoment) {
+                  const previewSnippet = recalledMoment.preview
+                    ? ` · "${recalledMoment.preview}"`
+                    : '';
+                  const labelText = `Recalled ${recalledMoment.whenLabel}${previewSnippet}`;
+                  const titleText = recalledMoment.preview
+                    ? `Jump to recalled moment: "${recalledMoment.preview}"`
+                    : `Jump to recalled moment from ${recalledMoment.whenLabel}`;
+
+                  return (
+                    <div
+                      key={entry.id}
+                      role="separator"
+                      className="flex min-w-0 items-center gap-3 py-1 text-xs text-[#6D717A]"
+                    >
+                      <span className="h-px min-w-3 flex-1 bg-white/[0.06]" aria-hidden="true" />
+                      {onJumpToMessage ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void onJumpToMessage(persona.id, recalledMoment.messageId);
+                          }}
+                          title={titleText}
+                          className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-full border border-white/[0.07] bg-white/[0.03] px-2.5 py-0.5 text-[11px] font-medium text-[#9EA4B0] transition hover:border-indigo-400/35 hover:bg-indigo-500/10 hover:text-[#E8EAED] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-400/50"
+                        >
+                          <CornerUpLeft size={11} className="shrink-0 opacity-75" />
+                          <span className="min-w-0 truncate">{labelText}</span>
+                        </button>
+                      ) : (
+                        <span
+                          title={recalledMoment.preview || undefined}
+                          className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full border border-white/[0.07] bg-white/[0.03] px-2.5 py-0.5 text-[11px] font-medium text-[#9EA4B0]"
+                        >
+                          <CornerUpLeft size={11} className="shrink-0 opacity-75" />
+                          <span className="min-w-0 truncate">{labelText}</span>
+                        </span>
+                      )}
+                      <span className="h-px min-w-3 flex-1 bg-white/[0.06]" aria-hidden="true" />
+                    </div>
+                  );
+                }
+
                 return (
                   <div
                     key={entry.id}

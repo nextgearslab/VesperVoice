@@ -116,8 +116,12 @@ function sanitizeCaptions(raw: unknown): CaptionEntry[] {
     const linkPreview = sanitizeCaptionLinkPreview(candidate.linkPreview);
     const cameoSpeaker =
       candidate.speaker === 'model' ? sanitizeCameoSpeaker(candidate.cameoSpeaker) : null;
+    const kind: 'message' | 'divider' =
+      candidate.kind === 'divider' || candidate.speaker === 'system' ? 'divider' : 'message';
     const recalledMoment =
-      candidate.speaker === 'user' ? sanitizeRecalledMoment(candidate.recalledMoment) : null;
+      candidate.speaker === 'user' || kind === 'divider'
+        ? sanitizeRecalledMoment(candidate.recalledMoment)
+        : null;
     valid.push({
       id: candidate.id,
       ...(typeof candidate.transcriptId === 'string' ? { transcriptId: candidate.transcriptId } : {}),
@@ -141,7 +145,7 @@ function sanitizeCaptions(raw: unknown): CaptionEntry[] {
       ...(candidate.fallback === 'ollama' ? { fallback: 'ollama' } : {}),
       ...(cameoSpeaker ? { cameoSpeaker } : {}),
       ...(recalledMoment ? { recalledMoment } : {}),
-      kind: candidate.kind === 'divider' || candidate.speaker === 'system' ? 'divider' : 'message',
+      kind,
     });
   }
   return valid.slice(-300);

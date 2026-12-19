@@ -124,6 +124,31 @@ export function appendCallMemoryDivider(
 }
 
 /**
+ * Inserts a subtle, persistent divider marking a 1-click Live 1 Episodic Moment Recall
+ * between host bubbles without creating a fake "You:" turn.
+ */
+export function appendRecalledMomentDivider(
+  entries: CaptionEntry[],
+  recalledMoment: CaptionRecalledMoment,
+  now = Date.now()
+): CaptionEntry[] {
+  const finalized = entries.map((entry) => (entry.isFinal ? entry : { ...entry, isFinal: true }));
+  return [
+    ...finalized,
+    {
+      id: createCaptionId('system', now),
+      speaker: 'system',
+      text: `Recalled ${recalledMoment.whenLabel}`,
+      timestamp: now,
+      createdAt: new Date(now).toISOString(),
+      isFinal: true,
+      recalledMoment,
+      kind: 'divider',
+    },
+  ];
+}
+
+/**
  * Appends an incremental transcription delta from Gemini Live to the rolling
  * live captions feed, merging contiguous deltas from the same active speaker turn.
  */

@@ -422,7 +422,7 @@ function sanitizeMessageInput(raw: unknown, fallbackIndex = 0) {
       metaJson.cameoSpeaker = cameoSpeaker;
     }
   }
-  if (rawRole === 'user') {
+  if (rawRole === 'user' || metaJson.kind === 'divider') {
     const recalledMoment = sanitizeRecalledMoment(obj.recalledMoment);
     if (recalledMoment) {
       metaJson.recalledMoment = recalledMoment;
@@ -461,7 +461,9 @@ function mapMessageRowToCaption(row: MessageRow): CaptionEntry {
   const cameoSpeaker =
     speaker === 'model' ? sanitizeCameoSpeaker(meta.cameoSpeaker) : null;
   const recalledMoment =
-    speaker === 'user' ? sanitizeRecalledMoment(meta.recalledMoment) : null;
+    speaker === 'user' || kind === 'divider'
+      ? sanitizeRecalledMoment(meta.recalledMoment)
+      : null;
 
   return {
     id: row.id,

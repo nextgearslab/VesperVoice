@@ -68,6 +68,7 @@ import { useUsageSessionTracker } from './hooks/useUsageSessionTracker';
 import { formatImportToastMessage } from './utils/backupTransfer';
 import type { MergeImportResult } from './utils/backupTransfer';
 import {
+  appendRecalledMomentDivider,
   countNonDividerCaptions,
   deleteCaptionById,
   extractSpokenCaptions,
@@ -3945,6 +3946,10 @@ export default function App() {
           activityLabel: 'Recalled past moment',
         });
         if (injected) {
+          const recalledMoment = toCaptionRecalledMoment(stagedRecall);
+          handleUpdatePersonaCaptions(targetPersonaId, (prev) =>
+            appendRecalledMomentDivider(prev, recalledMoment)
+          );
           setStagedRecallByPersona((prev) => ({
             ...prev,
             [targetPersonaId]: null,
@@ -3984,6 +3989,7 @@ export default function App() {
       activeCallPersonaId,
       composerMode,
       exitHistoricalJumpView,
+      handleUpdatePersonaCaptions,
       isCallActive,
       isDuplexMode,
       liveCall,

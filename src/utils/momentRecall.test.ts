@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildLiveCameoInjectionText } from './cameoMentions.ts';
-import type { CaptionEntry } from './captions.ts';
+import {
+  appendRecalledMomentDivider,
+  type CaptionEntry,
+  extractSpokenCaptions,
+  isDividerEntry,
+} from './captions.ts';
 import {
   buildLiveRecallInjection,
   buildTextDmRecallContext,
@@ -371,4 +376,69 @@ test('buildTextChatContents and buildOllamaChatMessages inject recallContext on 
   assert.ok(cameoHandoff);
   assert.ok(cameoHandoff.liveText.includes('Recalled Dec 17 · 6:18 PM'));
   assert.ok(cameoHandoff.liveText.length <= 1_200);
+});
+
+test('appendRecalledMomentDivider creates a persistent divider excluded from spoken/recall extraction', () => {
+  const recalledMoment = toCaptionRecalledMoment({
+    messageId: 'msg-123',
+    whenLabel: 'Yesterday 11:10 AM',
+    preview: 'Remember that chaotic dungeon run?',
+  });
+
+  const existing: CaptionEntry[] = [
+    makeCaption('div-call', 'system', 'New call started (memory loaded)', {
+      kind: 'divider',
+      timestamp: Date.UTC(2026, 11, 19, 12, 0, 0),
+    }),
+    makeCaption('m-1', 'model', 'Open host turn', {
+      isFinal: false,
+      timestamp: Date.UTC(2026, 11, 19, 12, 1, 0),
+    }),
+  ];
+
+  const now = Date.UTC(2026, 11, 19, 12, 5, 0);
+  const next = appendRecalledMomentDivider(existing, recalledMoment, now);
+
+  assert.equal(next.length, 3);
+  assert.equal(next[0].id, 'div-call');
+  assert.equal(next[1].isFinal, true);
+
+  const divider = next[2];
+  assert.equal(divider.speaker, 'system');
+  assert.equal(divider.kind, 'divider');
+  assert.equal(divider.isFinal, true);
+  assert.equal(divider.text, 'Recalled Yesterday 11:10 AM');
+  assert.deepEqual(divider.recalledMoment, recalledMoment);
+  assert.equal(isDividerEntry(divider), true);
+
+  // Excluded from spoken captions (consolidation / Live 1 re-seeding)
+  const spoken = extractSpokenCaptions(next);
+  assert.equal(spoken.length, 1);
+  assert.equal(spoken[0].text, 'Open host turn');
+
+  // Excluded from moment recall extraction and cannot be recalled as a message target
+  assert.equal(
+    extractMomentRecall({
+      targetMessageId: divider.id,
+      captions: next,
+      roomPersonaName: 'Maya',
+    }),
+    null
+  );
+  const after = [
+    ...next,
+    makeCaption('m-2', 'model', 'Oh right, that dungeon run!', {
+      timestamp: Date.UTC(2026, 11, 19, 12, 5, 5),
+    }),
+  ];
+  const neighborRecall = extractMomentRecall({
+    targetMessageId: 'm-2',
+    captions: after,
+    roomPersonaName: 'Maya',
+  });
+  assert.ok(neighborRecall);
+  assert.deepEqual(neighborRecall.excerptLines, [
+    'Maya: Open host turn',
+    'Maya: Oh right, that dungeon run!',
+  ]);
 });
