@@ -213,6 +213,21 @@ export interface UseLiveVoiceCallResult {
   toggleMute: () => void;
   setPttHolding: (holding: boolean) => void;
   sendTextMessage: (text: string) => boolean;
+  /**
+   * Injects a silent context turn into the open Live 1 session (triggering a natural spoken host
+   * reaction without appending a duplicate "You:" caption bubble). Strictly verifies
+   * `callPersonaIdRef.current === options.targetPersonaId` so switching sidebar views mid-request
+   * still reaches the active host, while ending or switching calls safely no-ops.
+   */
+  injectContextTurn: (
+    text: string,
+    options?: {
+      targetPersonaId?: string;
+      seedText?: string;
+      imageBase64?: string;
+      activityLabel?: string;
+    }
+  ) => boolean;
   sendImageFrame: (
     base64Jpeg: string,
     options?: {
@@ -2046,6 +2061,69 @@ export function useLiveVoiceCall({
     [logActivityEvent, startThinkingTimer]
   );
 
+  const injectContextTurn = useCallback(
+    (
+      rawText: string,
+      options?: {
+        targetPersonaId?: string;
+        seedText?: string;
+        imageBase64?: string;
+        activityLabel?: string;
+      }
+    ): boolean => {
+      const text = rawText.trim();
+      const ws = wsRef.current;
+      if (
+        !text ||
+        !ws ||
+        ws.readyState !== WebSocket.OPEN ||
+        !callActiveRef.current ||
+        userEndedRef.current
+      ) {
+        return false;
+      }
+      if (options?.targetPersonaId && callPersonaIdRef.current !== options.targetPersonaId) {
+        return false;
+      }
+      const cleanSeedText =
+        typeof options?.seedText === 'string' && options.seedText.trim().length > 0
+          ? options.seedText.trim()
+          : undefined;
+      const cleanImageBase64 =
+        typeof options?.imageBase64 === 'string' && options.imageBase64.trim().length > 0
+          ? options.imageBase64.trim()
+          : undefined;
+      try {
+        if (cleanImageBase64) {
+          ws.send(
+            JSON.stringify({
+              type: 'video',
+              data: cleanImageBase64,
+              mimeType: 'image/jpeg',
+            })
+          );
+        }
+        ws.send(
+          JSON.stringify({
+            type: 'text',
+            text,
+            ...(cleanSeedText ? { seedText: cleanSeedText } : {}),
+          })
+        );
+        startThinkingTimer();
+        logActivityEvent(
+          'info',
+          options?.activityLabel || 'Shared cameo context with live host',
+          (cleanSeedText || text).slice(0, 72)
+        );
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [logActivityEvent, startThinkingTimer]
+  );
+
   const sendImageFrame = useCallback(
     (
       base64Jpeg: string,
@@ -2448,6 +2526,7 @@ export function useLiveVoiceCall({
     toggleMute,
     setPttHolding,
     sendTextMessage,
+    injectContextTurn,
     sendImageFrame,
     snapScreen,
     toggleWatchScreen,

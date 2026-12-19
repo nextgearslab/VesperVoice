@@ -3,13 +3,17 @@ import test from 'node:test';
 import {
   applyMentionSuggestion,
   buildCameoFramingNote,
+  buildLiveCameoInjectionText,
   filterMentionSuggestions,
   formatCameoHistory,
   formatRoomHistoryWithCameos,
   getActiveMentionTrigger,
   MAX_CAMEO_MENTIONS,
+  MAX_LIVE_CAMEO_SEED_CHARS,
+  MAX_LIVE_CAMEO_TOTAL_CHARS,
   parseCameoMentions,
   resolveCameoReplyPlan,
+  resolveLiveCallCameoTargets,
   sanitizeCameoSpeaker,
 } from './cameoMentions.ts';
 import { formatPersonaMarkdownExport } from './markdownExport.ts';
@@ -444,4 +448,117 @@ test('memory consolidation strictly excludes cameo messages and Markdown export 
   assert.ok(md.includes('**[17:00] You:** @Kai thoughts?'));
   assert.ok(md.includes('**[17:01] Kai:** Wait for the sale.'));
   assert.ok(md.includes('**[17:02] Marcus:** Ignore Kai, buy it now.'));
+});
+
+// ---------------------------------------------------------------------------
+// 6. Active Live 1 Call Cameo Target Filtering & Compact Injection Text
+// ---------------------------------------------------------------------------
+
+test('resolveLiveCallCameoTargets excludes active host, preserves longest-match, and caps at 3 non-host cameos', () => {
+  // Normal text, email, or host-only mention -> empty (leaves existing Live 1 flow unchanged)
+  assert.deepEqual(
+    resolveLiveCallCameoTargets({
+      text: 'Hey Marcus, check test@kai.com',
+      personas: SAMPLE_PERSONAS,
+      hostPersonaId: 'p-marcus',
+    }),
+    []
+  );
+  assert.deepEqual(
+    resolveLiveCallCameoTargets({
+      text: '@Marcus what do you think?',
+      personas: SAMPLE_PERSONAS,
+      hostPersonaId: 'p-marcus',
+    }),
+    []
+  );
+
+  // Longest-match safety: host named `Kai Prime` must NOT falsely trigger shorter `Kai`
+  assert.deepEqual(
+    resolveLiveCallCameoTargets({
+      text: '@Kai Prime what do you think?',
+      personas: SAMPLE_PERSONAS,
+      hostPersonaId: 'p-kai-prime',
+    }),
+    []
+  );
+
+  // Mixed mention `@Kai @Marcus`: runs ONLY non-host Kai (live voice host reacts directly)
+  const mixed = resolveLiveCallCameoTargets({
+    text: '@Kai @Marcus settle this debate',
+    personas: SAMPLE_PERSONAS,
+    hostPersonaId: 'p-marcus',
+  });
+  assert.deepEqual(
+    mixed.map((t) => ({ id: t.personaId, isCameo: t.isCameo })),
+    [{ id: 'p-kai', isCameo: true }]
+  );
+
+  // 4+ non-host mentions (even alongside host mention) stay strictly capped at 3 in mention order
+  const capped = resolveLiveCallCameoTargets({
+    text: '@Marcus @Kai @Echo @Jean-Luc @Dr. Nova chime in',
+    personas: SAMPLE_PERSONAS,
+    hostPersonaId: 'p-marcus',
+  });
+  assert.deepEqual(
+    capped.map((t) => t.personaId),
+    ['p-kai', 'p-echo', 'p-jean']
+  );
+});
+
+test('buildLiveCameoInjectionText formats single/multi cameos, escapes quotes/newlines, enforces length caps, and guards empty replies', () => {
+  // Empty / whitespace-only replies safely return null (no injection)
+  assert.equal(buildLiveCameoInjectionText({ userText: '@Kai hi', replies: [] }), null);
+  assert.equal(
+    buildLiveCameoInjectionText({
+      userText: '@Kai hi',
+      replies: [{ cameoName: 'Kai', replyText: '   ' }],
+    }),
+    null
+  );
+
+  // Single cameo with newlines and double quotes
+  const single = buildLiveCameoInjectionText({
+    userText: '@Kai should I say "yes"\nto the OLED?',
+    replies: [{ cameoName: 'Kai', replyText: 'Wait for a "sale"\nnext month.' }],
+  });
+  assert.ok(single);
+  assert.equal(
+    single.seedText,
+    `[Cameo in chat — User wrote: "@Kai should I say 'yes' to the OLED?" | Kai replied: "Wait for a 'sale' next month."]`
+  );
+  assert.ok(single.liveText.startsWith(single.seedText));
+  assert.ok(single.liveText.includes('React naturally out loud in character'));
+  assert.ok(single.seedText.length <= MAX_LIVE_CAMEO_SEED_CHARS);
+  assert.ok(single.liveText.length <= MAX_LIVE_CAMEO_TOTAL_CHARS);
+
+  // Multi-cameo with image flag
+  const multi = buildLiveCameoInjectionText({
+    userText: '@Kai @Echo thoughts?',
+    hasImage: true,
+    replies: [
+      { cameoName: 'Kai', replyText: 'Clean layout.' },
+      { cameoName: 'Echo', replyText: 'Bump the contrast slightly.' },
+    ],
+  });
+  assert.ok(multi);
+  assert.ok(multi.seedText.includes('User wrote: "@Kai @Echo thoughts?" (with an image)'));
+  assert.ok(multi.seedText.includes('Kai replied: "Clean layout."'));
+  assert.ok(multi.seedText.includes('Echo replied: "Bump the contrast slightly."'));
+
+  // Extreme length inputs stay strictly bounded under seedText & total caps
+  const huge = buildLiveCameoInjectionText({
+    userText: 'a'.repeat(2_000),
+    replies: [
+      { cameoName: 'Kai', replyText: 'b'.repeat(2_000) },
+      { cameoName: 'Echo', replyText: 'c'.repeat(2_000) },
+      { cameoName: 'Jean-Luc', replyText: 'd'.repeat(2_000) },
+    ],
+  });
+  assert.ok(huge);
+  assert.ok(huge.seedText.length <= MAX_LIVE_CAMEO_SEED_CHARS);
+  assert.ok(huge.seedText.length <= 1_200);
+  assert.ok(huge.liveText.length <= MAX_LIVE_CAMEO_TOTAL_CHARS);
+  assert.ok(huge.seedText.endsWith(']'));
+  assert.ok(huge.seedText.includes('…'));
 });

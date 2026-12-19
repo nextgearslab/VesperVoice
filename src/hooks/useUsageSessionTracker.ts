@@ -99,6 +99,7 @@ export function useUsageSessionTracker({
       for (const cap of captionsRef.current) {
         if (!cap.isFinal || isDividerEntry(cap)) continue;
         if (entry.baselineCaptionIds.has(cap.id)) continue;
+        if (cap.cameoSpeaker) continue;
         if (cap.speaker === 'user') {
           userTurns += 1;
         } else if (cap.speaker === 'model') {

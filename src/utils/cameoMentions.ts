@@ -104,25 +104,14 @@ function isValidTrailingMatchBoundary(text: string, afterIndex: number): boolean
   return true;
 }
 
-/**
- * Parses unique `@Persona` mentions strictly against the user's real personas.
- * - Case-insensitive and boundary-aware (ignores emails like `a@b.com`, `@kai.com`, `@Kaira`, or unmatched `@words`).
- * - Supports single-word, hyphenated (`Jean-Luc`), dotted (`Dr. Nova`), and multi-word (`Code Buddy`) persona names,
- *   testing longest names first so `@Kai Prime` matches before `@Kai`.
- * - Deduplicates by persona ID, preserves first-mention order, and caps strictly at `maxMentions` (default 3).
- */
-export function parseCameoMentions<T extends CameoPersonaCandidate>(
+function scanAllCameoMentions<T extends CameoPersonaCandidate>(
   text: string,
   personas: readonly T[],
-  maxMentions = MAX_CAMEO_MENTIONS
+  limit?: number
 ): T[] {
   if (typeof text !== 'string' || !text.includes('@') || !Array.isArray(personas) || personas.length === 0) {
     return [];
   }
-
-  const safeMax = Number.isFinite(maxMentions)
-    ? Math.max(1, Math.min(MAX_CAMEO_MENTIONS, Math.floor(maxMentions)))
-    : MAX_CAMEO_MENTIONS;
 
   const candidates = personas
     .map((persona) => {
@@ -157,7 +146,7 @@ export function parseCameoMentions<T extends CameoPersonaCandidate>(
       if (!seenIds.has(candidate.persona.id)) {
         seenIds.add(candidate.persona.id);
         matched.push(candidate.persona);
-        if (matched.length >= safeMax) {
+        if (limit !== undefined && matched.length >= limit) {
           return matched;
         }
       }
@@ -168,6 +157,55 @@ export function parseCameoMentions<T extends CameoPersonaCandidate>(
   }
 
   return matched;
+}
+
+/**
+ * Parses unique `@Persona` mentions strictly against the user's real personas.
+ * - Case-insensitive and boundary-aware (ignores emails like `a@b.com`, `@kai.com`, `@Kaira`, or unmatched `@words`).
+ * - Supports single-word, hyphenated (`Jean-Luc`), dotted (`Dr. Nova`), and multi-word (`Code Buddy`) persona names,
+ *   testing longest names first so `@Kai Prime` matches before `@Kai`.
+ * - Deduplicates by persona ID, preserves first-mention order, and caps strictly at `maxMentions` (default 3).
+ */
+export function parseCameoMentions<T extends CameoPersonaCandidate>(
+  text: string,
+  personas: readonly T[],
+  maxMentions = MAX_CAMEO_MENTIONS
+): T[] {
+  const safeMax = Number.isFinite(maxMentions)
+    ? Math.max(1, Math.min(MAX_CAMEO_MENTIONS, Math.floor(maxMentions)))
+    : MAX_CAMEO_MENTIONS;
+  return scanAllCameoMentions(text, personas, safeMax);
+}
+
+/**
+ * Resolves non-host `@Persona` cameo targets for an active Live 1 voice call's own composer:
+ * - Scans against ALL personas first (preserving longest-match precedence so a host named `Kai Prime`
+ *   never falsely matches a shorter `Kai` persona), then excludes `hostPersonaId` and caps at `MAX_CAMEO_MENTIONS` (3).
+ * - Returns `[]` for normal text, emails, unmatched `@words`, or host-only mentions so existing Live 1 behavior is untouched.
+ * - For mixed mentions (e.g. `@Kai @Host`), returns only non-host targets so the live voice host reacts naturally without a redundant Flash-Lite host reply.
+ */
+export function resolveLiveCallCameoTargets<T extends CameoPersonaCandidate>(input: {
+  text: string;
+  personas: readonly T[];
+  hostPersonaId: string;
+  maxMentions?: number;
+}): CameoReplyTarget<T>[] {
+  const safeMax = Number.isFinite(input.maxMentions ?? MAX_CAMEO_MENTIONS)
+    ? Math.max(1, Math.min(MAX_CAMEO_MENTIONS, Math.floor(input.maxMentions ?? MAX_CAMEO_MENTIONS)))
+    : MAX_CAMEO_MENTIONS;
+
+  const allMatches = scanAllCameoMentions(input.text, input.personas);
+  const nonHostMatches = allMatches
+    .filter((persona) => persona.id !== input.hostPersonaId)
+    .slice(0, safeMax);
+
+  return nonHostMatches.map((persona) => ({
+    personaId: persona.id,
+    name: persona.name.trim(),
+    color: normalizeColor(persona.avatarColor),
+    isCameo: true,
+    persona,
+  }));
 }
 
 /**
@@ -449,4 +487,96 @@ export function formatCameoHistory(
   });
 
   return mergeConsecutiveTurns(mapped, '\n\n');
+}
+
+export const MAX_LIVE_CAMEO_USER_CHARS = 240;
+export const MAX_LIVE_CAMEO_SINGLE_REPLY_CHARS = 320;
+export const MAX_LIVE_CAMEO_MULTI_REPLY_CHARS = 220;
+export const MAX_LIVE_CAMEO_SEED_CHARS = 1_000;
+export const MAX_LIVE_CAMEO_TOTAL_CHARS = 1_200;
+
+const LIVE_CAMEO_REACTION_CUE =
+  'React naturally out loud in character to what just happened in chat without reading any bracketed labels literally.';
+
+export interface LiveCameoExchangeReply {
+  cameoName: string;
+  replyText: string;
+}
+
+export interface LiveCameoInjectionResult {
+  /** Compact combined context note + natural spoken-reaction cue sent to Live 1 via sendRealtimeInput({ text }). */
+  liveText: string;
+  /** Compact summary stored in the server's 30-line fallback rollingTranscript (`seedText`, strictly <= 1,200 chars). */
+  seedText: string;
+}
+
+function cleanLiveCameoSnippet(raw: string, maxChars: number): string {
+  const collapsed = raw
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/"/g, "'")
+    .trim();
+  if (!collapsed) return '';
+  if (collapsed.length <= maxChars) return collapsed;
+  return `${collapsed.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
+
+/**
+ * Builds one compact, length-capped context note for injecting a completed active-call cameo exchange
+ * into an open Live 1 session so the host persona reacts out loud in character once.
+ * Returns `null` if there are no valid non-empty cameo replies.
+ */
+export function buildLiveCameoInjectionText(input: {
+  userText?: string | null;
+  replies: readonly LiveCameoExchangeReply[];
+  hasImage?: boolean;
+}): LiveCameoInjectionResult | null {
+  if (!Array.isArray(input.replies) || input.replies.length === 0) {
+    return null;
+  }
+
+  const perReplyCap =
+    input.replies.length === 1
+      ? MAX_LIVE_CAMEO_SINGLE_REPLY_CHARS
+      : MAX_LIVE_CAMEO_MULTI_REPLY_CHARS;
+
+  const cleanedReplies: Array<{ name: string; reply: string }> = [];
+  for (const item of input.replies) {
+    if (!item || typeof item !== 'object') continue;
+    const name = cleanLiveCameoSnippet(item.cameoName || '', 48);
+    const reply = cleanLiveCameoSnippet(item.replyText || '', perReplyCap);
+    if (!name || !reply) continue;
+    cleanedReplies.push({ name, reply });
+  }
+
+  if (cleanedReplies.length === 0) {
+    return null;
+  }
+
+  const cleanUser = cleanLiveCameoSnippet(input.userText ?? '', MAX_LIVE_CAMEO_USER_CHARS);
+  const segments: string[] = [];
+  if (cleanUser) {
+    segments.push(
+      input.hasImage
+        ? `User wrote: "${cleanUser}" (with an image)`
+        : `User wrote: "${cleanUser}"`
+    );
+  } else if (input.hasImage) {
+    segments.push('User shared an image');
+  }
+
+  for (const entry of cleanedReplies) {
+    segments.push(`${entry.name} replied: "${entry.reply}"`);
+  }
+
+  let seedText = `[Cameo in chat — ${segments.join(' | ')}]`;
+  if (seedText.length > MAX_LIVE_CAMEO_SEED_CHARS) {
+    seedText = `${seedText.slice(0, MAX_LIVE_CAMEO_SEED_CHARS - 2).trimEnd()}…]`;
+  }
+
+  const liveText = `${seedText} ${LIVE_CAMEO_REACTION_CUE}`.slice(0, MAX_LIVE_CAMEO_TOTAL_CHARS);
+  return {
+    liveText,
+    seedText,
+  };
 }

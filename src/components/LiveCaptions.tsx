@@ -693,9 +693,10 @@ export function LiveCaptions({
           : 'call_transitioning'
       : 'text_dm');
   const isTextDmMode = effectiveComposerMode === 'text_dm';
+  const isLiveCallMode = effectiveComposerMode === 'live_call';
   const isDuplexLocked = effectiveComposerMode === 'duplex_locked';
-  const canCompose =
-    effectiveComposerMode === 'live_call' || effectiveComposerMode === 'text_dm';
+  const canCompose = isLiveCallMode || isTextDmMode;
+  const allowMentionAutocomplete = canCompose && (isTextDmMode || isLiveCallMode);
   const personasById = useMemo(() => {
     const map = new Map<string, Persona>();
     map.set(persona.id, persona);
@@ -712,10 +713,10 @@ export function LiveCaptions({
 
   const activeMentionTrigger = useMemo(
     () =>
-      isTextDmMode && canCompose
+      allowMentionAutocomplete
         ? getActiveMentionTrigger(draftText, draftCaretIndex, mentionablePersonas)
         : null,
-    [canCompose, draftCaretIndex, draftText, isTextDmMode, mentionablePersonas]
+    [allowMentionAutocomplete, draftCaretIndex, draftText, mentionablePersonas]
   );
 
   const activeMentionTriggerKey = activeMentionTrigger
@@ -730,7 +731,7 @@ export function LiveCaptions({
     [activeMentionTrigger, activeMentionTriggerKey, dismissedMentionKey, mentionablePersonas, persona.id]
   );
 
-  const isMentionPopupOpen = isTextDmMode && mentionSuggestions.length > 0;
+  const isMentionPopupOpen = allowMentionAutocomplete && mentionSuggestions.length > 0;
   const clampedMentionIndex = isMentionPopupOpen
     ? Math.max(0, Math.min(mentionSelectedIndex, mentionSuggestions.length - 1))
     : 0;
@@ -2863,7 +2864,7 @@ export function LiveCaptions({
                                 : 'border-[#5865F2]/30 bg-[#5865F2]/12 text-[#C5CCFF]'
                             }`}
                           >
-                            {isRoomHost ? 'This DM' : 'Cameo'}
+                            {isRoomHost ? (isLiveCallMode ? 'In Call' : 'This DM') : 'Cameo'}
                           </span>
                         </button>
                       );
@@ -2907,7 +2908,7 @@ export function LiveCaptions({
                 </div>
               )}
 
-              {isTextDmMode && stagedImage && (
+              {(isTextDmMode || isLiveCallMode) && stagedImage && (
                 <div
                   data-testid="staged-dm-image-chip"
                   className="mb-2 flex items-center gap-2 border-b border-hairline pb-2"
@@ -2985,10 +2986,14 @@ export function LiveCaptions({
                       ref={composerInputRef}
                       type="text"
                       value={draftText}
-                      role={isTextDmMode ? 'combobox' : undefined}
-                      aria-autocomplete={isTextDmMode ? 'list' : undefined}
-                      aria-expanded={isTextDmMode ? isMentionPopupOpen : undefined}
-                      aria-controls={isTextDmMode && isMentionPopupOpen ? mentionListboxId : undefined}
+                      role={allowMentionAutocomplete ? 'combobox' : undefined}
+                      aria-autocomplete={allowMentionAutocomplete ? 'list' : undefined}
+                      aria-expanded={allowMentionAutocomplete ? isMentionPopupOpen : undefined}
+                      aria-controls={
+                        allowMentionAutocomplete && isMentionPopupOpen
+                          ? mentionListboxId
+                          : undefined
+                      }
                       aria-activedescendant={activeMentionOptionId}
                       onChange={(e) => {
                         setDraftText(e.target.value);
@@ -3061,7 +3066,7 @@ export function LiveCaptions({
                       disabled={!canCompose}
                       placeholder={
                         effectiveComposerMode === 'live_call'
-                          ? 'Message, paste a link, or Ctrl+V an image...'
+                          ? 'Message, @mention a persona, paste a link, or Ctrl+V an image...'
                           : isTextDmMode
                             ? stagedImage
                               ? `Add a note for ${personaName} or press Enter to send...`

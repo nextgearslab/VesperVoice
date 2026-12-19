@@ -157,9 +157,18 @@ import {
   shouldEndCallOnPersonaMutation,
   shouldSyncLiveInstructionOnEdit,
 } from './utils/persistentCall';
-import { resolveCameoReplyPlan } from './utils/cameoMentions';
-import type { CaptionCameoSpeaker } from './utils/cameoMentions';
 import {
+  buildLiveCameoInjectionText,
+  resolveCameoReplyPlan,
+  resolveLiveCallCameoTargets,
+} from './utils/cameoMentions';
+import type {
+  CameoReplyTarget,
+  CaptionCameoSpeaker,
+  LiveCameoExchangeReply,
+} from './utils/cameoMentions';
+import {
+  parseImageDataUrl,
   resolveComposerChannel,
   TEXT_DM_AUTO_CONSOLIDATE_TURNS,
   trimTextChatHistory,
@@ -3241,7 +3250,11 @@ export default function App() {
   );
 
   const sendOffCallTextChat = useCallback(
-    (targetPersonaId: string, rawText: string): boolean => {
+    (
+      targetPersonaId: string,
+      rawText: string,
+      options?: { liveCallCameoTargets?: CameoReplyTarget<Persona>[] }
+    ): boolean => {
       if (sendingTextChatIdsRef.current.has(targetPersonaId)) {
         return false;
       }
@@ -3255,16 +3268,25 @@ export default function App() {
         return false;
       }
 
+      const isLiveCallCameo = Boolean(
+        options?.liveCallCameoTargets && options.liveCallCameoTargets.length > 0
+      );
       const nowMs = Date.now();
       const optimisticUserId = `user-${nowMs}-${Math.random().toString(36).slice(2, 7)}`;
       const optimisticKey = `${targetPersonaId}::${optimisticUserId}`;
       const startResetGen = resetGenerationByPersonaRef.current.get(targetPersonaId) ?? 0;
       const priorCaptions = targetPersona.captions;
-      const replyPlan = resolveCameoReplyPlan({
-        text: cleanedText,
-        personas: personaStoreRef.current.personas,
-        roomPersonaId: targetPersonaId,
-      });
+      const replyPlan = isLiveCallCameo
+        ? {
+            mode: 'cameo_mentions' as const,
+            hasAnyCameo: true,
+            targets: options!.liveCallCameoTargets!,
+          }
+        : resolveCameoReplyPlan({
+            text: cleanedText,
+            personas: personaStoreRef.current.personas,
+            roomPersonaId: targetPersonaId,
+          });
 
       sendingTextChatIdsRef.current.add(targetPersonaId);
       setSendingTextChatPersonaIds(Array.from(sendingTextChatIdsRef.current));
@@ -3326,6 +3348,7 @@ export default function App() {
         let localRollingCaptions: CaptionEntry[] = [...priorCaptions];
         let completedAnyReply = false;
         let warnedOllamaImageOmitted = false;
+        const succeededCameoReplies: LiveCameoExchangeReply[] = [];
 
         try {
           for (let stepIdx = 0; stepIdx < replyPlan.targets.length; stepIdx += 1) {
@@ -3484,6 +3507,12 @@ export default function App() {
               });
 
               completedAnyReply = true;
+              if (target.isCameo && finalModelEntry.text.trim().length > 0) {
+                succeededCameoReplies.push({
+                  cameoName: target.name,
+                  replyText: finalModelEntry.text,
+                });
+              }
 
               const modelLabel = formatTextChatModelLabel(result.model, result.fallback ?? null);
               if (modelLabel) {
@@ -3559,6 +3588,36 @@ export default function App() {
             }
           }
 
+          // Active Live 1 call cameo handoff: inject ONE compact combined context note into the open
+          // Live 1 session (strictly checking reset generation + callPersonaIdRef inside injectContextTurn).
+          // Turn 1 failure produces 0 succeededCameoReplies (no injection); Turn 2+ partial failure still
+          // injects Turn 1's saved cameo reply so the host reacts out loud cleanly.
+          if (
+            isLiveCallCameo &&
+            succeededCameoReplies.length > 0 &&
+            (resetGenerationByPersonaRef.current.get(targetPersonaId) ?? 0) === startResetGen
+          ) {
+            const injection = buildLiveCameoInjectionText({
+              userText: cleanedText,
+              replies: succeededCameoReplies,
+              hasImage: Boolean(stagedImage),
+            });
+            if (injection) {
+              const parsedStagedJpeg = stagedImage?.fullDataUrl
+                ? parseImageDataUrl(stagedImage.fullDataUrl)
+                : null;
+              const cameoNamesLabel = succeededCameoReplies.map((r) => r.cameoName).join(', ');
+              liveCall.injectContextTurn(injection.liveText, {
+                targetPersonaId,
+                seedText: injection.seedText,
+                ...(parsedStagedJpeg?.mimeType === 'image/jpeg'
+                  ? { imageBase64: parsedStagedJpeg.data }
+                  : {}),
+                activityLabel: `Live cameo (${cameoNamesLabel}) → ${targetPersona.name}`,
+              });
+            }
+          }
+
           // Memory safety: strictly exclude cameo exchanges from triggering room A's background checkpoints
           // and never write room A's thread into cameo persona B's memory.
           if (
@@ -3602,6 +3661,7 @@ export default function App() {
       authUser,
       customApiKey,
       dbHydrated,
+      liveCall,
       logActiveActivityEvent,
       pushToast,
       runMemoryConsolidation,
@@ -3786,7 +3846,20 @@ export default function App() {
         ) {
           return false;
         }
-        const sent = isDuplexMode ? false : liveCall.sendTextMessage(text);
+        const liveCameoTargets = isDuplexMode
+          ? []
+          : resolveLiveCallCameoTargets({
+              text,
+              personas: personaStoreRef.current.personas,
+              hostPersonaId: activePersona.id,
+            });
+        const sent = isDuplexMode
+          ? false
+          : liveCameoTargets.length > 0
+            ? sendOffCallTextChat(activePersona.id, text, {
+                liveCallCameoTargets: liveCameoTargets,
+              })
+            : liveCall.sendTextMessage(text);
         if (
           sent &&
           shouldExitHistoricalJumpViewOnEvent(historicalJumpViewRef.current, {
