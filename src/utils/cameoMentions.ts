@@ -530,6 +530,7 @@ export function buildLiveCameoInjectionText(input: {
   userText?: string | null;
   replies: readonly LiveCameoExchangeReply[];
   hasImage?: boolean;
+  recalledSummary?: string | null;
 }): LiveCameoInjectionResult | null {
   if (!Array.isArray(input.replies) || input.replies.length === 0) {
     return null;
@@ -553,8 +554,12 @@ export function buildLiveCameoInjectionText(input: {
     return null;
   }
 
+  const cleanRecall = cleanLiveCameoSnippet(input.recalledSummary ?? '', 200);
   const cleanUser = cleanLiveCameoSnippet(input.userText ?? '', MAX_LIVE_CAMEO_USER_CHARS);
   const segments: string[] = [];
+  if (cleanRecall) {
+    segments.push(cleanRecall);
+  }
   if (cleanUser) {
     segments.push(
       input.hasImage

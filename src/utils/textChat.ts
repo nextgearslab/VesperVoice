@@ -201,6 +201,7 @@ export function buildTextChatContents(
     text?: string | null;
     imageDataUrl?: string | null;
     linkContext?: string | null;
+    recallContext?: string | null;
   },
   options: {
     maxMessages?: number;
@@ -216,18 +217,26 @@ export function buildTextChatContents(
 
   const cleanedLinkContext =
     typeof currentTurn.linkContext === 'string' ? currentTurn.linkContext.trim() : '';
+  const cleanedRecallContext =
+    typeof currentTurn.recallContext === 'string' ? currentTurn.recallContext.trim() : '';
   const targetUserId = options.existingUserMessageId?.trim() || null;
   const shouldReuseExistingUser = Boolean(options.reuseExistingUserMessage);
 
-  // If reusing an already-persisted user turn (Turn 2+ of a multi-mention send), attach link context
-  // onto that existing turn before formatting so we never duplicate the user prompt.
+  // If reusing an already-persisted user turn (Turn 2+ of a multi-mention send), attach recall/link
+  // context onto that existing turn before formatting so we never duplicate the user prompt.
   const enrichedHistory =
-    shouldReuseExistingUser && targetUserId && cleanedLinkContext
-      ? trimmedHistory.map((turn) =>
-          turn.role === 'user' && turn.id === targetUserId
-            ? { ...turn, text: `${turn.text}\n\n${cleanedLinkContext}` }
-            : turn
-        )
+    shouldReuseExistingUser && targetUserId && (cleanedRecallContext || cleanedLinkContext)
+      ? trimmedHistory.map((turn) => {
+          if (turn.role !== 'user' || turn.id !== targetUserId) return turn;
+          let nextText = turn.text;
+          if (cleanedRecallContext) {
+            nextText = `${cleanedRecallContext}\n\n${nextText}`;
+          }
+          if (cleanedLinkContext) {
+            nextText = `${nextText}\n\n${cleanedLinkContext}`;
+          }
+          return { ...turn, text: nextText };
+        })
       : trimmedHistory;
 
   const isCameoResponder = Boolean(options.cameoContext);
@@ -295,16 +304,21 @@ export function buildTextChatContents(
 
   const currentParts: GeminiTextChatPart[] = [];
   if (formattedCurrentText) {
+    const pieces: string[] = [];
+    if (cleanedRecallContext) pieces.push(cleanedRecallContext);
+    pieces.push(formattedCurrentText);
+    if (cleanedLinkContext) pieces.push(cleanedLinkContext);
     currentParts.push({
-      text: cleanedLinkContext
-        ? `${formattedCurrentText}\n\n${cleanedLinkContext}`
-        : formattedCurrentText,
+      text: pieces.join('\n\n'),
     });
   } else if (parsedImage) {
+    const fallbackPrompt = isCameoResponder
+      ? formatCameoThreadLine('You', 'Take a look at this image.')
+      : 'Take a look at this image.';
     currentParts.push({
-      text: isCameoResponder
-        ? formatCameoThreadLine('You', 'Take a look at this image.')
-        : 'Take a look at this image.',
+      text: cleanedRecallContext
+        ? `${cleanedRecallContext}\n\n${fallbackPrompt}`
+        : fallbackPrompt,
     });
   }
   if (parsedImage) {

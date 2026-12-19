@@ -1,7 +1,8 @@
 import type { CaptionCameoSpeaker } from './cameoMentions.ts';
 import type { CaptionLinkPreview } from './linkPreview.ts';
+import type { CaptionRecalledMoment } from './momentRecall.ts';
 
-export type { CaptionCameoSpeaker };
+export type { CaptionCameoSpeaker, CaptionRecalledMoment };
 
 export type CaptionSpeaker = 'user' | 'model' | 'system';
 
@@ -24,6 +25,7 @@ export interface CaptionEntry {
   model?: string;
   fallback?: 'ollama' | null;
   cameoSpeaker?: CaptionCameoSpeaker;
+  recalledMoment?: CaptionRecalledMoment;
   kind?: 'message' | 'divider';
 }
 
@@ -266,7 +268,7 @@ export function appendUserTextCaption(
   entries: CaptionEntry[],
   text: string,
   now = Date.now(),
-  options?: { id?: string; linkPreview?: CaptionLinkPreview }
+  options?: { id?: string; linkPreview?: CaptionLinkPreview; recalledMoment?: CaptionRecalledMoment }
 ): CaptionEntry[] {
   const cleaned = text.trim();
   if (!cleaned) return entries;
@@ -281,6 +283,7 @@ export function appendUserTextCaption(
       createdAt: new Date(now).toISOString(),
       isFinal: true,
       ...(options?.linkPreview ? { linkPreview: options.linkPreview } : {}),
+      ...(options?.recalledMoment ? { recalledMoment: options.recalledMoment } : {}),
       inputMode: 'text',
       kind: 'message',
     },

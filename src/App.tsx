@@ -151,6 +151,14 @@ import {
 } from './utils/messageSearch';
 import type { HistoricalJumpViewState } from './utils/messageSearch';
 import {
+  buildLiveRecallInjection,
+  buildTextDmRecallContext,
+  extractMomentRecall,
+  REMIND_TEXT_DM_PROMPT,
+  toCaptionRecalledMoment,
+} from './utils/momentRecall';
+import type { StagedMomentRecall } from './utils/momentRecall';
+import {
   resolveCallOwnership,
   shouldAllowMidCallMessaging,
   shouldAllowQuickModeSwitch,
@@ -289,7 +297,7 @@ function isTypingTarget(target: EventTarget | null): boolean {
 }
 
 function buildSyncedMessageFingerprint(entry: CaptionEntry): string {
-  return `${entry.text}|${entry.interrupted ? 1 : 0}|${entry.grounded ? 1 : 0}|${entry.imageThumbnail ? entry.imageThumbnail.length : 0}|${entry.linkPreview ? `${entry.linkPreview.finalUrl}::${entry.linkPreview.title}` : ''}|${entry.model ?? ''}|${entry.fallback ?? ''}|${entry.cameoSpeaker?.personaId ?? ''}`;
+  return `${entry.text}|${entry.interrupted ? 1 : 0}|${entry.grounded ? 1 : 0}|${entry.imageThumbnail ? entry.imageThumbnail.length : 0}|${entry.linkPreview ? `${entry.linkPreview.finalUrl}::${entry.linkPreview.title}` : ''}|${entry.model ?? ''}|${entry.fallback ?? ''}|${entry.cameoSpeaker?.personaId ?? ''}|${entry.recalledMoment?.messageId ?? ''}`;
 }
 
 function resolveBrowserTimeZone(): string {
@@ -434,6 +442,11 @@ export default function App() {
   >({});
   const stagedTextChatImageByPersonaRef = useRef<Record<string, StagedTextChatImage | null>>({});
   stagedTextChatImageByPersonaRef.current = stagedTextChatImageByPersona;
+  const [stagedRecallByPersona, setStagedRecallByPersona] = useState<
+    Record<string, StagedMomentRecall | null>
+  >({});
+  const stagedRecallByPersonaRef = useRef<Record<string, StagedMomentRecall | null>>({});
+  stagedRecallByPersonaRef.current = stagedRecallByPersona;
   const pendingTextChatMsgKeysRef = useRef<Set<string>>(new Set());
   const textDmTurnsSinceConsolidationRef = useRef<Map<string, number>>(new Map());
   const [failedDraftRestore, setFailedDraftRestore] = useState<{
@@ -1857,6 +1870,7 @@ export default function App() {
     setSendingTextChatPersonaIds([]);
     setTextChatTypingTargetByRoom({});
     setStagedTextChatImageByPersona({});
+    setStagedRecallByPersona({});
     pendingTextChatMsgKeysRef.current.clear();
     textDmTurnsSinceConsolidationRef.current.clear();
     setFailedDraftRestore(null);
@@ -2522,6 +2536,12 @@ export default function App() {
           delete nextMap[id];
           return nextMap;
         });
+        setStagedRecallByPersona((prev) => {
+          if (!(id in prev)) return prev;
+          const nextMap = { ...prev };
+          delete nextMap[id];
+          return nextMap;
+        });
         setMemoryStore((prev) => {
           if (!(id in prev.byPersona)) return prev;
           const nextByPersona = { ...prev.byPersona };
@@ -2922,6 +2942,9 @@ export default function App() {
     setStagedTextChatImageByPersona((prev) =>
       prev[personaId] ? { ...prev, [personaId]: null } : prev
     );
+    setStagedRecallByPersona((prev) =>
+      prev[personaId] ? { ...prev, [personaId]: null } : prev
+    );
     setPersonaStore((prev) => clearPersonaChatInStore(prev, personaId));
     clearSyncedFingerprintsForPersona(personaId);
     setPinnedMessagesByPersona((prev) => ({
@@ -2975,6 +2998,9 @@ export default function App() {
     const resetGen = suppressConsolidationAndEndCallForReset(personaId);
     textDmTurnsSinceConsolidationRef.current.delete(personaId);
     setStagedTextChatImageByPersona((prev) =>
+      prev[personaId] ? { ...prev, [personaId]: null } : prev
+    );
+    setStagedRecallByPersona((prev) =>
       prev[personaId] ? { ...prev, [personaId]: null } : prev
     );
     setPersonaStore((prev) => clearPersonaChatInStore(prev, personaId));
@@ -3254,7 +3280,10 @@ export default function App() {
     (
       targetPersonaId: string,
       rawText: string,
-      options?: { liveCallCameoTargets?: CameoReplyTarget<Persona>[] }
+      options?: {
+        liveCallCameoTargets?: CameoReplyTarget<Persona>[];
+        skipStagedImage?: boolean;
+      }
     ): boolean => {
       if (sendingTextChatIdsRef.current.has(targetPersonaId)) {
         return false;
@@ -3263,11 +3292,17 @@ export default function App() {
       const targetPersona = personaStoreRef.current.personas.find((p) => p.id === targetPersonaId);
       if (!targetPersona) return false;
 
-      const stagedImage = stagedTextChatImageByPersonaRef.current[targetPersonaId] ?? null;
+      const stagedImage = options?.skipStagedImage
+        ? null
+        : (stagedTextChatImageByPersonaRef.current[targetPersonaId] ?? null);
+      const stagedRecall = stagedRecallByPersonaRef.current[targetPersonaId] ?? null;
       const cleanedText = rawText.trim();
       if (!cleanedText && !stagedImage) {
         return false;
       }
+
+      const recallContext = stagedRecall ? buildTextDmRecallContext(stagedRecall) : null;
+      const recalledMoment = stagedRecall ? toCaptionRecalledMoment(stagedRecall) : null;
 
       const isLiveCallCameo = Boolean(
         options?.liveCallCameoTargets && options.liveCallCameoTargets.length > 0
@@ -3309,6 +3344,12 @@ export default function App() {
           [targetPersonaId]: null,
         }));
       }
+      if (stagedRecall) {
+        setStagedRecallByPersona((prev) => ({
+          ...prev,
+          [targetPersonaId]: null,
+        }));
+      }
 
       const optimisticEntry: CaptionEntry = {
         id: optimisticUserId,
@@ -3318,6 +3359,7 @@ export default function App() {
         createdAt: new Date(nowMs).toISOString(),
         isFinal: true,
         inputMode: 'text',
+        ...(recalledMoment ? { recalledMoment } : {}),
         ...(stagedImage
           ? {
               imageThumbnail: stagedImage.thumbnailDataUrl,
@@ -3416,6 +3458,8 @@ export default function App() {
                 userMessageId: persistedUserEntry?.id ?? optimisticUserId,
                 ...(target.isCameo ? { cameoPersonaId: target.personaId } : {}),
                 ...(isFollowupTurn ? { reuseExistingUserMessage: true } : {}),
+                ...(recallContext ? { recallContext } : {}),
+                ...(!isFollowupTurn && recalledMoment ? { recalledMoment } : {}),
                 timeZone: resolveBrowserTimeZone(),
                 customApiKey: customApiKey.trim() || undefined,
                 ...(!isDbMode
@@ -3560,6 +3604,12 @@ export default function App() {
                       [targetPersonaId]: prev[targetPersonaId] ?? stagedImage,
                     }));
                   }
+                  if (stagedRecall) {
+                    setStagedRecallByPersona((prev) => ({
+                      ...prev,
+                      [targetPersonaId]: prev[targetPersonaId] ?? stagedRecall,
+                    }));
+                  }
                   if (cleanedText) {
                     setFailedDraftRestore({
                       personaId: targetPersonaId,
@@ -3602,6 +3652,11 @@ export default function App() {
               userText: cleanedText,
               replies: succeededCameoReplies,
               hasImage: Boolean(stagedImage),
+              ...(stagedRecall
+                ? {
+                    recalledSummary: `Recalled ${stagedRecall.whenLabel}: "${stagedRecall.preview}"`,
+                  }
+                : {}),
             });
             if (injection) {
               const parsedStagedJpeg = stagedImage?.fullDataUrl
@@ -3830,6 +3885,113 @@ export default function App() {
     ]
   );
 
+  const handleStageMomentRecall = useCallback(
+    (
+      targetPersonaId: string,
+      targetMessageId: string,
+      sourceCaptions: readonly CaptionEntry[]
+    ) => {
+      // Duplex 1 stays voice + 1 FPS video only; never stage recall while locked
+      if (isCallActive && activeCallPersonaId === targetPersonaId && isDuplexMode) {
+        return;
+      }
+      const targetPersona = personaStoreRef.current.personas.find((p) => p.id === targetPersonaId);
+      if (!targetPersona) return;
+
+      // Snapshot target + ±4 surrounding non-divider messages BEFORE exiting historicalJumpView
+      const snapshot = extractMomentRecall({
+        targetMessageId,
+        captions: sourceCaptions,
+        roomPersonaName: targetPersona.name,
+        timeZone: resolveBrowserTimeZone(),
+      });
+      if (!snapshot) return;
+
+      if (historicalJumpViewRef.current?.personaId === targetPersonaId) {
+        exitHistoricalJumpView();
+      }
+
+      setStagedRecallByPersona((prev) => ({
+        ...prev,
+        [targetPersonaId]: snapshot,
+      }));
+    },
+    [activeCallPersonaId, exitHistoricalJumpView, isCallActive, isDuplexMode]
+  );
+
+  const handleRemindStagedRecall = useCallback(
+    (targetPersonaId: string) => {
+      const stagedRecall = stagedRecallByPersonaRef.current[targetPersonaId] ?? null;
+      if (!stagedRecall) return;
+
+      // Strictly verify the active Live 1 call matches targetPersonaId before calling injectContextTurn,
+      // so recalling inside another persona's Text DM while on a call with someone else stays isolated.
+      const isTargetLive1Call =
+        composerMode === 'live_call' &&
+        !isDuplexMode &&
+        activeCallPersonaId === targetPersonaId &&
+        shouldAllowMidCallMessaging({
+          isCallActive,
+          callStatus: status,
+          callPersonaId: activeCallPersonaId,
+          viewedPersonaId: targetPersonaId,
+        });
+
+      if (isTargetLive1Call) {
+        const injection = buildLiveRecallInjection({ recall: stagedRecall });
+        const injected = liveCall.injectContextTurn(injection.liveText, {
+          targetPersonaId,
+          seedText: injection.seedText,
+          activityLabel: 'Recalled past moment',
+        });
+        if (injected) {
+          setStagedRecallByPersona((prev) => ({
+            ...prev,
+            [targetPersonaId]: null,
+          }));
+          if (
+            shouldExitHistoricalJumpViewOnEvent(historicalJumpViewRef.current, {
+              type: 'send_message',
+              personaId: targetPersonaId,
+            })
+          ) {
+            exitHistoricalJumpView();
+          }
+        }
+        return;
+      }
+
+      if (composerMode === 'duplex_locked' && activeCallPersonaId === targetPersonaId) {
+        return;
+      }
+
+      if (composerMode === 'text_dm') {
+        const sent = sendOffCallTextChat(targetPersonaId, REMIND_TEXT_DM_PROMPT, {
+          skipStagedImage: true,
+        });
+        if (
+          sent &&
+          shouldExitHistoricalJumpViewOnEvent(historicalJumpViewRef.current, {
+            type: 'send_message',
+            personaId: targetPersonaId,
+          })
+        ) {
+          exitHistoricalJumpView();
+        }
+      }
+    },
+    [
+      activeCallPersonaId,
+      composerMode,
+      exitHistoricalJumpView,
+      isCallActive,
+      isDuplexMode,
+      liveCall,
+      sendOffCallTextChat,
+      status,
+    ]
+  );
+
   const sendTextMessage = useCallback(
     (text: string) => {
       const slashHandled = handleComposerSlashCommand(text);
@@ -3854,13 +4016,36 @@ export default function App() {
               personas: personaStoreRef.current.personas,
               hostPersonaId: activePersona.id,
             });
-        const sent = isDuplexMode
-          ? false
-          : liveCameoTargets.length > 0
-            ? sendOffCallTextChat(activePersona.id, text, {
-                liveCallCameoTargets: liveCameoTargets,
-              })
-            : liveCall.sendTextMessage(text);
+        let sent = false;
+        if (!isDuplexMode) {
+          if (liveCameoTargets.length > 0) {
+            sent = sendOffCallTextChat(activePersona.id, text, {
+              liveCallCameoTargets: liveCameoTargets,
+            });
+          } else {
+            const stagedRecall = stagedRecallByPersonaRef.current[activePersona.id] ?? null;
+            if (stagedRecall) {
+              const injection = buildLiveRecallInjection({
+                recall: stagedRecall,
+                userNote: text,
+              });
+              const recalledMoment = toCaptionRecalledMoment(stagedRecall);
+              sent = liveCall.sendTextMessage(text, {
+                recalledMoment,
+                recallLiveText: injection.liveText,
+                recallSeedText: injection.seedText,
+              });
+              if (sent) {
+                setStagedRecallByPersona((prev) => ({
+                  ...prev,
+                  [activePersona.id]: null,
+                }));
+              }
+            } else {
+              sent = liveCall.sendTextMessage(text);
+            }
+          }
+        }
         if (
           sent &&
           shouldExitHistoricalJumpViewOnEvent(historicalJumpViewRef.current, {
@@ -5082,6 +5267,17 @@ export default function App() {
                 stagedImage={stagedTextChatImageByPersona[activePersona.id] ?? null}
                 onClearStagedImage={() =>
                   setStagedTextChatImageByPersona((prev) => ({
+                    ...prev,
+                    [activePersona.id]: null,
+                  }))
+                }
+                stagedRecall={stagedRecallByPersona[activePersona.id] ?? null}
+                onRecallMoment={(messageId, sourceCaptions) =>
+                  handleStageMomentRecall(activePersona.id, messageId, sourceCaptions)
+                }
+                onRemindStagedRecall={() => handleRemindStagedRecall(activePersona.id)}
+                onClearStagedRecall={() =>
+                  setStagedRecallByPersona((prev) => ({
                     ...prev,
                     [activePersona.id]: null,
                   }))

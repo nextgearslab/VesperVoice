@@ -665,6 +665,7 @@ export function buildOllamaChatMessages(input: {
   history: readonly TextChatHistoryItem[] | null | undefined;
   currentText?: string | null;
   linkContext?: string | null;
+  recallContext?: string | null;
   hasImage?: boolean;
   cameoContext?: TextChatCameoContext | null;
   reuseExistingUserMessage?: boolean;
@@ -698,6 +699,8 @@ export function buildOllamaChatMessages(input: {
       : '';
   const cleanedLinkContext =
     typeof input.linkContext === 'string' ? input.linkContext.trim() : '';
+  const cleanedRecallContext =
+    typeof input.recallContext === 'string' ? input.recallContext.trim() : '';
 
   const isCameoResponder = Boolean(input.cameoContext);
   const targetUserId = input.existingUserMessageId?.trim() || null;
@@ -705,12 +708,18 @@ export function buildOllamaChatMessages(input: {
 
   const rawTrimmedHistory = trimTextChatHistory(input.history, DEFAULT_TEXT_CHAT_CONTEXT_WINDOW);
   const enrichedHistory =
-    shouldReuseExistingUser && targetUserId && cleanedLinkContext
-      ? rawTrimmedHistory.map((turn) =>
-          turn.role === 'user' && turn.id === targetUserId
-            ? { ...turn, text: `${turn.text}\n\n${cleanedLinkContext}` }
-            : turn
-        )
+    shouldReuseExistingUser && targetUserId && (cleanedRecallContext || cleanedLinkContext)
+      ? rawTrimmedHistory.map((turn) => {
+          if (turn.role !== 'user' || turn.id !== targetUserId) return turn;
+          let nextText = turn.text;
+          if (cleanedRecallContext) {
+            nextText = `${cleanedRecallContext}\n\n${nextText}`;
+          }
+          if (cleanedLinkContext) {
+            nextText = `${nextText}\n\n${cleanedLinkContext}`;
+          }
+          return { ...turn, text: nextText };
+        })
       : rawTrimmedHistory;
 
   const formattedHistory = isCameoResponder
@@ -740,6 +749,11 @@ export function buildOllamaChatMessages(input: {
             '[Attached an image, but local text-only fallback cannot view images.]'
           )
         : '[User attached an image, but local text-only fallback cannot view images.]';
+    }
+    if (cleanedRecallContext) {
+      userTurnText = userTurnText
+        ? `${cleanedRecallContext}\n\n${userTurnText}`
+        : cleanedRecallContext;
     }
     if (cleanedLinkContext) {
       userTurnText = userTurnText ? `${userTurnText}\n\n${cleanedLinkContext}` : cleanedLinkContext;

@@ -1,5 +1,5 @@
 import type { LiveModelId } from '../constants/defaultPrompt';
-import type { CaptionCameoSpeaker, CaptionEntry } from './captions';
+import type { CaptionCameoSpeaker, CaptionEntry, CaptionRecalledMoment } from './captions';
 import { extractSpokenCaptions } from './captions';
 import type {
   AboutYouProfile,
@@ -605,6 +605,7 @@ export async function saveDbMessage(personaId: string, entry: CaptionEntry): Pro
       ...(entry.model ? { model: entry.model } : {}),
       ...(entry.fallback ? { fallback: entry.fallback } : {}),
       ...(entry.cameoSpeaker ? { cameoSpeaker: entry.cameoSpeaker } : {}),
+      ...(entry.recalledMoment ? { recalledMoment: entry.recalledMoment } : {}),
     }),
   });
 }
@@ -659,6 +660,10 @@ export interface TextChatRequest {
   cameoPersonaId?: string;
   /** True on Turn 2+ of a multi-mention send so the server reuses Turn 1's saved user row & linkPreview. */
   reuseExistingUserMessage?: boolean;
+  /** Optional read-only recalled past moment block prepended strictly to this turn's LLM input. */
+  recallContext?: string | null;
+  /** Optional lean badge metadata (`<= 120` char preview) persisted in `meta_json.recalledMoment`. */
+  recalledMoment?: CaptionRecalledMoment | null;
   timeZone?: string;
   model?: string;
   customApiKey?: string;
@@ -727,6 +732,8 @@ export async function sendPersonaTextChat(
       ...(payload.userMessageId ? { userMessageId: payload.userMessageId } : {}),
       ...(payload.cameoPersonaId ? { cameoPersonaId: payload.cameoPersonaId } : {}),
       ...(payload.reuseExistingUserMessage ? { reuseExistingUserMessage: true } : {}),
+      ...(payload.recallContext ? { recallContext: payload.recallContext } : {}),
+      ...(payload.recalledMoment ? { recalledMoment: payload.recalledMoment } : {}),
       ...(payload.timeZone ? { timeZone: payload.timeZone } : {}),
       ...(payload.model ? { model: payload.model } : {}),
       ...(payload.customApiKey?.trim() ? { customApiKey: payload.customApiKey.trim() } : {}),

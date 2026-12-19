@@ -121,6 +121,10 @@ import type {
 import { sanitizeCameoSpeaker } from '../utils/cameoMentions.ts';
 import type { CaptionCameoSpeaker } from '../utils/cameoMentions.ts';
 import {
+  sanitizeRecallContext,
+  sanitizeRecalledMoment,
+} from '../utils/momentRecall.ts';
+import {
   buildTextChatContents,
   buildTextDmSystemInstruction,
   DEFAULT_TEXT_CHAT_CONTEXT_WINDOW,
@@ -418,6 +422,12 @@ function sanitizeMessageInput(raw: unknown, fallbackIndex = 0) {
       metaJson.cameoSpeaker = cameoSpeaker;
     }
   }
+  if (rawRole === 'user') {
+    const recalledMoment = sanitizeRecalledMoment(obj.recalledMoment);
+    if (recalledMoment) {
+      metaJson.recalledMoment = recalledMoment;
+    }
+  }
 
   return {
     id,
@@ -450,6 +460,8 @@ function mapMessageRowToCaption(row: MessageRow): CaptionEntry {
     meta.fallback === 'ollama' ? 'ollama' : undefined;
   const cameoSpeaker =
     speaker === 'model' ? sanitizeCameoSpeaker(meta.cameoSpeaker) : null;
+  const recalledMoment =
+    speaker === 'user' ? sanitizeRecalledMoment(meta.recalledMoment) : null;
 
   return {
     id: row.id,
@@ -467,6 +479,7 @@ function mapMessageRowToCaption(row: MessageRow): CaptionEntry {
     ...(model ? { model } : {}),
     ...(fallback ? { fallback } : {}),
     ...(cameoSpeaker ? { cameoSpeaker } : {}),
+    ...(recalledMoment ? { recalledMoment } : {}),
     kind,
   };
 }
@@ -2450,6 +2463,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       typeof body.userMessageId === 'string' && body.userMessageId.trim().length > 0
         ? body.userMessageId.trim().slice(0, 140)
         : '';
+    const recallContext = sanitizeRecallContext(body.recallContext);
+    const recalledMoment = sanitizeRecalledMoment(body.recalledMoment);
 
     if (reuseExistingUserMessage && dbEnabled && !rawClientUserMsgId) {
       res.status(400).json({ error: 'userMessageId is required when reusing an existing user message.' });
@@ -2832,6 +2847,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           text: cleanedText,
           imageDataUrl: parsedImage?.dataUrl ?? null,
           linkContext,
+          recallContext,
         },
         {
           maxMessages: DEFAULT_TEXT_CHAT_CONTEXT_WINDOW,
@@ -3059,6 +3075,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             history: historyItems,
             currentText: cleanedText,
             linkContext,
+            recallContext,
             hasImage: Boolean(parsedImage),
             cameoContext,
             reuseExistingUserMessage,
@@ -3224,6 +3241,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             inputMode: 'text',
             channel: 'text_dm',
             ...(storedLinkPreview ? { linkPreview: storedLinkPreview } : {}),
+            ...(recalledMoment ? { recalledMoment } : {}),
           };
       const modelMetaJson: Record<string, unknown> = {
         kind: 'message',

@@ -5,6 +5,7 @@ import {
   ChevronDown,
   Copy,
   CornerDownRight,
+  CornerUpLeft,
   Eraser,
   ExternalLink,
   Eye,
@@ -81,6 +82,7 @@ import type {
   HistoricalJumpViewState,
   MessageSearchResultItem,
 } from '../utils/messageSearch';
+import type { StagedMomentRecall } from '../utils/momentRecall';
 import { resolveCallSwitchPrompt } from '../utils/persistentCall';
 import type { Persona } from '../utils/personaStorage';
 import { isPinnableCaption } from '../utils/pinnedMessages';
@@ -516,6 +518,10 @@ interface LiveCaptionsProps {
   typingTarget?: CaptionCameoSpeaker | null;
   stagedImage?: StagedTextChatImage | null;
   onClearStagedImage?: () => void;
+  stagedRecall?: StagedMomentRecall | null;
+  onRecallMoment?: (messageId: string, sourceCaptions: readonly CaptionEntry[]) => void;
+  onRemindStagedRecall?: () => void;
+  onClearStagedRecall?: () => void;
   showComposerSwitchCall?: boolean;
   failedDraftRestore?: { personaId: string; text: string; seq: number } | null;
   otherCallPersonaName?: string | null;
@@ -562,6 +568,10 @@ export function LiveCaptions({
   typingTarget = null,
   stagedImage = null,
   onClearStagedImage,
+  stagedRecall = null,
+  onRecallMoment,
+  onRemindStagedRecall,
+  onClearStagedRecall,
   showComposerSwitchCall = true,
   failedDraftRestore = null,
   otherCallPersonaName = null,
@@ -1288,6 +1298,16 @@ export function LiveCaptions({
     }
     prevStagedUrlRef.current = nextUrl;
   }, [isTextDmMode, stagedImage?.thumbnailDataUrl]);
+
+  // Auto-focus composer input when a past moment is staged for recall
+  const prevStagedRecallAtRef = useRef<number | null>(null);
+  useEffect(() => {
+    const nextStagedAt = stagedRecall?.stagedAt ?? null;
+    if (nextStagedAt !== null && nextStagedAt !== prevStagedRecallAtRef.current && canCompose) {
+      composerInputRef.current?.focus();
+    }
+    prevStagedRecallAtRef.current = nextStagedAt;
+  }, [canCompose, stagedRecall?.stagedAt]);
 
   // Restore failed off-call DM text draft if the user hasn't typed a replacement yet
   useEffect(() => {
@@ -2284,10 +2304,15 @@ export function LiveCaptions({
               const isPulsing = pulsingCaptionId === entry.id;
               const isPinned = pinnedMessageIdSet.has(entry.id);
               const isPinning = Boolean(pinningMessageIds?.has(entry.id));
+              const hasRecallAction =
+                !isDuplexLocked &&
+                Boolean(onRecallMoment) &&
+                (entry.speaker === 'user' || entry.speaker === 'model');
               const hasCopyAction = entry.text.trim().length > 0;
               const hasPinAction = Boolean(onTogglePinMessage) && isPinnableCaption(entry);
               const hasDeleteAction = !isViewingHistoricalJump;
-              const hasAnyActions = hasCopyAction || hasPinAction || hasDeleteAction;
+              const hasAnyActions =
+                hasRecallAction || hasCopyAction || hasPinAction || hasDeleteAction;
               const isActionsRevealed = isCaptionActionsRevealed(captionActionState, entry.id);
               const isConfirmingDelete = captionActionState.confirmingDeleteCaptionId === entry.id;
               const isCopied = copiedCaptionId === entry.id;
@@ -2321,6 +2346,42 @@ export function LiveCaptions({
                   >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
+                      {!isModel && entry.recalledMoment && (
+                        <div className="mb-1 flex items-center">
+                          {onJumpToMessage ? (
+                            <button
+                              type="button"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                void onJumpToMessage(persona.id, entry.recalledMoment!.messageId);
+                              }}
+                              data-testid={`caption-recalled-badge-${entry.id}`}
+                              title={
+                                entry.recalledMoment.preview
+                                  ? `Jump to recalled moment: "${entry.recalledMoment.preview}"`
+                                  : `Jump to recalled moment from ${entry.recalledMoment.whenLabel}`
+                              }
+                              className="inline-flex max-w-full items-center gap-1 rounded-full border border-[#5865F2]/25 bg-[#5865F2]/10 px-2 py-0.5 text-[10px] font-medium text-[#B8C0FF] transition-colors hover:border-[#5865F2]/45 hover:bg-[#5865F2]/18 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2]"
+                            >
+                              <CornerUpLeft className="h-2.5 w-2.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                              <span className="truncate">
+                                Recalled {entry.recalledMoment.whenLabel}
+                              </span>
+                            </button>
+                          ) : (
+                            <span
+                              data-testid={`caption-recalled-badge-${entry.id}`}
+                              title={entry.recalledMoment.preview || undefined}
+                              className="inline-flex max-w-full items-center gap-1 rounded-full border border-[#5865F2]/25 bg-[#5865F2]/10 px-2 py-0.5 text-[10px] font-medium text-[#B8C0FF]"
+                            >
+                              <CornerUpLeft className="h-2.5 w-2.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                              <span className="truncate">
+                                Recalled {entry.recalledMoment.whenLabel}
+                              </span>
+                            </span>
+                          )}
+                        </div>
+                      )}
                       <div className="flex flex-wrap items-center gap-1.5">
                         {isModel && (
                           <PersonaAvatar
@@ -2537,6 +2598,27 @@ export function LiveCaptions({
                       data-caption-action-controls="true"
                       className="mt-0.5 flex shrink-0 items-center gap-0.5"
                     >
+                      {hasRecallAction && !isConfirmingDelete && (
+                        <button
+                          type="button"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            setCaptionActionState(dismissCaptionActions());
+                            onRecallMoment?.(entry.id, displayedCaptions);
+                          }}
+                          data-testid={`recall-caption-${entry.id}`}
+                          aria-label={`Recall this moment from ${speakerLabel}`}
+                          title="Recall this moment in chat"
+                          className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-all focus-visible:pointer-events-auto focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
+                            isActionsRevealed
+                              ? 'pointer-events-auto text-[#8B909A] opacity-100 hover:bg-[#232428] hover:text-[#C5CCFF]'
+                              : 'pointer-events-none text-[#6D717A] opacity-0 hover:bg-[#232428] hover:text-[#C5CCFF] group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100'
+                          }`}
+                        >
+                          <CornerUpLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      )}
+
                       {hasPinAction && !isConfirmingDelete && (
                         <button
                           type="button"
@@ -2735,6 +2817,23 @@ export function LiveCaptions({
               <span aria-hidden="true" className="hidden text-white/20 sm:inline">
                 ·
               </span>
+              {!isDuplexLocked && onRecallMoment && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onRecallMoment(
+                      historicalJumpView!.anchorMessageId,
+                      historicalJumpView!.messages
+                    )
+                  }
+                  data-testid="historical-jump-recall-button"
+                  title="Recall this moment in chat"
+                  className="inline-flex items-center gap-1 rounded-full border border-[#5865F2]/45 bg-[#5865F2]/18 px-2.5 py-1 text-[11px] font-semibold text-[#D8DCFF] transition-colors hover:bg-[#5865F2]/30 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap"
+                >
+                  <CornerUpLeft className="h-3 w-3" aria-hidden="true" />
+                  <span>Recall</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={jumpToLatest}
@@ -2908,6 +3007,71 @@ export function LiveCaptions({
                 </div>
               )}
 
+              {canCompose && stagedRecall && (
+                <div
+                  data-testid="staged-recall-chip"
+                  className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-2"
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5 text-xs">
+                    <CornerUpLeft
+                      className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]"
+                      aria-hidden="true"
+                    />
+                    <span
+                      className="min-w-0 truncate text-[#DBDEE1]"
+                      title={
+                        stagedRecall.preview
+                          ? `Recalling ${stagedRecall.whenLabel} · "${stagedRecall.preview}"`
+                          : `Recalling ${stagedRecall.whenLabel}`
+                      }
+                    >
+                      Recalling{' '}
+                      <strong className="font-medium text-white">
+                        {stagedRecall.whenLabel}
+                      </strong>
+                      {stagedRecall.preview ? ` · "${stagedRecall.preview}"` : ''}
+                      {stagedRecall.nearbyCount > 0 ? (
+                        <span className="text-[#8B909A]">
+                          {' '}
+                          (+{stagedRecall.nearbyCount} nearby)
+                        </span>
+                      ) : null}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {onRemindStagedRecall && (
+                      <button
+                        type="button"
+                        onClick={onRemindStagedRecall}
+                        disabled={!canCompose || isTextChatSending}
+                        data-testid="staged-recall-remind-button"
+                        title={
+                          isLiveCallMode
+                            ? `Bring this moment straight to ${personaName} in the live call`
+                            : `Send a quick "Remember this?" with this recalled moment to ${personaName}`
+                        }
+                        className="inline-flex h-6 max-w-[152px] items-center gap-1 rounded-full border border-[#5865F2]/45 bg-[#5865F2]/20 px-2.5 text-[11px] font-semibold text-[#E5E8FF] transition-colors hover:bg-[#5865F2]/35 hover:text-white disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] whitespace-nowrap"
+                      >
+                        <span className="truncate">Remind {personaName}</span>
+                      </button>
+                    )}
+                    {onClearStagedRecall && (
+                      <button
+                        type="button"
+                        onClick={onClearStagedRecall}
+                        disabled={isTextChatSending}
+                        data-testid="staged-recall-dismiss-button"
+                        aria-label="Cancel recalled moment"
+                        title="Cancel recalled moment"
+                        className="flex h-6 w-6 items-center justify-center rounded-full text-[#8B909A] transition-colors hover:bg-white/[0.08] hover:text-white disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                      >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {(isTextDmMode || isLiveCallMode) && stagedImage && (
                 <div
                   data-testid="staged-dm-image-chip"
@@ -3065,13 +3229,15 @@ export function LiveCaptions({
                       }}
                       disabled={!canCompose}
                       placeholder={
-                        effectiveComposerMode === 'live_call'
-                          ? 'Message, @mention a persona, paste a link, or Ctrl+V an image...'
-                          : isTextDmMode
-                            ? stagedImage
-                              ? `Add a note for ${personaName} or press Enter to send...`
-                              : `Message ${personaName}, @mention a persona, or Ctrl+V an image...`
-                            : 'Connecting to voice channel...'
+                        stagedRecall
+                          ? `Reply about ${stagedRecall.whenLabel}, or click Remind ${personaName}...`
+                          : effectiveComposerMode === 'live_call'
+                            ? 'Message, @mention a persona, paste a link, or Ctrl+V an image...'
+                            : isTextDmMode
+                              ? stagedImage
+                                ? `Add a note for ${personaName} or press Enter to send...`
+                                : `Message ${personaName}, @mention a persona, or Ctrl+V an image...`
+                              : 'Connecting to voice channel...'
                       }
                       aria-label={
                         isTextDmMode

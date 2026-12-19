@@ -32,7 +32,7 @@ import {
   markLatestModelCaptionGrounded,
   setInterimUserCaption,
 } from '../utils/captions';
-import type { CaptionEntry, SpokenCaptionLine } from '../utils/captions';
+import type { CaptionEntry, CaptionRecalledMoment, SpokenCaptionLine } from '../utils/captions';
 import {
   extractFirstHttpUrl,
   formatLinkPreviewForModel,
@@ -212,7 +212,14 @@ export interface UseLiveVoiceCallResult {
   reconnectMic: () => Promise<boolean>;
   toggleMute: () => void;
   setPttHolding: (holding: boolean) => void;
-  sendTextMessage: (text: string) => boolean;
+  sendTextMessage: (
+    text: string,
+    options?: {
+      recalledMoment?: CaptionRecalledMoment;
+      recallLiveText?: string;
+      recallSeedText?: string;
+    }
+  ) => boolean;
   /**
    * Injects a silent context turn into the open Live 1 session (triggering a natural spoken host
    * reaction without appending a duplicate "You:" caption bubble). Strictly verifies
@@ -1964,34 +1971,67 @@ export function useLiveVoiceCall({
   );
 
   const sendTextMessage = useCallback(
-    (rawText: string): boolean => {
+    (
+      rawText: string,
+      options?: {
+        recalledMoment?: CaptionRecalledMoment;
+        recallLiveText?: string;
+        recallSeedText?: string;
+      }
+    ): boolean => {
       const text = rawText.trim();
       const ws = wsRef.current;
       if (!text || !ws || ws.readyState !== WebSocket.OPEN || !callActiveRef.current) {
         return false;
       }
       const targetPersonaId = callPersonaIdRef.current ?? activePersonaRef.current.id;
+      const recalledMoment = options?.recalledMoment;
+      const baseLiveText =
+        typeof options?.recallLiveText === 'string' && options.recallLiveText.trim().length > 0
+          ? options.recallLiveText.trim()
+          : text;
+      const baseSeedText =
+        typeof options?.recallSeedText === 'string' && options.recallSeedText.trim().length > 0
+          ? options.recallSeedText.trim()
+          : undefined;
       const detectedUrl = extractFirstHttpUrl(text);
 
       // Fast synchronous path when message has no http/https URL
       if (!detectedUrl) {
         try {
-          ws.send(JSON.stringify({ type: 'text', text }));
-          onUpdateCaptionsRef.current(targetPersonaId, (prev) => appendUserTextCaption(prev, text));
+          ws.send(
+            JSON.stringify({
+              type: 'text',
+              text: baseLiveText,
+              ...(baseSeedText ? { seedText: baseSeedText } : {}),
+            })
+          );
+          onUpdateCaptionsRef.current(targetPersonaId, (prev) =>
+            appendUserTextCaption(prev, text, Date.now(), {
+              ...(recalledMoment ? { recalledMoment } : {}),
+            })
+          );
           startThinkingTimer();
-          logActivityEvent('info', 'Sent text message', text.length > 48 ? `${text.slice(0, 48)}…` : text);
+          logActivityEvent(
+            'info',
+            recalledMoment ? 'Sent text with recalled moment' : 'Sent text message',
+            text.length > 48 ? `${text.slice(0, 48)}…` : text
+          );
           return true;
         } catch {
           return false;
         }
       }
 
-      // Non-blocking URL path: append clean user bubble right away, fetch SSRF-safe preview,
-      // attach compact card + send enriched text turn to Live 1 (never disrupting the call on error).
+      // Non-blocking URL path: append ONE clean user bubble right away (carrying optional recalledMoment),
+      // fetch SSRF-safe preview, attach compact card + send enriched text turn preserving recallLiveText/recallSeedText.
       const nowMs = Date.now();
       const captionId = `user-${nowMs}-${Math.random().toString(36).slice(2, 7)}`;
       onUpdateCaptionsRef.current(targetPersonaId, (prev) =>
-        appendUserTextCaption(prev, text, nowMs, { id: captionId })
+        appendUserTextCaption(prev, text, nowMs, {
+          id: captionId,
+          ...(recalledMoment ? { recalledMoment } : {}),
+        })
       );
       startThinkingTimer();
       logActivityEvent('info', 'Reading shared link...', detectedUrl);
@@ -2019,8 +2059,8 @@ export function useLiveVoiceCall({
             onUpdateCaptionsRef.current(targetPersonaId, (prev) =>
               attachLinkPreviewToCaption(prev, captionId, cardPreview)
             );
-            const enrichedText = `${text}\n\n${formatLinkPreviewForModel(result.preview)}`;
-            const compactSeedText = `${text} [Link: ${result.preview.title} (${result.preview.domain})]`;
+            const enrichedText = `${baseLiveText}\n\n${formatLinkPreviewForModel(result.preview)}`;
+            const compactSeedText = `${baseSeedText ?? text} [Link: ${result.preview.title} (${result.preview.domain})]`;
             liveWs.send(
               JSON.stringify({
                 type: 'text',
@@ -2034,7 +2074,13 @@ export function useLiveVoiceCall({
               result.preview.domain
             );
           } else {
-            liveWs.send(JSON.stringify({ type: 'text', text }));
+            liveWs.send(
+              JSON.stringify({
+                type: 'text',
+                text: baseLiveText,
+                ...(baseSeedText ? { seedText: baseSeedText } : {}),
+              })
+            );
             logActivityEvent('info', 'Link preview unavailable — sent URL as text', result.error);
           }
         } catch {
@@ -2046,7 +2092,13 @@ export function useLiveVoiceCall({
             wsRef.current.readyState === WebSocket.OPEN
           ) {
             try {
-              wsRef.current.send(JSON.stringify({ type: 'text', text }));
+              wsRef.current.send(
+                JSON.stringify({
+                  type: 'text',
+                  text: baseLiveText,
+                  ...(baseSeedText ? { seedText: baseSeedText } : {}),
+                })
+              );
             } catch {
               // Ignore transient send error
             }

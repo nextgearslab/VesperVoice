@@ -13,6 +13,7 @@ import {
 } from './captions.ts';
 import { sanitizeCameoSpeaker } from './cameoMentions.ts';
 import { sanitizeCaptionLinkPreview } from './linkPreview.ts';
+import { sanitizeRecalledMoment } from './momentRecall.ts';
 import { sanitizeAvatarIcon, sanitizeAvatarImageUrl } from './personaAvatar.ts';
 import type { PersonaAvatarIconId } from './personaAvatar.ts';
 import { SETTINGS_STORAGE_KEY } from './settingsStorage.ts';
@@ -115,6 +116,8 @@ function sanitizeCaptions(raw: unknown): CaptionEntry[] {
     const linkPreview = sanitizeCaptionLinkPreview(candidate.linkPreview);
     const cameoSpeaker =
       candidate.speaker === 'model' ? sanitizeCameoSpeaker(candidate.cameoSpeaker) : null;
+    const recalledMoment =
+      candidate.speaker === 'user' ? sanitizeRecalledMoment(candidate.recalledMoment) : null;
     valid.push({
       id: candidate.id,
       ...(typeof candidate.transcriptId === 'string' ? { transcriptId: candidate.transcriptId } : {}),
@@ -137,6 +140,7 @@ function sanitizeCaptions(raw: unknown): CaptionEntry[] {
         : {}),
       ...(candidate.fallback === 'ollama' ? { fallback: 'ollama' } : {}),
       ...(cameoSpeaker ? { cameoSpeaker } : {}),
+      ...(recalledMoment ? { recalledMoment } : {}),
       kind: candidate.kind === 'divider' || candidate.speaker === 'system' ? 'divider' : 'message',
     });
   }
