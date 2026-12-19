@@ -7,6 +7,14 @@ import {
   parseMemoryConsolidationPayload,
   sanitizeTranscriptForConsolidation,
 } from '../server/memoryEngine';
+import {
+  buildLastConversationEndedLine,
+  DEFAULT_MAX_INJECTED_SUMMARIES,
+  formatLastConversationEndedPhrase,
+  getLatestSavedMessageTimestamp,
+  LAST_CONVERSATION_GAP_RULE,
+  refreshSystemInstructionLocalTime,
+} from './memoryHelpers';
 import { splitTextByHighlightQuery } from './captions';
 import type { CaptionEntry } from './captions';
 import {
@@ -59,7 +67,8 @@ test('composeSystemInstructionWithMemory returns baseInstruction untouched when 
   assert.equal(result, base);
 });
 
-test('composeSystemInstructionWithMemory composes 3 layers cleanly, respects useGlobalMemory toggle, and caps summaries at 5 latest', () => {
+test('composeSystemInstructionWithMemory composes 3 layers cleanly, respects useGlobalMemory toggle, and caps summaries at 3 latest with newest labeled', () => {
+  assert.equal(DEFAULT_MAX_INJECTED_SUMMARIES, 3);
   const summaries = Array.from({ length: 7 }, (_, i) => ({
     summary: `Call recap #${i + 1}`,
     createdAt: `2026-12-0${i + 1}T18:00:00.000Z`,
@@ -80,11 +89,12 @@ test('composeSystemInstructionWithMemory composes 3 layers cleanly, respects use
   assert.ok(withGlobal.includes('What you remember with this user:'));
   assert.ok(withGlobal.includes('Building Vesper Voice Phase 3'));
   assert.ok(withGlobal.includes('Recent call recaps:'));
-  // Keeps only the 5 newest (#3..#7), excluding oldest (#1 and #2)
+  // Keeps only the 3 newest (#5..#7), excluding older (#1..#4), and labels #7 as (Most recent)
   assert.ok(!withGlobal.includes('Call recap #1'));
-  assert.ok(!withGlobal.includes('Call recap #2'));
-  assert.ok(withGlobal.includes('[2026-12-03] Call recap #3'));
-  assert.ok(withGlobal.includes('[2026-12-07] Call recap #7'));
+  assert.ok(!withGlobal.includes('Call recap #4'));
+  assert.ok(withGlobal.includes('- [2026-12-05] Call recap #5'));
+  assert.ok(withGlobal.includes('- [2026-12-06] Call recap #6'));
+  assert.ok(withGlobal.includes('- (Most recent) [2026-12-07] Call recap #7'));
 
   // Disabling global memory omits the global block cleanly while keeping persona memory & recaps
   const withoutGlobal = composeSystemInstructionWithMemory({
@@ -98,7 +108,133 @@ test('composeSystemInstructionWithMemory composes 3 layers cleanly, respects use
   assert.ok(!withoutGlobal.includes('Lives in Toronto'));
   assert.ok(!withoutGlobal.includes('About the user'));
   assert.ok(withoutGlobal.includes('Prefers dark mode'));
-  assert.ok(withoutGlobal.includes('Call recap #1'));
+  assert.ok(withoutGlobal.includes('(Most recent) [2026-12-01] Call recap #1'));
+});
+
+test('passive Last conversation ended helper respects >=2h threshold, local timezone phrasing, divider skipping, and rollover safety', () => {
+  const tz = 'America/New_York';
+
+  // Under 2 hours -> omitted cleanly (even across midnight)
+  assert.equal(
+    formatLastConversationEndedPhrase(
+      '2026-12-18T14:00:00.000Z',
+      '2026-12-18T15:59:59.000Z',
+      tz
+    ),
+    ''
+  );
+  assert.equal(
+    formatLastConversationEndedPhrase(
+      '2026-12-18T04:30:00.000Z', // 11:30 PM EST Dec 17
+      '2026-12-18T05:30:00.000Z', // 12:30 AM EST Dec 18 (1h gap)
+      tz
+    ),
+    ''
+  );
+
+  // Same local day, ~5 hours ago
+  assert.equal(
+    formatLastConversationEndedPhrase(
+      '2026-12-18T15:00:00.000Z', // 10:00 AM EST
+      '2026-12-18T20:10:00.000Z', // 3:10 PM EST
+      tz
+    ),
+    '~5 hours ago'
+  );
+
+  // Yesterday in America/New_York (even though both timestamps are Dec 18 in UTC!)
+  const yesterdayLine = buildLastConversationEndedLine(
+    '2026-12-18T02:14:00.000Z', // Dec 17, 9:14 PM EST
+    '2026-12-18T15:00:00.000Z', // Dec 18, 10:00 AM EST
+    tz
+  );
+  assert.equal(
+    yesterdayLine,
+    `Last conversation ended: yesterday at 9:14 PM. ${LAST_CONVERSATION_GAP_RULE}`
+  );
+  // Same UTC timestamps in UTC timezone are same calendar day (~13 hours ago)
+  assert.equal(
+    formatLastConversationEndedPhrase(
+      '2026-12-18T02:14:00.000Z',
+      '2026-12-18T15:00:00.000Z',
+      'UTC'
+    ),
+    '~13 hours ago'
+  );
+
+  // Multi-day gap -> "3 days ago"
+  assert.equal(
+    formatLastConversationEndedPhrase(
+      '2026-12-15T18:00:00.000Z',
+      '2026-12-18T20:00:00.000Z',
+      tz
+    ),
+    '3 days ago'
+  );
+
+  // getLatestSavedMessageTimestamp ignores dividers and empty history
+  assert.equal(getLatestSavedMessageTimestamp([]), null);
+  assert.equal(
+    getLatestSavedMessageTimestamp([
+      { kind: 'divider', speaker: 'system', timestamp: Date.parse('2026-12-18T20:00:00.000Z') },
+    ]),
+    null
+  );
+  const latestTs = getLatestSavedMessageTimestamp([
+    {
+      kind: 'message',
+      speaker: 'user',
+      createdAt: '2026-12-17T22:00:00.000Z',
+      timestamp: Date.parse('2026-12-17T22:00:00.000Z'),
+    },
+    {
+      kind: 'message',
+      speaker: 'model',
+      createdAt: '2026-12-18T02:14:00.000Z',
+      timestamp: Date.parse('2026-12-18T02:14:00.000Z'),
+    },
+    {
+      kind: 'divider',
+      speaker: 'system',
+      createdAt: '2026-12-18T15:00:00.000Z',
+      timestamp: Date.parse('2026-12-18T15:00:00.000Z'),
+    },
+  ]);
+  assert.equal(latestTs, Date.parse('2026-12-18T02:14:00.000Z'));
+
+  // Fresh call start injects the line right below Current local date & time
+  const freshPrompt = composeSystemInstructionWithMemory({
+    baseInstruction: 'You are a sharp late-night buddy.',
+    personaName: 'Maya',
+    now: '2026-12-18T15:00:00.000Z',
+    timeZone: tz,
+    lastMessageAt: latestTs,
+    memoryEnabled: false,
+  });
+  assert.ok(
+    freshPrompt.includes(
+      `Current local date & time: Friday, December 18, 2026, 10:00 AM EST.\nLast conversation ended: yesterday at 9:14 PM. ${LAST_CONVERSATION_GAP_RULE}`
+    )
+  );
+
+  // Mid-call rollover refresh updates ONLY Current local date & time, never injecting/updating Last conversation ended
+  const midCallWithoutGap = composeSystemInstructionWithMemory({
+    baseInstruction: 'You are a sharp late-night buddy.',
+    personaName: 'Maya',
+    now: '2026-12-18T15:00:00.000Z',
+    timeZone: tz,
+    lastMessageAt: null,
+    memoryEnabled: false,
+  });
+  assert.ok(!midCallWithoutGap.includes('Last conversation ended:'));
+  const afterRollover = refreshSystemInstructionLocalTime(
+    midCallWithoutGap,
+    tz,
+    '2026-12-18T15:10:00.000Z'
+  );
+  assert.ok(afterRollover);
+  assert.ok(afterRollover.includes('10:10 AM EST'));
+  assert.ok(!afterRollover.includes('Last conversation ended:'));
 });
 
 test('memory consolidation uses gemini-3.5-flash-lite and parseMemoryConsolidationPayload sanitizes JSON, caps ~400 words, and preserves global memory when null', () => {

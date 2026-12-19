@@ -665,6 +665,7 @@ export interface TextChatRequest {
     text: string;
     hasImage?: boolean;
   }>;
+  lastMessageAt?: number | string | null;
   memoryContext?: {
     memoryEnabled: boolean;
     useGlobalMemory: boolean;
@@ -708,6 +709,7 @@ export async function sendPersonaTextChat(
         ? { systemInstruction: payload.systemInstruction }
         : {}),
       ...(payload.history !== undefined ? { history: payload.history } : {}),
+      ...(payload.lastMessageAt !== undefined ? { lastMessageAt: payload.lastMessageAt } : {}),
       ...(payload.memoryContext !== undefined ? { memoryContext: payload.memoryContext } : {}),
     }),
   });

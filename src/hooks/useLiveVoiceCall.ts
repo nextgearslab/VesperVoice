@@ -145,7 +145,10 @@ export interface UseLiveVoiceCallParams {
   activePersona: Persona;
   composedSystemInstruction?: string;
   /** Optional fresh resolver invoked at Start Call / reconnect so local date & time are never stale. */
-  resolveSystemInstruction?: (personaId?: string) => string;
+  resolveSystemInstruction?: (
+    personaId?: string,
+    options?: { includeConversationGap?: boolean }
+  ) => string;
   customApiKey: string;
   liveModel: LiveModelId;
   micDeviceId: string;
@@ -305,9 +308,9 @@ export function useLiveVoiceCall({
   const composedSystemInstructionRef = useRef<string | undefined>(composedSystemInstruction);
   composedSystemInstructionRef.current = composedSystemInstruction;
 
-  const resolveSystemInstructionRef = useRef<((personaId?: string) => string) | undefined>(
-    resolveSystemInstruction
-  );
+  const resolveSystemInstructionRef = useRef<
+    ((personaId?: string, options?: { includeConversationGap?: boolean }) => string) | undefined
+  >(resolveSystemInstruction);
   resolveSystemInstructionRef.current = resolveSystemInstruction;
 
   const customApiKeyRef = useRef(customApiKey);
@@ -1089,7 +1092,9 @@ export function useLiveVoiceCall({
             liveModel: selectedModel,
             voiceName: persona.voiceName,
             systemInstruction:
-              resolveSystemInstructionRef.current?.(targetPersonaId) ??
+              resolveSystemInstructionRef.current?.(targetPersonaId, {
+                includeConversationGap: !isReconnect,
+              }) ??
               composedSystemInstructionRef.current ??
               persona.systemInstruction,
             timeZone: resolveClientTimeZone(),

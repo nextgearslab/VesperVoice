@@ -17,6 +17,16 @@ export interface ActivityEvent {
 }
 
 export const MAX_ACTIVITY_EVENTS = 60;
+export const MAX_VISION_ACTIVITY_EVENTS = 30;
+export const MAX_TOTAL_ACTIVITY_EVENTS = MAX_ACTIVITY_EVENTS + MAX_VISION_ACTIVITY_EVENTS;
+
+export type ActivityLogFilter = 'all' | 'events' | 'vision';
+
+export interface ActivityEventCounts {
+  total: number;
+  nonVision: number;
+  vision: number;
+}
 
 let activityCounter = 0;
 
@@ -26,8 +36,10 @@ function createActivityId(timestamp: number): string {
 }
 
 /**
- * Prepends a new timestamped activity event and caps the in-memory ring buffer
- * at MAX_ACTIVITY_EVENTS (60) entries (newest first).
+ * Prepends a new timestamped activity event and caps non-vision and `vision` events
+ * independently (up to `maxEvents` non-vision + `maxVisionEvents` vision, newest first)
+ * so high-frequency `vision` frame/skip logs can never evict important session events.
+ * Exact chronological interleaving is preserved.
  */
 export function appendActivityEvent(
   events: ReadonlyArray<ActivityEvent>,
@@ -37,7 +49,8 @@ export function appendActivityEvent(
     detail?: string;
     timestamp?: number;
   },
-  maxEvents = MAX_ACTIVITY_EVENTS
+  maxEvents = MAX_ACTIVITY_EVENTS,
+  maxVisionEvents = MAX_VISION_ACTIVITY_EVENTS
 ): ActivityEvent[] {
   const ts = input.timestamp ?? Date.now();
   const nextEvent: ActivityEvent = {
@@ -47,8 +60,60 @@ export function appendActivityEvent(
     message: input.message,
     ...(input.detail ? { detail: input.detail } : {}),
   };
-  const limit = Math.max(1, maxEvents);
-  return [nextEvent, ...events].slice(0, limit);
+  const nonVisionLimit = Math.max(1, Math.floor(maxEvents));
+  const visionLimit = Math.max(0, Math.floor(maxVisionEvents));
+
+  const combined = [nextEvent, ...events];
+  const pruned: ActivityEvent[] = [];
+  let nonVisionCount = 0;
+  let visionCount = 0;
+
+  for (const event of combined) {
+    if (event.kind === 'vision') {
+      if (visionCount < visionLimit) {
+        pruned.push(event);
+        visionCount += 1;
+      }
+    } else if (nonVisionCount < nonVisionLimit) {
+      pruned.push(event);
+      nonVisionCount += 1;
+    }
+  }
+
+  return pruned;
+}
+
+/**
+ * Counts total, non-vision, and vision entries in the activity log buffer.
+ */
+export function countActivityEvents(events: ReadonlyArray<ActivityEvent>): ActivityEventCounts {
+  let vision = 0;
+  for (const event of events) {
+    if (event.kind === 'vision') {
+      vision += 1;
+    }
+  }
+  return {
+    total: events.length,
+    nonVision: events.length - vision,
+    vision,
+  };
+}
+
+/**
+ * Filters activity log entries by view mode while preserving newest-first order.
+ */
+export function filterActivityEvents(
+  events: ReadonlyArray<ActivityEvent>,
+  filter: ActivityLogFilter
+): ActivityEvent[] {
+  if (filter === 'events') {
+    return events.filter((event) => event.kind !== 'vision');
+  }
+  if (filter === 'vision') {
+    return events.filter((event) => event.kind === 'vision');
+  }
+  return [...events];
 }
 
 /**

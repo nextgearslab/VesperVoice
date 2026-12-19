@@ -1,4 +1,7 @@
-export const DEFAULT_MAX_INJECTED_SUMMARIES = 5;
+export const DEFAULT_MAX_INJECTED_SUMMARIES = 3;
+export const MIN_CONVERSATION_GAP_MS = 2 * 60 * 60 * 1000;
+export const LAST_CONVERSATION_GAP_RULE =
+  '(Context only — do not greet by announcing the elapsed time unless it comes up naturally.)';
 export const MAX_PERSONA_MEMORY_WORDS = 400;
 export const MAX_GLOBAL_MEMORY_CHARS = 2500;
 export const MAX_PERSONA_MEMORY_CHARS = 3200;
@@ -80,6 +83,12 @@ export interface ComposeMemoryInstructionInput {
   now?: Date | number | string | null;
   /** Optional IANA time zone override (defaults to user's local system time zone). */
   timeZone?: string;
+  /**
+   * Optional timestamp of the persona's most recent saved message before a fresh call or Text DM.
+   * When >= 2 hours have elapsed relative to `now`, injects a passive `Last conversation ended:` line.
+   * Omit on mid-call reconnects / sessionResumption rollovers.
+   */
+  lastMessageAt?: Date | number | string | null;
   memoryEnabled?: boolean;
   globalMemory?: string | null;
   aboutYouProfile?: AboutYouProfile | null;
@@ -1742,6 +1751,142 @@ export function buildCurrentLocalDateTimeLine(
   return formatted ? `Current local date & time: ${formatted}.` : '';
 }
 
+export interface TimestampedMessageLike {
+  kind?: string | null;
+  speaker?: string | null;
+  role?: string | null;
+  createdAt?: string | Date | number | null;
+  created_at?: string | Date | number | null;
+  timestamp?: number | null;
+  meta_json?: Record<string, unknown> | null;
+}
+
+/**
+ * Returns the epoch-ms timestamp of the most recent non-divider user/model message,
+ * or `null` when no saved messages exist.
+ */
+export function getLatestSavedMessageTimestamp(
+  messages: ReadonlyArray<TimestampedMessageLike> | null | undefined
+): number | null {
+  if (!Array.isArray(messages) || messages.length === 0) return null;
+  let latestMs: number | null = null;
+  for (const item of messages) {
+    if (!item || typeof item !== 'object') continue;
+    if (
+      item.kind === 'divider' ||
+      (item.meta_json && typeof item.meta_json === 'object' && item.meta_json.kind === 'divider')
+    ) {
+      continue;
+    }
+    const role = typeof item.role === 'string' ? item.role : item.speaker;
+    if (role !== 'user' && role !== 'model') continue;
+
+    const rawTs = item.createdAt ?? item.created_at ?? item.timestamp;
+    const resolved = resolveValidDate(rawTs);
+    if (!resolved) continue;
+    const ms = resolved.getTime();
+    if (latestMs === null || ms > latestMs) {
+      latestMs = ms;
+    }
+  }
+  return latestMs;
+}
+
+/**
+ * Formats a human-friendly elapsed phrase (e.g. "~5 hours ago", "yesterday at 9:14 PM",
+ * "3 days ago") respecting the client's local timezone. Returns `""` when < 2 hours
+ * have elapsed or either timestamp is missing/invalid.
+ */
+export function formatLastConversationEndedPhrase(
+  lastMessageAt?: Date | number | string | null,
+  now?: Date | number | string | null,
+  timeZone?: string
+): string {
+  const lastDate = resolveValidDate(lastMessageAt);
+  const nowDate = resolveValidDate(now);
+  if (!lastDate || !nowDate) return '';
+
+  const elapsedMs = nowDate.getTime() - lastDate.getTime();
+  if (!Number.isFinite(elapsedMs) || elapsedMs < MIN_CONVERSATION_GAP_MS) {
+    return '';
+  }
+
+  const safeTimeZone = isValidIanaTimeZone(timeZone) ? timeZone.trim() : undefined;
+  const lastParts = getCalendarPartsInZone(lastDate, safeTimeZone);
+  const nowParts = getCalendarPartsInZone(nowDate, safeTimeZone);
+  const lastDayNum = Math.floor(
+    Date.UTC(lastParts.year, lastParts.month - 1, lastParts.day) / 86_400_000
+  );
+  const nowDayNum = Math.floor(
+    Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day) / 86_400_000
+  );
+  const calendarDayDiff = nowDayNum - lastDayNum;
+
+  if (calendarDayDiff <= 0) {
+    const hours = Math.max(2, Math.round(elapsedMs / 3_600_000));
+    return `~${hours} hours ago`;
+  }
+
+  if (calendarDayDiff === 1) {
+    const timeStr = formatWithSafeZone(
+      lastDate,
+      { hour: 'numeric', minute: '2-digit', hour12: true },
+      safeTimeZone
+    );
+    return timeStr ? `yesterday at ${timeStr}` : 'yesterday';
+  }
+
+  if (calendarDayDiff <= 13) {
+    return `${calendarDayDiff} days ago`;
+  }
+
+  if (calendarDayDiff <= 29) {
+    const weeks = Math.max(2, Math.round(calendarDayDiff / 7));
+    return `${weeks} weeks ago`;
+  }
+
+  if (calendarDayDiff < 365) {
+    const months = Math.max(1, Math.round(calendarDayDiff / 30));
+    return months === 1 ? 'about a month ago' : `${months} months ago`;
+  }
+
+  const years = Math.max(1, Math.round(calendarDayDiff / 365));
+  return years === 1 ? 'about a year ago' : `${years} years ago`;
+}
+
+/**
+ * Builds the single passive `Last conversation ended: ...` prompt line when >= 2 hours
+ * have elapsed since the persona's most recent saved message, or returns `""` otherwise.
+ */
+export function buildLastConversationEndedLine(
+  lastMessageAt?: Date | number | string | null,
+  now?: Date | number | string | null,
+  timeZone?: string
+): string {
+  const phrase = formatLastConversationEndedPhrase(lastMessageAt, now, timeZone);
+  return phrase ? `Last conversation ended: ${phrase}. ${LAST_CONVERSATION_GAP_RULE}` : '';
+}
+
+function injectLineAfterCurrentTime(instruction: string, extraLine: string): string {
+  const cleanExtra = extraLine.trim();
+  const text = (instruction ?? '').trim();
+  if (!cleanExtra) return text;
+  if (!text) return cleanExtra;
+
+  if (CURRENT_TIME_LINE_PATTERN.test(text)) {
+    return text.replace(CURRENT_TIME_LINE_PATTERN, (match) => `${match}\n${cleanExtra}`);
+  }
+
+  const leadingIdentityMatch = /^(Your name is "[^"\n]+".)(?:\n\n|\n)?([\s\S]*)$/.exec(text);
+  if (leadingIdentityMatch) {
+    const identityLine = leadingIdentityMatch[1];
+    const rest = leadingIdentityMatch[2].trim();
+    return rest ? `${identityLine}\n${cleanExtra}\n\n${rest}` : `${identityLine}\n${cleanExtra}`;
+  }
+
+  return `${cleanExtra}\n\n${text}`;
+}
+
 const CURRENT_TIME_LINE_PATTERN = /^Current local date & time:[^\n]*$/im;
 
 /**
@@ -2039,11 +2184,21 @@ export function composeSystemInstructionWithMemory(
     input.now !== undefined && input.now !== null
       ? ensureCurrentLocalDateTimeInInstruction(baseWithIdentity, input.now, input.timeZone)
       : baseWithIdentity;
+  const lastConversationLine =
+    input.now !== undefined &&
+    input.now !== null &&
+    input.lastMessageAt !== undefined &&
+    input.lastMessageAt !== null
+      ? buildLastConversationEndedLine(input.lastMessageAt, input.now, input.timeZone)
+      : '';
+  const baseWithHeader = lastConversationLine
+    ? injectLineAfterCurrentTime(baseWithIdentityAndTime, lastConversationLine)
+    : baseWithIdentityAndTime;
 
   // Master Read & Learn toggle: when OFF, skip ALL memory, profile, and recap injection
-  // (persona self-identity and current local date & time still apply)
+  // (persona self-identity, current local date & time, and passive conversation gap still apply)
   if (input.memoryEnabled === false) {
-    return baseWithIdentityAndTime;
+    return baseWithHeader;
   }
 
   const includeGlobal = input.useGlobalMemory !== false;
@@ -2093,7 +2248,7 @@ export function composeSystemInstructionWithMemory(
   const summariesForPrompt = hasTimestamps ? [...cappedNewest].reverse() : cappedNewest;
 
   if (!globalText && !personaText && summariesForPrompt.length === 0) {
-    return baseWithIdentityAndTime;
+    return baseWithHeader;
   }
 
   const sections: string[] = [
@@ -2110,15 +2265,17 @@ export function composeSystemInstructionWithMemory(
   }
 
   if (summariesForPrompt.length > 0) {
-    const bulletLines = summariesForPrompt.map((item) => {
+    const newestIndex = hasTimestamps ? summariesForPrompt.length - 1 : 0;
+    const bulletLines = summariesForPrompt.map((item, idx) => {
       const dateTag = formatSummaryDateTag(item.createdAt);
-      return dateTag ? `- [${dateTag}] ${item.summary}` : `- ${item.summary}`;
+      const newestTag = idx === newestIndex ? '(Most recent) ' : '';
+      return dateTag ? `- ${newestTag}[${dateTag}] ${item.summary}` : `- ${newestTag}${item.summary}`;
     });
     sections.push(`Recent call recaps:\n${bulletLines.join('\n')}`);
   }
 
   const memoryBlock = sections.join('\n\n');
-  return baseWithIdentityAndTime ? `${baseWithIdentityAndTime}\n\n${memoryBlock}` : memoryBlock;
+  return baseWithHeader ? `${baseWithHeader}\n\n${memoryBlock}` : memoryBlock;
 }
 
 /**

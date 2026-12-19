@@ -195,6 +195,32 @@ test('buildTextDmSystemInstruction composes persona name, local time, Living Mem
   assert.ok(statelessPrompt.includes('Current local date & time:'));
   assert.ok(!statelessPrompt.includes('Should not appear'));
   assert.ok(statelessPrompt.includes('[TEXT DM MODE]'));
+
+  // Text DM with >= 2h gap injects passive Last conversation ended line; < 2h omits it
+  const afterGapPrompt = buildTextDmSystemInstruction({
+    baseInstruction: 'You are a sharp, witty buddy.',
+    personaName: 'Nova',
+    now: new Date('2026-12-18T20:00:00.000Z'), // 3:00 PM EST
+    timeZone: 'America/New_York',
+    lastMessageAt: new Date('2026-12-18T15:00:00.000Z'), // 10:00 AM EST (~5h ago)
+    memoryEnabled: true,
+  });
+  assert.ok(
+    afterGapPrompt.includes(
+      'Last conversation ended: ~5 hours ago. (Context only — do not greet by announcing the elapsed time unless it comes up naturally.)'
+    )
+  );
+  assert.ok(afterGapPrompt.includes('[TEXT DM MODE]'));
+
+  const sameSessionPrompt = buildTextDmSystemInstruction({
+    baseInstruction: 'You are a sharp, witty buddy.',
+    personaName: 'Nova',
+    now: new Date('2026-12-18T20:00:00.000Z'),
+    timeZone: 'America/New_York',
+    lastMessageAt: new Date('2026-12-18T19:15:00.000Z'), // 45m ago
+    memoryEnabled: true,
+  });
+  assert.ok(!sameSessionPrompt.includes('Last conversation ended:'));
 });
 
 // ---------------------------------------------------------------------------

@@ -109,7 +109,9 @@ import {
   composeSystemInstructionWithMemory,
   createDefaultPersonaMemory,
   createEmptyAboutYouProfile,
+  DEFAULT_MAX_INJECTED_SUMMARIES,
   formatMemoryInjectionLog,
+  getLatestSavedMessageTimestamp,
   hasAboutYouProfileContent,
   MAX_CONSOLIDATION_TRANSCRIPT_LINES,
   MAX_GLOBAL_MEMORY_CHARS,
@@ -849,27 +851,34 @@ export default function App() {
     memoryDrawerOpen,
   ]);
 
-  const buildSystemInstructionForPersona = useCallback((personaId?: string) => {
-    const store = personaStoreRef.current;
-    const targetId = personaId ?? callPersonaIdRef.current ?? store.activePersonaId;
-    const persona =
-      store.personas.find((p) => p.id === targetId) ?? getActivePersona(store);
-    const currentMem = memoryStoreRef.current;
-    const bundle = getPersonaMemoryBundle(currentMem, persona.id);
-    return composeSystemInstructionWithMemory({
-      baseInstruction: persona.systemInstruction,
-      personaName: persona.name,
-      now: new Date(),
-      timeZone: resolveClientTimeZone(),
-      memoryEnabled: bundle.memory.memoryEnabled,
-      globalMemory: currentMem.global.content,
-      aboutYouProfile: currentMem.global.profile,
-      personaMemory: bundle.memory.content,
-      useGlobalMemory: bundle.memory.useGlobalMemory,
-      injectRecaps: bundle.memory.injectRecaps,
-      recentSummaries: bundle.summaries,
-    });
-  }, []);
+  const buildSystemInstructionForPersona = useCallback(
+    (personaId?: string, options?: { includeConversationGap?: boolean }) => {
+      const store = personaStoreRef.current;
+      const targetId = personaId ?? callPersonaIdRef.current ?? store.activePersonaId;
+      const persona =
+        store.personas.find((p) => p.id === targetId) ?? getActivePersona(store);
+      const currentMem = memoryStoreRef.current;
+      const bundle = getPersonaMemoryBundle(currentMem, persona.id);
+      const lastMessageAt = options?.includeConversationGap
+        ? getLatestSavedMessageTimestamp(persona.captions)
+        : null;
+      return composeSystemInstructionWithMemory({
+        baseInstruction: persona.systemInstruction,
+        personaName: persona.name,
+        now: new Date(),
+        timeZone: resolveClientTimeZone(),
+        lastMessageAt,
+        memoryEnabled: bundle.memory.memoryEnabled,
+        globalMemory: currentMem.global.content,
+        aboutYouProfile: currentMem.global.profile,
+        personaMemory: bundle.memory.content,
+        useGlobalMemory: bundle.memory.useGlobalMemory,
+        injectRecaps: bundle.memory.injectRecaps,
+        recentSummaries: bundle.summaries,
+      });
+    },
+    []
+  );
 
   const callEffectiveSystemInstruction = useMemo(
     () =>
@@ -3282,6 +3291,9 @@ export default function App() {
       const isDbMode = Boolean(authEnabled && authUser && dbHydrated);
       const currentMemState = memoryStoreRef.current;
       const currentBundle = getPersonaMemoryBundle(currentMemState, targetPersonaId);
+      const localLastMessageAt = !isDbMode
+        ? getLatestSavedMessageTimestamp(priorCaptions)
+        : undefined;
       const localHistory = !isDbMode
         ? trimTextChatHistory(priorCaptions).map((item) => ({
             role: item.role,
@@ -3303,6 +3315,7 @@ export default function App() {
                   personaName: targetPersona.name,
                   systemInstruction: targetPersona.systemInstruction,
                   history: localHistory,
+                  lastMessageAt: localLastMessageAt,
                   memoryContext: {
                     memoryEnabled: currentBundle.memory.memoryEnabled,
                     useGlobalMemory: currentBundle.memory.useGlobalMemory,
@@ -3310,10 +3323,12 @@ export default function App() {
                     globalMemory: currentMemState.global.content,
                     aboutYouProfile: currentMemState.global.profile,
                     personaMemory: currentBundle.memory.content,
-                    recentSummaries: currentBundle.summaries.slice(0, 5).map((s) => ({
-                      summary: s.summary,
-                      createdAt: s.createdAt,
-                    })),
+                    recentSummaries: currentBundle.summaries
+                      .slice(0, DEFAULT_MAX_INJECTED_SUMMARIES)
+                      .map((s) => ({
+                        summary: s.summary,
+                        createdAt: s.createdAt,
+                      })),
                   },
                 }
               : {}),

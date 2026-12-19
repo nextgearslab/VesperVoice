@@ -1,7 +1,14 @@
 import { Activity, Trash2, X } from 'lucide-react';
-import { useEffect, useRef } from 'react';
-import { formatActivityTime, MAX_ACTIVITY_EVENTS } from '../utils/activityLog';
-import type { ActivityEvent, ActivityEventKind } from '../utils/activityLog';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  countActivityEvents,
+  filterActivityEvents,
+  formatActivityTime,
+  MAX_ACTIVITY_EVENTS,
+  MAX_TOTAL_ACTIVITY_EVENTS,
+  MAX_VISION_ACTIVITY_EVENTS,
+} from '../utils/activityLog';
+import type { ActivityEvent, ActivityEventKind, ActivityLogFilter } from '../utils/activityLog';
 
 interface ActivityLogDrawerProps {
   isOpen: boolean;
@@ -28,6 +35,17 @@ export function ActivityLogDrawer({
   onClear,
 }: ActivityLogDrawerProps) {
   const backdropMouseDownRef = useRef(false);
+  const [filter, setFilter] = useState<ActivityLogFilter>('all');
+
+  const counts = useMemo(() => countActivityEvents(events), [events]);
+  const visibleEvents = useMemo(() => filterActivityEvents(events, filter), [events, filter]);
+
+  const headerCountText =
+    filter === 'events'
+      ? `${counts.nonVision}/${MAX_ACTIVITY_EVENTS}`
+      : filter === 'vision'
+        ? `${counts.vision}/${MAX_VISION_ACTIVITY_EVENTS}`
+        : `${counts.total}/${MAX_TOTAL_ACTIVITY_EVENTS}`;
 
   useEffect(() => {
     if (!isOpen) return;
@@ -70,8 +88,11 @@ export function ActivityLogDrawer({
           <div className="flex min-w-0 items-center gap-2">
             <Activity className="h-4 w-4 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
             <h2 className="truncate text-sm font-semibold text-[#F2F3F5]">Live Activity Log</h2>
-            <span className="font-mono text-xs tabular-nums text-[#80848E] whitespace-nowrap">
-              {events.length}/{MAX_ACTIVITY_EVENTS}
+            <span
+              className="font-mono text-xs tabular-nums text-[#80848E] whitespace-nowrap"
+              title={`Retains up to ${MAX_ACTIVITY_EVENTS} core events + ${MAX_VISION_ACTIVITY_EVENTS} vision events`}
+            >
+              {headerCountText}
             </span>
           </div>
 
@@ -97,6 +118,40 @@ export function ActivityLogDrawer({
           </div>
         </div>
 
+        <div className="flex items-center justify-between gap-2 border-b border-hairline bg-[#18191D] px-4 py-2">
+          <div
+            role="group"
+            aria-label="Filter activity log"
+            className="inline-flex items-center gap-1 rounded-lg bg-[#111215] p-0.5 border border-hairline"
+          >
+            {(
+              [
+                { id: 'all', label: 'All', count: counts.total },
+                { id: 'events', label: 'Events', count: counts.nonVision },
+                { id: 'vision', label: 'Vision', count: counts.vision },
+              ] as const
+            ).map((tab) => {
+              const active = filter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setFilter(tab.id)}
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
+                    active
+                      ? 'bg-[#2B2D31] text-[#F2F3F5] shadow-xs'
+                      : 'text-[#8B909A] hover:text-[#DBDEE1]'
+                  }`}
+                >
+                  <span>{tab.label}</span>
+                  <span className="font-mono text-[10px] tabular-nums opacity-75">{tab.count}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
         <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
           {events.length === 0 ? (
             <div className="flex h-full min-h-[220px] flex-col items-center justify-center px-4 text-center">
@@ -107,9 +162,22 @@ export function ActivityLogDrawer({
                 time.
               </p>
             </div>
+          ) : visibleEvents.length === 0 ? (
+            <div className="flex h-full min-h-[180px] flex-col items-center justify-center px-4 text-center">
+              <p className="text-sm font-medium text-[#B5BAC1]">
+                {filter === 'vision' ? 'No vision events yet' : 'No non-vision events yet'}
+              </p>
+              <button
+                type="button"
+                onClick={() => setFilter('all')}
+                className="mt-2 rounded-md border border-hairline bg-elevated px-2.5 py-1 text-xs font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2"
+              >
+                Show all ({counts.total})
+              </button>
+            </div>
           ) : (
             <ul className="space-y-1.5" data-testid="activity-log-list">
-              {events.map((event) => {
+              {visibleEvents.map((event) => {
                 const style = KIND_STYLES[event.kind] ?? KIND_STYLES.info;
                 return (
                   <li

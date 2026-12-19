@@ -46,6 +46,8 @@ import { estimatePaidApiCost } from '../utils/costEstimator.ts';
 import type { CallSummaryEntry, MemoryItem } from '../utils/memoryHelpers.ts';
 import {
   countWords,
+  DEFAULT_MAX_INJECTED_SUMMARIES,
+  getLatestSavedMessageTimestamp,
   isValidIanaTimeZone,
   MAX_GLOBAL_MEMORY_CHARS,
   MAX_PERSONA_MEMORY_CHARS,
@@ -2477,6 +2479,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       let personaMemoryContent = '';
       let recentSummaries: Array<{ summary: string; createdAt?: string | null }> = [];
       let historyItems: TextChatHistoryItem[] = [];
+      let lastMessageAt: Date | number | string | null = null;
       let resolvedTimeZone: string | undefined =
         typeof body.timeZone === 'string' && body.timeZone.trim()
           ? body.timeZone.trim().slice(0, 80)
@@ -2522,8 +2525,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              FROM call_summaries
              WHERE user_id = $1 AND persona_id = $2
              ORDER BY created_at DESC
-             LIMIT 5`,
-            [userId, personaId]
+             LIMIT $3`,
+            [userId, personaId, DEFAULT_MAX_INJECTED_SUMMARIES]
           ),
           pool.query<{
             role: string;
@@ -2531,8 +2534,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             has_image: boolean | null;
             image_data_url: string | null;
             meta_json: Record<string, unknown> | null;
+            created_at: Date | string;
           }>(
-            `SELECT role, text, has_image, image_data_url, meta_json
+            `SELECT role, text, has_image, image_data_url, meta_json, created_at
              FROM (
                SELECT role, text, has_image, image_data_url, meta_json, created_at, id
                FROM messages
@@ -2567,6 +2571,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
               ? 'divider'
               : 'message',
         }));
+        lastMessageAt = getLatestSavedMessageTimestamp(histRes.rows);
         resolvedTimeZone = safeTz;
       } else {
         const memCtx =
@@ -2587,10 +2592,13 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
               (s): s is { summary: string; createdAt?: string | null } =>
                 Boolean(s && typeof s === 'object' && typeof (s as Record<string, unknown>).summary === 'string')
             )
-            .slice(0, 5);
+            .slice(0, DEFAULT_MAX_INJECTED_SUMMARIES);
         }
         if (Array.isArray(body.history)) {
           historyItems = body.history as TextChatHistoryItem[];
+        }
+        if (typeof body.lastMessageAt === 'number' || typeof body.lastMessageAt === 'string') {
+          lastMessageAt = body.lastMessageAt;
         }
       }
 
@@ -2600,6 +2608,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         personaName,
         now,
         timeZone: resolvedTimeZone,
+        lastMessageAt,
         memoryEnabled,
         globalMemory: globalMemoryContent,
         aboutYouProfile,

@@ -2,9 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   appendActivityEvent,
+  countActivityEvents,
+  filterActivityEvents,
   formatActivityTime,
   formatShortHandle,
   MAX_ACTIVITY_EVENTS,
+  MAX_TOTAL_ACTIVITY_EVENTS,
+  MAX_VISION_ACTIVITY_EVENTS,
 } from './activityLog';
 import type { ActivityEvent } from './activityLog';
 import { formatShortMicName } from './audioDevices';
@@ -106,6 +110,70 @@ test('activity log ring buffer prepends newest events and caps strictly at 60', 
   assert.equal(events[59].message, 'Event 16');
   assert.match(formatActivityTime(events[0].timestamp), /^\d{2}:\d{2}:\d{2}$/);
   assert.equal(formatShortHandle('handle-1234567890abcdef'), '…90abcdef');
+});
+
+test('high-frequency VISION events never evict non-vision events and preserve chronological interleaving', () => {
+  assert.equal(MAX_ACTIVITY_EVENTS, 60);
+  assert.equal(MAX_VISION_ACTIVITY_EVENTS, 30);
+  assert.equal(MAX_TOTAL_ACTIVITY_EVENTS, 90);
+
+  let events: ActivityEvent[] = [];
+  let ts = 1_700_000_000_000;
+
+  // Log 10 important session events first
+  for (let i = 1; i <= 10; i += 1) {
+    ts += 1000;
+    events = appendActivityEvent(events, {
+      kind: i === 1 ? 'connection' : i === 2 ? 'memory' : 'compression',
+      message: `Core ${i}`,
+      timestamp: ts,
+    });
+  }
+
+  // Flood with 80 VISION frame/skip events
+  for (let i = 1; i <= 80; i += 1) {
+    ts += 1000;
+    events = appendActivityEvent(events, {
+      kind: 'vision',
+      message: `Vision frame ${i}`,
+      timestamp: ts,
+    });
+  }
+
+  // Add one more important error event after the flood
+  ts += 1000;
+  events = appendActivityEvent(events, {
+    kind: 'error',
+    message: 'Late error',
+    timestamp: ts,
+  });
+
+  const counts = countActivityEvents(events);
+  assert.equal(counts.nonVision, 11);
+  assert.equal(counts.vision, MAX_VISION_ACTIVITY_EVENTS);
+  assert.equal(counts.total, 11 + MAX_VISION_ACTIVITY_EVENTS);
+
+  // Chronological newest-first order is strictly preserved
+  for (let i = 1; i < events.length; i += 1) {
+    assert.ok(events[i - 1].timestamp > events[i].timestamp);
+  }
+  assert.equal(events[0].message, 'Late error');
+  assert.equal(events[1].message, 'Vision frame 80');
+  assert.equal(events[MAX_VISION_ACTIVITY_EVENTS].message, 'Vision frame 51');
+  assert.equal(events[events.length - 1].message, 'Core 1');
+
+  // Filter helpers partition cleanly while keeping newest-first order
+  const onlyEvents = filterActivityEvents(events, 'events');
+  assert.equal(onlyEvents.length, 11);
+  assert.equal(onlyEvents[0].message, 'Late error');
+  assert.equal(onlyEvents[onlyEvents.length - 1].message, 'Core 1');
+
+  const onlyVision = filterActivityEvents(events, 'vision');
+  assert.equal(onlyVision.length, MAX_VISION_ACTIVITY_EVENTS);
+  assert.equal(onlyVision[0].message, 'Vision frame 80');
+  assert.equal(onlyVision[onlyVision.length - 1].message, 'Vision frame 51');
+
+  assert.equal(filterActivityEvents(events, 'all').length, counts.total);
 });
 
 test('evaluateWaitingOnGoogleState triggers after >600ms mid-turn silence or >1.5s post-speech wait', () => {
