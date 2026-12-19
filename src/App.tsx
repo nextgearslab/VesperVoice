@@ -157,6 +157,8 @@ import {
   shouldEndCallOnPersonaMutation,
   shouldSyncLiveInstructionOnEdit,
 } from './utils/persistentCall';
+import { resolveCameoReplyPlan } from './utils/cameoMentions';
+import type { CaptionCameoSpeaker } from './utils/cameoMentions';
 import {
   resolveComposerChannel,
   TEXT_DM_AUTO_CONSOLIDATE_TURNS,
@@ -278,7 +280,7 @@ function isTypingTarget(target: EventTarget | null): boolean {
 }
 
 function buildSyncedMessageFingerprint(entry: CaptionEntry): string {
-  return `${entry.text}|${entry.interrupted ? 1 : 0}|${entry.grounded ? 1 : 0}|${entry.imageThumbnail ? entry.imageThumbnail.length : 0}|${entry.linkPreview ? `${entry.linkPreview.finalUrl}::${entry.linkPreview.title}` : ''}|${entry.model ?? ''}|${entry.fallback ?? ''}`;
+  return `${entry.text}|${entry.interrupted ? 1 : 0}|${entry.grounded ? 1 : 0}|${entry.imageThumbnail ? entry.imageThumbnail.length : 0}|${entry.linkPreview ? `${entry.linkPreview.finalUrl}::${entry.linkPreview.title}` : ''}|${entry.model ?? ''}|${entry.fallback ?? ''}|${entry.cameoSpeaker?.personaId ?? ''}`;
 }
 
 function resolveBrowserTimeZone(): string {
@@ -415,6 +417,9 @@ export default function App() {
   const consolidatingIdsRef = useRef<Set<string>>(new Set());
   const [sendingTextChatPersonaIds, setSendingTextChatPersonaIds] = useState<string[]>([]);
   const sendingTextChatIdsRef = useRef<Set<string>>(new Set());
+  const [textChatTypingTargetByRoom, setTextChatTypingTargetByRoom] = useState<
+    Record<string, CaptionCameoSpeaker | null>
+  >({});
   const [stagedTextChatImageByPersona, setStagedTextChatImageByPersona] = useState<
     Record<string, StagedTextChatImage | null>
   >({});
@@ -1166,10 +1171,13 @@ export default function App() {
         return;
       }
 
-      // Text-only spoken caption lines (never include imageThumbnail / imageDataUrl)
+      // Text-only spoken caption lines (never include imageThumbnail / imageDataUrl or cameo guest lines)
       const transcript: MemoryTranscriptLine[] =
         options.transcriptOverride ??
-        extractSpokenCaptions(persona.captions, MAX_CONSOLIDATION_TRANSCRIPT_LINES);
+        extractSpokenCaptions(
+          persona.captions.filter((entry) => !entry.cameoSpeaker),
+          MAX_CONSOLIDATION_TRANSCRIPT_LINES
+        );
 
       const totalChars = transcript.reduce((sum, line) => sum + line.text.trim().length, 0);
       if (transcript.length < 2 || totalChars < 10) {
@@ -1364,6 +1372,7 @@ export default function App() {
           (entry): entry is CaptionEntry & { speaker: 'user' | 'model' } =>
             !snapshot.existingIds.has(entry.id) &&
             !isDividerEntry(entry) &&
+            !entry.cameoSpeaker &&
             (entry.speaker === 'user' || entry.speaker === 'model') &&
             entry.text.trim().length > 0
         );
@@ -1429,6 +1438,7 @@ export default function App() {
                 !snapshot.existingIds.has(entry.id) &&
                 entry.isFinal &&
                 !isDividerEntry(entry) &&
+                !entry.cameoSpeaker &&
                 (entry.speaker === 'user' || entry.speaker === 'model') &&
                 entry.text.trim().length > 0
             )
@@ -1835,6 +1845,7 @@ export default function App() {
     setLegacyImportBanner(null);
     sendingTextChatIdsRef.current.clear();
     setSendingTextChatPersonaIds([]);
+    setTextChatTypingTargetByRoom({});
     setStagedTextChatImageByPersona({});
     pendingTextChatMsgKeysRef.current.clear();
     textDmTurnsSinceConsolidationRef.current.clear();
@@ -3249,9 +3260,24 @@ export default function App() {
       const optimisticKey = `${targetPersonaId}::${optimisticUserId}`;
       const startResetGen = resetGenerationByPersonaRef.current.get(targetPersonaId) ?? 0;
       const priorCaptions = targetPersona.captions;
+      const replyPlan = resolveCameoReplyPlan({
+        text: cleanedText,
+        personas: personaStoreRef.current.personas,
+        roomPersonaId: targetPersonaId,
+      });
 
       sendingTextChatIdsRef.current.add(targetPersonaId);
       setSendingTextChatPersonaIds(Array.from(sendingTextChatIdsRef.current));
+      if (replyPlan.targets[0]) {
+        setTextChatTypingTargetByRoom((prev) => ({
+          ...prev,
+          [targetPersonaId]: {
+            personaId: replyPlan.targets[0].personaId,
+            name: replyPlan.targets[0].name,
+            color: replyPlan.targets[0].color,
+          },
+        }));
+      }
       pendingTextChatMsgKeysRef.current.add(optimisticKey);
 
       if (stagedImage) {
@@ -3290,163 +3316,282 @@ export default function App() {
 
       const isDbMode = Boolean(authEnabled && authUser && dbHydrated);
       const currentMemState = memoryStoreRef.current;
-      const currentBundle = getPersonaMemoryBundle(currentMemState, targetPersonaId);
+      const currentRoomBundle = getPersonaMemoryBundle(currentMemState, targetPersonaId);
       const localLastMessageAt = !isDbMode
         ? getLatestSavedMessageTimestamp(priorCaptions)
         : undefined;
-      const localHistory = !isDbMode
-        ? trimTextChatHistory(priorCaptions).map((item) => ({
-            role: item.role,
-            text: item.text,
-          }))
-        : undefined;
 
       void (async () => {
+        let persistedUserEntry: CaptionEntry | null = null;
+        let localRollingCaptions: CaptionEntry[] = [...priorCaptions];
+        let completedAnyReply = false;
+        let warnedOllamaImageOmitted = false;
+
         try {
-          const result = await sendPersonaTextChat(targetPersonaId, {
-            text: cleanedText,
-            // Always send compressed 768px JPEG data URL from imageBlobToVisionFrame (never raw PNG)
-            imageDataUrl: stagedImage?.fullDataUrl ?? null,
-            userMessageId: optimisticUserId,
-            timeZone: resolveBrowserTimeZone(),
-            customApiKey: customApiKey.trim() || undefined,
-            ...(!isDbMode
-              ? {
-                  personaName: targetPersona.name,
-                  systemInstruction: targetPersona.systemInstruction,
-                  history: localHistory,
-                  lastMessageAt: localLastMessageAt,
-                  memoryContext: {
-                    memoryEnabled: currentBundle.memory.memoryEnabled,
-                    useGlobalMemory: currentBundle.memory.useGlobalMemory,
-                    injectRecaps: currentBundle.memory.injectRecaps,
-                    globalMemory: currentMemState.global.content,
-                    aboutYouProfile: currentMemState.global.profile,
-                    personaMemory: currentBundle.memory.content,
-                    recentSummaries: currentBundle.summaries
-                      .slice(0, DEFAULT_MAX_INJECTED_SUMMARIES)
-                      .map((s) => ({
-                        summary: s.summary,
-                        createdAt: s.createdAt,
-                      })),
-                  },
-                }
-              : {}),
-          });
-
-          pendingTextChatMsgKeysRef.current.delete(optimisticKey);
-
-          // If Clear Chat or Full Reset occurred while reply was in-flight, discard cleanly
-          if ((resetGenerationByPersonaRef.current.get(targetPersonaId) ?? 0) !== startResetGen) {
-            return;
-          }
-
-          const finalUserEntry: CaptionEntry = {
-            ...result.userMessage,
-            ...(stagedImage
-              ? {
-                  imageThumbnail: stagedImage.thumbnailDataUrl,
-                  imageFullUrl: stagedImage.fullDataUrl,
-                }
-              : {}),
-          };
-          const finalModelEntry: CaptionEntry = result.modelMessage;
-
-          // Seed synced fingerprints before updating store so Postgres auto-sync does not re-POST them
-          syncedMessageFingerprintsRef.current.set(
-            `${targetPersonaId}::${finalUserEntry.id}`,
-            buildSyncedMessageFingerprint(finalUserEntry)
-          );
-          syncedMessageFingerprintsRef.current.set(
-            `${targetPersonaId}::${finalModelEntry.id}`,
-            buildSyncedMessageFingerprint(finalModelEntry)
-          );
-
-          setPersonaStore((prev) => {
-            const current = prev.personas.find((p) => p.id === targetPersonaId);
-            if (!current) return prev;
-            const replaced = current.captions.map((c) =>
-              c.id === optimisticUserId ? finalUserEntry : c
-            );
-            const hasUser = replaced.some((c) => c.id === finalUserEntry.id);
-            const withBoth = hasUser
-              ? [...replaced, finalModelEntry]
-              : [...replaced, finalUserEntry, finalModelEntry];
-            return updatePersonaInStore(prev, targetPersonaId, {
-              captions: withBoth,
-              lastMessageAt: result.lastMessageAt,
-            });
-          });
-
-          const modelLabel = formatTextChatModelLabel(result.model, result.fallback ?? null);
-          if (modelLabel) {
-            logActiveActivityEvent(
-              result.fallback === 'ollama' ? 'warning' : 'info',
-              `Text DM · ${modelLabel}`,
-              result.fallback === 'ollama'
-                ? `Local Ollama fallback (${result.model}) — Gemini models busy`
-                : `${targetPersona.name} · ${result.model}`
-            );
-          }
-          if (result.fallback === 'ollama' && result.imageOmittedByFallback) {
-            pushToast({
-              title: `Replied via local ${modelLabel} (text-only fallback)`,
-              detail:
-                'Gemini models were unavailable, so the local fallback replied to your text without viewing the attached image.',
-              severity: 'warning',
-            });
-          }
-
-          // Silent background Living Memory checkpoint every 12 off-call DM turns (6 exchanges)
-          const nextTurnCount =
-            (textDmTurnsSinceConsolidationRef.current.get(targetPersonaId) ?? 0) + 2;
-          const latestBundle = getPersonaMemoryBundle(memoryStoreRef.current, targetPersonaId);
-          if (
-            nextTurnCount >= TEXT_DM_AUTO_CONSOLIDATE_TURNS &&
-            latestBundle.memory.memoryEnabled &&
-            latestBundle.memory.autoUpdate &&
-            !consolidatingIdsRef.current.has(targetPersonaId)
-          ) {
-            textDmTurnsSinceConsolidationRef.current.set(targetPersonaId, 0);
-            void runMemoryConsolidation(targetPersonaId, {
-              trigger: 'checkpoint',
-              mode: targetPersona.mode,
-            });
-          } else {
-            textDmTurnsSinceConsolidationRef.current.set(targetPersonaId, nextTurnCount);
-          }
-        } catch (err) {
-          pendingTextChatMsgKeysRef.current.delete(optimisticKey);
-          if ((resetGenerationByPersonaRef.current.get(targetPersonaId) ?? 0) === startResetGen) {
-            setPersonaStore((prev) => {
-              const current = prev.personas.find((p) => p.id === targetPersonaId);
-              if (!current) return prev;
-              return updatePersonaInStore(prev, targetPersonaId, {
-                captions: deleteCaptionById(current.captions, optimisticUserId),
-              });
-            });
-            if (stagedImage) {
-              setStagedTextChatImageByPersona((prev) => ({
-                ...prev,
-                [targetPersonaId]: prev[targetPersonaId] ?? stagedImage,
-              }));
+          for (let stepIdx = 0; stepIdx < replyPlan.targets.length; stepIdx += 1) {
+            // Safe Clear Chat / Full Reset guard before each sequential cameo request
+            if ((resetGenerationByPersonaRef.current.get(targetPersonaId) ?? 0) !== startResetGen) {
+              break;
             }
-            if (cleanedText) {
-              setFailedDraftRestore({
-                personaId: targetPersonaId,
+
+            const target = replyPlan.targets[stepIdx];
+            const isFollowupTurn = stepIdx > 0;
+            setTextChatTypingTargetByRoom((prev) => ({
+              ...prev,
+              [targetPersonaId]: {
+                personaId: target.personaId,
+                name: target.name,
+                color: target.color,
+              },
+            }));
+
+            const localHistory = !isDbMode
+              ? trimTextChatHistory(localRollingCaptions).map((item) => ({
+                  ...(item.id ? { id: item.id } : {}),
+                  role: item.role,
+                  text: item.text,
+                  ...(item.cameoSpeaker ? { cameoSpeaker: item.cameoSpeaker } : {}),
+                }))
+              : undefined;
+
+            const cameoPersonaObj =
+              !isDbMode && target.isCameo && target.persona
+                ? (() => {
+                    const cameoBundle = getPersonaMemoryBundle(
+                      memoryStoreRef.current,
+                      target.personaId
+                    );
+                    return {
+                      id: target.persona.id,
+                      name: target.persona.name,
+                      color: target.persona.avatarColor,
+                      systemInstruction: target.persona.systemInstruction,
+                      memoryContext: {
+                        memoryEnabled: cameoBundle.memory.memoryEnabled,
+                        useGlobalMemory: cameoBundle.memory.useGlobalMemory,
+                        injectRecaps: cameoBundle.memory.injectRecaps,
+                        globalMemory: memoryStoreRef.current.global.content,
+                        aboutYouProfile: memoryStoreRef.current.global.profile,
+                        personaMemory: cameoBundle.memory.content,
+                        recentSummaries: cameoBundle.summaries
+                          .slice(0, DEFAULT_MAX_INJECTED_SUMMARIES)
+                          .map((s) => ({
+                            summary: s.summary,
+                            createdAt: s.createdAt,
+                          })),
+                      },
+                    };
+                  })()
+                : undefined;
+
+            try {
+              const result = await sendPersonaTextChat(targetPersonaId, {
                 text: cleanedText,
-                seq: Date.now(),
+                // Always send compressed 768px JPEG data URL from imageBlobToVisionFrame (never raw PNG)
+                imageDataUrl: stagedImage?.fullDataUrl ?? null,
+                userMessageId: persistedUserEntry?.id ?? optimisticUserId,
+                ...(target.isCameo ? { cameoPersonaId: target.personaId } : {}),
+                ...(isFollowupTurn ? { reuseExistingUserMessage: true } : {}),
+                timeZone: resolveBrowserTimeZone(),
+                customApiKey: customApiKey.trim() || undefined,
+                ...(!isDbMode
+                  ? {
+                      personaName: targetPersona.name,
+                      roomPersonaName: targetPersona.name,
+                      systemInstruction: targetPersona.systemInstruction,
+                      history: localHistory,
+                      lastMessageAt: localLastMessageAt,
+                      ...(isFollowupTurn
+                        ? { existingLinkPreview: persistedUserEntry?.linkPreview ?? null }
+                        : {}),
+                      ...(cameoPersonaObj ? { cameoPersona: cameoPersonaObj } : {}),
+                      memoryContext: {
+                        memoryEnabled: currentRoomBundle.memory.memoryEnabled,
+                        useGlobalMemory: currentRoomBundle.memory.useGlobalMemory,
+                        injectRecaps: currentRoomBundle.memory.injectRecaps,
+                        globalMemory: currentMemState.global.content,
+                        aboutYouProfile: currentMemState.global.profile,
+                        personaMemory: currentRoomBundle.memory.content,
+                        recentSummaries: currentRoomBundle.summaries
+                          .slice(0, DEFAULT_MAX_INJECTED_SUMMARIES)
+                          .map((s) => ({
+                            summary: s.summary,
+                            createdAt: s.createdAt,
+                          })),
+                      },
+                    }
+                  : {}),
               });
+
+              if (stepIdx === 0) {
+                pendingTextChatMsgKeysRef.current.delete(optimisticKey);
+              }
+
+              // Safe Clear Chat / Full Reset guard before appending each sequential reply
+              if ((resetGenerationByPersonaRef.current.get(targetPersonaId) ?? 0) !== startResetGen) {
+                return;
+              }
+
+              const finalModelEntry: CaptionEntry = result.modelMessage;
+              let finalUserEntry: CaptionEntry | null = null;
+              if (stepIdx === 0) {
+                finalUserEntry = {
+                  ...result.userMessage,
+                  ...(stagedImage
+                    ? {
+                        imageThumbnail: stagedImage.thumbnailDataUrl,
+                        imageFullUrl: stagedImage.fullDataUrl,
+                      }
+                    : {}),
+                };
+                persistedUserEntry = finalUserEntry;
+                syncedMessageFingerprintsRef.current.set(
+                  `${targetPersonaId}::${finalUserEntry.id}`,
+                  buildSyncedMessageFingerprint(finalUserEntry)
+                );
+              }
+              syncedMessageFingerprintsRef.current.set(
+                `${targetPersonaId}::${finalModelEntry.id}`,
+                buildSyncedMessageFingerprint(finalModelEntry)
+              );
+
+              if (finalUserEntry) {
+                localRollingCaptions = [...localRollingCaptions, finalUserEntry, finalModelEntry];
+              } else {
+                localRollingCaptions = [...localRollingCaptions, finalModelEntry];
+              }
+
+              setPersonaStore((prev) => {
+                const current = prev.personas.find((p) => p.id === targetPersonaId);
+                if (!current) return prev;
+                if (finalUserEntry) {
+                  const replaced = current.captions.map((c) =>
+                    c.id === optimisticUserId ? finalUserEntry : c
+                  );
+                  const hasUser = replaced.some((c) => c.id === finalUserEntry.id);
+                  const withBoth = hasUser
+                    ? [...replaced, finalModelEntry]
+                    : [...replaced, finalUserEntry, finalModelEntry];
+                  return updatePersonaInStore(prev, targetPersonaId, {
+                    captions: withBoth,
+                    lastMessageAt: result.lastMessageAt,
+                  });
+                }
+                return updatePersonaInStore(prev, targetPersonaId, {
+                  captions: [...current.captions, finalModelEntry],
+                  lastMessageAt: result.lastMessageAt,
+                });
+              });
+
+              completedAnyReply = true;
+
+              const modelLabel = formatTextChatModelLabel(result.model, result.fallback ?? null);
+              if (modelLabel) {
+                const speakerTag = target.isCameo
+                  ? `${target.name} (Cameo in ${targetPersona.name})`
+                  : targetPersona.name;
+                logActiveActivityEvent(
+                  result.fallback === 'ollama' ? 'warning' : 'info',
+                  `Text DM · ${modelLabel}`,
+                  result.fallback === 'ollama'
+                    ? `Local Ollama fallback (${result.model}) — Gemini models busy`
+                    : `${speakerTag} · ${result.model}`
+                );
+              }
+              if (
+                !warnedOllamaImageOmitted &&
+                result.fallback === 'ollama' &&
+                result.imageOmittedByFallback
+              ) {
+                warnedOllamaImageOmitted = true;
+                pushToast({
+                  title: `Replied via local ${modelLabel} (text-only fallback)`,
+                  detail:
+                    'Gemini models were unavailable, so the local fallback replied to your text without viewing the attached image.',
+                  severity: 'warning',
+                });
+              }
+            } catch (stepErr) {
+              if (stepIdx === 0) {
+                pendingTextChatMsgKeysRef.current.delete(optimisticKey);
+                if (
+                  (resetGenerationByPersonaRef.current.get(targetPersonaId) ?? 0) === startResetGen
+                ) {
+                  setPersonaStore((prev) => {
+                    const current = prev.personas.find((p) => p.id === targetPersonaId);
+                    if (!current) return prev;
+                    return updatePersonaInStore(prev, targetPersonaId, {
+                      captions: deleteCaptionById(current.captions, optimisticUserId),
+                    });
+                  });
+                  if (stagedImage) {
+                    setStagedTextChatImageByPersona((prev) => ({
+                      ...prev,
+                      [targetPersonaId]: prev[targetPersonaId] ?? stagedImage,
+                    }));
+                  }
+                  if (cleanedText) {
+                    setFailedDraftRestore({
+                      personaId: targetPersonaId,
+                      text: cleanedText,
+                      seq: Date.now(),
+                    });
+                  }
+                }
+                pushToast({
+                  title: `Could not message ${target.name}`,
+                  detail: stepErr instanceof Error ? stepErr.message : 'Please try again.',
+                  severity: 'error',
+                });
+              } else {
+                // Earlier cameo reply + user message already persisted; preserve them and surface partial error cleanly
+                if (
+                  (resetGenerationByPersonaRef.current.get(targetPersonaId) ?? 0) === startResetGen
+                ) {
+                  pushToast({
+                    title: `Could not get cameo reply from ${target.name}`,
+                    detail: stepErr instanceof Error ? stepErr.message : 'Please try again.',
+                    severity: 'error',
+                  });
+                }
+              }
+              break;
             }
           }
-          pushToast({
-            title: `Could not message ${targetPersona.name}`,
-            detail: err instanceof Error ? err.message : 'Please try again.',
-            severity: 'error',
-          });
+
+          // Memory safety: strictly exclude cameo exchanges from triggering room A's background checkpoints
+          // and never write room A's thread into cameo persona B's memory.
+          if (
+            completedAnyReply &&
+            !replyPlan.hasAnyCameo &&
+            (resetGenerationByPersonaRef.current.get(targetPersonaId) ?? 0) === startResetGen
+          ) {
+            const nextTurnCount =
+              (textDmTurnsSinceConsolidationRef.current.get(targetPersonaId) ?? 0) + 2;
+            const latestBundle = getPersonaMemoryBundle(memoryStoreRef.current, targetPersonaId);
+            if (
+              nextTurnCount >= TEXT_DM_AUTO_CONSOLIDATE_TURNS &&
+              latestBundle.memory.memoryEnabled &&
+              latestBundle.memory.autoUpdate &&
+              !consolidatingIdsRef.current.has(targetPersonaId)
+            ) {
+              textDmTurnsSinceConsolidationRef.current.set(targetPersonaId, 0);
+              void runMemoryConsolidation(targetPersonaId, {
+                trigger: 'checkpoint',
+                mode: targetPersona.mode,
+              });
+            } else {
+              textDmTurnsSinceConsolidationRef.current.set(targetPersonaId, nextTurnCount);
+            }
+          }
         } finally {
+          pendingTextChatMsgKeysRef.current.delete(optimisticKey);
           sendingTextChatIdsRef.current.delete(targetPersonaId);
           setSendingTextChatPersonaIds(Array.from(sendingTextChatIdsRef.current));
+          setTextChatTypingTargetByRoom((prev) => ({
+            ...prev,
+            [targetPersonaId]: null,
+          }));
         }
       })();
 
@@ -3988,7 +4133,10 @@ export default function App() {
         (activeMemoryBundle.memory.injectRecaps && activeMemoryBundle.summaries.length > 0))
   );
   const canConsolidateActivePersona =
-    extractSpokenCaptions(activePersona.captions, MAX_CONSOLIDATION_TRANSCRIPT_LINES).length >= 2;
+    extractSpokenCaptions(
+      activePersona.captions.filter((entry) => !entry.cameoSpeaker),
+      MAX_CONSOLIDATION_TRANSCRIPT_LINES
+    ).length >= 2;
 
   const isSyncedDbMode = Boolean(authEnabled && authUser && dbHydrated);
   const activePersonaLoadedCaptionIds = useMemo(
@@ -4838,6 +4986,7 @@ export default function App() {
             >
               <LiveCaptions
                 persona={activePersona}
+                personas={personaStore.personas}
                 captions={activePersona.captions}
                 totalMessageCount={activePersona.totalMessageCount}
                 hasOlderMessages={activePersona.hasOlderMessages}
@@ -4855,6 +5004,7 @@ export default function App() {
                 voiceMode={isViewingCallPersona ? voiceMode : viewedVoiceMode}
                 composerMode={composerMode}
                 isTextChatSending={sendingTextChatPersonaIds.includes(activePersona.id)}
+                typingTarget={textChatTypingTargetByRoom[activePersona.id] ?? null}
                 stagedImage={stagedTextChatImageByPersona[activePersona.id] ?? null}
                 onClearStagedImage={() =>
                   setStagedTextChatImageByPersona((prev) => ({

@@ -241,6 +241,7 @@ export function sanitizeTranscriptForConsolidation(
   for (const item of rawLines) {
     if (!item || typeof item !== 'object') continue;
     const rec = item as Record<string, unknown>;
+    if (rec.cameoSpeaker) continue;
     const speaker = rec.speaker === 'user' || rec.role === 'user'
       ? 'user'
       : rec.speaker === 'model' || rec.role === 'model'

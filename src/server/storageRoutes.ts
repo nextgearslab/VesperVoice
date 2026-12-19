@@ -118,6 +118,8 @@ import type {
   RollupActivityInput,
   StatsTimeframe,
 } from '../utils/statsHelpers.ts';
+import { sanitizeCameoSpeaker } from '../utils/cameoMentions.ts';
+import type { CaptionCameoSpeaker } from '../utils/cameoMentions.ts';
 import {
   buildTextChatContents,
   buildTextDmSystemInstruction,
@@ -125,7 +127,7 @@ import {
   MAX_TEXT_CHAT_MESSAGE_CHARS,
   parseImageDataUrl,
 } from '../utils/textChat.ts';
-import type { TextChatHistoryItem } from '../utils/textChat.ts';
+import type { TextChatCameoContext, TextChatHistoryItem } from '../utils/textChat.ts';
 import {
   buildOllamaChatMessages,
   buildOllamaRequestBody,
@@ -410,6 +412,12 @@ function sanitizeMessageInput(raw: unknown, fallbackIndex = 0) {
   if (obj.fallback === 'ollama') {
     metaJson.fallback = 'ollama';
   }
+  if (rawRole === 'model') {
+    const cameoSpeaker = sanitizeCameoSpeaker(obj.cameoSpeaker);
+    if (cameoSpeaker) {
+      metaJson.cameoSpeaker = cameoSpeaker;
+    }
+  }
 
   return {
     id,
@@ -440,6 +448,8 @@ function mapMessageRowToCaption(row: MessageRow): CaptionEntry {
     typeof meta.model === 'string' && meta.model.trim() ? meta.model.trim().slice(0, 120) : undefined;
   const fallback: TextChatFallbackKind | undefined =
     meta.fallback === 'ollama' ? 'ollama' : undefined;
+  const cameoSpeaker =
+    speaker === 'model' ? sanitizeCameoSpeaker(meta.cameoSpeaker) : null;
 
   return {
     id: row.id,
@@ -456,6 +466,7 @@ function mapMessageRowToCaption(row: MessageRow): CaptionEntry {
     ...(inputMode ? { inputMode } : {}),
     ...(model ? { model } : {}),
     ...(fallback ? { fallback } : {}),
+    ...(cameoSpeaker ? { cameoSpeaker } : {}),
     kind,
   };
 }
@@ -2339,6 +2350,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const exportMessages: PersonaMarkdownExportMessage[] = messagesRes.rows.map((row) => {
         const meta = row.meta_json && typeof row.meta_json === 'object' ? row.meta_json : {};
         const linkPreview = sanitizeCaptionLinkPreview(meta.linkPreview);
+        const cameoSpeaker =
+          row.role === 'model' ? sanitizeCameoSpeaker(meta.cameoSpeaker) : null;
         const rawInputMode =
           row.input_mode ?? (typeof meta.inputMode === 'string' ? meta.inputMode : null);
         return {
@@ -2349,6 +2362,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           hasImage: Boolean(row.has_image),
           inputMode: rawInputMode === 'voice' || rawInputMode === 'text' ? rawInputMode : null,
           ...(linkPreview ? { linkPreview } : {}),
+          ...(cameoSpeaker ? { cameoSpeaker } : {}),
           kind: 'message',
         };
       });
@@ -2429,6 +2443,19 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       return;
     }
 
+    const rawCameoPersonaId =
+      typeof body.cameoPersonaId === 'string' ? body.cameoPersonaId.trim().slice(0, 120) : '';
+    const reuseExistingUserMessage = body.reuseExistingUserMessage === true;
+    const rawClientUserMsgId =
+      typeof body.userMessageId === 'string' && body.userMessageId.trim().length > 0
+        ? body.userMessageId.trim().slice(0, 140)
+        : '';
+
+    if (reuseExistingUserMessage && dbEnabled && !rawClientUserMsgId) {
+      res.status(400).json({ error: 'userMessageId is required when reusing an existing user message.' });
+      return;
+    }
+
     const clientCustomApiKey =
       typeof body.customApiKey === 'string' ? body.customApiKey.trim().slice(0, 256) : '';
     const reqStartMs = Date.now();
@@ -2450,8 +2477,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     const lockKey = `${userId ?? 'local'}::${personaId}`;
     const startResetEpoch = resetEpochByKey.get(lockKey) ?? 0;
 
-    // Kick off SSRF-safe server-side link preview in parallel with DB lookups (never blocks/fails DM)
-    const detectedUrl = extractFirstHttpUrl(cleanedText);
+    // Kick off SSRF-safe server-side link preview in parallel with DB lookups on Turn 1 only
+    // (Turn 2+ with reuseExistingUserMessage reuses the saved user row's linkPreview without re-fetching).
+    const detectedUrl = !reuseExistingUserMessage ? extractFirstHttpUrl(cleanedText) : null;
     const linkPreviewPromise = detectedUrl
       ? (async () => {
           const linkStartMs = Date.now();
@@ -2516,14 +2544,20 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         return;
       }
 
-      let personaName =
-        typeof body.personaName === 'string' && body.personaName.trim()
-          ? body.personaName.trim().slice(0, 60)
-          : 'Persona';
+      const isCameoRequest = Boolean(rawCameoPersonaId && rawCameoPersonaId !== personaId);
+      let roomPersonaName =
+        typeof body.roomPersonaName === 'string' && body.roomPersonaName.trim()
+          ? body.roomPersonaName.trim().slice(0, 60)
+          : typeof body.personaName === 'string' && body.personaName.trim()
+            ? body.personaName.trim().slice(0, 60)
+            : 'Persona';
+      let responderPersonaId = personaId;
+      let personaName = roomPersonaName;
       let baseInstruction =
         typeof body.systemInstruction === 'string' && body.systemInstruction.trim()
           ? body.systemInstruction.slice(0, 64_000)
           : DEFAULT_SYSTEM_INSTRUCTIONS;
+      let cameoSpeaker: CaptionCameoSpeaker | null = null;
       let memoryEnabled = true;
       let useGlobalMemory = true;
       let injectRecaps = false;
@@ -2533,6 +2567,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       let recentSummaries: Array<{ summary: string; createdAt?: string | null }> = [];
       let historyItems: TextChatHistoryItem[] = [];
       let lastMessageAt: Date | number | string | null = null;
+      let latestHistoryCreatedAtMs = 0;
+      let existingUserRow: MessageRow | null = null;
+      let reusedLinkPreview: CaptionLinkPreview | null = null;
       let resolvedTimeZone: string | undefined =
         typeof body.timeZone === 'string' && body.timeZone.trim()
           ? body.timeZone.trim().slice(0, 80)
@@ -2543,9 +2580,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         const personaRes = await pool.query<{
           id: string;
           name: string;
+          avatar_color: string;
           system_instruction: string;
         }>(
-          'SELECT id, name, system_instruction FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1',
+          'SELECT id, name, avatar_color, system_instruction FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1',
           [userId, personaId]
         );
         const personaRow = personaRes.rows[0];
@@ -2555,14 +2593,44 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           res.status(404).json({ error: 'Persona not found.' });
           return;
         }
+        roomPersonaName = personaRow.name;
         personaName = personaRow.name;
         baseInstruction = personaRow.system_instruction;
+
+        // Strictly enforce user_id isolation when a cameo persona is requested
+        if (isCameoRequest) {
+          const cameoRes = await pool.query<{
+            id: string;
+            name: string;
+            avatar_color: string;
+            system_instruction: string;
+          }>(
+            'SELECT id, name, avatar_color, system_instruction FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1',
+            [userId, rawCameoPersonaId]
+          );
+          const cameoRow = cameoRes.rows[0];
+          if (!cameoRow) {
+            prepMs = Date.now() - reqStartMs;
+            logSummary(404, 'none');
+            res.status(404).json({ error: 'Mentioned persona not found.' });
+            return;
+          }
+          responderPersonaId = cameoRow.id;
+          personaName = cameoRow.name;
+          baseInstruction = cameoRow.system_instruction;
+          cameoSpeaker = sanitizeCameoSpeaker({
+            personaId: cameoRow.id,
+            name: cameoRow.name,
+            color: cameoRow.avatar_color,
+          });
+        }
 
         const [globalRes, memRes, sumRes, histRes, safeTz] = await Promise.all([
           pool.query<{ content: string; profile_json: Record<string, unknown> | null }>(
             'SELECT content, profile_json FROM user_global_memory WHERE user_id = $1 LIMIT 1',
             [userId]
           ),
+          // Read-only memory strictly for the responding persona (never mutated by cameo replies)
           pool.query<{
             content: string;
             memory_enabled: boolean;
@@ -2573,7 +2641,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              FROM persona_memory
              WHERE user_id = $1 AND persona_id = $2
              LIMIT 1`,
-            [userId, personaId]
+            [userId, responderPersonaId]
           ),
           pool.query<{ summary: string; created_at: Date | string }>(
             `SELECT summary, created_at
@@ -2581,19 +2649,13 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              WHERE user_id = $1 AND persona_id = $2
              ORDER BY created_at DESC
              LIMIT $3`,
-            [userId, personaId, DEFAULT_MAX_INJECTED_SUMMARIES]
+            [userId, responderPersonaId, DEFAULT_MAX_INJECTED_SUMMARIES]
           ),
-          pool.query<{
-            role: string;
-            text: string;
-            has_image: boolean | null;
-            image_data_url: string | null;
-            meta_json: Record<string, unknown> | null;
-            created_at: Date | string;
-          }>(
-            `SELECT role, text, has_image, image_data_url, meta_json, created_at
+          // Rolling 28-message thread strictly from room A (`personaId`)
+          pool.query<MessageRow>(
+            `SELECT id, persona_id, role, text, image_data_url, input_mode, has_image, attachment_count, meta_json, created_at
              FROM (
-               SELECT role, text, has_image, image_data_url, meta_json, created_at, id
+               SELECT id, persona_id, role, text, image_data_url, input_mode, has_image, attachment_count, meta_json, created_at
                FROM messages
                WHERE user_id = $1 AND persona_id = $2 AND role IN ('user', 'model')
                ORDER BY created_at DESC, id DESC
@@ -2604,6 +2666,32 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           ),
           resolveSafePostgresTimeZone(pool, body.timeZone),
         ]);
+
+        if (reuseExistingUserMessage) {
+          existingUserRow =
+            histRes.rows.find((row) => row.id === rawClientUserMsgId && row.role === 'user') ?? null;
+          if (!existingUserRow) {
+            const lookupRes = await pool.query<MessageRow>(
+              `SELECT id, persona_id, role, text, image_data_url, input_mode, has_image, attachment_count, meta_json, created_at
+               FROM messages
+               WHERE user_id = $1 AND persona_id = $2 AND id = $3 AND role = 'user'
+               LIMIT 1`,
+              [userId, personaId, rawClientUserMsgId]
+            );
+            existingUserRow = lookupRes.rows[0] ?? null;
+          }
+          if (!existingUserRow) {
+            prepMs = Date.now() - reqStartMs;
+            logSummary(404, 'none');
+            res.status(404).json({ error: 'Referenced user message was not found in this chat.' });
+            return;
+          }
+          const savedMeta =
+            existingUserRow.meta_json && typeof existingUserRow.meta_json === 'object'
+              ? existingUserRow.meta_json
+              : {};
+          reusedLinkPreview = sanitizeCaptionLinkPreview(savedMeta.linkPreview);
+        }
 
         globalMemoryContent = globalRes.rows[0]?.content ?? '';
         aboutYouProfile = sanitizeAboutYouProfile(globalRes.rows[0]?.profile_json);
@@ -2617,21 +2705,55 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           summary: row.summary,
           createdAt: toIsoOrNull(row.created_at),
         }));
-        historyItems = histRes.rows.map((row) => ({
-          role: row.role,
-          text: row.text,
-          hasImage: Boolean(row.has_image || row.image_data_url),
-          kind:
-            row.meta_json && typeof row.meta_json === 'object' && row.meta_json.kind === 'divider'
-              ? 'divider'
-              : 'message',
-        }));
+        historyItems = histRes.rows.map((row) => {
+          const rowTs = new Date(row.created_at).getTime();
+          if (Number.isFinite(rowTs) && rowTs > latestHistoryCreatedAtMs) {
+            latestHistoryCreatedAtMs = rowTs;
+          }
+          const rowMeta =
+            row.meta_json && typeof row.meta_json === 'object' ? row.meta_json : {};
+          return {
+            id: row.id,
+            role: row.role,
+            text: row.text,
+            hasImage: Boolean(row.has_image || row.image_data_url),
+            cameoSpeaker:
+              row.role === 'model' ? sanitizeCameoSpeaker(rowMeta.cameoSpeaker) : null,
+            kind: rowMeta.kind === 'divider' ? 'divider' : 'message',
+          };
+        });
         lastMessageAt = getLatestSavedMessageTimestamp(histRes.rows);
         resolvedTimeZone = safeTz;
       } else {
+        const rawCameoObj =
+          isCameoRequest && body.cameoPersona && typeof body.cameoPersona === 'object'
+            ? (body.cameoPersona as Record<string, unknown>)
+            : null;
+        if (rawCameoObj) {
+          const parsedCameo = sanitizeCameoSpeaker({
+            personaId: rawCameoObj.id ?? rawCameoPersonaId,
+            name: rawCameoObj.name,
+            color: rawCameoObj.color,
+          });
+          if (parsedCameo) {
+            responderPersonaId = parsedCameo.personaId;
+            personaName = parsedCameo.name;
+            cameoSpeaker = parsedCameo;
+            if (
+              typeof rawCameoObj.systemInstruction === 'string' &&
+              rawCameoObj.systemInstruction.trim()
+            ) {
+              baseInstruction = rawCameoObj.systemInstruction.slice(0, 64_000);
+            }
+          }
+        }
+        const memCtxSource =
+          rawCameoObj && rawCameoObj.memoryContext && typeof rawCameoObj.memoryContext === 'object'
+            ? rawCameoObj.memoryContext
+            : body.memoryContext;
         const memCtx =
-          body.memoryContext && typeof body.memoryContext === 'object'
-            ? (body.memoryContext as Record<string, unknown>)
+          memCtxSource && typeof memCtxSource === 'object'
+            ? (memCtxSource as Record<string, unknown>)
             : {};
         if (typeof memCtx.memoryEnabled === 'boolean') memoryEnabled = memCtx.memoryEnabled;
         if (typeof memCtx.useGlobalMemory === 'boolean') useGlobalMemory = memCtx.useGlobalMemory;
@@ -2655,7 +2777,18 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         if (typeof body.lastMessageAt === 'number' || typeof body.lastMessageAt === 'string') {
           lastMessageAt = body.lastMessageAt;
         }
+        if (reuseExistingUserMessage) {
+          reusedLinkPreview = sanitizeCaptionLinkPreview(body.existingLinkPreview);
+        }
       }
+
+      const cameoContext: TextChatCameoContext | null = cameoSpeaker
+        ? {
+            roomPersonaName,
+            cameoPersonaId: cameoSpeaker.personaId,
+            cameoPersonaName: cameoSpeaker.name,
+          }
+        : null;
 
       const now = new Date();
       const systemInstruction = buildTextDmSystemInstruction({
@@ -2671,6 +2804,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         useGlobalMemory,
         injectRecaps,
         recentSummaries,
+        cameoContext,
       });
 
       prepMs = Date.now() - reqStartMs;
@@ -2682,7 +2816,12 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       }
       let linkContext: string | null = null;
       let storedLinkPreview: CaptionLinkPreview | null = null;
-      if (resolvedLinkResult && resolvedLinkResult.ok) {
+      if (reuseExistingUserMessage) {
+        if (reusedLinkPreview) {
+          storedLinkPreview = reusedLinkPreview;
+          linkContext = formatLinkPreviewForModel({ ...reusedLinkPreview, excerpt: '' });
+        }
+      } else if (resolvedLinkResult && resolvedLinkResult.ok) {
         linkContext = formatLinkPreviewForModel(resolvedLinkResult.preview);
         storedLinkPreview = toCaptionLinkPreview(resolvedLinkResult.preview);
       }
@@ -2694,7 +2833,12 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           imageDataUrl: parsedImage?.dataUrl ?? null,
           linkContext,
         },
-        { maxMessages: DEFAULT_TEXT_CHAT_CONTEXT_WINDOW }
+        {
+          maxMessages: DEFAULT_TEXT_CHAT_CONTEXT_WINDOW,
+          cameoContext,
+          reuseExistingUserMessage,
+          existingUserMessageId: rawClientUserMsgId || null,
+        }
       );
 
       let replyText = '';
@@ -2916,6 +3060,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             currentText: cleanedText,
             linkContext,
             hasImage: Boolean(parsedImage),
+            cameoContext,
+            reuseExistingUserMessage,
+            existingUserMessageId: rawClientUserMsgId || null,
           });
           const runOllamaRequest = async (disableThinking: boolean) =>
             fetch(ollamaConfig.url, {
@@ -3007,7 +3154,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             [
               crypto.randomUUID(),
               userId,
-              personaId,
+              responderPersonaId,
               usedModel,
               tokenUsage.inputTokens,
               tokenUsage.outputTokens,
@@ -3047,58 +3194,72 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         return;
       }
 
-      const userCreatedAt = new Date();
-      const modelCreatedAt = new Date(userCreatedAt.getTime() + 1);
-      const rawClientUserMsgId =
-        typeof body.userMessageId === 'string' && body.userMessageId.trim().length > 0
-          ? body.userMessageId.trim().slice(0, 140)
-          : '';
+      const userCreatedAt = existingUserRow
+        ? new Date(existingUserRow.created_at)
+        : new Date();
+      const modelCreatedAtMs = reuseExistingUserMessage
+        ? Math.max(Date.now(), latestHistoryCreatedAtMs + 1, userCreatedAt.getTime() + 1)
+        : Math.max(userCreatedAt.getTime() + 1, latestHistoryCreatedAtMs + 1);
+      const modelCreatedAt = new Date(modelCreatedAtMs);
       const userMessageId =
-        rawClientUserMsgId || `user-${userCreatedAt.getTime()}-${crypto.randomUUID().slice(0, 6)}`;
+        existingUserRow?.id ||
+        rawClientUserMsgId ||
+        `user-${userCreatedAt.getTime()}-${crypto.randomUUID().slice(0, 6)}`;
       const modelMessageId = `model-${modelCreatedAt.getTime()}-${crypto.randomUUID().slice(0, 6)}`;
-      const storedUserText = cleanedText || 'Shared an image';
-      const storedImageDataUrl = parsedImage?.dataUrl ?? null;
-      const hasImage = Boolean(storedImageDataUrl);
-      const attachmentCount = hasImage ? 1 : 0;
+      const storedUserText = existingUserRow?.text ?? (cleanedText || 'Shared an image');
+      const storedImageDataUrl = existingUserRow
+        ? existingUserRow.image_data_url
+        : (parsedImage?.dataUrl ?? null);
+      const hasImage = existingUserRow
+        ? Boolean(existingUserRow.has_image || existingUserRow.image_data_url)
+        : Boolean(storedImageDataUrl);
+      const attachmentCount = existingUserRow
+        ? Math.max(hasImage ? 1 : 0, Number(existingUserRow.attachment_count ?? 0))
+        : (hasImage ? 1 : 0);
 
-      const userMetaJson: Record<string, unknown> = {
-        kind: 'message',
-        inputMode: 'text',
-        channel: 'text_dm',
-        ...(storedLinkPreview ? { linkPreview: storedLinkPreview } : {}),
-      };
+      const userMetaJson: Record<string, unknown> = existingUserRow?.meta_json
+        ? { ...existingUserRow.meta_json }
+        : {
+            kind: 'message',
+            inputMode: 'text',
+            channel: 'text_dm',
+            ...(storedLinkPreview ? { linkPreview: storedLinkPreview } : {}),
+          };
       const modelMetaJson: Record<string, unknown> = {
         kind: 'message',
         inputMode: 'text',
         channel: 'text_dm',
         model: usedModel,
         ...(usedFallback ? { fallback: usedFallback } : {}),
+        ...(cameoSpeaker ? { cameoSpeaker } : {}),
       };
 
       if (dbEnabled && userId) {
         const pool = getPool();
-        await pool.query(
-          `INSERT INTO messages (id, persona_id, user_id, role, text, image_data_url, input_mode, has_image, attachment_count, meta_json, created_at)
-           VALUES ($1, $2, $3, 'user', $4, $5, 'text', $6, $7, $8::jsonb, $9)
-           ON CONFLICT (user_id, persona_id, id) DO UPDATE SET
-             text = EXCLUDED.text,
-             image_data_url = COALESCE(EXCLUDED.image_data_url, messages.image_data_url),
-             input_mode = 'text',
-             has_image = messages.has_image OR EXCLUDED.has_image,
-             attachment_count = GREATEST(messages.attachment_count, EXCLUDED.attachment_count),
-             meta_json = COALESCE(messages.meta_json, '{}'::jsonb) || EXCLUDED.meta_json`,
-          [
-            userMessageId,
-            personaId,
-            userId,
-            storedUserText,
-            storedImageDataUrl,
-            hasImage,
-            attachmentCount,
-            JSON.stringify(userMetaJson),
-            userCreatedAt,
-          ]
-        );
+        if (!reuseExistingUserMessage) {
+          await pool.query(
+            `INSERT INTO messages (id, persona_id, user_id, role, text, image_data_url, input_mode, has_image, attachment_count, meta_json, created_at)
+             VALUES ($1, $2, $3, 'user', $4, $5, 'text', $6, $7, $8::jsonb, $9)
+             ON CONFLICT (user_id, persona_id, id) DO UPDATE SET
+               text = EXCLUDED.text,
+               image_data_url = COALESCE(EXCLUDED.image_data_url, messages.image_data_url),
+               input_mode = 'text',
+               has_image = messages.has_image OR EXCLUDED.has_image,
+               attachment_count = GREATEST(messages.attachment_count, EXCLUDED.attachment_count),
+               meta_json = COALESCE(messages.meta_json, '{}'::jsonb) || EXCLUDED.meta_json`,
+            [
+              userMessageId,
+              personaId,
+              userId,
+              storedUserText,
+              storedImageDataUrl,
+              hasImage,
+              attachmentCount,
+              JSON.stringify(userMetaJson),
+              userCreatedAt,
+            ]
+          );
+        }
 
         await pool.query(
           `INSERT INTO messages (id, persona_id, user_id, role, text, image_data_url, input_mode, has_image, attachment_count, meta_json, created_at)
@@ -4253,13 +4414,18 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           }
 
           // Fallback to latest ~60 text-only DB messages if caller didn't pass transcript lines
+          // Strictly exclude cameo messages so guest lines never pollute room A's living memory.
           if (transcript.length < 2) {
             const msgRes = await pool.query<{ role: string; text: string }>(
               `SELECT role, text
                FROM (
                  SELECT role, text, created_at, id
                  FROM messages
-                 WHERE user_id = $1 AND persona_id = $2 AND role IN ('user', 'model')
+                 WHERE user_id = $1
+                   AND persona_id = $2
+                   AND role IN ('user', 'model')
+                   AND COALESCE(meta_json->>'kind', 'message') <> 'divider'
+                   AND meta_json->'cameoSpeaker' IS NULL
                  ORDER BY created_at DESC, id DESC
                  LIMIT $3
                ) recent

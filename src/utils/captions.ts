@@ -1,4 +1,7 @@
+import type { CaptionCameoSpeaker } from './cameoMentions.ts';
 import type { CaptionLinkPreview } from './linkPreview.ts';
+
+export type { CaptionCameoSpeaker };
 
 export type CaptionSpeaker = 'user' | 'model' | 'system';
 
@@ -20,6 +23,7 @@ export interface CaptionEntry {
   inputMode?: CaptionInputMode;
   model?: string;
   fallback?: 'ollama' | null;
+  cameoSpeaker?: CaptionCameoSpeaker;
   kind?: 'message' | 'divider';
 }
 

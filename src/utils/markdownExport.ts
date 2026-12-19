@@ -1,5 +1,5 @@
 import { formatMessageCount } from './captions.ts';
-import type { CaptionSpeaker } from './captions.ts';
+import type { CaptionCameoSpeaker, CaptionSpeaker } from './captions.ts';
 import { sanitizeCaptionLinkPreview } from './linkPreview.ts';
 import type { CaptionLinkPreview } from './linkPreview.ts';
 import {
@@ -34,6 +34,7 @@ export interface PersonaMarkdownExportMessage {
   interrupted?: boolean;
   grounded?: boolean;
   linkPreview?: CaptionLinkPreview | null;
+  cameoSpeaker?: CaptionCameoSpeaker | null;
   kind?: 'message' | 'divider';
 }
 
@@ -430,7 +431,12 @@ export function formatPersonaMarkdownExport(input: PersonaMarkdownExportInput): 
       }
 
       const timeStr = msgDate ? formatLocal24HourTime(msgDate, safeZone) : '--:--';
-      const speakerLabel = msg.speaker === 'user' ? 'You' : personaName;
+      const speakerLabel =
+        msg.speaker === 'user'
+          ? 'You'
+          : msg.cameoSpeaker?.name
+            ? sanitizeInlineHeadingText(msg.cameoSpeaker.name, personaName)
+            : personaName;
       const bodyText = normalizeMessageMultilineText(msg.text);
       const hasImage = Boolean(msg.hasImage || msg.imageThumbnail || msg.imageFullUrl);
       const imageMarker = hasImage ? '[Image attached]' : '';

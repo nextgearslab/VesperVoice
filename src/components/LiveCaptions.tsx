@@ -61,6 +61,12 @@ import {
   toggleCaptionActionReveal,
   tokenizeInlineFormattingWithHighlight,
 } from '../utils/captions';
+import {
+  applyMentionSuggestion,
+  filterMentionSuggestions,
+  getActiveMentionTrigger,
+} from '../utils/cameoMentions';
+import type { CaptionCameoSpeaker } from '../utils/cameoMentions';
 import type { CaptionActionState, CaptionEntry, HighlightedInlineToken } from '../utils/captions';
 import type { ContextWindowBoundaryResult } from '../utils/contextWindow';
 import { sanitizeCaptionLinkPreview } from '../utils/linkPreview';
@@ -491,6 +497,7 @@ export interface JumpHighlightTarget {
 
 interface LiveCaptionsProps {
   persona: Persona;
+  personas?: Persona[];
   captions: CaptionEntry[];
   totalMessageCount?: number;
   hasOlderMessages?: boolean;
@@ -506,6 +513,7 @@ interface LiveCaptionsProps {
   voiceMode?: VoiceEngineMode;
   composerMode?: ComposerChannelMode;
   isTextChatSending?: boolean;
+  typingTarget?: CaptionCameoSpeaker | null;
   stagedImage?: StagedTextChatImage | null;
   onClearStagedImage?: () => void;
   showComposerSwitchCall?: boolean;
@@ -535,6 +543,7 @@ interface LiveCaptionsProps {
 
 export function LiveCaptions({
   persona,
+  personas = [],
   captions,
   totalMessageCount,
   hasOlderMessages,
@@ -550,6 +559,7 @@ export function LiveCaptions({
   voiceMode = 'live1',
   composerMode,
   isTextChatSending = false,
+  typingTarget = null,
   stagedImage = null,
   onClearStagedImage,
   showComposerSwitchCall = true,
@@ -611,6 +621,10 @@ export function LiveCaptions({
   const [confirmingReset, setConfirmingReset] = useState<'clear_chat' | 'full_reset' | null>(null);
   const [confirmingSwitchCall, setConfirmingSwitchCall] = useState(false);
   const [draftText, setDraftText] = useState('');
+  const [draftCaretIndex, setDraftCaretIndex] = useState(0);
+  const [mentionSelectedIndex, setMentionSelectedIndex] = useState(0);
+  const [dismissedMentionKey, setDismissedMentionKey] = useState<string | null>(null);
+  const mentionListboxId = useId();
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [copiedCaptionId, setCopiedCaptionId] = useState<string | null>(null);
@@ -682,6 +696,48 @@ export function LiveCaptions({
   const isDuplexLocked = effectiveComposerMode === 'duplex_locked';
   const canCompose =
     effectiveComposerMode === 'live_call' || effectiveComposerMode === 'text_dm';
+  const personasById = useMemo(() => {
+    const map = new Map<string, Persona>();
+    map.set(persona.id, persona);
+    for (const p of personas) {
+      map.set(p.id, p);
+    }
+    return map;
+  }, [persona, personas]);
+
+  const mentionablePersonas = useMemo(
+    () => (personas.length > 0 ? personas : [persona]),
+    [persona, personas]
+  );
+
+  const activeMentionTrigger = useMemo(
+    () =>
+      isTextDmMode && canCompose
+        ? getActiveMentionTrigger(draftText, draftCaretIndex, mentionablePersonas)
+        : null,
+    [canCompose, draftCaretIndex, draftText, isTextDmMode, mentionablePersonas]
+  );
+
+  const activeMentionTriggerKey = activeMentionTrigger
+    ? `${activeMentionTrigger.start}:${activeMentionTrigger.query}`
+    : null;
+
+  const mentionSuggestions = useMemo(
+    () =>
+      activeMentionTrigger && activeMentionTriggerKey !== dismissedMentionKey
+        ? filterMentionSuggestions(activeMentionTrigger.query, mentionablePersonas, persona.id)
+        : [],
+    [activeMentionTrigger, activeMentionTriggerKey, dismissedMentionKey, mentionablePersonas, persona.id]
+  );
+
+  const isMentionPopupOpen = isTextDmMode && mentionSuggestions.length > 0;
+  const clampedMentionIndex = isMentionPopupOpen
+    ? Math.max(0, Math.min(mentionSelectedIndex, mentionSuggestions.length - 1))
+    : 0;
+  const activeMentionOptionId = isMentionPopupOpen
+    ? `${mentionListboxId}-opt-${mentionSuggestions[clampedMentionIndex].id}`
+    : undefined;
+
   const slashHints = useMemo(
     () => (canCompose ? getComposerSlashCommandHints(draftText, personaName) : []),
     [canCompose, draftText, personaName]
@@ -713,6 +769,7 @@ export function LiveCaptions({
         !isDividerEntry(entry) &&
         (entry.text.toLowerCase().includes(needle) ||
           stripInlineFormatting(entry.text).toLowerCase().includes(needle) ||
+          Boolean(entry.cameoSpeaker?.name.toLowerCase().includes(needle)) ||
           Boolean(entry.linkPreview?.title.toLowerCase().includes(needle)) ||
           Boolean(entry.linkPreview?.description.toLowerCase().includes(needle)) ||
           Boolean(entry.linkPreview?.domain.toLowerCase().includes(needle)))
@@ -1291,6 +1348,14 @@ export function LiveCaptions({
     }
   }, [captions, isLoadingOlderMessages, onLoadOlderMessages, persona.id]);
 
+  // Reset mention selection when trigger changes or persona switches
+  useEffect(() => {
+    setMentionSelectedIndex(0);
+    if (!activeMentionTriggerKey) {
+      setDismissedMentionKey(null);
+    }
+  }, [activeMentionTriggerKey, persona.id]);
+
   // Continuously follow new turns, streaming deltas, typing indicator, and call dividers when Follow is ON
   useEffect(() => {
     if (!followEnabled || isFiltering || isViewingHistoricalJump || isLoadingJumpView) return;
@@ -1310,6 +1375,7 @@ export function LiveCaptions({
   }, [
     captions,
     isTextChatSending,
+    typingTarget,
     followEnabled,
     isFiltering,
     isLoadingJumpView,
@@ -1397,11 +1463,39 @@ export function LiveCaptions({
     onFullReset();
   };
 
+  const handleSelectMention = useCallback(
+    (selectedPersona: Persona) => {
+      if (!activeMentionTrigger) return;
+      const { nextText, nextCaret } = applyMentionSuggestion(
+        draftText,
+        activeMentionTrigger,
+        selectedPersona.name
+      );
+      setDraftText(nextText);
+      setDraftCaretIndex(nextCaret);
+      setMentionSelectedIndex(0);
+      setDismissedMentionKey(null);
+      window.requestAnimationFrame(() => {
+        const input = composerInputRef.current;
+        if (!input) return;
+        input.focus();
+        try {
+          input.setSelectionRange(nextCaret, nextCaret);
+        } catch {
+          // Ignore selection range errors on unsupported inputs
+        }
+      });
+    },
+    [activeMentionTrigger, draftText]
+  );
+
   const handleSubmitText = (event: React.FormEvent) => {
     event.preventDefault();
     if (!canSubmit) return;
     if (onSendText(draftText)) {
       setDraftText('');
+      setDraftCaretIndex(0);
+      setDismissedMentionKey(null);
     }
   };
 
@@ -2162,7 +2256,25 @@ export function LiveCaptions({
               }
 
               const isModel = entry.speaker === 'model';
-              const speakerLabel = isModel ? personaName : 'You';
+              const cameoSpeaker = isModel ? (entry.cameoSpeaker ?? null) : null;
+              const liveCameoPersona = cameoSpeaker
+                ? (personasById.get(cameoSpeaker.personaId) ?? null)
+                : null;
+              const speakerLabel = isModel
+                ? cameoSpeaker
+                  ? cameoSpeaker.name
+                  : personaName
+                : 'You';
+              const displayAvatarName = cameoSpeaker ? cameoSpeaker.name : persona.name;
+              const displayAvatarColor = cameoSpeaker
+                ? (liveCameoPersona?.avatarColor ?? cameoSpeaker.color)
+                : persona.avatarColor;
+              const displayAvatarIcon = cameoSpeaker
+                ? (liveCameoPersona?.avatarIcon ?? null)
+                : persona.avatarIcon;
+              const displayAvatarImageUrl = cameoSpeaker
+                ? (liveCameoPersona?.avatarImageUrl ?? null)
+                : persona.avatarImageUrl;
               const showContextBoundaryBefore =
                 !isFiltering &&
                 !isViewingHistoricalJump &&
@@ -2211,17 +2323,28 @@ export function LiveCaptions({
                       <div className="flex flex-wrap items-center gap-1.5">
                         {isModel && (
                           <PersonaAvatar
-                            name={persona.name}
-                            avatarColor={persona.avatarColor}
-                            avatarIcon={persona.avatarIcon}
-                            avatarImageUrl={persona.avatarImageUrl}
+                            name={displayAvatarName}
+                            avatarColor={displayAvatarColor}
+                            avatarIcon={displayAvatarIcon}
+                            avatarImageUrl={displayAvatarImageUrl}
                             size="xs"
                             showRing={false}
                           />
                         )}
                         <span
+                          style={
+                            cameoSpeaker
+                              ? {
+                                  color: `color-mix(in srgb, ${displayAvatarColor} 78%, white 22%)`,
+                                }
+                              : undefined
+                          }
                           className={`text-sm font-semibold ${
-                            isModel ? 'text-[#9BA6FA]' : 'text-[#F2F3F5]'
+                            isModel
+                              ? cameoSpeaker
+                                ? ''
+                                : 'text-[#9BA6FA]'
+                              : 'text-[#F2F3F5]'
                           }`}
                         >
                           {speakerLabel}
@@ -2233,6 +2356,20 @@ export function LiveCaptions({
                         >
                           {formatCaptionTime(entryTs)}
                         </time>
+                        {cameoSpeaker && (
+                          <span
+                            data-testid={`caption-cameo-badge-${entry.id}`}
+                            title={`Cameo reply by ${cameoSpeaker.name}`}
+                            style={{
+                              borderColor: hexToRgba(displayAvatarColor, 0.35),
+                              backgroundColor: hexToRgba(displayAvatarColor, 0.12),
+                              color: `color-mix(in srgb, ${displayAvatarColor} 74%, white 26%)`,
+                            }}
+                            className="inline-flex items-center rounded-full border px-1.5 py-0.5 text-[10px] font-medium leading-none"
+                          >
+                            Cameo
+                          </span>
+                        )}
                         {isModel && entry.grounded && (
                           <span
                             data-testid="grounded-pill"
@@ -2530,30 +2667,51 @@ export function LiveCaptions({
                 </Fragment>
               );
             })}
-            {isTextChatSending && !isFiltering && !isViewingHistoricalJump && (
-              <div
-                data-testid="text-dm-typing-indicator"
-                role="status"
-                aria-live="polite"
-                className="flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-xs text-[#949BA4]"
-              >
-                <PersonaAvatar
-                  name={persona.name}
-                  avatarColor={persona.avatarColor}
-                  avatarIcon={persona.avatarIcon}
-                  avatarImageUrl={persona.avatarImageUrl}
-                  size="xs"
-                  showRing={false}
-                />
-                <span className="inline-flex items-center gap-1" aria-hidden="true">
-                  <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#9BA6FA] [animation-delay:0ms]" />
-                  <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#9BA6FA] [animation-delay:150ms]" />
-                  <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#9BA6FA] [animation-delay:300ms]" />
-                </span>
-                <span className="font-medium text-[#B5BAC1]">{personaName}</span>
-                <span>is typing...</span>
-              </div>
-            )}
+            {isTextChatSending && !isFiltering && !isViewingHistoricalJump && (() => {
+              const liveTypingPersona = typingTarget
+                ? (personasById.get(typingTarget.personaId) ?? null)
+                : persona;
+              const typingDisplayName = typingTarget?.name || personaName;
+              const typingAvatarColor = typingTarget
+                ? (liveTypingPersona?.avatarColor ?? typingTarget.color)
+                : persona.avatarColor;
+              const typingAvatarIcon = typingTarget
+                ? (liveTypingPersona?.avatarIcon ?? null)
+                : persona.avatarIcon;
+              const typingAvatarImageUrl = typingTarget
+                ? (liveTypingPersona?.avatarImageUrl ?? null)
+                : persona.avatarImageUrl;
+              const typingIsCameo = Boolean(typingTarget && typingTarget.personaId !== persona.id);
+              return (
+                <div
+                  data-testid="text-dm-typing-indicator"
+                  role="status"
+                  aria-live="polite"
+                  className="flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-xs text-[#949BA4]"
+                >
+                  <PersonaAvatar
+                    name={typingDisplayName}
+                    avatarColor={typingAvatarColor}
+                    avatarIcon={typingAvatarIcon}
+                    avatarImageUrl={typingAvatarImageUrl}
+                    size="xs"
+                    showRing={false}
+                  />
+                  <span className="inline-flex items-center gap-1" aria-hidden="true">
+                    <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#9BA6FA] [animation-delay:0ms]" />
+                    <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#9BA6FA] [animation-delay:150ms]" />
+                    <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#9BA6FA] [animation-delay:300ms]" />
+                  </span>
+                  <span className="font-medium text-[#B5BAC1]">{typingDisplayName}</span>
+                  {typingIsCameo && (
+                    <span className="rounded-full border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[10px] leading-none text-[#949BA4]">
+                      Cameo
+                    </span>
+                  )}
+                  <span>is typing...</span>
+                </div>
+              );
+            })()}
           </div>
         )}
         </div>
@@ -2647,7 +2805,74 @@ export function LiveCaptions({
               </div>
             </div>
           ) : (
-            <div className="vesper-frost-surface flex flex-col rounded-2xl border border-hairline bg-elevated/90 p-2 shadow-[0_8px_28px_rgba(0,0,0,0.28)] backdrop-blur-md sm:px-3 sm:py-2">
+            <div className="relative">
+              {isMentionPopupOpen && (
+                <div
+                  id={mentionListboxId}
+                  role="listbox"
+                  aria-label="Mention a persona"
+                  data-testid="composer-mention-popup"
+                  className="vesper-frost-surface animate-stage-reveal absolute inset-x-0 bottom-full z-30 mb-2 overflow-hidden rounded-2xl border border-hairline bg-elevated/95 shadow-[0_14px_36px_rgba(0,0,0,0.55)] backdrop-blur-md"
+                >
+                  <div className="flex items-center justify-between gap-2 border-b border-hairline px-3 py-1.5 text-[11px] text-[#8B909A]">
+                    <span className="truncate font-medium text-[#B5BAC1]">
+                      Mention a persona · up to 3 cameos
+                    </span>
+                    <span className="hidden shrink-0 font-mono text-[10px] text-[#6E737E] sm:inline">
+                      ↑↓ · Tab/Enter · Esc
+                    </span>
+                  </div>
+                  <div className="max-h-52 overflow-y-auto overscroll-contain p-1">
+                    {mentionSuggestions.map((candidate, idx) => {
+                      const isActive = idx === clampedMentionIndex;
+                      const isRoomHost = candidate.id === persona.id;
+                      return (
+                        <button
+                          key={candidate.id}
+                          id={`${mentionListboxId}-opt-${candidate.id}`}
+                          type="button"
+                          role="option"
+                          aria-selected={isActive}
+                          data-testid={`composer-mention-option-${candidate.id}`}
+                          onMouseDown={(event) => {
+                            event.preventDefault();
+                          }}
+                          onMouseEnter={() => setMentionSelectedIndex(idx)}
+                          onClick={() => handleSelectMention(candidate)}
+                          className={`flex w-full min-w-0 items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition-colors sm:py-1.5 ${
+                            isActive
+                              ? 'bg-[#5865F2]/22 text-white'
+                              : 'text-[#DBDEE1] hover:bg-white/[0.06]'
+                          }`}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <PersonaAvatar
+                              name={candidate.name}
+                              avatarColor={candidate.avatarColor}
+                              avatarIcon={candidate.avatarIcon}
+                              avatarImageUrl={candidate.avatarImageUrl}
+                              size="xs"
+                              showRing={false}
+                            />
+                            <span className="truncate font-medium">{candidate.name}</span>
+                          </span>
+                          <span
+                            className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] leading-none ${
+                              isRoomHost
+                                ? 'border-white/10 bg-white/[0.04] text-[#8B909A]'
+                                : 'border-[#5865F2]/30 bg-[#5865F2]/12 text-[#C5CCFF]'
+                            }`}
+                          >
+                            {isRoomHost ? 'This DM' : 'Cameo'}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="vesper-frost-surface flex flex-col rounded-2xl border border-hairline bg-elevated/90 p-2 shadow-[0_8px_28px_rgba(0,0,0,0.28)] backdrop-blur-md sm:px-3 sm:py-2">
               {slashHints.length > 0 && (
                 <div
                   data-testid="composer-slash-hints"
@@ -2760,15 +2985,77 @@ export function LiveCaptions({
                       ref={composerInputRef}
                       type="text"
                       value={draftText}
-                      onChange={(e) => setDraftText(e.target.value)}
+                      role={isTextDmMode ? 'combobox' : undefined}
+                      aria-autocomplete={isTextDmMode ? 'list' : undefined}
+                      aria-expanded={isTextDmMode ? isMentionPopupOpen : undefined}
+                      aria-controls={isTextDmMode && isMentionPopupOpen ? mentionListboxId : undefined}
+                      aria-activedescendant={activeMentionOptionId}
+                      onChange={(e) => {
+                        setDraftText(e.target.value);
+                        setDraftCaretIndex(e.target.selectionStart ?? e.target.value.length);
+                      }}
+                      onClick={(e) => {
+                        const target = e.currentTarget;
+                        setDraftCaretIndex(target.selectionStart ?? target.value.length);
+                      }}
+                      onSelect={(e) => {
+                        const target = e.currentTarget;
+                        setDraftCaretIndex(target.selectionStart ?? target.value.length);
+                      }}
+                      onKeyUp={(e) => {
+                        if (
+                          e.key === 'ArrowLeft' ||
+                          e.key === 'ArrowRight' ||
+                          e.key === 'Home' ||
+                          e.key === 'End'
+                        ) {
+                          const target = e.currentTarget;
+                          setDraftCaretIndex(target.selectionStart ?? target.value.length);
+                        }
+                      }}
                       onKeyDown={(e) => {
+                        if (isMentionPopupOpen) {
+                          if (e.key === 'ArrowDown') {
+                            e.preventDefault();
+                            setMentionSelectedIndex(
+                              (curr) => (curr + 1) % mentionSuggestions.length
+                            );
+                            return;
+                          }
+                          if (e.key === 'ArrowUp') {
+                            e.preventDefault();
+                            setMentionSelectedIndex(
+                              (curr) =>
+                                (curr - 1 + mentionSuggestions.length) %
+                                mentionSuggestions.length
+                            );
+                            return;
+                          }
+                          if (e.key === 'Tab' || e.key === 'Enter') {
+                            e.preventDefault();
+                            const chosen = mentionSuggestions[clampedMentionIndex];
+                            if (chosen) {
+                              handleSelectMention(chosen);
+                            }
+                            return;
+                          }
+                          if (e.key === 'Escape') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setDismissedMentionKey(activeMentionTriggerKey);
+                            return;
+                          }
+                        }
+
                         if (
                           e.key === 'Tab' &&
                           slashHints.length > 0 &&
                           !draftText.trimStart().includes(' ')
                         ) {
                           e.preventDefault();
-                          setDraftText(slashHints[0].insertText);
+                          const next = slashHints[0].insertText;
+                          setDraftText(next);
+                          setDraftCaretIndex(next.length);
                         }
                       }}
                       disabled={!canCompose}
@@ -2778,7 +3065,7 @@ export function LiveCaptions({
                           : isTextDmMode
                             ? stagedImage
                               ? `Add a note for ${personaName} or press Enter to send...`
-                              : `Message ${personaName} or Ctrl+V an image...`
+                              : `Message ${personaName}, @mention a persona, or Ctrl+V an image...`
                             : 'Connecting to voice channel...'
                       }
                       aria-label={
@@ -2824,6 +3111,7 @@ export function LiveCaptions({
                   </div>
                 )}
               </div>
+            </div>
             </div>
           )}
         </div>

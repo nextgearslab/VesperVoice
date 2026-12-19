@@ -1,4 +1,12 @@
 import type { CallStatus } from '../hooks/useLiveVoiceCall';
+import {
+  buildCameoFramingNote,
+  formatCameoHistory,
+  formatCameoThreadLine,
+  formatRoomHistoryWithCameos,
+  sanitizeCameoSpeaker,
+} from './cameoMentions.ts';
+import type { CaptionCameoSpeaker } from './cameoMentions.ts';
 import { composeSystemInstructionWithMemory } from './memoryHelpers.ts';
 import type { ComposeMemoryInstructionInput } from './memoryHelpers.ts';
 
@@ -23,7 +31,14 @@ export interface ParsedInlineImageData {
   dataUrl: string;
 }
 
+export interface TextChatCameoContext {
+  roomPersonaName: string;
+  cameoPersonaId: string;
+  cameoPersonaName: string;
+}
+
 export interface TextChatHistoryItem {
+  id?: string | null;
   role?: string | null;
   speaker?: string | null;
   text?: string | null;
@@ -31,11 +46,14 @@ export interface TextChatHistoryItem {
   hasImage?: boolean | null;
   imageDataUrl?: string | null;
   imageThumbnail?: string | null;
+  cameoSpeaker?: CaptionCameoSpeaker | null;
 }
 
 export interface TrimmedTextChatHistoryItem {
+  id?: string;
   role: 'user' | 'model';
   text: string;
+  cameoSpeaker?: CaptionCameoSpeaker;
 }
 
 export type GeminiTextChatPart =
@@ -101,9 +119,23 @@ export function parseImageDataUrl(
  * About You / Global / Persona Memory / optional Recaps when `memoryEnabled` is on)
  * and appends the concise Discord Text DM style hint.
  */
-export function buildTextDmSystemInstruction(input: ComposeMemoryInstructionInput): string {
+export function buildTextDmSystemInstruction(
+  input: ComposeMemoryInstructionInput & {
+    cameoContext?: Pick<TextChatCameoContext, 'roomPersonaName' | 'cameoPersonaName'> | null;
+  }
+): string {
   const baseWithMemory = composeSystemInstructionWithMemory(input).trim();
-  return baseWithMemory ? `${baseWithMemory}\n\n${TEXT_DM_SYSTEM_HINT}` : TEXT_DM_SYSTEM_HINT;
+  const baseWithHint = baseWithMemory
+    ? `${baseWithMemory}\n\n${TEXT_DM_SYSTEM_HINT}`
+    : TEXT_DM_SYSTEM_HINT;
+  if (!input.cameoContext) {
+    return baseWithHint;
+  }
+  const framingNote = buildCameoFramingNote(
+    input.cameoContext.roomPersonaName,
+    input.cameoContext.cameoPersonaName
+  );
+  return `${baseWithHint}\n\n${framingNote}`;
 }
 
 /**
@@ -141,9 +173,15 @@ export function trimTextChatHistory(
         : '';
     if (!effectiveText) continue;
 
+    const cleanedId = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : undefined;
+    const cameoSpeaker =
+      rawRole === 'model' ? sanitizeCameoSpeaker(item.cameoSpeaker) ?? undefined : undefined;
+
     cleaned.push({
+      ...(cleanedId ? { id: cleanedId } : {}),
       role: rawRole,
       text: effectiveText,
+      ...(cameoSpeaker ? { cameoSpeaker } : {}),
     });
   }
 
@@ -152,8 +190,10 @@ export function trimTextChatHistory(
 
 /**
  * Builds valid alternating Gemini `contents` turns from the rolling history window
- * plus the new user turn (supporting optional pasted/uploaded image attachment).
- * Drops orphaned leading `model` turns and coalesces consecutive same-role turns cleanly.
+ * plus the new user turn (supporting optional pasted/uploaded image attachment,
+ * cameo speaker attribution, and multi-mention `reuseExistingUserMessage`).
+ * Drops orphaned leading `model` turns, merges consecutive `role: 'user'` turns cleanly,
+ * and keeps any attached `inlineData` image strictly on the current turn's `user` part.
  */
 export function buildTextChatContents(
   rawHistory: readonly TextChatHistoryItem[] | null | undefined,
@@ -162,56 +202,110 @@ export function buildTextChatContents(
     imageDataUrl?: string | null;
     linkContext?: string | null;
   },
-  options: { maxMessages?: number } = {}
+  options: {
+    maxMessages?: number;
+    cameoContext?: TextChatCameoContext | null;
+    reuseExistingUserMessage?: boolean;
+    existingUserMessageId?: string | null;
+  } = {}
 ): GeminiTextChatContent[] {
   const trimmedHistory = trimTextChatHistory(
     rawHistory,
     options.maxMessages ?? DEFAULT_TEXT_CHAT_CONTEXT_WINDOW
   );
 
+  const cleanedLinkContext =
+    typeof currentTurn.linkContext === 'string' ? currentTurn.linkContext.trim() : '';
+  const targetUserId = options.existingUserMessageId?.trim() || null;
+  const shouldReuseExistingUser = Boolean(options.reuseExistingUserMessage);
+
+  // If reusing an already-persisted user turn (Turn 2+ of a multi-mention send), attach link context
+  // onto that existing turn before formatting so we never duplicate the user prompt.
+  const enrichedHistory =
+    shouldReuseExistingUser && targetUserId && cleanedLinkContext
+      ? trimmedHistory.map((turn) =>
+          turn.role === 'user' && turn.id === targetUserId
+            ? { ...turn, text: `${turn.text}\n\n${cleanedLinkContext}` }
+            : turn
+        )
+      : trimmedHistory;
+
+  const isCameoResponder = Boolean(options.cameoContext);
+  let formattedTurns = isCameoResponder
+    ? formatCameoHistory(enrichedHistory, {
+        roomPersonaName: options.cameoContext!.roomPersonaName,
+        cameoPersonaId: options.cameoContext!.cameoPersonaId,
+        targetUserMessageId: targetUserId,
+      })
+    : formatRoomHistoryWithCameos(enrichedHistory, {
+        targetUserMessageId: targetUserId,
+      }).turns;
+
+  const hasSpeakerLabels =
+    isCameoResponder ||
+    enrichedHistory.some((item) => item.role === 'model' && Boolean(item.cameoSpeaker));
+  const mergeSeparator = hasSpeakerLabels ? '\n\n' : '\n';
+
   // Drop orphaned leading model turns so multi-turn contents always start with a user turn
   let firstUserIdx = 0;
-  while (firstUserIdx < trimmedHistory.length && trimmedHistory[firstUserIdx].role !== 'user') {
+  while (firstUserIdx < formattedTurns.length && formattedTurns[firstUserIdx].role !== 'user') {
     firstUserIdx += 1;
   }
-  const alignedHistory = trimmedHistory.slice(firstUserIdx);
+  formattedTurns = formattedTurns.slice(firstUserIdx);
 
-  const contents: GeminiTextChatContent[] = [];
-  for (const turn of alignedHistory) {
-    const prev = contents[contents.length - 1];
-    if (prev && prev.role === turn.role) {
-      const lastPart = prev.parts[prev.parts.length - 1];
-      if (lastPart && 'text' in lastPart) {
-        lastPart.text = `${lastPart.text}\n${turn.text}`;
-      } else {
-        prev.parts.push({ text: turn.text });
+  const contents: GeminiTextChatContent[] = formattedTurns.map((turn) => ({
+    role: turn.role,
+    parts: [{ text: turn.text }],
+  }));
+
+  const parsedImage = parseImageDataUrl(currentTurn.imageDataUrl);
+  const foundReusedUserTurnIndex = shouldReuseExistingUser
+    ? formattedTurns.findIndex((turn) => turn.containsTargetUserMessage)
+    : -1;
+
+  if (shouldReuseExistingUser && foundReusedUserTurnIndex >= 0) {
+    if (parsedImage) {
+      // Attach inlineData strictly on the user part representing the current turn
+      const targetContent = contents[foundReusedUserTurnIndex];
+      if (targetContent && targetContent.role === 'user') {
+        targetContent.parts.push({
+          inlineData: {
+            mimeType: parsedImage.mimeType,
+            data: parsedImage.data,
+          },
+        });
       }
-    } else {
-      contents.push({
-        role: turn.role,
-        parts: [{ text: turn.text }],
-      });
     }
+    return contents;
   }
 
   const cleanedText =
     typeof currentTurn.text === 'string'
       ? currentTurn.text.trim().slice(0, MAX_TEXT_CHAT_MESSAGE_CHARS)
       : '';
-  const cleanedLinkContext =
-    typeof currentTurn.linkContext === 'string' ? currentTurn.linkContext.trim() : '';
-  const parsedImage = parseImageDataUrl(currentTurn.imageDataUrl);
   if (!cleanedText && !parsedImage) {
     return contents;
   }
 
+  const formattedCurrentText = cleanedText
+    ? isCameoResponder
+      ? formatCameoThreadLine('You', cleanedText)
+      : cleanedText
+    : '';
+
   const currentParts: GeminiTextChatPart[] = [];
-  if (cleanedText) {
+  if (formattedCurrentText) {
     currentParts.push({
-      text: cleanedLinkContext ? `${cleanedText}\n\n${cleanedLinkContext}` : cleanedText,
+      text: cleanedLinkContext
+        ? `${formattedCurrentText}\n\n${cleanedLinkContext}`
+        : formattedCurrentText,
     });
   } else if (parsedImage) {
-    currentParts.push({ text: 'Take a look at this image.' });
+    currentParts.push({
+      text: isCameoResponder
+        ? formatCameoThreadLine('You', 'Take a look at this image.')
+        : 'Take a look at this image.',
+    });
   }
   if (parsedImage) {
     currentParts.push({
@@ -227,7 +321,7 @@ export function buildTextChatContents(
     const lastPart = last.parts[last.parts.length - 1];
     const firstNewPart = currentParts[0];
     if (lastPart && 'text' in lastPart && firstNewPart && 'text' in firstNewPart) {
-      lastPart.text = `${lastPart.text}\n${firstNewPart.text}`;
+      lastPart.text = `${lastPart.text}${mergeSeparator}${firstNewPart.text}`;
       last.parts.push(...currentParts.slice(1));
     } else {
       last.parts.push(...currentParts);

@@ -1,5 +1,5 @@
 import type { LiveModelId } from '../constants/defaultPrompt';
-import type { CaptionEntry } from './captions';
+import type { CaptionCameoSpeaker, CaptionEntry } from './captions';
 import { extractSpokenCaptions } from './captions';
 import type {
   AboutYouProfile,
@@ -24,7 +24,7 @@ import type {
 } from './personaTemplateStorage';
 import type { StorageLike } from './settingsStorage';
 import type { FlashLiteUsageStats, PaidApiCostBreakdown } from './costEstimator';
-import type { LinkPreviewData } from './linkPreview';
+import type { CaptionLinkPreview, LinkPreviewData } from './linkPreview';
 import type {
   MessageSearchResponse,
   MessageSearchRoleFilter,
@@ -604,6 +604,7 @@ export async function saveDbMessage(personaId: string, entry: CaptionEntry): Pro
       ...(entry.linkPreview ? { linkPreview: entry.linkPreview } : {}),
       ...(entry.model ? { model: entry.model } : {}),
       ...(entry.fallback ? { fallback: entry.fallback } : {}),
+      ...(entry.cameoSpeaker ? { cameoSpeaker: entry.cameoSpeaker } : {}),
     }),
   });
 }
@@ -654,16 +655,39 @@ export interface TextChatRequest {
   /** Compressed JPEG data URL from `imageBlobToVisionFrame` (max 768px edge). */
   imageDataUrl?: string | null;
   userMessageId?: string;
+  /** Optional existing user-owned persona ID joining this room's DM as a cameo guest. */
+  cameoPersonaId?: string;
+  /** True on Turn 2+ of a multi-mention send so the server reuses Turn 1's saved user row & linkPreview. */
+  reuseExistingUserMessage?: boolean;
   timeZone?: string;
   model?: string;
   customApiKey?: string;
   /** Local-only fallback metadata when Postgres persistence is disabled. */
   personaName?: string;
+  roomPersonaName?: string;
   systemInstruction?: string;
+  existingLinkPreview?: CaptionLinkPreview | null;
+  cameoPersona?: {
+    id: string;
+    name: string;
+    color: string;
+    systemInstruction: string;
+    memoryContext?: {
+      memoryEnabled: boolean;
+      useGlobalMemory: boolean;
+      injectRecaps: boolean;
+      globalMemory: string;
+      aboutYouProfile?: AboutYouProfile;
+      personaMemory: string;
+      recentSummaries?: Array<{ summary: string; createdAt?: string | null }>;
+    };
+  };
   history?: Array<{
+    id?: string;
     role: 'user' | 'model';
     text: string;
     hasImage?: boolean;
+    cameoSpeaker?: CaptionCameoSpeaker | null;
   }>;
   lastMessageAt?: number | string | null;
   memoryContext?: {
@@ -701,13 +725,20 @@ export async function sendPersonaTextChat(
       ...(payload.text !== undefined ? { text: payload.text } : {}),
       ...(payload.imageDataUrl ? { imageDataUrl: payload.imageDataUrl } : {}),
       ...(payload.userMessageId ? { userMessageId: payload.userMessageId } : {}),
+      ...(payload.cameoPersonaId ? { cameoPersonaId: payload.cameoPersonaId } : {}),
+      ...(payload.reuseExistingUserMessage ? { reuseExistingUserMessage: true } : {}),
       ...(payload.timeZone ? { timeZone: payload.timeZone } : {}),
       ...(payload.model ? { model: payload.model } : {}),
       ...(payload.customApiKey?.trim() ? { customApiKey: payload.customApiKey.trim() } : {}),
       ...(payload.personaName !== undefined ? { personaName: payload.personaName } : {}),
+      ...(payload.roomPersonaName !== undefined ? { roomPersonaName: payload.roomPersonaName } : {}),
       ...(payload.systemInstruction !== undefined
         ? { systemInstruction: payload.systemInstruction }
         : {}),
+      ...(payload.existingLinkPreview !== undefined
+        ? { existingLinkPreview: payload.existingLinkPreview }
+        : {}),
+      ...(payload.cameoPersona !== undefined ? { cameoPersona: payload.cameoPersona } : {}),
       ...(payload.history !== undefined ? { history: payload.history } : {}),
       ...(payload.lastMessageAt !== undefined ? { lastMessageAt: payload.lastMessageAt } : {}),
       ...(payload.memoryContext !== undefined ? { memoryContext: payload.memoryContext } : {}),

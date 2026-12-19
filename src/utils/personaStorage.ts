@@ -11,6 +11,7 @@ import {
   reconcileTotalMessageCountOnCaptionsChange,
   resolveCaptionTimestamp,
 } from './captions.ts';
+import { sanitizeCameoSpeaker } from './cameoMentions.ts';
 import { sanitizeCaptionLinkPreview } from './linkPreview.ts';
 import { sanitizeAvatarIcon, sanitizeAvatarImageUrl } from './personaAvatar.ts';
 import type { PersonaAvatarIconId } from './personaAvatar.ts';
@@ -112,6 +113,8 @@ function sanitizeCaptions(raw: unknown): CaptionEntry[] {
         ? candidate.createdAt
         : new Date(candidate.timestamp).toISOString();
     const linkPreview = sanitizeCaptionLinkPreview(candidate.linkPreview);
+    const cameoSpeaker =
+      candidate.speaker === 'model' ? sanitizeCameoSpeaker(candidate.cameoSpeaker) : null;
     valid.push({
       id: candidate.id,
       ...(typeof candidate.transcriptId === 'string' ? { transcriptId: candidate.transcriptId } : {}),
@@ -129,6 +132,11 @@ function sanitizeCaptions(raw: unknown): CaptionEntry[] {
         ? { imageThumbnail: candidate.imageThumbnail }
         : {}),
       ...(linkPreview ? { linkPreview } : {}),
+      ...(typeof candidate.model === 'string' && candidate.model.trim()
+        ? { model: candidate.model.trim().slice(0, 120) }
+        : {}),
+      ...(candidate.fallback === 'ollama' ? { fallback: 'ollama' } : {}),
+      ...(cameoSpeaker ? { cameoSpeaker } : {}),
       kind: candidate.kind === 'divider' || candidate.speaker === 'system' ? 'divider' : 'message',
     });
   }

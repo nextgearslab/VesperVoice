@@ -1,9 +1,14 @@
 import {
+  formatCameoHistory,
+  formatCameoThreadLine,
+  formatRoomHistoryWithCameos,
+} from './cameoMentions.ts';
+import {
   DEFAULT_TEXT_CHAT_CONTEXT_WINDOW,
   MAX_TEXT_CHAT_MESSAGE_CHARS,
   trimTextChatHistory,
 } from './textChat.ts';
-import type { TextChatHistoryItem } from './textChat.ts';
+import type { TextChatCameoContext, TextChatHistoryItem } from './textChat.ts';
 
 /**
  * Default Off-Call Text DM cascade ladder (verified active Gemini API model IDs):
@@ -661,6 +666,9 @@ export function buildOllamaChatMessages(input: {
   currentText?: string | null;
   linkContext?: string | null;
   hasImage?: boolean;
+  cameoContext?: TextChatCameoContext | null;
+  reuseExistingUserMessage?: boolean;
+  existingUserMessageId?: string | null;
   maxContextChars?: number;
   maxSystemChars?: number;
 }): BuiltOllamaMessagesResult {
@@ -691,18 +699,57 @@ export function buildOllamaChatMessages(input: {
   const cleanedLinkContext =
     typeof input.linkContext === 'string' ? input.linkContext.trim() : '';
 
-  let userTurnText = cleanedText;
-  if (!userTurnText && imageOmitted) {
-    userTurnText = '[User attached an image, but local text-only fallback cannot view images.]';
-  }
-  if (cleanedLinkContext) {
-    userTurnText = userTurnText ? `${userTurnText}\n\n${cleanedLinkContext}` : cleanedLinkContext;
-  }
+  const isCameoResponder = Boolean(input.cameoContext);
+  const targetUserId = input.existingUserMessageId?.trim() || null;
+  const shouldReuseExistingUser = Boolean(input.reuseExistingUserMessage);
 
-  // Reserve space for system + current user turn; trim current user turn only if massive
-  const maxUserTurnChars = Math.max(600, maxContextChars - finalSystem.length);
-  if (userTurnText.length > maxUserTurnChars) {
-    userTurnText = `${userTurnText.slice(0, maxUserTurnChars - 1).trimEnd()}…`;
+  const rawTrimmedHistory = trimTextChatHistory(input.history, DEFAULT_TEXT_CHAT_CONTEXT_WINDOW);
+  const enrichedHistory =
+    shouldReuseExistingUser && targetUserId && cleanedLinkContext
+      ? rawTrimmedHistory.map((turn) =>
+          turn.role === 'user' && turn.id === targetUserId
+            ? { ...turn, text: `${turn.text}\n\n${cleanedLinkContext}` }
+            : turn
+        )
+      : rawTrimmedHistory;
+
+  const formattedHistory = isCameoResponder
+    ? formatCameoHistory(enrichedHistory, {
+        roomPersonaName: input.cameoContext!.roomPersonaName,
+        cameoPersonaId: input.cameoContext!.cameoPersonaId,
+        targetUserMessageId: targetUserId,
+      })
+    : formatRoomHistoryWithCameos(enrichedHistory, {
+        targetUserMessageId: targetUserId,
+      }).turns;
+
+  const hasReusedUserInHistory =
+    shouldReuseExistingUser && formattedHistory.some((turn) => turn.containsTargetUserMessage);
+
+  let userTurnText = '';
+  if (!hasReusedUserInHistory) {
+    userTurnText = cleanedText
+      ? isCameoResponder
+        ? formatCameoThreadLine('You', cleanedText)
+        : cleanedText
+      : '';
+    if (!userTurnText && imageOmitted) {
+      userTurnText = isCameoResponder
+        ? formatCameoThreadLine(
+            'You',
+            '[Attached an image, but local text-only fallback cannot view images.]'
+          )
+        : '[User attached an image, but local text-only fallback cannot view images.]';
+    }
+    if (cleanedLinkContext) {
+      userTurnText = userTurnText ? `${userTurnText}\n\n${cleanedLinkContext}` : cleanedLinkContext;
+    }
+
+    // Reserve space for system + current user turn; trim current user turn only if massive
+    const maxUserTurnChars = Math.max(600, maxContextChars - finalSystem.length);
+    if (userTurnText.length > maxUserTurnChars) {
+      userTurnText = `${userTurnText.slice(0, maxUserTurnChars - 1).trimEnd()}…`;
+    }
   }
 
   const remainingHistoryBudget = Math.max(
@@ -710,17 +757,23 @@ export function buildOllamaChatMessages(input: {
     maxContextChars - finalSystem.length - userTurnText.length
   );
 
-  const trimmedHistory = trimTextChatHistory(input.history, DEFAULT_TEXT_CHAT_CONTEXT_WINDOW);
-  const keptReversed: OllamaChatMessage[] = [];
+  const keptReversed: Array<{ role: 'user' | 'assistant'; content: string }> = [];
   let usedHistoryChars = 0;
 
-  for (let i = trimmedHistory.length - 1; i >= 0; i -= 1) {
-    const turn = trimmedHistory[i];
+  for (let i = formattedHistory.length - 1; i >= 0; i -= 1) {
+    const turn = formattedHistory[i];
     const role: 'user' | 'assistant' = turn.role === 'model' ? 'assistant' : 'user';
     const content = turn.text.trim();
     if (!content) continue;
     const cost = content.length + 24;
     if (usedHistoryChars + cost > remainingHistoryBudget) {
+      // If we are reusing the existing user turn and haven't kept any history yet, keep a trimmed slice of the latest turn
+      if (keptReversed.length === 0 && hasReusedUserInHistory && remainingHistoryBudget > 200) {
+        const sliced = content.slice(-Math.max(200, remainingHistoryBudget - 24)).trim();
+        if (sliced) {
+          keptReversed.push({ role, content: sliced });
+        }
+      }
       break;
     }
     usedHistoryChars += cost;
@@ -728,15 +781,29 @@ export function buildOllamaChatMessages(input: {
   }
 
   const keptHistory = keptReversed.reverse();
-  const droppedHistoryCount = Math.max(0, trimmedHistory.length - keptHistory.length);
+  const droppedHistoryCount = Math.max(0, formattedHistory.length - keptHistory.length);
 
   const messages: OllamaChatMessage[] = [];
   if (finalSystem) {
     messages.push({ role: 'system', content: finalSystem });
   }
-  messages.push(...keptHistory);
+
+  const pushMergedMessage = (role: 'user' | 'assistant', content: string) => {
+    const cleaned = content.trim();
+    if (!cleaned) return;
+    const prev = messages[messages.length - 1];
+    if (prev && prev.role === role) {
+      prev.content = `${prev.content}\n\n${cleaned}`;
+    } else {
+      messages.push({ role, content: cleaned });
+    }
+  };
+
+  for (const item of keptHistory) {
+    pushMergedMessage(item.role, item.content);
+  }
   if (userTurnText) {
-    messages.push({ role: 'user', content: userTurnText });
+    pushMergedMessage('user', userTurnText);
   }
 
   return {

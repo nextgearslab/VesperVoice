@@ -3,6 +3,7 @@ import { AVATAR_COLOR_OPTIONS, isValidVoiceName } from '../constants/personas.ts
 import type { GeminiLiveVoiceName } from '../constants/personas.ts';
 import { extractSpokenCaptions } from './captions.ts';
 import type { CaptionEntry } from './captions.ts';
+import { sanitizeCameoSpeaker } from './cameoMentions.ts';
 import { sanitizeCaptionLinkPreview } from './linkPreview.ts';
 import { sanitizeAvatarIcon, sanitizeAvatarImageUrl } from './personaAvatar.ts';
 import type { PersonaAvatarIconId } from './personaAvatar.ts';
@@ -88,6 +89,8 @@ export function serializePersonaForExport(persona: Persona): ExportedPersona {
     systemInstruction: persona.systemInstruction,
     captions: persona.captions.map((entry) => {
       const linkPreview = sanitizeCaptionLinkPreview(entry.linkPreview);
+      const cameoSpeaker =
+        entry.speaker === 'model' ? sanitizeCameoSpeaker(entry.cameoSpeaker) : null;
       return {
         id: entry.id,
         speaker: entry.speaker,
@@ -103,6 +106,7 @@ export function serializePersonaForExport(persona: Persona): ExportedPersona {
           ? { imageThumbnail: entry.imageThumbnail }
           : {}),
         ...(linkPreview ? { linkPreview } : {}),
+        ...(cameoSpeaker ? { cameoSpeaker } : {}),
         kind: entry.kind === 'divider' || entry.speaker === 'system' ? 'divider' : 'message',
       };
     }),
@@ -193,6 +197,8 @@ function sanitizeImportedCaptions(raw: unknown): CaptionEntry[] | null {
         : `imported-${candidate.speaker}-${timestamp}-${i + 1}`;
 
     const linkPreview = sanitizeCaptionLinkPreview(candidate.linkPreview);
+    const cameoSpeaker =
+      candidate.speaker === 'model' ? sanitizeCameoSpeaker(candidate.cameoSpeaker) : null;
     valid.push({
       id,
       speaker: candidate.speaker,
@@ -208,6 +214,7 @@ function sanitizeImportedCaptions(raw: unknown): CaptionEntry[] | null {
         ? { imageThumbnail: candidate.imageThumbnail }
         : {}),
       ...(linkPreview ? { linkPreview } : {}),
+      ...(cameoSpeaker ? { cameoSpeaker } : {}),
       kind: candidate.kind === 'divider' || candidate.speaker === 'system' ? 'divider' : 'message',
     });
   }
