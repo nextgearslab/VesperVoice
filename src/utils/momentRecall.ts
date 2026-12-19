@@ -11,6 +11,7 @@ export const MAX_SERVER_RECALL_CONTEXT_CHARS = 1_400;
 export const MAX_RECALLED_MOMENT_ID_CHARS = 140;
 export const MAX_RECALLED_MOMENT_WHEN_CHARS = 48;
 export const MAX_RECALLED_MOMENT_PREVIEW_CHARS = 120;
+export const MAX_RECALLED_MOMENT_LINES = 9;
 export const MAX_RECALL_CHIP_PREVIEW_CHARS = 80;
 export const REMIND_TEXT_DM_PROMPT = 'Remember this?';
 
@@ -29,6 +30,8 @@ export interface CaptionRecalledMoment {
   messageId: string;
   whenLabel: string;
   preview: string;
+  excerptLines?: string[];
+  targetLineIndex?: number;
 }
 
 export interface StagedMomentRecall {
@@ -37,6 +40,7 @@ export interface StagedMomentRecall {
   preview: string;
   nearbyCount: number;
   excerptLines: string[];
+  targetLineIndex?: number;
   excerptText: string;
   stagedAt: number;
 }
@@ -62,8 +66,9 @@ function truncateWithEllipsis(text: string, maxChars: number): string {
 
 /**
  * Strictly validates and sanitizes lightweight `recalledMoment` metadata for `messages.meta_json`
- * and client persistence. Strips all unknown keys, never stores full recalled snippets or blobs,
- * and caps `preview` strictly at 120 chars.
+ * and client persistence. Strips all unknown keys, rejects oversized blobs, caps `preview` strictly
+ * at 120 chars, and caps optional `excerptLines` (max 9 lines, total serialized length `<= 1,100`
+ * chars) + in-bounds `targetLineIndex`. Stays backward-compatible when `excerptLines` is omitted.
  */
 export function sanitizeRecalledMoment(raw: unknown): CaptionRecalledMoment | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -85,11 +90,64 @@ export function sanitizeRecalledMoment(raw: unknown): CaptionRecalledMoment | nu
     return null;
   }
 
-  return {
+  const sanitized: CaptionRecalledMoment = {
     messageId,
     whenLabel,
     preview: truncateWithEllipsis(rawPreview, MAX_RECALLED_MOMENT_PREVIEW_CHARS),
   };
+
+  if (Array.isArray(obj.excerptLines)) {
+    const rawTargetIndex =
+      typeof obj.targetLineIndex === 'number' && Number.isInteger(obj.targetLineIndex)
+        ? obj.targetLineIndex
+        : null;
+    const excerptLines: string[] = [];
+    let mappedTargetIndex: number | null = null;
+
+    for (let i = 0; i < obj.excerptLines.length && excerptLines.length < MAX_RECALLED_MOMENT_LINES; i += 1) {
+      const candidate = obj.excerptLines[i];
+      if (typeof candidate !== 'string') continue;
+      const cleaned = collapseSingleLine(candidate);
+      if (!cleaned) continue;
+
+      const candidateArray = [...excerptLines, cleaned];
+      if (JSON.stringify(candidateArray).length <= MAX_RECALL_CONTEXT_CHARS) {
+        if (rawTargetIndex === i) {
+          mappedTargetIndex = excerptLines.length;
+        }
+        excerptLines.push(cleaned);
+        continue;
+      }
+
+      // If this single line overflows the remaining budget, truncate it to fit only if it's the
+      // first line or the anchor line needs a slot; otherwise stop adding surrounding lines.
+      const remainingBudget =
+        MAX_RECALL_CONTEXT_CHARS - JSON.stringify(excerptLines).length - 4; // room for comma/quotes
+      if (excerptLines.length === 0 && remainingBudget >= 12) {
+        const clamped = truncateWithEllipsis(cleaned, remainingBudget);
+        if (JSON.stringify([clamped]).length <= MAX_RECALL_CONTEXT_CHARS) {
+          if (rawTargetIndex === i) {
+            mappedTargetIndex = 0;
+          }
+          excerptLines.push(clamped);
+        }
+      }
+      break;
+    }
+
+    if (excerptLines.length > 0) {
+      sanitized.excerptLines = excerptLines;
+      if (
+        mappedTargetIndex !== null &&
+        mappedTargetIndex >= 0 &&
+        mappedTargetIndex < excerptLines.length
+      ) {
+        sanitized.targetLineIndex = mappedTargetIndex;
+      }
+    }
+  }
+
+  return sanitized;
 }
 
 /**
@@ -317,9 +375,9 @@ export function extractMomentRecall(input: {
     }
   }
 
-  const excerptLines = formattedCandidates
-    .filter((item) => keptIndices.has(item.idx))
-    .map((item) => item.line);
+  const orderedKept = formattedCandidates.filter((item) => keptIndices.has(item.idx));
+  const excerptLines = orderedKept.map((item) => item.line);
+  const targetLineIndex = orderedKept.findIndex((item) => item.idx === targetOffsetInWindow);
   const excerptText = excerptLines.join('\n');
 
   const plainTargetPreview = collapseSingleLine(stripInlineFormatting(targetItem.text));
@@ -334,22 +392,28 @@ export function extractMomentRecall(input: {
     preview,
     nearbyCount: Math.max(0, excerptLines.length - 1),
     excerptLines,
+    ...(targetLineIndex >= 0 ? { targetLineIndex } : {}),
     excerptText,
     stagedAt: Number.isFinite(input.now) ? input.now! : Date.now(),
   };
 }
 
 /**
- * Projects a staged recall snapshot into the ultra-lean `meta_json.recalledMoment` shape
- * (`{ messageId, whenLabel, preview }`, preview capped <= 120 chars, zero full snippets/blobs).
+ * Projects a staged recall snapshot into the compact `meta_json.recalledMoment` shape
+ * (`{ messageId, whenLabel, preview, excerptLines?, targetLineIndex? }`, strictly capped).
  */
 export function toCaptionRecalledMoment(
-  recall: Pick<StagedMomentRecall, 'messageId' | 'whenLabel' | 'preview'>
+  recall: Pick<StagedMomentRecall, 'messageId' | 'whenLabel' | 'preview'> &
+    Partial<Pick<StagedMomentRecall, 'excerptLines' | 'targetLineIndex'>>
 ): CaptionRecalledMoment {
   const sanitized = sanitizeRecalledMoment({
     messageId: recall.messageId,
     whenLabel: recall.whenLabel,
     preview: recall.preview,
+    ...(Array.isArray(recall.excerptLines) ? { excerptLines: recall.excerptLines } : {}),
+    ...(typeof recall.targetLineIndex === 'number'
+      ? { targetLineIndex: recall.targetLineIndex }
+      : {}),
   });
   return (
     sanitized ?? {

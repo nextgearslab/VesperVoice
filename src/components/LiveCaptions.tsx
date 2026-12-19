@@ -1,6 +1,7 @@
 import {
   ArrowDown,
   ArrowDownToLine,
+  ArrowUpRight,
   Check,
   ChevronDown,
   Copy,
@@ -547,6 +548,88 @@ interface LiveCaptionsProps {
   onUploadImage: (file: File) => void;
 }
 
+function formatRecallLineCount(count: number): string {
+  return count === 1 ? '1 line' : `${count} lines`;
+}
+
+function RecalledExcerptCard({
+  excerptLines,
+  targetLineIndex,
+  headerLabel,
+  onJumpToOriginal,
+  className = '',
+  testId,
+}: {
+  excerptLines: string[];
+  targetLineIndex?: number;
+  headerLabel: string;
+  onJumpToOriginal?: () => void;
+  className?: string;
+  testId?: string;
+}) {
+  return (
+    <div
+      data-testid={testId}
+      onClick={(event) => event.stopPropagation()}
+      className={`min-w-0 overflow-hidden rounded-xl border border-[#5865F2]/25 bg-[#121318]/95 text-left shadow-lg shadow-black/25 ${className}`}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] bg-white/[0.025] px-3 py-1.5">
+        <span className="text-[10.5px] font-medium text-[#A3A9B6]">
+          {headerLabel}
+        </span>
+        {onJumpToOriginal && (
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              onJumpToOriginal();
+            }}
+            className="inline-flex cursor-pointer items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium text-[#B8C0FF] transition-colors hover:bg-[#5865F2]/18 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] whitespace-nowrap"
+          >
+            <span>Jump to original</span>
+            <ArrowUpRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+          </button>
+        )}
+      </div>
+      <div className="max-h-52 space-y-1 overflow-y-auto px-2.5 py-2 text-[11.5px] leading-relaxed">
+        {excerptLines.map((line, index) => {
+          const isAnchor =
+            typeof targetLineIndex === 'number' && index === targetLineIndex;
+          const colonIdx = line.indexOf(': ');
+          const speakerPrefix = colonIdx > 0 && colonIdx <= 40 ? line.slice(0, colonIdx) : null;
+          const lineBody = speakerPrefix ? line.slice(colonIdx + 2) : line;
+
+          return (
+            <div
+              key={`${index}-${line.slice(0, 16)}`}
+              className={`rounded-md px-2 py-1 break-words transition-colors ${
+                isAnchor
+                  ? 'border-l-2 border-[#5865F2] bg-[#5865F2]/12 text-[#F2F3F5]'
+                  : 'border-l-2 border-transparent text-[#A9B0BC]'
+              }`}
+            >
+              {speakerPrefix ? (
+                <>
+                  <span
+                    className={`font-semibold ${
+                      isAnchor ? 'text-[#C8CFFF]' : 'text-[#C9CDD4]'
+                    }`}
+                  >
+                    {speakerPrefix}:
+                  </span>{' '}
+                  <span>{lineBody}</span>
+                </>
+              ) : (
+                <span>{line}</span>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 export function LiveCaptions({
   persona,
   personas = [],
@@ -634,6 +717,19 @@ export function LiveCaptions({
   const [draftCaretIndex, setDraftCaretIndex] = useState(0);
   const [mentionSelectedIndex, setMentionSelectedIndex] = useState(0);
   const [dismissedMentionKey, setDismissedMentionKey] = useState<string | null>(null);
+  const [expandedRecallIds, setExpandedRecallIds] = useState<Set<string>>(() => new Set());
+  const [isStagedRecallExpanded, setIsStagedRecallExpanded] = useState(false);
+  const toggleExpandedRecall = useCallback((entryId: string) => {
+    setExpandedRecallIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(entryId)) {
+        next.delete(entryId);
+      } else {
+        next.add(entryId);
+      }
+      return next;
+    });
+  }, []);
   const mentionListboxId = useId();
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -1302,6 +1398,7 @@ export function LiveCaptions({
   // Auto-focus composer input when a past moment is staged for recall
   const prevStagedRecallAtRef = useRef<number | null>(null);
   useEffect(() => {
+    setIsStagedRecallExpanded(false);
     const nextStagedAt = stagedRecall?.stagedAt ?? null;
     if (nextStagedAt !== null && nextStagedAt !== prevStagedRecallAtRef.current && canCompose) {
       composerInputRef.current?.focus();
@@ -2254,43 +2351,99 @@ export function LiveCaptions({
               if (isDividerEntry(entry)) {
                 const recalledMoment = entry.recalledMoment;
                 if (recalledMoment) {
+                  const excerptLines =
+                    Array.isArray(recalledMoment.excerptLines) &&
+                    recalledMoment.excerptLines.length > 0
+                      ? recalledMoment.excerptLines
+                      : null;
+                  const isExpanded = Boolean(excerptLines && expandedRecallIds.has(entry.id));
                   const previewSnippet = recalledMoment.preview
                     ? ` · "${recalledMoment.preview}"`
                     : '';
+                  const lineCountLabel = excerptLines
+                    ? ` · ${formatRecallLineCount(excerptLines.length)}`
+                    : '';
                   const labelText = `Recalled ${recalledMoment.whenLabel}${previewSnippet}`;
-                  const titleText = recalledMoment.preview
-                    ? `Jump to recalled moment: "${recalledMoment.preview}"`
-                    : `Jump to recalled moment from ${recalledMoment.whenLabel}`;
+                  const titleText = excerptLines
+                    ? isExpanded
+                      ? 'Hide injected recalled moment'
+                      : 'Show exact lines injected into context'
+                    : recalledMoment.preview
+                      ? `Jump to recalled moment: "${recalledMoment.preview}"`
+                      : `Jump to recalled moment from ${recalledMoment.whenLabel}`;
 
                   return (
                     <div
                       key={entry.id}
                       role="separator"
-                      className="flex min-w-0 items-center gap-3 py-1 text-xs text-[#6D717A]"
+                      className="flex min-w-0 flex-col gap-2 py-1 text-xs text-[#6D717A]"
                     >
-                      <span className="h-px min-w-3 flex-1 bg-white/[0.06]" aria-hidden="true" />
-                      {onJumpToMessage ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            void onJumpToMessage(persona.id, recalledMoment.messageId);
-                          }}
-                          title={titleText}
-                          className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-full border border-white/[0.07] bg-white/[0.03] px-2.5 py-0.5 text-[11px] font-medium text-[#9EA4B0] transition hover:border-indigo-400/35 hover:bg-indigo-500/10 hover:text-[#E8EAED] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-400/50"
-                        >
-                          <CornerUpLeft size={11} className="shrink-0 opacity-75" />
-                          <span className="min-w-0 truncate">{labelText}</span>
-                        </button>
-                      ) : (
-                        <span
-                          title={recalledMoment.preview || undefined}
-                          className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full border border-white/[0.07] bg-white/[0.03] px-2.5 py-0.5 text-[11px] font-medium text-[#9EA4B0]"
-                        >
-                          <CornerUpLeft size={11} className="shrink-0 opacity-75" />
-                          <span className="min-w-0 truncate">{labelText}</span>
-                        </span>
+                      <div className="flex min-w-0 items-center gap-3">
+                        <span className="h-px min-w-3 flex-1 bg-white/[0.06]" aria-hidden="true" />
+                        {excerptLines ? (
+                          <button
+                            type="button"
+                            onClick={() => toggleExpandedRecall(entry.id)}
+                            aria-expanded={isExpanded}
+                            data-testid={`recall-divider-pill-${entry.id}`}
+                            title={titleText}
+                            className={`inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-400/50 ${
+                              isExpanded
+                                ? 'border-indigo-400/45 bg-indigo-500/15 text-[#E8EAED]'
+                                : 'border-white/[0.07] bg-white/[0.03] text-[#9EA4B0] hover:border-indigo-400/35 hover:bg-indigo-500/10 hover:text-[#E8EAED]'
+                            }`}
+                          >
+                            <CornerUpLeft size={11} className="shrink-0 opacity-75" />
+                            <span className="min-w-0 truncate">{labelText}</span>
+                            <span className="shrink-0 text-[#8B909A]">{lineCountLabel}</span>
+                            <ChevronDown
+                              size={12}
+                              className={`shrink-0 opacity-75 transition-transform duration-150 ${
+                                isExpanded ? 'rotate-180' : ''
+                              }`}
+                              aria-hidden="true"
+                            />
+                          </button>
+                        ) : onJumpToMessage ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void onJumpToMessage(persona.id, recalledMoment.messageId);
+                            }}
+                            data-testid={`recall-divider-pill-${entry.id}`}
+                            title={titleText}
+                            className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-full border border-white/[0.07] bg-white/[0.03] px-2.5 py-0.5 text-[11px] font-medium text-[#9EA4B0] transition hover:border-indigo-400/35 hover:bg-indigo-500/10 hover:text-[#E8EAED] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-400/50"
+                          >
+                            <CornerUpLeft size={11} className="shrink-0 opacity-75" />
+                            <span className="min-w-0 truncate">{labelText}</span>
+                          </button>
+                        ) : (
+                          <span
+                            title={recalledMoment.preview || undefined}
+                            className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full border border-white/[0.07] bg-white/[0.03] px-2.5 py-0.5 text-[11px] font-medium text-[#9EA4B0]"
+                          >
+                            <CornerUpLeft size={11} className="shrink-0 opacity-75" />
+                            <span className="min-w-0 truncate">{labelText}</span>
+                          </span>
+                        )}
+                        <span className="h-px min-w-3 flex-1 bg-white/[0.06]" aria-hidden="true" />
+                      </div>
+                      {isExpanded && excerptLines && (
+                        <RecalledExcerptCard
+                          excerptLines={excerptLines}
+                          targetLineIndex={recalledMoment.targetLineIndex}
+                          headerLabel={`Injected into context · ${formatRecallLineCount(excerptLines.length)}`}
+                          onJumpToOriginal={
+                            onJumpToMessage
+                              ? () => {
+                                  void onJumpToMessage(persona.id, recalledMoment.messageId);
+                                }
+                              : undefined
+                          }
+                          className="mx-auto w-full max-w-xl"
+                          testId={`recall-divider-card-${entry.id}`}
+                        />
                       )}
-                      <span className="h-px min-w-3 flex-1 bg-white/[0.06]" aria-hidden="true" />
                     </div>
                   );
                 }
@@ -2389,42 +2542,103 @@ export function LiveCaptions({
                   >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
-                      {!isModel && entry.recalledMoment && (
-                        <div className="mb-1 flex items-center">
-                          {onJumpToMessage ? (
-                            <button
-                              type="button"
-                              onClick={(event) => {
-                                event.stopPropagation();
-                                void onJumpToMessage(persona.id, entry.recalledMoment!.messageId);
-                              }}
-                              data-testid={`caption-recalled-badge-${entry.id}`}
-                              title={
-                                entry.recalledMoment.preview
-                                  ? `Jump to recalled moment: "${entry.recalledMoment.preview}"`
-                                  : `Jump to recalled moment from ${entry.recalledMoment.whenLabel}`
-                              }
-                              className="inline-flex max-w-full items-center gap-1 rounded-full border border-[#5865F2]/25 bg-[#5865F2]/10 px-2 py-0.5 text-[10px] font-medium text-[#B8C0FF] transition-colors hover:border-[#5865F2]/45 hover:bg-[#5865F2]/18 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2]"
-                            >
-                              <CornerUpLeft className="h-2.5 w-2.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
-                              <span className="truncate">
-                                Recalled {entry.recalledMoment.whenLabel}
+                      {!isModel && entry.recalledMoment && (() => {
+                        const badgeRecall = entry.recalledMoment;
+                        const badgeLines =
+                          Array.isArray(badgeRecall.excerptLines) &&
+                          badgeRecall.excerptLines.length > 0
+                            ? badgeRecall.excerptLines
+                            : null;
+                        const isBadgeExpanded = Boolean(
+                          badgeLines && expandedRecallIds.has(entry.id)
+                        );
+                        return (
+                          <div className="mb-1.5 flex flex-col items-start gap-1.5">
+                            {badgeLines ? (
+                              <button
+                                type="button"
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  toggleExpandedRecall(entry.id);
+                                }}
+                                aria-expanded={isBadgeExpanded}
+                                data-testid={`caption-recalled-badge-${entry.id}`}
+                                title={
+                                  isBadgeExpanded
+                                    ? 'Hide injected recalled moment'
+                                    : 'Show exact lines injected into context'
+                                }
+                                className={`inline-flex max-w-full cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
+                                  isBadgeExpanded
+                                    ? 'border-[#5865F2]/50 bg-[#5865F2]/20 text-white'
+                                    : 'border-[#5865F2]/25 bg-[#5865F2]/10 text-[#B8C0FF] hover:border-[#5865F2]/45 hover:bg-[#5865F2]/18 hover:text-white'
+                                }`}
+                              >
+                                <CornerUpLeft className="h-2.5 w-2.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                                <span className="truncate">
+                                  Recalled {badgeRecall.whenLabel}
+                                </span>
+                                <span className="shrink-0 text-[#9EA6C8]">
+                                  · {formatRecallLineCount(badgeLines.length)}
+                                </span>
+                                <ChevronDown
+                                  className={`h-2.5 w-2.5 shrink-0 opacity-80 transition-transform duration-150 ${
+                                    isBadgeExpanded ? 'rotate-180' : ''
+                                  }`}
+                                  aria-hidden="true"
+                                />
+                              </button>
+                            ) : onJumpToMessage ? (
+                              <button
+                                type="button"
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  void onJumpToMessage(persona.id, badgeRecall.messageId);
+                                }}
+                                data-testid={`caption-recalled-badge-${entry.id}`}
+                                title={
+                                  badgeRecall.preview
+                                    ? `Jump to recalled moment: "${badgeRecall.preview}"`
+                                    : `Jump to recalled moment from ${badgeRecall.whenLabel}`
+                                }
+                                className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-full border border-[#5865F2]/25 bg-[#5865F2]/10 px-2 py-0.5 text-[10px] font-medium text-[#B8C0FF] transition-colors hover:border-[#5865F2]/45 hover:bg-[#5865F2]/18 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2]"
+                              >
+                                <CornerUpLeft className="h-2.5 w-2.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                                <span className="truncate">
+                                  Recalled {badgeRecall.whenLabel}
+                                </span>
+                              </button>
+                            ) : (
+                              <span
+                                data-testid={`caption-recalled-badge-${entry.id}`}
+                                title={badgeRecall.preview || undefined}
+                                className="inline-flex max-w-full items-center gap-1 rounded-full border border-[#5865F2]/25 bg-[#5865F2]/10 px-2 py-0.5 text-[10px] font-medium text-[#B8C0FF]"
+                              >
+                                <CornerUpLeft className="h-2.5 w-2.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                                <span className="truncate">
+                                  Recalled {badgeRecall.whenLabel}
+                                </span>
                               </span>
-                            </button>
-                          ) : (
-                            <span
-                              data-testid={`caption-recalled-badge-${entry.id}`}
-                              title={entry.recalledMoment.preview || undefined}
-                              className="inline-flex max-w-full items-center gap-1 rounded-full border border-[#5865F2]/25 bg-[#5865F2]/10 px-2 py-0.5 text-[10px] font-medium text-[#B8C0FF]"
-                            >
-                              <CornerUpLeft className="h-2.5 w-2.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
-                              <span className="truncate">
-                                Recalled {entry.recalledMoment.whenLabel}
-                              </span>
-                            </span>
-                          )}
-                        </div>
-                      )}
+                            )}
+                            {isBadgeExpanded && badgeLines && (
+                              <RecalledExcerptCard
+                                excerptLines={badgeLines}
+                                targetLineIndex={badgeRecall.targetLineIndex}
+                                headerLabel={`Injected into context · ${formatRecallLineCount(badgeLines.length)}`}
+                                onJumpToOriginal={
+                                  onJumpToMessage
+                                    ? () => {
+                                        void onJumpToMessage(persona.id, badgeRecall.messageId);
+                                      }
+                                    : undefined
+                                }
+                                className="w-full max-w-xl"
+                                testId={`caption-recalled-card-${entry.id}`}
+                              />
+                            )}
+                          </div>
+                        );
+                      })()}
                       <div className="flex flex-wrap items-center gap-1.5">
                         {isModel && (
                           <PersonaAvatar
@@ -3053,65 +3267,103 @@ export function LiveCaptions({
               {canCompose && stagedRecall && (
                 <div
                   data-testid="staged-recall-chip"
-                  className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-2"
+                  className="mb-2 flex flex-col gap-2 border-b border-hairline pb-2"
                 >
-                  <div className="flex min-w-0 flex-1 items-center gap-1.5 text-xs">
-                    <CornerUpLeft
-                      className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]"
-                      aria-hidden="true"
-                    />
-                    <span
-                      className="min-w-0 truncate text-[#DBDEE1]"
-                      title={
-                        stagedRecall.preview
-                          ? `Recalling ${stagedRecall.whenLabel} · "${stagedRecall.preview}"`
-                          : `Recalling ${stagedRecall.whenLabel}`
-                      }
-                    >
-                      Recalling{' '}
-                      <strong className="font-medium text-white">
-                        {stagedRecall.whenLabel}
-                      </strong>
-                      {stagedRecall.preview ? ` · "${stagedRecall.preview}"` : ''}
-                      {stagedRecall.nearbyCount > 0 ? (
-                        <span className="text-[#8B909A]">
-                          {' '}
-                          (+{stagedRecall.nearbyCount} nearby)
-                        </span>
-                      ) : null}
-                    </span>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    {onRemindStagedRecall && (
-                      <button
-                        type="button"
-                        onClick={onRemindStagedRecall}
-                        disabled={!canCompose || isTextChatSending}
-                        data-testid="staged-recall-remind-button"
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-1 items-center gap-1.5 text-xs">
+                      <CornerUpLeft
+                        className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]"
+                        aria-hidden="true"
+                      />
+                      <span
+                        className="min-w-0 truncate text-[#DBDEE1]"
                         title={
-                          isLiveCallMode
-                            ? `Bring this moment straight to ${personaName} in the live call`
-                            : `Send a quick "Remember this?" with this recalled moment to ${personaName}`
+                          stagedRecall.preview
+                            ? `Recalling ${stagedRecall.whenLabel} · "${stagedRecall.preview}"`
+                            : `Recalling ${stagedRecall.whenLabel}`
                         }
-                        className="inline-flex h-6 max-w-[152px] items-center gap-1 rounded-full border border-[#5865F2]/45 bg-[#5865F2]/20 px-2.5 text-[11px] font-semibold text-[#E5E8FF] transition-colors hover:bg-[#5865F2]/35 hover:text-white disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] whitespace-nowrap"
                       >
-                        <span className="truncate">Remind {personaName}</span>
-                      </button>
-                    )}
-                    {onClearStagedRecall && (
-                      <button
-                        type="button"
-                        onClick={onClearStagedRecall}
-                        disabled={isTextChatSending}
-                        data-testid="staged-recall-dismiss-button"
-                        aria-label="Cancel recalled moment"
-                        title="Cancel recalled moment"
-                        className="flex h-6 w-6 items-center justify-center rounded-full text-[#8B909A] transition-colors hover:bg-white/[0.08] hover:text-white disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                      >
-                        <X className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
-                    )}
+                        Recalling{' '}
+                        <strong className="font-medium text-white">
+                          {stagedRecall.whenLabel}
+                        </strong>
+                        {stagedRecall.preview ? ` · "${stagedRecall.preview}"` : ''}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {stagedRecall.excerptLines.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setIsStagedRecallExpanded((prev) => !prev)}
+                          aria-expanded={isStagedRecallExpanded}
+                          data-testid="staged-recall-toggle-button"
+                          title={
+                            isStagedRecallExpanded
+                              ? 'Hide exact lines to be injected'
+                              : 'Preview exact lines that will be injected into context'
+                          }
+                          className={`inline-flex h-6 cursor-pointer items-center gap-1 rounded-full border px-2 text-[10.5px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] whitespace-nowrap ${
+                            isStagedRecallExpanded
+                              ? 'border-[#5865F2]/45 bg-[#5865F2]/18 text-[#E5E8FF]'
+                              : 'border-white/[0.1] bg-white/[0.04] text-[#B5BAC1] hover:border-white/[0.2] hover:text-white'
+                          }`}
+                        >
+                          <span>{formatRecallLineCount(stagedRecall.excerptLines.length)}</span>
+                          <ChevronDown
+                            className={`h-3 w-3 shrink-0 transition-transform duration-150 ${
+                              isStagedRecallExpanded ? 'rotate-180' : ''
+                            }`}
+                            aria-hidden="true"
+                          />
+                        </button>
+                      )}
+                      {onRemindStagedRecall && (
+                        <button
+                          type="button"
+                          onClick={onRemindStagedRecall}
+                          disabled={!canCompose || isTextChatSending}
+                          data-testid="staged-recall-remind-button"
+                          title={
+                            isLiveCallMode
+                              ? `Bring this moment straight to ${personaName} in the live call`
+                              : `Send a quick "Remember this?" with this recalled moment to ${personaName}`
+                          }
+                          className="inline-flex h-6 max-w-[152px] items-center gap-1 rounded-full border border-[#5865F2]/45 bg-[#5865F2]/20 px-2.5 text-[11px] font-semibold text-[#E5E8FF] transition-colors hover:bg-[#5865F2]/35 hover:text-white disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] whitespace-nowrap"
+                        >
+                          <span className="truncate">Remind {personaName}</span>
+                        </button>
+                      )}
+                      {onClearStagedRecall && (
+                        <button
+                          type="button"
+                          onClick={onClearStagedRecall}
+                          disabled={isTextChatSending}
+                          data-testid="staged-recall-dismiss-button"
+                          aria-label="Cancel recalled moment"
+                          title="Cancel recalled moment"
+                          className="flex h-6 w-6 items-center justify-center rounded-full text-[#8B909A] transition-colors hover:bg-white/[0.08] hover:text-white disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                        >
+                          <X className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
                   </div>
+                  {isStagedRecallExpanded && stagedRecall.excerptLines.length > 0 && (
+                    <RecalledExcerptCard
+                      excerptLines={stagedRecall.excerptLines}
+                      targetLineIndex={stagedRecall.targetLineIndex}
+                      headerLabel={`Will inject into context · ${formatRecallLineCount(stagedRecall.excerptLines.length)}`}
+                      onJumpToOriginal={
+                        onJumpToMessage
+                          ? () => {
+                              void onJumpToMessage(persona.id, stagedRecall.messageId);
+                            }
+                          : undefined
+                      }
+                      className="w-full"
+                      testId="staged-recall-preview-card"
+                    />
+                  )}
                 </div>
               )}
 

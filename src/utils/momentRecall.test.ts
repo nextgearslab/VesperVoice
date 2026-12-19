@@ -13,6 +13,7 @@ import {
   extractMomentRecall,
   formatRecallWhenLabel,
   MAX_RECALL_CONTEXT_CHARS,
+  MAX_RECALLED_MOMENT_LINES,
   MAX_RECALLED_MOMENT_PREVIEW_CHARS,
   MAX_SERVER_RECALL_CONTEXT_CHARS,
   sanitizeRecallContext,
@@ -89,6 +90,7 @@ test('extractMomentRecall extracts target plus up to ±4 surrounding non-divider
   assert.equal(recalled.excerptLines[0], 'Aoede: Message line number 3');
   assert.equal(recalled.excerptLines[4], 'Aoede: Message line number 7');
   assert.equal(recalled.excerptLines[8], 'Aoede: Message line number 11');
+  assert.equal(recalled.targetLineIndex, 4);
   assert.equal(recalled.whenLabel, 'Yesterday 11:17 AM');
   assert.equal(recalled.preview, 'Message line number 7');
 });
@@ -117,6 +119,7 @@ test('extractMomentRecall clamps cleanly at start and end boundaries and skips d
   assert.ok(atStart);
   assert.equal(atStart.excerptLines.length, 5);
   assert.equal(atStart.nearbyCount, 4);
+  assert.equal(atStart.targetLineIndex, 0);
   assert.ok(atStart.excerptLines.every((line) => !line.includes('New call started')));
   assert.ok(atStart.excerptLines.every((line) => !line.includes('Call resumed')));
 
@@ -131,6 +134,7 @@ test('extractMomentRecall clamps cleanly at start and end boundaries and skips d
   assert.ok(atEnd);
   assert.equal(atEnd.excerptLines.length, 5);
   assert.equal(atEnd.nearbyCount, 4);
+  assert.equal(atEnd.targetLineIndex, 4);
   assert.equal(atEnd.excerptLines[0], 'Aoede: Second real line');
   assert.equal(atEnd.excerptLines[4], 'Aoede: Sixth real line');
 
@@ -180,6 +184,7 @@ test('extractMomentRecall preserves cameo speaker attribution and image-only fal
     'Aoede: Agreed, the lighting pops.',
     'You: [Shared an image]',
   ]);
+  assert.equal(recalled.targetLineIndex, 1);
   assert.equal(recalled.nearbyCount, 3);
 });
 
@@ -267,16 +272,97 @@ test('sanitizeRecalledMoment strips extra keys/blobs and caps preview at 120 cha
   assert.equal(sanitized.preview.length, MAX_RECALLED_MOMENT_PREVIEW_CHARS);
   assert.deepEqual(Object.keys(sanitized).sort(), ['messageId', 'preview', 'whenLabel']);
 
-  const projected = toCaptionRecalledMoment({
+  // Backward-compatible legacy projection without excerptLines
+  const legacyProjected = toCaptionRecalledMoment({
     messageId: 'msg-9',
     whenLabel: 'Yesterday 11:10 AM',
     preview: 'hello world',
   });
-  assert.deepEqual(projected, {
+  assert.deepEqual(legacyProjected, {
     messageId: 'msg-9',
     whenLabel: 'Yesterday 11:10 AM',
     preview: 'hello world',
   });
+
+  // Full projection preserves excerptLines & targetLineIndex cleanly
+  const fullProjected = toCaptionRecalledMoment({
+    messageId: 'msg-10',
+    whenLabel: 'Today 10:00 AM',
+    preview: 'bridge fail',
+    excerptLines: ['You: watch out', 'Maya: bridge fail', 'You: oops'],
+    targetLineIndex: 1,
+  });
+  assert.deepEqual(fullProjected, {
+    messageId: 'msg-10',
+    whenLabel: 'Today 10:00 AM',
+    preview: 'bridge fail',
+    excerptLines: ['You: watch out', 'Maya: bridge fail', 'You: oops'],
+    targetLineIndex: 1,
+  });
+});
+
+test('sanitizeRecalledMoment enforces max 9 lines, 1,100-char cap, and in-bounds targetLineIndex', () => {
+  // Too many lines + blank line before anchor remaps targetLineIndex cleanly
+  const withBlanksAndExtras = [
+    '  You: line 0  ',
+    '   ',
+    'Maya:\nline 1',
+    ...Array.from({ length: 12 }, (_, idx) => `You: extra ${idx}`),
+  ];
+  const cappedCount = sanitizeRecalledMoment({
+    messageId: 'msg-cap',
+    whenLabel: 'Today 1:00 PM',
+    preview: 'line 1',
+    excerptLines: withBlanksAndExtras,
+    targetLineIndex: 2,
+    bogusKey: 'strip-me',
+  });
+  assert.ok(cappedCount);
+  assert.ok(cappedCount.excerptLines);
+  assert.equal(cappedCount.excerptLines.length, MAX_RECALLED_MOMENT_LINES);
+  assert.equal(cappedCount.excerptLines[0], 'You: line 0');
+  assert.equal(cappedCount.excerptLines[1], 'Maya: line 1');
+  assert.equal(cappedCount.targetLineIndex, 1);
+  assert.ok(JSON.stringify(cappedCount.excerptLines).length <= MAX_RECALL_CONTEXT_CHARS);
+  assert.equal('bogusKey' in cappedCount, false);
+
+  // Oversized lines are strictly capped <= 1,100 serialized chars
+  const oversized = sanitizeRecalledMoment({
+    messageId: 'msg-big',
+    whenLabel: 'Today 2:00 PM',
+    preview: 'big',
+    excerptLines: Array.from({ length: 9 }, (_, idx) => `Speaker: ${idx} ${'Z'.repeat(300)}`),
+    targetLineIndex: 7,
+  });
+  assert.ok(oversized);
+  assert.ok(oversized.excerptLines);
+  assert.ok(oversized.excerptLines.length >= 1);
+  assert.ok(JSON.stringify(oversized.excerptLines).length <= MAX_RECALL_CONTEXT_CHARS);
+  // Anchor line index 7 was dropped by char budget -> targetLineIndex omitted safely
+  assert.equal(oversized.targetLineIndex, undefined);
+
+  // Out-of-bounds or non-integer targetLineIndex is stripped while keeping excerptLines
+  const badTarget = sanitizeRecalledMoment({
+    messageId: 'msg-oob',
+    whenLabel: 'Today 3:00 PM',
+    preview: 'oob',
+    excerptLines: ['You: a', 'Maya: b'],
+    targetLineIndex: 5,
+  });
+  assert.ok(badTarget);
+  assert.deepEqual(badTarget.excerptLines, ['You: a', 'Maya: b']);
+  assert.equal('targetLineIndex' in badTarget, false);
+
+  // Omitted or empty excerptLines stays backward-compatible (omits keys)
+  const emptyLines = sanitizeRecalledMoment({
+    messageId: 'msg-empty',
+    whenLabel: 'Today 4:00 PM',
+    preview: 'empty',
+    excerptLines: ['   ', 123 as unknown as string],
+    targetLineIndex: 0,
+  });
+  assert.ok(emptyLines);
+  assert.deepEqual(Object.keys(emptyLines).sort(), ['messageId', 'preview', 'whenLabel']);
 });
 
 test('sanitizeRecallContext trims and enforces 1,400-char server clamp', () => {
