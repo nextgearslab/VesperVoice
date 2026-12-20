@@ -35,6 +35,7 @@ import type {
   SemanticSearchStatusResponse,
 } from '../utils/semanticSearch';
 import { sortPersonasForSidebar } from '../utils/personaSorting';
+import { getReadablePersonaAccentColor } from '../utils/personaAvatar';
 import type { Persona } from '../utils/personaStorage';
 import {
   fetchSemanticSearchStatus,
@@ -972,9 +973,12 @@ export function GlobalSearchModal({
                               ·
                             </span>
                             <span
-                              className={`font-medium ${
-                                isModel ? 'text-[#9BA6FA]' : 'text-[#57F287]'
-                              }`}
+                              style={
+                                isModel
+                                  ? { color: getReadablePersonaAccentColor(item.personaAvatar.color) }
+                                  : undefined
+                              }
+                              className={`font-medium ${isModel ? '' : 'text-[#57F287]'}`}
                             >
                               {speakerLabel}
                             </span>

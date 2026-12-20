@@ -10,8 +10,10 @@ import { useCallback, useEffect, useId, useRef } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import { formatMessageCount } from '../utils/captions';
 import { buildSearchSnippet, formatSearchResultTimestamp } from '../utils/messageSearch';
+import { getReadablePersonaAccentColor } from '../utils/personaAvatar';
 import type { Persona } from '../utils/personaStorage';
 import type { PinnedMessageEntry } from '../utils/pinnedMessages';
+import { hexToRgba } from '../utils/visualizerMath';
 import { PersonaAvatar } from './PersonaAvatar';
 
 interface PinnedMessagesDialogProps {
@@ -131,7 +133,14 @@ export function PinnedMessagesDialog({
               <h2 id={modalTitleId} className="truncate text-sm font-semibold text-[#F2F3F5]">
                 Pinned Messages
               </h2>
-              <span className="inline-flex items-center gap-1 rounded-full border border-hairline bg-elevated px-2 py-0.5 text-[11px] font-medium text-[#B5BAC1]">
+              <span
+                style={{
+                  borderColor: hexToRgba(persona.avatarColor, 0.34),
+                  backgroundColor: hexToRgba(persona.avatarColor, 0.12),
+                  color: getReadablePersonaAccentColor(persona.avatarColor),
+                }}
+                className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium"
+              >
                 <span
                   className="h-2 w-2 rounded-full"
                   style={{ backgroundColor: persona.avatarColor }}
@@ -210,9 +219,12 @@ export function PinnedMessagesDialog({
                             />
                           )}
                           <span
-                            className={`font-semibold ${
-                              isModel ? 'text-[#9BA6FA]' : 'text-[#F2F3F5]'
-                            }`}
+                            style={
+                              isModel
+                                ? { color: getReadablePersonaAccentColor(persona.avatarColor) }
+                                : undefined
+                            }
+                            className={`font-semibold ${isModel ? '' : 'text-[#F2F3F5]'}`}
                           >
                             {speakerLabel}
                           </span>

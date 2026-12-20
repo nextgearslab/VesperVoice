@@ -85,6 +85,7 @@ import type {
 } from '../utils/messageSearch';
 import type { StagedMomentRecall } from '../utils/momentRecall';
 import { resolveCallSwitchPrompt } from '../utils/persistentCall';
+import { getReadablePersonaAccentColor } from '../utils/personaAvatar';
 import type { Persona } from '../utils/personaStorage';
 import { isPinnableCaption } from '../utils/pinnedMessages';
 import type { PinnedMessageEntry } from '../utils/pinnedMessages';
@@ -556,6 +557,8 @@ function RecalledExcerptCard({
   excerptLines,
   targetLineIndex,
   headerLabel,
+  personaName,
+  personaAccentColor,
   onJumpToOriginal,
   className = '',
   testId,
@@ -563,6 +566,8 @@ function RecalledExcerptCard({
   excerptLines: string[];
   targetLineIndex?: number;
   headerLabel: string;
+  personaName?: string;
+  personaAccentColor?: string;
   onJumpToOriginal?: () => void;
   className?: string;
   testId?: string;
@@ -611,8 +616,21 @@ function RecalledExcerptCard({
               {speakerPrefix ? (
                 <>
                   <span
+                    style={
+                      personaAccentColor &&
+                      personaName &&
+                      speakerPrefix.toLowerCase() === personaName.toLowerCase()
+                        ? { color: personaAccentColor }
+                        : undefined
+                    }
                     className={`font-semibold ${
-                      isAnchor ? 'text-[#C8CFFF]' : 'text-[#C9CDD4]'
+                      personaAccentColor &&
+                      personaName &&
+                      speakerPrefix.toLowerCase() === personaName.toLowerCase()
+                        ? ''
+                        : isAnchor
+                          ? 'text-[#C8CFFF]'
+                          : 'text-[#C9CDD4]'
                     }`}
                   >
                     {speakerPrefix}:
@@ -2052,9 +2070,12 @@ export function LiveCaptions({
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5 text-xs">
                           <span
-                            className={`font-semibold ${
-                              isModel ? 'text-[#9BA6FA]' : 'text-[#F2F3F5]'
-                            }`}
+                            style={
+                              isModel
+                                ? { color: getReadablePersonaAccentColor(persona.avatarColor) }
+                                : undefined
+                            }
+                            className={`font-semibold ${isModel ? '' : 'text-[#F2F3F5]'}`}
                           >
                             {speakerLabel}
                           </span>
@@ -2433,6 +2454,8 @@ export function LiveCaptions({
                           excerptLines={excerptLines}
                           targetLineIndex={recalledMoment.targetLineIndex}
                           headerLabel={`Injected into context · ${formatRecallLineCount(excerptLines.length)}`}
+                          personaName={personaName}
+                          personaAccentColor={getReadablePersonaAccentColor(persona.avatarColor)}
                           onJumpToOriginal={
                             onJumpToMessage
                               ? () => {
@@ -2632,6 +2655,8 @@ export function LiveCaptions({
                                 excerptLines={badgeLines}
                                 targetLineIndex={badgeRecall.targetLineIndex}
                                 headerLabel={`Injected into context · ${formatRecallLineCount(badgeLines.length)}`}
+                                personaName={personaName}
+                                personaAccentColor={getReadablePersonaAccentColor(persona.avatarColor)}
                                 onJumpToOriginal={
                                   onJumpToMessage
                                     ? () => {
@@ -2659,19 +2684,11 @@ export function LiveCaptions({
                         )}
                         <span
                           style={
-                            cameoSpeaker
-                              ? {
-                                  color: `color-mix(in srgb, ${displayAvatarColor} 78%, white 22%)`,
-                                }
+                            isModel
+                              ? { color: getReadablePersonaAccentColor(displayAvatarColor) }
                               : undefined
                           }
-                          className={`text-sm font-semibold ${
-                            isModel
-                              ? cameoSpeaker
-                                ? ''
-                                : 'text-[#9BA6FA]'
-                              : 'text-[#F2F3F5]'
-                          }`}
+                          className={`text-sm font-semibold ${isModel ? '' : 'text-[#F2F3F5]'}`}
                         >
                           {speakerLabel}
                         </span>
@@ -2689,7 +2706,7 @@ export function LiveCaptions({
                             style={{
                               borderColor: hexToRgba(displayAvatarColor, 0.35),
                               backgroundColor: hexToRgba(displayAvatarColor, 0.12),
-                              color: `color-mix(in srgb, ${displayAvatarColor} 74%, white 26%)`,
+                              color: getReadablePersonaAccentColor(displayAvatarColor),
                             }}
                             className="inline-flex items-center rounded-full border px-1.5 py-0.5 text-[10px] font-medium leading-none"
                           >
@@ -3029,6 +3046,7 @@ export function LiveCaptions({
                 ? (liveTypingPersona?.avatarImageUrl ?? null)
                 : persona.avatarImageUrl;
               const typingIsCameo = Boolean(typingTarget && typingTarget.personaId !== persona.id);
+              const typingAccentColor = getReadablePersonaAccentColor(typingAvatarColor);
               return (
                 <div
                   data-testid="text-dm-typing-indicator"
@@ -3045,11 +3063,25 @@ export function LiveCaptions({
                     showRing={false}
                   />
                   <span className="inline-flex items-center gap-1" aria-hidden="true">
-                    <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#9BA6FA] [animation-delay:0ms]" />
-                    <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#9BA6FA] [animation-delay:150ms]" />
-                    <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#9BA6FA] [animation-delay:300ms]" />
+                    <span
+                      style={{ backgroundColor: typingAccentColor }}
+                      className="h-1.5 w-1.5 animate-bounce rounded-full [animation-delay:0ms]"
+                    />
+                    <span
+                      style={{ backgroundColor: typingAccentColor }}
+                      className="h-1.5 w-1.5 animate-bounce rounded-full [animation-delay:150ms]"
+                    />
+                    <span
+                      style={{ backgroundColor: typingAccentColor }}
+                      className="h-1.5 w-1.5 animate-bounce rounded-full [animation-delay:300ms]"
+                    />
                   </span>
-                  <span className="font-medium text-[#B5BAC1]">{typingDisplayName}</span>
+                  <span
+                    style={{ color: typingAccentColor }}
+                    className="font-medium"
+                  >
+                    {typingDisplayName}
+                  </span>
                   {typingIsCameo && (
                     <span className="rounded-full border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[10px] leading-none text-[#949BA4]">
                       Cameo
@@ -3360,6 +3392,8 @@ export function LiveCaptions({
                       excerptLines={stagedRecall.excerptLines}
                       targetLineIndex={stagedRecall.targetLineIndex}
                       headerLabel={`Will inject into context · ${formatRecallLineCount(stagedRecall.excerptLines.length)}`}
+                      personaName={personaName}
+                      personaAccentColor={getReadablePersonaAccentColor(persona.avatarColor)}
                       onJumpToOriginal={
                         onJumpToMessage
                           ? () => {

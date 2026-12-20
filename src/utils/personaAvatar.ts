@@ -6,6 +6,87 @@
 export const MAX_AVATAR_IMAGE_BYTES = 60 * 1024; // 60 KB decoded budget
 export const AVATAR_IMAGE_DIMENSION = 256;
 
+const DEFAULT_PERSONA_ACCENT_HEX = '#5865F2';
+const MIN_READABLE_DARK_SURFACE_LUMINANCE = 0.24; // >= ~4.6:1 contrast on #1A1D24 and >= ~5.0:1 on #13151A
+
+function parseHexToRgb(hex: unknown): [number, number, number] {
+  if (typeof hex !== 'string') {
+    return [88, 101, 242];
+  }
+  const trimmed = hex.trim().replace(/^#/, '');
+  if (/^[0-9a-fA-F]{3}$/.test(trimmed)) {
+    return [
+      parseInt(trimmed[0] + trimmed[0], 16),
+      parseInt(trimmed[1] + trimmed[1], 16),
+      parseInt(trimmed[2] + trimmed[2], 16),
+    ];
+  }
+  if (/^[0-9a-fA-F]{6}$/.test(trimmed)) {
+    return [
+      parseInt(trimmed.slice(0, 2), 16),
+      parseInt(trimmed.slice(2, 4), 16),
+      parseInt(trimmed.slice(4, 6), 16),
+    ];
+  }
+  return [88, 101, 242];
+}
+
+function srgbChannelToLinear(channel: number): number {
+  const c = channel / 255;
+  return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+function computeRelativeLuminance(r: number, g: number, b: number): number {
+  return (
+    0.2126 * srgbChannelToLinear(r) +
+    0.7152 * srgbChannelToLinear(g) +
+    0.0722 * srgbChannelToLinear(b)
+  );
+}
+
+function toHexByte(value: number): string {
+  return Math.max(0, Math.min(255, Math.round(value)))
+    .toString(16)
+    .padStart(2, '0')
+    .toUpperCase();
+}
+
+/**
+ * Returns a high-contrast, hue-preserving `#RRGGBB` accent color safe for
+ * persona labels and text on Vesper's dark surfaces (#0C0D10 / #13151A / #1A1D24).
+ *
+ * Blends toward white by a tasteful baseline (26%) and lifts darker swatches
+ * (such as Cobalt or Slate) just enough to keep text crisp and legible.
+ * Invalid or missing hex strings safely fall back to Discord Blurple (#5865F2).
+ */
+export function getReadablePersonaAccentColor(
+  hexColor: string | null | undefined,
+  options?: { baseWhiteMix?: number; minLuminance?: number }
+): string {
+  const [baseR, baseG, baseB] = parseHexToRgb(hexColor ?? DEFAULT_PERSONA_ACCENT_HEX);
+  const rawBaseMix = options?.baseWhiteMix ?? 0.26;
+  const baseMix = Number.isFinite(rawBaseMix) ? Math.max(0, Math.min(0.85, rawBaseMix)) : 0.26;
+  const rawMinLum = options?.minLuminance ?? MIN_READABLE_DARK_SURFACE_LUMINANCE;
+  const minLuminance = Number.isFinite(rawMinLum) ? Math.max(0, Math.min(0.9, rawMinLum)) : MIN_READABLE_DARK_SURFACE_LUMINANCE;
+
+  let mix = baseMix;
+  let r = baseR;
+  let g = baseG;
+  let b = baseB;
+
+  for (let i = 0; i <= 24; i += 1) {
+    r = Math.round(baseR * (1 - mix) + 255 * mix);
+    g = Math.round(baseG * (1 - mix) + 255 * mix);
+    b = Math.round(baseB * (1 - mix) + 255 * mix);
+    if (computeRelativeLuminance(r, g, b) >= minLuminance || mix >= 0.85) {
+      break;
+    }
+    mix = Math.min(0.85, mix + 0.03);
+  }
+
+  return `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`;
+}
+
 export const PERSONA_AVATAR_ICONS = [
   { id: 'sparkles', label: 'Sparkles' },
   { id: 'flame', label: 'Flame' },

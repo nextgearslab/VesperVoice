@@ -336,9 +336,11 @@ export function PersonaSidebar({
                 style={
                   isActive
                     ? {
-                        backgroundImage: `linear-gradient(90deg, ${hexToRgba(persona.avatarColor, 0.14)}, transparent 68%)`,
-                        boxShadow: `inset 2.5px 0 0 ${
-                          isLive ? 'rgba(35, 165, 90, 0.9)' : hexToRgba(persona.avatarColor, 0.85)
+                        backgroundImage: `linear-gradient(90deg, ${hexToRgba(persona.avatarColor, 0.18)}, ${hexToRgba(persona.avatarColor, 0.04)} 52%, transparent 82%)`,
+                        boxShadow: `inset 3px 0 0 ${
+                          isLive ? 'rgba(35, 165, 90, 0.92)' : hexToRgba(persona.avatarColor, 0.92)
+                        }, inset 0 0 0 1px ${
+                          isLive ? 'rgba(35, 165, 90, 0.28)' : hexToRgba(persona.avatarColor, 0.26)
                         }`,
                       }
                     : isLive

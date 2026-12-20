@@ -39,6 +39,7 @@ import {
   type MiniCallPanelState,
 } from '../utils/miniCallPanel';
 import { formatMiniCallStatus } from '../utils/persistentCall';
+import { getReadablePersonaAccentColor } from '../utils/personaAvatar';
 import type { Persona } from '../utils/personaStorage';
 import type { VoiceEngineMode } from '../utils/settingsStorage';
 import { MIC_SPEECH_THRESHOLD, MODEL_AUDIBLE_THRESHOLD } from '../utils/telemetry';
@@ -302,6 +303,7 @@ export function ActiveCallMiniPanel({
   const durationLabel = formatCallDuration(durationSeconds);
   const visionLabel = watchSource === 'camera' ? 'Cam' : watchSource === 'screen' ? 'Watch' : null;
   const isCollapsed = panelState.collapsed;
+  const personaAccentText = getReadablePersonaAccentColor(persona.avatarColor);
 
   const muteAriaLabel = pushToTalkEnabled
     ? isPttHolding
@@ -394,7 +396,10 @@ export function ActiveCallMiniPanel({
                 />
               </div>
 
-              <span className="max-w-[120px] truncate text-xs font-semibold leading-tight text-[#F2F3F5]">
+              <span
+                style={{ color: personaAccentText }}
+                className="max-w-[120px] truncate text-xs font-semibold leading-tight"
+              >
                 {persona.name}
               </span>
 
@@ -489,7 +494,10 @@ export function ActiveCallMiniPanel({
 
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5">
-                    <span className="truncate text-sm font-semibold leading-tight text-[#F2F3F5]">
+                    <span
+                      style={{ color: personaAccentText }}
+                      className="truncate text-sm font-semibold leading-tight"
+                    >
                       {persona.name}
                     </span>
                     {visionLabel && (
@@ -762,7 +770,10 @@ export function ActiveCallMiniPanel({
 
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5">
-              <span className="truncate text-xs font-semibold leading-tight text-[#F2F3F5]">
+              <span
+                style={{ color: personaAccentText }}
+                className="truncate text-xs font-semibold leading-tight"
+              >
                 {persona.name}
               </span>
               {visionLabel && (
