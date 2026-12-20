@@ -5335,6 +5335,8 @@ export default function App() {
                       : null
                   }
                   onChangeVisionCadence={liveCall.setVisionCadenceSec}
+                  visionCropRect={isDuplexMode ? null : liveCall.visionCropRect}
+                  onChangeVisionCropRect={isDuplexMode ? undefined : liveCall.setVisionCropRect}
                   isDockedRight={isVisionSplitActive}
                   onToggleDockRight={handleToggleVisionDock}
                   onSwitchScreen={() => void switchWatchScreen()}

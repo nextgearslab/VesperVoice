@@ -2,6 +2,33 @@ export const MAX_VISION_DIMENSION = 768;
 export const VISION_JPEG_QUALITY = 0.75;
 export const THUMBNAIL_MAX_DIMENSION = 180;
 export const WATCH_SCREEN_INTERVAL_MS = 8000; // 0.125 FPS (1 frame every 8 seconds)
+export const MIN_VISION_CROP_SIZE = 0.1;
+
+export type NormalizedCropRect = {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+};
+
+export interface RenderedMediaContentRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export interface CropSourcePixels {
+  sx: number;
+  sy: number;
+  sw: number;
+  sh: number;
+}
+
+export interface PointerPoint {
+  x: number;
+  y: number;
+}
 
 export const LIVE_VISION_CADENCE_OPTIONS = [8, 4, 2] as const;
 export type LiveVisionCadenceSec = 8 | 4 | 2;
@@ -447,14 +474,162 @@ export function computeScaledDimensions(
   };
 }
 
+/**
+ * Computes the exact rendered media rectangle ({ left, top, width, height }) inside
+ * an `object-contain` container, accounting for letterbox/pillarbox bars.
+ */
+export function getRenderedMediaContentRect(
+  containerW: number,
+  containerH: number,
+  mediaW: number,
+  mediaH: number
+): RenderedMediaContentRect {
+  if (
+    !Number.isFinite(containerW) ||
+    !Number.isFinite(containerH) ||
+    !Number.isFinite(mediaW) ||
+    !Number.isFinite(mediaH) ||
+    containerW <= 0 ||
+    containerH <= 0 ||
+    mediaW <= 0 ||
+    mediaH <= 0
+  ) {
+    return { left: 0, top: 0, width: 0, height: 0 };
+  }
+
+  const containerAspect = containerW / containerH;
+  const mediaAspect = mediaW / mediaH;
+
+  if (mediaAspect > containerAspect) {
+    const width = containerW;
+    const height = containerW / mediaAspect;
+    return {
+      left: 0,
+      top: (containerH - height) / 2,
+      width,
+      height,
+    };
+  }
+
+  const height = containerH;
+  const width = containerH * mediaAspect;
+  return {
+    left: (containerW - width) / 2,
+    top: 0,
+    width,
+    height,
+  };
+}
+
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(1, value));
+}
+
+/**
+ * Clamps pointer drag endpoints strictly inside `contentRect`, normalizes to 0..1,
+ * and rejects crops smaller than `minSize` (default 10% width or height).
+ */
+export function normalizePointerCropRect(
+  startPt: PointerPoint,
+  endPt: PointerPoint,
+  contentRect: RenderedMediaContentRect,
+  minSize = MIN_VISION_CROP_SIZE
+): NormalizedCropRect | null {
+  if (
+    !Number.isFinite(contentRect.width) ||
+    !Number.isFinite(contentRect.height) ||
+    !Number.isFinite(contentRect.left) ||
+    !Number.isFinite(contentRect.top) ||
+    contentRect.width <= 0 ||
+    contentRect.height <= 0 ||
+    !Number.isFinite(startPt.x) ||
+    !Number.isFinite(startPt.y) ||
+    !Number.isFinite(endPt.x) ||
+    !Number.isFinite(endPt.y)
+  ) {
+    return null;
+  }
+
+  const minX = contentRect.left;
+  const maxX = contentRect.left + contentRect.width;
+  const minY = contentRect.top;
+  const maxY = contentRect.top + contentRect.height;
+
+  const x1 = Math.max(minX, Math.min(maxX, startPt.x));
+  const y1 = Math.max(minY, Math.min(maxY, startPt.y));
+  const x2 = Math.max(minX, Math.min(maxX, endPt.x));
+  const y2 = Math.max(minY, Math.min(maxY, endPt.y));
+
+  const x = clamp01((Math.min(x1, x2) - contentRect.left) / contentRect.width);
+  const y = clamp01((Math.min(y1, y2) - contentRect.top) / contentRect.height);
+  const w = Math.max(0, Math.min(1 - x, Math.abs(x2 - x1) / contentRect.width));
+  const h = Math.max(0, Math.min(1 - y, Math.abs(y2 - y1) / contentRect.height));
+
+  const safeMin =
+    Number.isFinite(minSize) && minSize > 0 ? Math.min(1, minSize) : MIN_VISION_CROP_SIZE;
+  if (w < safeMin || h < safeMin) {
+    return null;
+  }
+
+  return { x, y, w, h };
+}
+
+/**
+ * Converts an optional normalized crop rect (0..1) into integer source pixels
+ * strictly clamped within `videoW × videoH`.
+ */
+export function resolveCropSourcePixels(
+  videoW: number,
+  videoH: number,
+  cropRect?: NormalizedCropRect | null
+): CropSourcePixels {
+  const safeW = Math.max(1, Math.round(Number.isFinite(videoW) ? videoW : 1));
+  const safeH = Math.max(1, Math.round(Number.isFinite(videoH) ? videoH : 1));
+
+  if (!cropRect) {
+    return { sx: 0, sy: 0, sw: safeW, sh: safeH };
+  }
+
+  const x1 = clamp01(cropRect.x);
+  const y1 = clamp01(cropRect.y);
+  const x2 = clamp01(cropRect.x + (Number.isFinite(cropRect.w) ? cropRect.w : 0));
+  const y2 = clamp01(cropRect.y + (Number.isFinite(cropRect.h) ? cropRect.h : 0));
+
+  if (x2 <= x1 || y2 <= y1) {
+    return { sx: 0, sy: 0, sw: safeW, sh: safeH };
+  }
+
+  const sx = Math.max(0, Math.min(safeW - 1, Math.floor(x1 * safeW)));
+  const sy = Math.max(0, Math.min(safeH - 1, Math.floor(y1 * safeH)));
+  const sw = Math.max(1, Math.min(safeW - sx, Math.round((x2 - x1) * safeW)));
+  const sh = Math.max(1, Math.min(safeH - sy, Math.round((y2 - y1) * safeH)));
+
+  return { sx, sy, sw, sh };
+}
+
+/**
+ * Computes output dimensions for a cropped source region, preserving aspect ratio
+ * with `max(width, height) <= maxDim` and never upscaling smaller crops.
+ */
+export function computeCroppedOutputDimensions(
+  sw: number,
+  sh: number,
+  maxDim = MAX_VISION_DIMENSION
+): ScaledDimensions {
+  return computeScaledDimensions(sw, sh, maxDim);
+}
+
 function drawScaledJpegDataUrl(
   source: CanvasImageSource,
   srcWidth: number,
   srcHeight: number,
   maxDimension: number,
-  quality: number
+  quality: number,
+  cropRect?: NormalizedCropRect | null
 ): { dataUrl: string; width: number; height: number } {
-  const { width, height } = computeScaledDimensions(srcWidth, srcHeight, maxDimension);
+  const { sx, sy, sw, sh } = resolveCropSourcePixels(srcWidth, srcHeight, cropRect);
+  const { width, height } = computeCroppedOutputDimensions(sw, sh, maxDimension);
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
@@ -462,7 +637,7 @@ function drawScaledJpegDataUrl(
   if (!ctx) {
     throw new Error('Canvas 2D context is unavailable.');
   }
-  ctx.drawImage(source, 0, 0, width, height);
+  ctx.drawImage(source, sx, sy, sw, sh, 0, 0, width, height);
   const dataUrl = canvas.toDataURL('image/jpeg', quality);
   return { dataUrl, width, height };
 }
@@ -476,16 +651,25 @@ function encodeSourceToVisionFrame(
   source: CanvasImageSource,
   srcWidth: number,
   srcHeight: number,
-  quality = VISION_JPEG_QUALITY
+  quality = VISION_JPEG_QUALITY,
+  cropRect?: NormalizedCropRect | null
 ): CapturedVisionFrame {
   const full = drawScaledJpegDataUrl(
     source,
     srcWidth,
     srcHeight,
     MAX_VISION_DIMENSION,
-    quality
+    quality,
+    cropRect
   );
-  const thumb = drawScaledJpegDataUrl(source, srcWidth, srcHeight, THUMBNAIL_MAX_DIMENSION, 0.65);
+  const thumb = drawScaledJpegDataUrl(
+    source,
+    srcWidth,
+    srcHeight,
+    THUMBNAIL_MAX_DIMENSION,
+    0.65,
+    cropRect
+  );
   const base64 = stripDataUrlPrefix(full.dataUrl);
   return {
     base64,
@@ -598,6 +782,7 @@ interface WatchRuntimeOptions {
   ) => void;
   onFrameSkipped?: (info: VisionFrameSkippedInfo) => void;
   onStopped: () => void;
+  getCropRect?: () => NormalizedCropRect | null;
   intervalMs: number;
   quality: number;
 }
@@ -668,7 +853,10 @@ export class ScreenWatchController {
   private totalSkipped = 0;
   private forceNextFrameFlag = false;
 
-  private sampleVideoLuma(video: HTMLVideoElement): Uint8Array | null {
+  private sampleVideoLuma(
+    video: HTMLVideoElement,
+    cropRect?: NormalizedCropRect | null
+  ): Uint8Array | null {
     if (!this.diffCanvas) {
       const canvas = document.createElement('canvas');
       canvas.width = VISION_DIFF_WIDTH;
@@ -679,9 +867,34 @@ export class ScreenWatchController {
     if (!this.diffCtx) {
       return null;
     }
-    this.diffCtx.drawImage(video, 0, 0, VISION_DIFF_WIDTH, VISION_DIFF_HEIGHT);
+    const { sx, sy, sw, sh } = resolveCropSourcePixels(
+      video.videoWidth,
+      video.videoHeight,
+      cropRect
+    );
+    this.diffCtx.drawImage(video, sx, sy, sw, sh, 0, 0, VISION_DIFF_WIDTH, VISION_DIFF_HEIGHT);
     const imageData = this.diffCtx.getImageData(0, 0, VISION_DIFF_WIDTH, VISION_DIFF_HEIGHT);
     return rgbaToLuma(imageData.data);
+  }
+
+  /**
+   * Synchronously encodes a single frame from the active watch video element,
+   * optionally applying the current crop region. Returns null if no stream is active.
+   */
+  captureCurrentFrame(
+    cropRect?: NormalizedCropRect | null,
+    quality = this.activeOptions?.quality ?? VISION_JPEG_QUALITY
+  ): CapturedVisionFrame | null {
+    if (!this.video || this.video.videoWidth === 0 || this.video.videoHeight === 0) {
+      return null;
+    }
+    return encodeSourceToVisionFrame(
+      this.video,
+      this.video.videoWidth,
+      this.video.videoHeight,
+      quality,
+      cropRect
+    );
   }
 
   /**
@@ -814,12 +1027,14 @@ export class ScreenWatchController {
         this.disposeDetachedMedia(video, stream);
         return false;
       }
-      const initialLuma = this.sampleVideoLuma(video);
+      const initialCrop = runtime.getCropRect?.() ?? null;
+      const initialLuma = this.sampleVideoLuma(video, initialCrop);
       const firstFrame = encodeSourceToVisionFrame(
         video,
         video.videoWidth,
         video.videoHeight,
-        runtime.quality
+        runtime.quality,
+        initialCrop
       );
       this.lastSentLuma = initialLuma;
       this.consecutiveSkips = 0;
@@ -848,7 +1063,8 @@ export class ScreenWatchController {
         return;
       }
       try {
-        const nextLuma = this.sampleVideoLuma(this.video);
+        const cropRect = this.activeOptions?.getCropRect?.() ?? runtime.getCropRect?.() ?? null;
+        const nextLuma = this.sampleVideoLuma(this.video, cropRect);
         if (nextLuma) {
           const activeIntervalMs = this.activeOptions?.intervalMs ?? runtime.intervalMs;
           const intervalSec = Math.round(activeIntervalMs / 1000);
@@ -881,7 +1097,8 @@ export class ScreenWatchController {
             this.video,
             this.video.videoWidth,
             this.video.videoHeight,
-            runtime.quality
+            runtime.quality,
+            cropRect
           );
           this.lastSentLuma = nextLuma;
           this.consecutiveSkips = 0;
@@ -894,7 +1111,8 @@ export class ScreenWatchController {
           this.video,
           this.video.videoWidth,
           this.video.videoHeight,
-          runtime.quality
+          runtime.quality,
+          cropRect
         );
         this.consecutiveSkips = 0;
         this.forceNextFrameFlag = false;
@@ -917,6 +1135,7 @@ export class ScreenWatchController {
     ) => void;
     onFrameSkipped?: (info: VisionFrameSkippedInfo) => void;
     onStopped: () => void;
+    getCropRect?: () => NormalizedCropRect | null;
     intervalMs?: number;
     quality?: number;
     source?: VisionWatchSource;
@@ -949,6 +1168,7 @@ export class ScreenWatchController {
         onFrame: options.onFrame,
         onFrameSkipped: options.onFrameSkipped,
         onStopped: options.onStopped,
+        getCropRect: options.getCropRect,
         intervalMs,
         quality,
       },

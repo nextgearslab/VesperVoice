@@ -56,6 +56,7 @@ import {
 import type {
   CameraFacingMode,
   LiveVisionCadenceSec,
+  NormalizedCropRect,
   TransmittedVisionFrame,
   VisionWatchSource,
 } from '../utils/imageFrame';
@@ -210,6 +211,8 @@ export interface UseLiveVoiceCallResult {
   watchNextFrameSeconds: number | null;
   visionCadenceSec: LiveVisionCadenceSec;
   setVisionCadenceSec: (nextSec: LiveVisionCadenceSec) => void;
+  visionCropRect: NormalizedCropRect | null;
+  setVisionCropRect: (next: NormalizedCropRect | null) => void;
   activityEvents: ActivityEvent[];
   errorMessage: string | null;
   startCall: (personaOverride?: Persona) => Promise<void>;
@@ -330,6 +333,7 @@ export function useLiveVoiceCall({
   const [visionCadenceSec, setVisionCadenceSecState] = useState<LiveVisionCadenceSec>(() =>
     loadLiveVisionCadence()
   );
+  const [visionCropRect, setVisionCropRectState] = useState<NormalizedCropRect | null>(null);
   const [activityEvents, setActivityEvents] = useState<ActivityEvent[]>([]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -414,6 +418,8 @@ export function useLiveVoiceCall({
   const watchNextFrameAtRef = useRef<number | null>(null);
   const visionCadenceSecRef = useRef<LiveVisionCadenceSec>(visionCadenceSec);
   visionCadenceSecRef.current = visionCadenceSec;
+  const visionCropRectRef = useRef<NormalizedCropRect | null>(visionCropRect);
+  visionCropRectRef.current = visionCropRect;
   const visionTransitionSourceRef = useRef<VisionWatchSource | null>(null);
   const frameSeqRef = useRef(0);
   const cameraFacingModeRef = useRef<CameraFacingMode>('user');
@@ -953,12 +959,40 @@ export function useLiveVoiceCall({
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, [requestWakeLock]);
 
+  const setVisionCropRect = useCallback(
+    (next: NormalizedCropRect | null) => {
+      const prev = visionCropRectRef.current;
+      const changed =
+        prev === null
+          ? next !== null
+          : next === null ||
+            prev.x !== next.x ||
+            prev.y !== next.y ||
+            prev.w !== next.w ||
+            prev.h !== next.h;
+      visionCropRectRef.current = next;
+      setVisionCropRectState(next);
+      if (changed) {
+        screenWatchRef.current?.forceNextFrame();
+        if (screenWatchRef.current?.isWatching() && callActiveRef.current) {
+          logActivityEvent(
+            'vision',
+            next ? 'Vision crop region updated' : 'Vision crop region reset'
+          );
+        }
+      }
+    },
+    [logActivityEvent]
+  );
+
   const clearWatchUiState = useCallback(() => {
     setWatchSource(null);
     setWatchStream(null);
     setWatchTrackLabel('');
     setLastSentFrame(null);
     setSkippedVisionFrames(0);
+    visionCropRectRef.current = null;
+    setVisionCropRectState(null);
     stopWatchCountdown();
   }, [stopWatchCountdown]);
 
@@ -2319,6 +2353,23 @@ export function useLiveVoiceCall({
       return false;
     }
     try {
+      const controller = screenWatchRef.current;
+      const activeCrop = visionCropRectRef.current;
+      if (controller?.isWatching()) {
+        const activeFrame = controller.captureCurrentFrame(activeCrop);
+        if (activeFrame) {
+          const sourceLabel = controller.getSource() === 'camera' ? 'camera' : 'screen';
+          return sendImageFrame(activeFrame.base64, {
+            thumbnailDataUrl: activeFrame.thumbnailDataUrl,
+            fullDataUrl: activeFrame.dataUrl,
+            captionLabel: activeCrop
+              ? `Snapped ${sourceLabel} (cropped)`
+              : `Snapped ${sourceLabel}`,
+            dimensionsLabel: `${activeFrame.width}×${activeFrame.height} JPEG`,
+          });
+        }
+      }
+
       const frame = await captureSingleScreenFrame();
       return sendImageFrame(frame.base64, {
         thumbnailDataUrl: frame.thumbnailDataUrl,
@@ -2371,6 +2422,7 @@ export function useLiveVoiceCall({
           source,
           facingMode,
           intervalMs: activeCadenceSec * 1000,
+          getCropRect: () => visionCropRectRef.current,
           onFrame: (frame, isFirstFrame) => {
             resetWatchCountdown();
             const sent = sendImageFrame(
@@ -2494,6 +2546,9 @@ export function useLiveVoiceCall({
         clearWatchUiState();
         return;
       }
+      visionCropRectRef.current = null;
+      setVisionCropRectState(null);
+      controller.forceNextFrame();
       setWatchStream(controller.getStream());
       setWatchTrackLabel(controller.getTrackLabel());
       logActivityEvent('vision', 'Switched shared screen/window', controller.getTrackLabel() || undefined);
@@ -2545,6 +2600,9 @@ export function useLiveVoiceCall({
         clearWatchUiState();
         return;
       }
+      visionCropRectRef.current = null;
+      setVisionCropRectState(null);
+      controller.forceNextFrame();
       cameraFacingModeRef.current = nextFacing;
       setCameraFacingMode(nextFacing);
       setWatchStream(controller.getStream());
@@ -2665,6 +2723,8 @@ export function useLiveVoiceCall({
     watchNextFrameSeconds,
     visionCadenceSec,
     setVisionCadenceSec,
+    visionCropRect,
+    setVisionCropRect,
     activityEvents,
     errorMessage,
     startCall,

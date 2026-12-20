@@ -4,11 +4,13 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Crop,
   Eye,
   Maximize2,
   Monitor,
   PanelRight,
   RefreshCw,
+  RotateCcw,
   Rows2,
   Square,
   SwitchCamera,
@@ -26,7 +28,9 @@ import {
   formatByteSizeKb,
   formatVisionSkippedSummary,
   formatVisionZoomPercent,
+  getRenderedMediaContentRect,
   LIVE_VISION_CADENCE_OPTIONS,
+  normalizePointerCropRect,
   stepVisionZoom,
   VISION_ZOOM_MAX,
   VISION_ZOOM_MIN,
@@ -35,6 +39,9 @@ import {
 import type {
   CameraFacingMode,
   LiveVisionCadenceSec,
+  NormalizedCropRect,
+  PointerPoint,
+  RenderedMediaContentRect,
   TransmittedVisionFrame,
   VisionPanOffset,
   VisionWatchSource,
@@ -67,6 +74,8 @@ interface VisionPreviewStageProps {
   voiceMode: VoiceEngineMode;
   watchNextFrameSeconds: number | null;
   visionCadenceSec?: LiveVisionCadenceSec;
+  visionCropRect?: NormalizedCropRect | null;
+  onChangeVisionCropRect?: (next: NormalizedCropRect | null) => void;
   isCallActive?: boolean;
   sessionStartedAtMs?: number | null;
   lastCompressionAtMs?: number | null;
@@ -97,6 +106,8 @@ export function VisionPreviewStage({
   voiceMode,
   watchNextFrameSeconds,
   visionCadenceSec = DEFAULT_LIVE_VISION_CADENCE_SEC,
+  visionCropRect = null,
+  onChangeVisionCropRect,
   isCallActive = true,
   sessionStartedAtMs = null,
   lastCompressionAtMs = null,
@@ -118,9 +129,26 @@ export function VisionPreviewStage({
   const [zoom, setZoom] = useState<number>(VISION_ZOOM_MIN);
   const [pan, setPan] = useState<VisionPanOffset>({ x: 0, y: 0 });
   const [isInteracting, setIsInteracting] = useState(false);
+  const [isCropMode, setIsCropMode] = useState(false);
+  const [cropDraft, setCropDraft] = useState<{
+    rect: NormalizedCropRect;
+    isValidSize: boolean;
+  } | null>(null);
+  const [liveContentRect, setLiveContentRect] = useState<RenderedMediaContentRect>({
+    left: 0,
+    top: 0,
+    width: 0,
+    height: 0,
+  });
 
   const modalTitleId = useId();
+  const inlineBodyRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const cropDragRef = useRef<{
+    pointerId: number;
+    startPt: PointerPoint;
+    contentRect: RenderedMediaContentRect;
+  } | null>(null);
   const modalVideoRef = useRef<HTMLVideoElement | null>(null);
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -141,8 +169,207 @@ export function VisionPreviewStage({
   const backdropPressedOutsideRef = useRef(false);
 
   const isDuplex = voiceMode === 'duplex1';
+  const canCropLive = !isDuplex && Boolean(onChangeVisionCropRect);
   const isCamera = watchSource === 'camera';
   const shouldMirrorLive = isCamera && cameraFacingMode === 'user';
+
+  const measureLiveContentRect = useCallback((): RenderedMediaContentRect => {
+    const container = inlineBodyRef.current;
+    const video = videoRef.current;
+    if (!container || !video) {
+      const empty = { left: 0, top: 0, width: 0, height: 0 };
+      setLiveContentRect(empty);
+      return empty;
+    }
+    const containerBox = container.getBoundingClientRect();
+    const videoBox = video.getBoundingClientRect();
+    const mediaW = video.videoWidth;
+    const mediaH = video.videoHeight;
+    const inner = getRenderedMediaContentRect(videoBox.width, videoBox.height, mediaW, mediaH);
+    const measured: RenderedMediaContentRect =
+      inner.width > 0 && inner.height > 0
+        ? {
+            left: videoBox.left - containerBox.left + inner.left,
+            top: videoBox.top - containerBox.top + inner.top,
+            width: inner.width,
+            height: inner.height,
+          }
+        : { left: 0, top: 0, width: 0, height: 0 };
+    setLiveContentRect((prev) =>
+      Math.abs(prev.left - measured.left) < 0.5 &&
+      Math.abs(prev.top - measured.top) < 0.5 &&
+      Math.abs(prev.width - measured.width) < 0.5 &&
+      Math.abs(prev.height - measured.height) < 0.5
+        ? prev
+        : measured
+    );
+    return measured;
+  }, []);
+
+  // Re-measure exact object-contain video rectangle on resize (e.g. Dock Right divider drag)
+  useEffect(() => {
+    if (effectiveMinimized || isExpanded || viewMode !== 'live') return;
+    if (!visionCropRect && !isCropMode) return;
+    measureLiveContentRect();
+    const container = inlineBodyRef.current;
+    if (!container || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      measureLiveContentRect();
+    });
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [
+    effectiveMinimized,
+    isCropMode,
+    isDockedRight,
+    isExpanded,
+    measureLiveContentRect,
+    viewMode,
+    visionCropRect,
+    watchStream,
+  ]);
+
+  // Esc cancels crop drag mode cleanly
+  useEffect(() => {
+    if (!isCropMode) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        cropDragRef.current = null;
+        setCropDraft(null);
+        setIsCropMode(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isCropMode]);
+
+  // Exit crop mode cleanly when switching to AI Frame, Duplex 1, or fullscreen viewer
+  useEffect(() => {
+    if (!canCropLive || viewMode !== 'live' || isExpanded) {
+      cropDragRef.current = null;
+      setCropDraft(null);
+      setIsCropMode(false);
+    }
+  }, [canCropLive, isExpanded, viewMode]);
+
+  const toContainerPoint = useCallback((clientX: number, clientY: number): PointerPoint => {
+    const container = inlineBodyRef.current;
+    if (!container) return { x: 0, y: 0 };
+    const box = container.getBoundingClientRect();
+    return { x: clientX - box.left, y: clientY - box.top };
+  }, []);
+
+  const handleCropPointerDown = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (!isCropMode || viewMode !== 'live' || !onChangeVisionCropRect) return;
+      if (event.button !== 0 && event.pointerType === 'mouse') return;
+      event.preventDefault();
+      event.stopPropagation();
+      const contentRect = measureLiveContentRect();
+      if (contentRect.width <= 0 || contentRect.height <= 0) return;
+      const startPt = toContainerPoint(event.clientX, event.clientY);
+      cropDragRef.current = {
+        pointerId: event.pointerId,
+        startPt,
+        contentRect,
+      };
+      setCropDraft(null);
+      try {
+        event.currentTarget.setPointerCapture(event.pointerId);
+      } catch {
+        // Ignore capture errors on synthetic events
+      }
+    },
+    [isCropMode, measureLiveContentRect, onChangeVisionCropRect, toContainerPoint, viewMode]
+  );
+
+  const handleCropPointerMove = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      const drag = cropDragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const endPt = toContainerPoint(event.clientX, event.clientY);
+      const previewRect = normalizePointerCropRect(drag.startPt, endPt, drag.contentRect, 0.001);
+      if (!previewRect) {
+        setCropDraft(null);
+        return;
+      }
+      const validRect = normalizePointerCropRect(drag.startPt, endPt, drag.contentRect);
+      setCropDraft({
+        rect: previewRect,
+        isValidSize: validRect !== null,
+      });
+    },
+    [toContainerPoint]
+  );
+
+  const handleCropPointerUp = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      const drag = cropDragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      event.preventDefault();
+      event.stopPropagation();
+      cropDragRef.current = null;
+      setCropDraft(null);
+      try {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      } catch {
+        // Ignore release errors on synthetic events
+      }
+      if (event.type === 'pointercancel') {
+        return;
+      }
+      const endPt = toContainerPoint(event.clientX, event.clientY);
+      const rawCrop = normalizePointerCropRect(drag.startPt, endPt, drag.contentRect);
+      if (rawCrop && onChangeVisionCropRect) {
+        const finalCrop: NormalizedCropRect = shouldMirrorLive
+          ? {
+              x: Math.max(0, Math.min(1 - rawCrop.w, 1 - rawCrop.x - rawCrop.w)),
+              y: rawCrop.y,
+              w: rawCrop.w,
+              h: rawCrop.h,
+            }
+          : rawCrop;
+        onChangeVisionCropRect(finalCrop);
+        setIsCropMode(false);
+      }
+    },
+    [onChangeVisionCropRect, shouldMirrorLive, toContainerPoint]
+  );
+
+  const handleToggleCropMode = useCallback(() => {
+    if (!canCropLive) return;
+    setIsMinimized(false);
+    if (isCropMode) {
+      cropDragRef.current = null;
+      setCropDraft(null);
+      setIsCropMode(false);
+      return;
+    }
+    setViewMode('live');
+    setSelectedFrameId(null);
+    setIsCropMode(true);
+  }, [canCropLive, isCropMode]);
+
+  const handleResetCrop = useCallback(() => {
+    cropDragRef.current = null;
+    setCropDraft(null);
+    setIsCropMode(false);
+    onChangeVisionCropRect?.(null);
+  }, [onChangeVisionCropRect]);
+
+  const lockedDisplayCrop: NormalizedCropRect | null = visionCropRect
+    ? shouldMirrorLive
+      ? {
+          x: Math.max(0, Math.min(1 - visionCropRect.w, 1 - visionCropRect.x - visionCropRect.w)),
+          y: visionCropRect.y,
+          w: visionCropRect.w,
+          h: visionCropRect.h,
+        }
+      : visionCropRect
+    : null;
   const resolvedSelection = resolveSelectedVisionFrame(visionFrames, selectedFrameId);
   const activeHistoryFrame = resolvedSelection.frame;
   const isInspectingHistory =
@@ -864,6 +1091,47 @@ export function VisionPreviewStage({
               </button>
             )}
 
+            {/* Live 1 OBS-style Crop / Focus Region Controls (hidden in Duplex 1) */}
+            {canCropLive && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleToggleCropMode}
+                  aria-pressed={isCropMode}
+                  data-testid="vision-crop-toggle"
+                  aria-label={isCropMode ? 'Cancel crop selection' : 'Crop focus region'}
+                  title={
+                    isCropMode
+                      ? 'Drag a rectangle on Live Video to focus (Esc to cancel)'
+                      : 'Crop / zoom the outgoing 768px AI frame onto a region (0 extra tokens)'
+                  }
+                  className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
+                    isCropMode
+                      ? 'border-[#57F287]/60 bg-[#14261B] text-[#8FE8AE] hover:bg-[#1B3324]'
+                      : visionCropRect
+                        ? 'border-[#23A55A]/45 bg-[#14261B]/65 text-[#B8F5CC] hover:bg-[#1B3324]'
+                        : 'border-hairline bg-elevated text-[#DBDEE1] hover:bg-elevated-2 hover:text-white'
+                  }`}
+                >
+                  <Crop className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  <span>{isCropMode ? 'Cropping' : 'Crop'}</span>
+                </button>
+                {visionCropRect && (
+                  <button
+                    type="button"
+                    onClick={handleResetCrop}
+                    data-testid="vision-crop-reset"
+                    aria-label="Reset crop region"
+                    title="Reset crop back to full frame"
+                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2]"
+                  >
+                    <RotateCcw className="h-3 w-3 shrink-0 text-[#949BA4]" aria-hidden="true" />
+                    <span>Reset Crop</span>
+                  </button>
+                )}
+              </>
+            )}
+
             {/* Expand Fullscreen Lightbox */}
             <button
               type="button"
@@ -969,21 +1237,43 @@ export function VisionPreviewStage({
         {!effectiveMinimized && (
           <>
             <div
-              role="button"
+              ref={inlineBodyRef}
+              role={isCropMode && viewMode === 'live' ? 'region' : 'button'}
               tabIndex={0}
-              onClick={openFullscreen}
+              onClick={() => {
+                if (isCropMode && viewMode === 'live') return;
+                openFullscreen();
+              }}
               onKeyDown={(e) => {
+                if (isCropMode && viewMode === 'live') return;
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault();
                   openFullscreen();
                 }
               }}
-              aria-label="Click to expand fullscreen viewer"
+              onPointerDown={handleCropPointerDown}
+              onPointerMove={handleCropPointerMove}
+              onPointerUp={handleCropPointerUp}
+              onPointerCancel={handleCropPointerUp}
+              aria-label={
+                isCropMode && viewMode === 'live'
+                  ? 'Drag a rectangle on the video to set crop region'
+                  : 'Click to expand fullscreen viewer'
+              }
               data-testid="vision-preview-body"
+              data-crop-mode={isCropMode && viewMode === 'live' ? 'true' : 'false'}
               className={
                 isDockedRight
-                  ? 'group relative flex min-h-0 w-full flex-1 cursor-zoom-in items-center justify-center overflow-hidden bg-[#0D0E10] p-3 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]'
-                  : 'group relative flex h-44 sm:h-56 max-h-[240px] w-full cursor-zoom-in items-center justify-center bg-[#0D0E10] p-2 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]'
+                  ? `group relative flex min-h-0 w-full flex-1 items-center justify-center overflow-hidden bg-[#0D0E10] p-3 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2] ${
+                      isCropMode && viewMode === 'live'
+                        ? 'cursor-crosshair touch-none select-none'
+                        : 'cursor-zoom-in'
+                    }`
+                  : `group relative flex h-44 sm:h-56 max-h-[240px] w-full items-center justify-center bg-[#0D0E10] p-2 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2] ${
+                      isCropMode && viewMode === 'live'
+                        ? 'cursor-crosshair touch-none select-none'
+                        : 'cursor-zoom-in'
+                    }`
               }
             >
               {viewMode === 'live' ? (
@@ -992,8 +1282,10 @@ export function VisionPreviewStage({
                   autoPlay
                   playsInline
                   muted
+                  onLoadedMetadata={measureLiveContentRect}
+                  onResize={measureLiveContentRect}
                   data-testid="vision-live-video"
-                  className={`block h-full w-full rounded-lg object-contain ${
+                  className={`pointer-events-none block h-full w-full rounded-lg object-contain ${
                     shouldMirrorLive ? '-scale-x-100' : ''
                   }`}
                 />
@@ -1012,6 +1304,63 @@ export function VisionPreviewStage({
                 />
               ) : (
                 <div className="text-xs text-[#80848E]">Waiting for first transmitted JPEG frame...</div>
+              )}
+
+              {/* Crop / Focus Region Overlay strictly aligned to rendered object-contain video rect */}
+              {viewMode === 'live' &&
+                liveContentRect.width > 0 &&
+                liveContentRect.height > 0 &&
+                (cropDraft || lockedDisplayCrop) && (
+                  <div
+                    aria-hidden="true"
+                    data-testid="vision-crop-overlay-container"
+                    className="pointer-events-none absolute overflow-hidden rounded-lg"
+                    style={{
+                      left: `${liveContentRect.left}px`,
+                      top: `${liveContentRect.top}px`,
+                      width: `${liveContentRect.width}px`,
+                      height: `${liveContentRect.height}px`,
+                    }}
+                  >
+                    {cropDraft ? (
+                      <div
+                        data-testid="vision-crop-selection-box"
+                        className={`absolute rounded-[3px] ${
+                          cropDraft.isValidSize
+                            ? 'border-2 border-[#57F287] shadow-[0_0_0_9999px_rgba(0,0,0,0.58)]'
+                            : 'border-2 border-dashed border-[#F0B232] shadow-[0_0_0_9999px_rgba(0,0,0,0.45)]'
+                        }`}
+                        style={{
+                          left: `${cropDraft.rect.x * 100}%`,
+                          top: `${cropDraft.rect.y * 100}%`,
+                          width: `${cropDraft.rect.w * 100}%`,
+                          height: `${cropDraft.rect.h * 100}%`,
+                        }}
+                      />
+                    ) : lockedDisplayCrop ? (
+                      <div
+                        data-testid="vision-crop-locked-box"
+                        className="absolute rounded-[3px] border border-[#57F287]/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.42)] ring-1 ring-black/40"
+                        style={{
+                          left: `${lockedDisplayCrop.x * 100}%`,
+                          top: `${lockedDisplayCrop.y * 100}%`,
+                          width: `${lockedDisplayCrop.w * 100}%`,
+                          height: `${lockedDisplayCrop.h * 100}%`,
+                        }}
+                      />
+                    ) : null}
+                  </div>
+                )}
+
+              {/* Crop drag instruction pill */}
+              {isCropMode && viewMode === 'live' && (
+                <div
+                  data-testid="vision-crop-hint"
+                  className="pointer-events-none absolute bottom-2.5 left-3 inline-flex items-center gap-1.5 rounded-full border border-[#57F287]/50 bg-[#14261B]/92 px-2.5 py-1 text-[10px] font-medium text-[#B8F5CC] backdrop-blur-md"
+                >
+                  <Crop className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  <span>Drag to focus · Esc cancels</span>
+                </div>
               )}
 
               {/* Overlay Metadata Pill: Frame-sent pulse + exact dimensions + KB size */}
@@ -1055,6 +1404,26 @@ export function VisionPreviewStage({
                       ? 'Inspecting Past AI Frame'
                       : 'Exact 768px JPEG Sent to AI'}
                 </span>
+                {viewMode === 'live' && visionCropRect && canCropLive && (
+                  <span
+                    data-testid="vision-cropped-pill"
+                    className="inline-flex items-center gap-1 rounded-md border border-[#23A55A]/50 bg-[#14261B]/90 px-2 py-0.5 text-[10px] font-medium text-[#8FE8AE] backdrop-blur-md"
+                  >
+                    <Crop className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                    <span>Cropped</span>
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleResetCrop();
+                      }}
+                      className="ml-0.5 rounded px-1 text-[#DBDEE1] underline decoration-white/30 underline-offset-2 transition-colors hover:text-white"
+                    >
+                      Reset
+                    </button>
+                  </span>
+                )}
                 {viewMode === 'ai-frame' &&
                   renderContextBadge(activeFrameContextState, 'vision-inline-context-badge')}
                 {isInspectingHistory && (
@@ -1075,10 +1444,12 @@ export function VisionPreviewStage({
               </div>
 
               {/* Subtle hover affordance pill on desktop */}
-              <div className="pointer-events-none absolute top-2.5 right-3 hidden items-center gap-1 rounded-md border border-hairline/80 bg-canvas/80 px-2 py-0.5 text-[10px] font-medium text-[#DBDEE1] opacity-0 backdrop-blur-md transition-opacity duration-150 group-hover:opacity-100 group-focus-visible:opacity-100 sm:inline-flex">
-                <Maximize2 className="h-2.5 w-2.5 text-[#949BA4]" aria-hidden="true" />
-                <span>Click to expand</span>
-              </div>
+              {!(isCropMode && viewMode === 'live') && (
+                <div className="pointer-events-none absolute top-2.5 right-3 hidden items-center gap-1 rounded-md border border-hairline/80 bg-canvas/80 px-2 py-0.5 text-[10px] font-medium text-[#DBDEE1] opacity-0 backdrop-blur-md transition-opacity duration-150 group-hover:opacity-100 group-focus-visible:opacity-100 sm:inline-flex">
+                  <Maximize2 className="h-2.5 w-2.5 text-[#949BA4]" aria-hidden="true" />
+                  <span>Click to expand</span>
+                </div>
+              )}
             </div>
 
             {/* Sleek Collapsible Horizontal Filmstrip Below AI Frame */}
