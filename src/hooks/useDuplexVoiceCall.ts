@@ -25,6 +25,7 @@ import {
 } from '../utils/micWatchdog';
 import type { MicHealthResult, MicHealthWarning } from '../utils/micWatchdog';
 import {
+  appendCallEndedDivider,
   appendCaptionDelta,
   appendTrackedCaption,
   appendUserImageCaption,
@@ -231,6 +232,7 @@ export function useDuplexVoiceCall({
   const isMutedRef = useRef(pushToTalkEnabled);
   const isPttHoldingRef = useRef(false);
   const hasPlayedJoinChimeRef = useRef(false);
+  const connectedAtMsRef = useRef<number | null>(null);
   const hasSeenMicSignalRef = useRef(false);
   const micHealthRef = useRef<MicHealthWarning | null>(null);
   const isReconnectingMicRef = useRef(false);
@@ -626,16 +628,28 @@ export function useDuplexVoiceCall({
   }, [clearNoMicSignalTimer]);
 
   const teardownCall = useCallback(
-    (playEndChime = false) => {
+    (playEndChime = false, recordEndedDivider = true) => {
       const wasActive = callActiveRef.current;
+      const wasConnected = hasPlayedJoinChimeRef.current || connectedAtMsRef.current !== null;
       const endedPersonaId = callPersonaIdRef.current;
+      const connectedAtMs = connectedAtMsRef.current;
       userEndedRef.current = true;
       callActiveRef.current = false;
       callPersonaIdRef.current = null;
-      if (endedPersonaId) {
-        onUpdateCaptionsRef.current(endedPersonaId, (prev) => finalizeAllOpenCaptions(prev, false));
-      }
       hasPlayedJoinChimeRef.current = false;
+      connectedAtMsRef.current = null;
+      if (endedPersonaId) {
+        const shouldAppendEnded = recordEndedDivider && wasActive && wasConnected;
+        const now = Date.now();
+        const elapsedSec =
+          connectedAtMs !== null ? Math.max(0, Math.floor((now - connectedAtMs) / 1000)) : 0;
+        onUpdateCaptionsRef.current(endedPersonaId, (prev) => {
+          const finalized = finalizeAllOpenCaptions(prev, false);
+          return shouldAppendEnded
+            ? appendCallEndedDivider(finalized, elapsedSec, now)
+            : finalized;
+        });
+      }
       hasSeenMicSignalRef.current = false;
       modelLevelRef.current = 0;
       lastServerPacketAtRef.current = null;
@@ -701,7 +715,7 @@ export function useDuplexVoiceCall({
   // Cleanup on unmount
   useEffect(() => {
     return () => {
-      teardownCall(false);
+      teardownCall(false, false);
     };
   }, [teardownCall]);
 
@@ -734,6 +748,9 @@ export function useDuplexVoiceCall({
             .filter(Boolean)
             .join(' · ')
         );
+        if (connectedAtMsRef.current === null) {
+          connectedAtMsRef.current = Date.now();
+        }
         if (!hasPlayedJoinChimeRef.current) {
           hasPlayedJoinChimeRef.current = true;
           if (callChimesEnabledRef.current) {
@@ -860,6 +877,7 @@ export function useDuplexVoiceCall({
     setIsReconnectingMic(false);
     hasSeenMicSignalRef.current = false;
     hasPlayedJoinChimeRef.current = false;
+    connectedAtMsRef.current = null;
     modelLevelRef.current = 0;
     lastServerPacketAtRef.current = null;
     turnRequestStartedAtRef.current = null;

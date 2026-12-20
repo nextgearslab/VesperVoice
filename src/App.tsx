@@ -40,6 +40,7 @@ import { AdminModal } from './components/AdminModal';
 import { AuthScreen } from './components/AuthScreen';
 import { CallPopoutPanel } from './components/CallPopoutPanel';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
+import type { MessageSearchResultItem } from './utils/messageSearch';
 import { LiveCaptions } from './components/LiveCaptions';
 import type { JumpHighlightTarget, StagedTextChatImage } from './components/LiveCaptions';
 import { MemoryDrawer } from './components/MemoryDrawer';
@@ -3908,6 +3909,90 @@ export default function App() {
     ]
   );
 
+  const handleRecallFromSearch = useCallback(
+    async (item: MessageSearchResultItem) => {
+      // Duplex 1 stays voice + 1 FPS video only; never stage recall while locked
+      if (isCallActive && activeCallPersonaId === item.personaId && isDuplexMode) {
+        return;
+      }
+
+      const targetPersona = personaStoreRef.current.personas.find((p) => p.id === item.personaId);
+      if (!targetPersona) {
+        pushToast({
+          title: 'Persona no longer exists',
+          severity: 'warning',
+        });
+        return;
+      }
+
+      const timeZone = resolveBrowserTimeZone();
+      let snapshot: StagedMomentRecall | null = null;
+
+      if (authEnabled && authUser && dbHydrated) {
+        const startResetGen = resetGenerationByPersonaRef.current.get(item.personaId) ?? 0;
+        try {
+          const aroundRes = await fetchDbMessagesAround(item.personaId, item.id, {
+            before: 6,
+            after: 6,
+          });
+          if ((resetGenerationByPersonaRef.current.get(item.personaId) ?? 0) !== startResetGen) {
+            return;
+          }
+          snapshot = extractMomentRecall({
+            targetMessageId: aroundRes.anchorMessageId,
+            captions: aroundRes.messages,
+            roomPersonaName: targetPersona.name,
+            timeZone,
+          });
+        } catch (err) {
+          pushToast({
+            title: 'Could not load that message for recall',
+            detail:
+              err instanceof Error
+                ? err.message
+                : 'The message may have been deleted or could not be fetched.',
+            severity: 'warning',
+          });
+          return;
+        }
+      } else {
+        snapshot = extractMomentRecall({
+          targetMessageId: item.id,
+          captions: targetPersona.captions,
+          roomPersonaName: targetPersona.name,
+          timeZone,
+        });
+      }
+
+      if (!snapshot) {
+        pushToast({
+          title: 'Message is no longer available to recall',
+          severity: 'warning',
+        });
+        return;
+      }
+
+      setGlobalSearchOpen(false);
+      exitHistoricalJumpView();
+      switchViewedPersonaOnly(item.personaId);
+      setStagedRecallByPersona((prev) => ({
+        ...prev,
+        [item.personaId]: snapshot,
+      }));
+    },
+    [
+      activeCallPersonaId,
+      authEnabled,
+      authUser,
+      dbHydrated,
+      exitHistoricalJumpView,
+      isCallActive,
+      isDuplexMode,
+      pushToast,
+      switchViewedPersonaOnly,
+    ]
+  );
+
   const handleStageMomentRecall = useCallback(
     (
       targetPersonaId: string,
@@ -5768,9 +5853,11 @@ export default function App() {
         isOpen={globalSearchOpen}
         isSyncedMode={isSyncedDbMode}
         personas={personaStore.personas}
+        duplexLockedPersonaId={isCallActive && isDuplexMode ? activeCallPersonaId : null}
         onJumpToMessage={(personaId, messageId) => {
           void handleJumpToMessage(personaId, messageId);
         }}
+        onRecallMessage={handleRecallFromSearch}
         onClose={() => setGlobalSearchOpen(false)}
       />
 

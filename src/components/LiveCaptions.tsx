@@ -2448,6 +2448,9 @@ export function LiveCaptions({
                   );
                 }
 
+                const dividerTimeLabel = formatCaptionTime(entryTs);
+                const dividerHasClockSuffix = entry.text.endsWith(dividerTimeLabel);
+
                 return (
                   <div
                     key={entry.id}
@@ -2457,15 +2460,19 @@ export function LiveCaptions({
                     <span className="h-px flex-1 bg-white/[0.06]" aria-hidden="true" />
                     <span className="shrink-0 whitespace-nowrap">
                       {entry.text}
-                      <span aria-hidden="true" className="mx-1.5">
-                        ·
-                      </span>
-                      <time
-                        dateTime={entry.createdAt ?? new Date(entryTs).toISOString()}
-                        className="font-mono tabular-nums"
-                      >
-                        {formatCaptionTime(entryTs)}
-                      </time>
+                      {!dividerHasClockSuffix && (
+                        <>
+                          <span aria-hidden="true" className="mx-1.5">
+                            ·
+                          </span>
+                          <time
+                            dateTime={entry.createdAt ?? new Date(entryTs).toISOString()}
+                            className="font-mono tabular-nums"
+                          >
+                            {dividerTimeLabel}
+                          </time>
+                        </>
+                      )}
                     </span>
                     <span className="h-px flex-1 bg-white/[0.06]" aria-hidden="true" />
                   </div>

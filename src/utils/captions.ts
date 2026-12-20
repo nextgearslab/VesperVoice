@@ -97,7 +97,12 @@ export function appendCallMemoryDivider(
   // Finalize any previously open message cleanly before the divider
   const finalized = entries.map((entry) => (entry.isFinal ? entry : { ...entry, isFinal: true }));
   const last = finalized[finalized.length - 1];
-  if (last && isDividerEntry(last)) {
+  if (
+    last &&
+    isDividerEntry(last) &&
+    !last.text.startsWith('Call ended') &&
+    !last.recalledMoment
+  ) {
     return [
       ...finalized.slice(0, -1),
       {
@@ -108,6 +113,62 @@ export function appendCallMemoryDivider(
       },
     ];
   }
+
+  return [
+    ...finalized,
+    {
+      id: createCaptionId('system', now),
+      speaker: 'system',
+      text: label,
+      timestamp: now,
+      createdAt: new Date(now).toISOString(),
+      isFinal: true,
+      kind: 'divider',
+    },
+  ];
+}
+
+/**
+ * Formats a compact call duration for the persistent `Call ended` divider:
+ * - `>= 60s`: `49m`, `1h`, or `1h 12m`
+ * - `1s..59s`: `18s`
+ * - `<= 0s`: null (omit duration segment)
+ */
+function formatCallEndedDuration(durationSec: number): string | null {
+  if (!Number.isFinite(durationSec)) return null;
+  const safeSec = Math.max(0, Math.floor(durationSec));
+  if (safeSec <= 0) return null;
+  if (safeSec < 60) return `${safeSec}s`;
+  const totalMinutes = Math.floor(safeSec / 60);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours > 0) {
+    return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  }
+  return `${totalMinutes}m`;
+}
+
+/**
+ * Inserts a persistent `Call ended` divider with optional compact duration and
+ * the app's 12-hour AM/PM clock time. Avoids duplicate trailing `Call ended`
+ * dividers if call teardown fires more than once.
+ */
+export function appendCallEndedDivider(
+  entries: CaptionEntry[],
+  durationSec: number,
+  now = Date.now()
+): CaptionEntry[] {
+  const finalized = entries.map((entry) => (entry.isFinal ? entry : { ...entry, isFinal: true }));
+  const last = finalized[finalized.length - 1];
+  if (last && isDividerEntry(last) && last.text.startsWith('Call ended')) {
+    return finalized;
+  }
+
+  const timeLabel = formatCaptionTime(now);
+  const durationLabel = formatCallEndedDuration(durationSec);
+  const label = durationLabel
+    ? `Call ended · ${durationLabel} · ${timeLabel}`
+    : `Call ended · ${timeLabel}`;
 
   return [
     ...finalized,

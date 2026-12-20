@@ -2,6 +2,7 @@ import {
   AlertCircle,
   Check,
   CornerDownRight,
+  CornerUpLeft,
   Database,
   Image as ImageIcon,
   Loader2,
@@ -43,7 +44,9 @@ interface GlobalSearchModalProps {
   isOpen: boolean;
   isSyncedMode: boolean;
   personas: Persona[];
+  duplexLockedPersonaId?: string | null;
   onJumpToMessage: (personaId: string, messageId: string) => void;
+  onRecallMessage: (item: MessageSearchResultItem) => Promise<void> | void;
   onClose: () => void;
 }
 
@@ -64,7 +67,9 @@ export function GlobalSearchModal({
   isOpen,
   isSyncedMode,
   personas,
+  duplexLockedPersonaId = null,
   onJumpToMessage,
+  onRecallMessage,
   onClose,
 }: GlobalSearchModalProps) {
   const [searchMode, setSearchMode] = useState<SemanticSearchMode>('keyword');
@@ -84,6 +89,7 @@ export function GlobalSearchModal({
   const [semanticStatus, setSemanticStatus] = useState<SemanticSearchStatusResponse | null>(null);
   const [startingIndex, setStartingIndex] = useState(false);
   const [indexActionError, setIndexActionError] = useState<string | null>(null);
+  const [recallingKey, setRecallingKey] = useState<string | null>(null);
 
   const modalTitleId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -493,6 +499,20 @@ export function GlobalSearchModal({
     [onJumpToMessage, requestClose]
   );
 
+  const handleRecall = useCallback(
+    async (item: MessageSearchResultItem) => {
+      const key = `${item.personaId}::${item.id}`;
+      if (recallingKey) return;
+      setRecallingKey(key);
+      try {
+        await onRecallMessage(item);
+      } finally {
+        setRecallingKey((current) => (current === key ? null : current));
+      }
+    },
+    [onRecallMessage, recallingKey]
+  );
+
   const selectedPersonaName = useMemo(() => {
     if (personaFilter === 'all') return null;
     return personas.find((p) => p.id === personaFilter)?.name ?? null;
@@ -863,95 +883,129 @@ export function GlobalSearchModal({
                   const timeLabel = formatSearchResultTimestamp(item.createdAt);
                   const showMatchBadge =
                     effectiveSearchMode === 'semantic' && typeof item.matchPercent === 'number';
+                  const itemKey = `${item.personaId}::${item.id}`;
+                  const isRecalling = recallingKey === itemKey;
+                  const isDuplexLocked = duplexLockedPersonaId === item.personaId;
 
                   return (
-                    <button
-                      key={`${item.personaId}::${item.id}`}
-                      type="button"
-                      onClick={() => handleJump(item)}
+                    <div
+                      key={itemKey}
+                      role="group"
                       data-testid={`global-search-result-${item.id}`}
-                      className="group flex w-full items-start gap-3 rounded-xl border border-hairline bg-sidebar/80 px-3 py-2.5 text-left transition-colors hover:border-[#5865F2]/40 hover:bg-elevated-2/85 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
+                      className="group flex w-full items-start gap-2.5 rounded-xl border border-hairline bg-sidebar/80 px-2.5 py-2.5 text-left transition-colors hover:border-[#5865F2]/40 hover:bg-elevated-2/85 sm:gap-3 sm:px-3"
                     >
-                      <div className="mt-0.5 shrink-0">
-                        <PersonaAvatar
-                          name={item.personaName}
-                          avatarColor={item.personaAvatar.color}
-                          avatarIcon={item.personaAvatar.icon}
-                          avatarImageUrl={item.personaAvatar.imageUrl}
-                          size="sm"
-                          showRing={false}
-                        />
-                      </div>
-
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
-                          <span className="truncate font-semibold text-[#F2F3F5]">
-                            {item.personaName}
-                          </span>
-                          <span aria-hidden="true" className="text-white/20">
-                            ·
-                          </span>
-                          <span
-                            className={`font-medium ${
-                              isModel ? 'text-[#9BA6FA]' : 'text-[#57F287]'
-                            }`}
-                          >
-                            {speakerLabel}
-                          </span>
-                          {showMatchBadge && (
-                            <span
-                              data-testid={`semantic-match-badge-${item.id}`}
-                              className={`inline-flex items-center rounded-full border px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums ${
-                                (item.matchPercent ?? 0) >= 70
-                                  ? 'border-[#23A55A]/35 bg-[#23A55A]/15 text-[#7EE2A8]'
-                                  : 'border-[#5865F2]/35 bg-[#5865F2]/15 text-[#C5CCFF]'
-                              }`}
-                            >
-                              {item.matchPercent}% match
-                            </span>
-                          )}
-                          {item.hasImage && (
-                            <span className="inline-flex items-center gap-1 rounded-full border border-[#5865F2]/30 bg-[#5865F2]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#C5CCFF]">
-                              <ImageIcon className="h-2.5 w-2.5" aria-hidden="true" />
-                              <span>Image</span>
-                            </span>
-                          )}
-                          {timeLabel && (
-                            <time
-                              dateTime={item.createdAt}
-                              title={new Date(item.createdAt).toLocaleString()}
-                              className="ml-auto shrink-0 font-mono text-[10px] tabular-nums text-[#6E737E]"
-                            >
-                              {timeLabel}
-                            </time>
-                          )}
+                      <button
+                        type="button"
+                        onClick={() => handleJump(item)}
+                        className="flex min-w-0 flex-1 items-start gap-2.5 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] sm:gap-3"
+                      >
+                        <div className="mt-0.5 shrink-0">
+                          <PersonaAvatar
+                            name={item.personaName}
+                            avatarColor={item.personaAvatar.color}
+                            avatarIcon={item.personaAvatar.icon}
+                            avatarImageUrl={item.personaAvatar.imageUrl}
+                            size="sm"
+                            showRing={false}
+                          />
                         </div>
 
-                        <p className="mt-1 line-clamp-2 break-words text-[13px] leading-relaxed text-[#DBDEE1]">
-                          {snippet.segments.length > 0 ? (
-                            snippet.segments.map((seg, idx) =>
-                              seg.matched ? (
-                                <mark
-                                  key={idx}
-                                  className="rounded bg-[#5865F2]/40 px-0.5 text-white"
-                                >
-                                  {seg.text}
-                                </mark>
-                              ) : (
-                                <span key={idx}>{seg.text}</span>
-                              )
-                            )
-                          ) : (
-                            <span className="italic text-[#80848E]">Shared an image</span>
-                          )}
-                        </p>
-                      </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
+                            <span className="truncate font-semibold text-[#F2F3F5]">
+                              {item.personaName}
+                            </span>
+                            <span aria-hidden="true" className="text-white/20">
+                              ·
+                            </span>
+                            <span
+                              className={`font-medium ${
+                                isModel ? 'text-[#9BA6FA]' : 'text-[#57F287]'
+                              }`}
+                            >
+                              {speakerLabel}
+                            </span>
+                            {showMatchBadge && (
+                              <span
+                                data-testid={`semantic-match-badge-${item.id}`}
+                                className={`inline-flex items-center rounded-full border px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums ${
+                                  (item.matchPercent ?? 0) >= 70
+                                    ? 'border-[#23A55A]/35 bg-[#23A55A]/15 text-[#7EE2A8]'
+                                    : 'border-[#5865F2]/35 bg-[#5865F2]/15 text-[#C5CCFF]'
+                                }`}
+                              >
+                                {item.matchPercent}% match
+                              </span>
+                            )}
+                            {item.hasImage && (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-[#5865F2]/30 bg-[#5865F2]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#C5CCFF]">
+                                <ImageIcon className="h-2.5 w-2.5" aria-hidden="true" />
+                                <span>Image</span>
+                              </span>
+                            )}
+                            {timeLabel && (
+                              <time
+                                dateTime={item.createdAt}
+                                title={new Date(item.createdAt).toLocaleString()}
+                                className="ml-auto shrink-0 font-mono text-[10px] tabular-nums text-[#6E737E]"
+                              >
+                                {timeLabel}
+                              </time>
+                            )}
+                          </div>
 
-                      <span className="mt-1 inline-flex shrink-0 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2 py-1 text-[11px] font-medium text-[#B5BAC1] transition-colors group-hover:border-[#5865F2]/50 group-hover:bg-[#5865F2]/20 group-hover:text-white whitespace-nowrap">
-                        <CornerDownRight className="h-3 w-3" aria-hidden="true" />
-                        <span>Jump</span>
-                      </span>
-                    </button>
+                          <p className="mt-1 line-clamp-2 break-words text-[13px] leading-relaxed text-[#DBDEE1]">
+                            {snippet.segments.length > 0 ? (
+                              snippet.segments.map((seg, idx) =>
+                                seg.matched ? (
+                                  <mark
+                                    key={idx}
+                                    className="rounded bg-[#5865F2]/40 px-0.5 text-white"
+                                  >
+                                    {seg.text}
+                                  </mark>
+                                ) : (
+                                  <span key={idx}>{seg.text}</span>
+                                )
+                              )
+                            ) : (
+                              <span className="italic text-[#80848E]">Shared an image</span>
+                            )}
+                          </p>
+                        </div>
+                      </button>
+
+                      <div className="mt-0.5 flex shrink-0 flex-col items-end gap-1.5 sm:mt-1 sm:flex-row sm:items-center">
+                        {!isDuplexLocked && (
+                          <button
+                            type="button"
+                            onClick={() => void handleRecall(item)}
+                            disabled={Boolean(recallingKey)}
+                            aria-label={`Recall message from ${item.personaName}`}
+                            title="Stage this moment as recall context"
+                            data-testid={`global-search-recall-${item.id}`}
+                            className="inline-flex items-center gap-1 rounded-lg border border-hairline bg-elevated px-2 py-1 text-[11px] font-medium text-[#C5CCFF] transition-colors hover:border-[#5865F2]/55 hover:bg-[#5865F2]/25 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] disabled:cursor-wait disabled:opacity-60 whitespace-nowrap"
+                          >
+                            {isRecalling ? (
+                              <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <CornerUpLeft className="h-3 w-3" aria-hidden="true" />
+                            )}
+                            <span>Recall</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleJump(item)}
+                          aria-label={`Jump to message in ${item.personaName}`}
+                          data-testid={`global-search-jump-${item.id}`}
+                          className="inline-flex items-center gap-1 rounded-lg border border-hairline bg-elevated px-2 py-1 text-[11px] font-medium text-[#B5BAC1] transition-colors hover:border-[#5865F2]/50 hover:bg-[#5865F2]/20 hover:text-white group-hover:border-[#5865F2]/40 group-hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
+                        >
+                          <CornerDownRight className="h-3 w-3" aria-hidden="true" />
+                          <span>Jump</span>
+                        </button>
+                      </div>
+                    </div>
                   );
                 })}
 

@@ -21,6 +21,7 @@ import {
 } from '../utils/micWatchdog';
 import type { MicHealthResult, MicHealthWarning } from '../utils/micWatchdog';
 import {
+  appendCallEndedDivider,
   appendCallMemoryDivider,
   appendCaptionDelta,
   appendUserImageCaption,
@@ -394,6 +395,7 @@ export function useLiveVoiceCall({
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
   const callActiveRef = useRef(false);
   const hasPlayedJoinChimeRef = useRef(false);
+  const connectedAtMsRef = useRef<number | null>(null);
   const callPersonaIdRef = useRef<string | null>(null);
   const userEndedRef = useRef(false);
   const isMutedRef = useRef(pushToTalkEnabled);
@@ -1016,13 +1018,26 @@ export function useLiveVoiceCall({
   }, []);
 
   const teardownCall = useCallback(
-    (notifyServer: boolean, playEndChime = false) => {
+    (notifyServer: boolean, playEndChime = false, recordEndedDivider = true) => {
       const wasActive = callActiveRef.current;
+      const wasConnected = hasPlayedJoinChimeRef.current || connectedAtMsRef.current !== null;
+      const endedPersonaId = callPersonaIdRef.current;
+      const connectedAtMs = connectedAtMsRef.current;
       userEndedRef.current = true;
       callActiveRef.current = false;
       callPersonaIdRef.current = null;
       wsReconnectAttemptsRef.current = 0;
       hasPlayedJoinChimeRef.current = false;
+      connectedAtMsRef.current = null;
+
+      if (recordEndedDivider && wasActive && wasConnected && endedPersonaId) {
+        const now = Date.now();
+        const elapsedSec =
+          connectedAtMs !== null ? Math.max(0, Math.floor((now - connectedAtMs) / 1000)) : 0;
+        onUpdateCaptionsRef.current(endedPersonaId, (prev) =>
+          appendCallEndedDivider(prev, elapsedSec, now)
+        );
+      }
       pendingGroundedRef.current = false;
       hasActiveUserTurnTranscriptRef.current = false;
       hasSeenMicSignalRef.current = false;
@@ -1269,6 +1284,9 @@ export function useLiveVoiceCall({
                 msg.keySource === 'custom' ? 'Key: Custom API Key' : 'Key: Default Key'
               );
 
+              if (connectedAtMsRef.current === null) {
+                connectedAtMsRef.current = Date.now();
+              }
               if (!hasPlayedJoinChimeRef.current) {
                 hasPlayedJoinChimeRef.current = true;
                 if (callChimesEnabledRef.current) {
@@ -1700,6 +1718,7 @@ export function useLiveVoiceCall({
     lastLocalSpeechAtRef.current = null;
     lastServerPacketAtRef.current = null;
     hasPlayedJoinChimeRef.current = false;
+    connectedAtMsRef.current = null;
     userEndedRef.current = false;
     callActiveRef.current = true;
     callPersonaIdRef.current = persona.id;
@@ -2573,7 +2592,7 @@ export function useLiveVoiceCall({
 
   useEffect(() => {
     return () => {
-      teardownCall(true, false);
+      teardownCall(true, false, false);
     };
   }, [teardownCall]);
 

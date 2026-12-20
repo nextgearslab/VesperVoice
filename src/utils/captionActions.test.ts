@@ -1,16 +1,23 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  appendCallEndedDivider,
+  appendCallMemoryDivider,
   cancelCaptionDeleteConfirm,
   confirmCaptionDelete,
   DELETE_CONFIRM_AUTO_RESET_MS,
   dismissCaptionActions,
+  extractSpokenCaptions,
+  formatCaptionTime,
   INITIAL_CAPTION_ACTION_STATE,
   isCaptionActionsRevealed,
+  isDividerEntry,
   requestCaptionDeleteConfirm,
   shouldToggleCaptionActionsOnBubbleTap,
   toggleCaptionActionReveal,
 } from './captions.ts';
+import type { CaptionEntry } from './captions.ts';
+import { extractMomentRecall } from './momentRecall.ts';
 
 test('shouldToggleCaptionActionsOnBubbleTap enables touch/pen taps without interfering with links, thumbnails, selection, or mouse', () => {
   // Touch and pen taps on non-interactive message body toggle reveal
@@ -165,4 +172,110 @@ test('canceling or auto-resetting delete confirmation preserves mobile tap-revea
   const desktopCanceled = cancelCaptionDeleteConfirm(desktopArmed, 'msg-2');
   assert.deepEqual(desktopCanceled, INITIAL_CAPTION_ACTION_STATE);
   assert.equal(isCaptionActionsRevealed(desktopCanceled, 'msg-2'), false);
+});
+
+test('appendCallEndedDivider formats durations with 12-hour AM/PM clock and avoids duplicate trailing dividers', () => {
+  const at501pm = new Date(2026, 11, 20, 17, 1, 0).getTime();
+  const expectedClock = formatCaptionTime(at501pm);
+  assert.equal(expectedClock, '5:01 PM');
+
+  const openMessages: CaptionEntry[] = [
+    {
+      id: 'u-1',
+      speaker: 'user',
+      text: 'All right, I am going to recall you, okay?',
+      timestamp: at501pm - 10_000,
+      createdAt: new Date(at501pm - 10_000).toISOString(),
+      isFinal: true,
+      kind: 'message',
+    },
+    {
+      id: 'm-1',
+      speaker: 'model',
+      text: 'Got it. I will be right here.',
+      timestamp: at501pm - 2_000,
+      createdAt: new Date(at501pm - 2_000).toISOString(),
+      isFinal: false,
+      kind: 'message',
+    },
+  ];
+
+  // 49m call
+  const with49m = appendCallEndedDivider(openMessages, 49 * 60 + 12, at501pm);
+  assert.equal(with49m.length, 3);
+  assert.equal(with49m[1].isFinal, true);
+  assert.equal(with49m[2].speaker, 'system');
+  assert.equal(with49m[2].kind, 'divider');
+  assert.equal(with49m[2].isFinal, true);
+  assert.equal(isDividerEntry(with49m[2]), true);
+  assert.equal(with49m[2].text, 'Call ended · 49m · 5:01 PM');
+
+  // Calling again does not append a duplicate trailing Call ended divider
+  const deduped = appendCallEndedDivider(with49m, 49 * 60 + 15, at501pm + 3_000);
+  assert.equal(deduped.length, 3);
+  assert.equal(deduped[2].text, 'Call ended · 49m · 5:01 PM');
+
+  // 1h 12m call
+  const with1h12m = appendCallEndedDivider(openMessages, 72 * 60 + 5, at501pm);
+  assert.equal(with1h12m[2].text, 'Call ended · 1h 12m · 5:01 PM');
+
+  // Exact 1h call omits redundant 0m
+  const with1h = appendCallEndedDivider(openMessages, 3600, at501pm);
+  assert.equal(with1h[2].text, 'Call ended · 1h · 5:01 PM');
+
+  // Short call (< 60s) shows seconds
+  const with18s = appendCallEndedDivider(openMessages, 18, at501pm);
+  assert.equal(with18s[2].text, 'Call ended · 18s · 5:01 PM');
+
+  // 0s edge case omits duration segment
+  const with0s = appendCallEndedDivider(openMessages, 0, at501pm);
+  assert.equal(with0s[2].text, 'Call ended · 5:01 PM');
+
+  // Starting a new call later does NOT overwrite the Call ended divider
+  const afterNextCall = appendCallMemoryDivider(with49m, at501pm + 60_000);
+  assert.equal(afterNextCall.length, 4);
+  assert.equal(afterNextCall[2].text, 'Call ended · 49m · 5:01 PM');
+  assert.equal(afterNextCall[3].text, 'New call started (memory loaded)');
+});
+
+test('appendCallEndedDivider is excluded from extractSpokenCaptions and extractMomentRecall', () => {
+  const now = new Date(2026, 11, 20, 17, 1, 0).getTime();
+  const entries = appendCallEndedDivider(
+    [
+      {
+        id: 'u-1',
+        speaker: 'user',
+        text: 'That game wrecked me',
+        timestamp: now - 30_000,
+        createdAt: new Date(now - 30_000).toISOString(),
+        isFinal: true,
+        kind: 'message',
+      },
+      {
+        id: 'm-1',
+        speaker: 'model',
+        text: 'Worth every second though.',
+        timestamp: now - 10_000,
+        createdAt: new Date(now - 10_000).toISOString(),
+        isFinal: true,
+        kind: 'message',
+      },
+    ],
+    2940,
+    now
+  );
+
+  const spoken = extractSpokenCaptions(entries, 30);
+  assert.equal(spoken.length, 2);
+  assert.equal(spoken.some((line) => line.text.includes('Call ended')), false);
+
+  const recall = extractMomentRecall({
+    targetMessageId: 'u-1',
+    captions: entries,
+    roomPersonaName: 'Maya',
+    now,
+  });
+  assert.ok(recall);
+  assert.equal(recall.excerptLines.length, 2);
+  assert.equal(recall.excerptText.includes('Call ended'), false);
 });
