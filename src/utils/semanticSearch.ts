@@ -8,6 +8,11 @@ export const DEFAULT_SEMANTIC_SEARCH_LIMIT = 25;
 export const MAX_SEMANTIC_SEARCH_LIMIT = 50;
 export const DEFAULT_MIN_SEMANTIC_SCORE = 0.25;
 
+export const SEMANTIC_AUTO_INDEX_DEBOUNCE_MS = 60_000;
+export const SEMANTIC_AUTO_INDEX_MAX_WAIT_MS = 5 * 60_000;
+export const SEMANTIC_AUTO_INDEX_BACKOFF_MS = 5 * 60_000;
+export const SEMANTIC_SIDEBAR_UNINDEXED_THRESHOLD = 50;
+
 const SAFE_OLLAMA_MODEL_PATTERN = /^[a-z0-9][a-z0-9._:/-]{0,119}$/i;
 
 export type SemanticSearchMode = 'keyword' | 'semantic';
@@ -374,4 +379,75 @@ export function rankSemanticMatches<T extends SemanticRankCandidate>(
   });
 
   return ranked.slice(0, limit);
+}
+
+/**
+ * Computes the delay (in ms) before firing a per-user background semantic auto-index job.
+ * Resets on each new message (`debounceMs`), caps starvation during marathon live calls
+ * (`maxWaitMs` since `firstPendingAtMs`), and respects any active failure backoff window.
+ */
+export function computeSemanticAutoIndexDelayMs(params: {
+  nowMs: number;
+  firstPendingAtMs: number;
+  backoffUntilMs?: number;
+  debounceMs?: number;
+  maxWaitMs?: number;
+}): number {
+  const debounceMs = Math.max(0, params.debounceMs ?? SEMANTIC_AUTO_INDEX_DEBOUNCE_MS);
+  const maxWaitMs = Math.max(debounceMs, params.maxWaitMs ?? SEMANTIC_AUTO_INDEX_MAX_WAIT_MS);
+  const elapsedMs = Math.max(0, params.nowMs - params.firstPendingAtMs);
+  const remainingMaxWaitMs = Math.max(0, maxWaitMs - elapsedMs);
+  const debouncedDelayMs = Math.min(debounceMs, remainingMaxWaitMs);
+
+  const backoffUntilMs = params.backoffUntilMs ?? 0;
+  const remainingBackoffMs = backoffUntilMs > params.nowMs ? backoffUntilMs - params.nowMs : 0;
+
+  return Math.max(debouncedDelayMs, remainingBackoffMs);
+}
+
+/**
+ * Returns the number of embeddable messages not yet semantically indexed.
+ * Returns `0` when semantic search is disabled or status is unavailable.
+ */
+export function computeUnindexedCount(
+  status: Pick<SemanticSearchStatusResponse, 'enabled' | 'indexedCount' | 'totalCount'> | null | undefined
+): number {
+  if (!status || !status.enabled) return 0;
+  const total = Math.max(0, Number(status.totalCount) || 0);
+  const indexed = Math.max(0, Number(status.indexedCount) || 0);
+  return Math.max(0, total - indexed);
+}
+
+/**
+ * Formats a compact micro-badge label (`+12`, `+1.2k`) for unindexed semantic messages.
+ * Returns `null` when caught up (`<= 0`).
+ */
+export function formatUnindexedMicroBadge(unindexedCount: number): string | null {
+  const count = Math.max(0, Math.floor(Number(unindexedCount) || 0));
+  if (count <= 0) return null;
+  if (count < 1_000) return `+${count}`;
+  if (count >= 10_000) return `+${Math.round(count / 1_000)}k`;
+  const roundedTenths = Math.round(count / 100) / 10;
+  return `+${roundedTenths.toFixed(1).replace(/\.0$/, '')}k`;
+}
+
+/**
+ * Sidebar indicator dot stays completely hidden when semantic search is disabled or caught up;
+ * only appears once unindexed messages reach `threshold` (default 50).
+ */
+export function shouldShowSidebarSemanticDot(
+  status: Pick<SemanticSearchStatusResponse, 'enabled' | 'indexedCount' | 'totalCount'> | null | undefined,
+  threshold = SEMANTIC_SIDEBAR_UNINDEXED_THRESHOLD
+): boolean {
+  if (!status || !status.enabled) return false;
+  return computeUnindexedCount(status) >= Math.max(1, Math.floor(threshold));
+}
+
+/**
+ * Human-readable tooltip explaining the sidebar semantic catch-up dot.
+ */
+export function formatSidebarSemanticTooltip(unindexedCount: number): string {
+  const count = Math.max(0, Math.floor(Number(unindexedCount) || 0));
+  const formatted = count.toLocaleString('en-US');
+  return `${formatted} ${count === 1 ? 'message' : 'messages'} not yet semantically indexed — open Search to scan`;
 }

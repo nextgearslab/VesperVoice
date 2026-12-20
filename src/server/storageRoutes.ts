@@ -2139,6 +2139,14 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       }
 
       semanticIndexer.invalidateUserCache(auth.userId);
+      const hasNonDividerMessage = sanitized.some(
+        (msg) =>
+          (msg.role === 'user' || msg.role === 'model') &&
+          msg.metaJson.kind !== 'divider'
+      );
+      if (hasNonDividerMessage) {
+        semanticIndexer.scheduleUserSemanticAutoIndex(auth.userId);
+      }
 
       res.status(201).json({
         ok: true,
@@ -3464,6 +3472,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           [userId, personaId, modelCreatedAt]
         );
         semanticIndexer.invalidateUserCache(userId);
+        semanticIndexer.scheduleUserSemanticAutoIndex(userId);
         touchUserLastActive(userId);
       }
 

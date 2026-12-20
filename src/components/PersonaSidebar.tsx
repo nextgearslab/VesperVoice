@@ -23,6 +23,12 @@ import {
   sortPersonasForSidebar,
 } from '../utils/personaSorting';
 import type { Persona } from '../utils/personaStorage';
+import {
+  computeUnindexedCount,
+  formatSidebarSemanticTooltip,
+  shouldShowSidebarSemanticDot,
+} from '../utils/semanticSearch';
+import type { SemanticSearchStatusResponse } from '../utils/semanticSearch';
 import type { AuthUser } from '../utils/syncClient';
 import { hexToRgba } from '../utils/visualizerMath';
 import { PersonaAvatar } from './PersonaAvatar';
@@ -34,6 +40,7 @@ interface PersonaSidebarProps {
   isCallActive: boolean;
   mobileOpen: boolean;
   authUser?: AuthUser | null;
+  semanticStatus?: SemanticSearchStatusResponse | null;
   onLogout?: () => void;
   onOpenGlobalSearch?: () => void;
   onOpenStats?: () => void;
@@ -55,6 +62,7 @@ export function PersonaSidebar({
   isCallActive,
   mobileOpen,
   authUser = null,
+  semanticStatus = null,
   onLogout,
   onOpenGlobalSearch,
   onOpenStats,
@@ -81,6 +89,12 @@ export function PersonaSidebar({
     () => personas.find((p) => p.id === activePersonaId) ?? personas[0] ?? null,
     [personas, activePersonaId]
   );
+
+  const semanticUnindexedCount = computeUnindexedCount(semanticStatus);
+  const showSemanticUnindexedDot = shouldShowSidebarSemanticDot(semanticStatus);
+  const searchButtonTooltip = showSemanticUnindexedDot
+    ? formatSidebarSemanticTooltip(semanticUnindexedCount)
+    : 'Search full history across all personas (Ctrl+K)';
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -230,17 +244,26 @@ export function PersonaSidebar({
               onOpenGlobalSearch();
             }}
             data-testid="sidebar-global-search-button"
-            aria-label="Search all chats (Ctrl+K)"
-            title="Search full history across all personas (Ctrl+K)"
+            aria-label={showSemanticUnindexedDot ? `Search all chats (Ctrl+K). ${searchButtonTooltip}` : 'Search all chats (Ctrl+K)'}
+            title={searchButtonTooltip}
             className="flex h-8 w-full items-center justify-between gap-2 rounded-xl border border-hairline bg-elevated/85 px-2.5 text-xs text-[#949BA4] transition-colors hover:border-[#5865F2]/45 hover:bg-elevated hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
           >
             <span className="flex min-w-0 items-center gap-2">
               <Search className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
               <span className="truncate font-medium">Search chats</span>
             </span>
-            <kbd className="hidden shrink-0 rounded border border-white/10 bg-canvas/90 px-1.5 py-0.5 font-mono text-[10px] leading-none text-[#8B909A] sm:inline-block">
-              Ctrl+K
-            </kbd>
+            <span className="flex shrink-0 items-center gap-1.5">
+              {showSemanticUnindexedDot && (
+                <span
+                  data-testid="sidebar-semantic-unindexed-dot"
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#9BA6FA] shadow-[0_0_6px_rgba(155,166,250,0.75)]"
+                />
+              )}
+              <kbd className="hidden shrink-0 rounded border border-white/10 bg-canvas/90 px-1.5 py-0.5 font-mono text-[10px] leading-none text-[#8B909A] sm:inline-block">
+                Ctrl+K
+              </kbd>
+            </span>
           </button>
         </div>
       )}

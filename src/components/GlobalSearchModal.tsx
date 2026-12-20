@@ -25,7 +25,11 @@ import type {
   MessageSearchResultItem,
   MessageSearchRoleFilter,
 } from '../utils/messageSearch';
-import { DEFAULT_SEMANTIC_SEARCH_LIMIT } from '../utils/semanticSearch';
+import {
+  computeUnindexedCount,
+  DEFAULT_SEMANTIC_SEARCH_LIMIT,
+  formatUnindexedMicroBadge,
+} from '../utils/semanticSearch';
 import type {
   SemanticSearchMode,
   SemanticSearchStatusResponse,
@@ -45,6 +49,8 @@ interface GlobalSearchModalProps {
   isSyncedMode: boolean;
   personas: Persona[];
   duplexLockedPersonaId?: string | null;
+  initialSemanticStatus?: SemanticSearchStatusResponse | null;
+  onSemanticStatusChange?: (status: SemanticSearchStatusResponse | null) => void;
   onJumpToMessage: (personaId: string, messageId: string) => void;
   onRecallMessage: (item: MessageSearchResultItem) => Promise<void> | void;
   onClose: () => void;
@@ -68,6 +74,8 @@ export function GlobalSearchModal({
   isSyncedMode,
   personas,
   duplexLockedPersonaId = null,
+  initialSemanticStatus = null,
+  onSemanticStatusChange,
   onJumpToMessage,
   onRecallMessage,
   onClose,
@@ -86,10 +94,31 @@ export function GlobalSearchModal({
   const [error, setError] = useState<string | null>(null);
   const [hasSearched, setHasSearched] = useState(false);
 
-  const [semanticStatus, setSemanticStatus] = useState<SemanticSearchStatusResponse | null>(null);
+  const [semanticStatus, setSemanticStatus] = useState<SemanticSearchStatusResponse | null>(
+    initialSemanticStatus
+  );
   const [startingIndex, setStartingIndex] = useState(false);
   const [indexActionError, setIndexActionError] = useState<string | null>(null);
   const [recallingKey, setRecallingKey] = useState<string | null>(null);
+
+  const onSemanticStatusChangeRef = useRef(onSemanticStatusChange);
+  onSemanticStatusChangeRef.current = onSemanticStatusChange;
+
+  const updateSemanticStatus = useCallback(
+    (
+      next:
+        | SemanticSearchStatusResponse
+        | null
+        | ((prev: SemanticSearchStatusResponse | null) => SemanticSearchStatusResponse | null)
+    ) => {
+      setSemanticStatus((prev) => {
+        const resolved = typeof next === 'function' ? next(prev) : next;
+        onSemanticStatusChangeRef.current?.(resolved);
+        return resolved;
+      });
+    },
+    []
+  );
 
   const modalTitleId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -114,11 +143,19 @@ export function GlobalSearchModal({
   // Reset semantic state when leaving synced mode
   useEffect(() => {
     if (!isSyncedMode) {
-      setSemanticStatus(null);
+      updateSemanticStatus(null);
       setSearchMode('keyword');
       setIndexActionError(null);
     }
-  }, [isSyncedMode]);
+  }, [isSyncedMode, updateSemanticStatus]);
+
+  // Seed local semantic status from parent boot fetch when available
+  useEffect(() => {
+    if (initialSemanticStatus && !semanticStatus) {
+      setSemanticStatus(initialSemanticStatus);
+      wasIndexingRef.current = Boolean(initialSemanticStatus.isIndexing);
+    }
+  }, [initialSemanticStatus, semanticStatus]);
 
   // Fetch semantic search capability & counts whenever the modal opens in synced mode
   useEffect(() => {
@@ -129,7 +166,7 @@ export function GlobalSearchModal({
     void fetchSemanticSearchStatus({ signal: controller.signal })
       .then((status) => {
         if (controller.signal.aborted) return;
-        setSemanticStatus(status);
+        updateSemanticStatus(status);
         wasIndexingRef.current = Boolean(status.isIndexing);
         if (!status.enabled) {
           setSearchMode('keyword');
@@ -138,14 +175,14 @@ export function GlobalSearchModal({
       .catch(() => {
         if (controller.signal.aborted) return;
         // Gracefully stay on keyword search without surfacing noise on non-Ollama installs
-        setSemanticStatus(null);
+        updateSemanticStatus(null);
         setSearchMode('keyword');
       });
 
     return () => {
       controller.abort();
     };
-  }, [isOpen, isSyncedMode]);
+  }, [isOpen, isSyncedMode, updateSemanticStatus]);
 
   // Sync native top-layer <dialog>
   useEffect(() => {
@@ -299,7 +336,7 @@ export function GlobalSearchModal({
           setTotalMatches(res.totalMatches);
           setHasMore(false);
           setHasSearched(true);
-          setSemanticStatus((prev) =>
+          updateSemanticStatus((prev) =>
             prev
               ? {
                   ...prev,
@@ -393,7 +430,7 @@ export function GlobalSearchModal({
           if (cancelled || controller.signal.aborted) return;
           const finishedIndexing = wasIndexingRef.current && !nextStatus.isIndexing;
           wasIndexingRef.current = Boolean(nextStatus.isIndexing);
-          setSemanticStatus(nextStatus);
+          updateSemanticStatus(nextStatus);
           if (
             finishedIndexing &&
             pollRefreshRef.current.effectiveSearchMode === 'semantic' &&
@@ -474,7 +511,7 @@ export function GlobalSearchModal({
     try {
       const res = await startSemanticIndexing();
       wasIndexingRef.current = Boolean(res.isIndexing);
-      setSemanticStatus({
+      updateSemanticStatus({
         enabled: res.enabled,
         model: res.model,
         indexedCount: res.indexedCount,
@@ -520,7 +557,8 @@ export function GlobalSearchModal({
 
   const semanticIndexedCount = semanticStatus?.indexedCount ?? 0;
   const semanticTotalCount = semanticStatus?.totalCount ?? 0;
-  const semanticRemainingCount = Math.max(0, semanticTotalCount - semanticIndexedCount);
+  const semanticRemainingCount = computeUnindexedCount(semanticStatus);
+  const semanticMicroBadge = formatUnindexedMicroBadge(semanticRemainingCount);
   const semanticAllIndexed =
     semanticTotalCount > 0 && semanticIndexedCount >= semanticTotalCount;
   const semanticProgressPct =
@@ -634,6 +672,21 @@ export function GlobalSearchModal({
                   >
                     <Sparkles className="h-3 w-3" aria-hidden="true" />
                     <span>Semantic</span>
+                    {semanticStatus?.isIndexing ? (
+                      <Loader2
+                        data-testid="semantic-tab-indexing-spinner"
+                        className="h-2.5 w-2.5 shrink-0 animate-spin text-[#9BA6FA]"
+                        aria-hidden="true"
+                      />
+                    ) : semanticMicroBadge ? (
+                      <span
+                        data-testid="semantic-tab-unindexed-badge"
+                        title={`${formatMessageCount(semanticRemainingCount)} messages not yet semantically indexed`}
+                        className="inline-flex shrink-0 items-center rounded-full bg-[#5865F2]/30 px-1.5 py-px font-mono text-[9px] font-semibold leading-none tabular-nums text-[#D8DCFF]"
+                      >
+                        {semanticMicroBadge}
+                      </span>
+                    ) : null}
                   </button>
                 </div>
               )}

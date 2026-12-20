@@ -4,6 +4,7 @@ import type { MessageSearchRoleFilter } from '../utils/messageSearch.ts';
 import { sanitizeAvatarIcon, sanitizeAvatarImageUrl } from '../utils/personaAvatar.ts';
 import {
   clampSemanticSearchLimit,
+  computeSemanticAutoIndexDelayMs,
   decodeFloat32Vector,
   DEFAULT_MIN_SEMANTIC_SCORE,
   DEFAULT_SEMANTIC_SEARCH_LIMIT,
@@ -14,6 +15,9 @@ import {
   prepareTextForEmbedding,
   rankSemanticMatches,
   resolveOllamaEmbedConfig,
+  SEMANTIC_AUTO_INDEX_BACKOFF_MS,
+  SEMANTIC_AUTO_INDEX_DEBOUNCE_MS,
+  SEMANTIC_AUTO_INDEX_MAX_WAIT_MS,
 } from '../utils/semanticSearch.ts';
 import type {
   OllamaEmbedConfig,
@@ -23,8 +27,9 @@ import type {
   SemanticSearchResultItem,
   SemanticSearchStatusResponse,
 } from '../utils/semanticSearch.ts';
+import { getPool, isDbConfigured, isDbConnected } from './db.ts';
 
-export const OLLAMA_EMBED_TIMEOUT_MS = 15_000;
+export const OLLAMA_EMBED_TIMEOUT_MS = 45_000;
 export const SEMANTIC_INDEX_BATCH_SIZE = 28;
 const BATCH_YIELD_MS = 20;
 const MAX_CACHED_USERS = 8;
@@ -106,7 +111,7 @@ function isAbortOrTimeoutError(err: unknown): boolean {
 }
 
 /**
- * Calls Ollama's `/api/embed` endpoint (`{ model, input: string[] }`) with a 15s timeout
+ * Calls Ollama's `/api/embed` endpoint (`{ model, input: string[] }`) with a 45s timeout
  * and returns L2-normalized `Float32Array` vectors matching the input order.
  */
 async function embedTextsWithOllama(
@@ -212,6 +217,7 @@ export interface SemanticIndexerService {
   getConfig(): OllamaEmbedConfig | null;
   isEnabled(): boolean;
   invalidateUserCache(userId: string): void;
+  scheduleUserSemanticAutoIndex(userId: string): void;
   getStatus(
     pool: pg.Pool,
     userId: string,
@@ -242,7 +248,80 @@ export function createSemanticIndexer(): SemanticIndexerService {
   const cacheVersionByUser = new Map<string, number>();
   const inFlightCacheLoads = new Map<string, Promise<CachedEmbeddingEntry[]>>();
   const lastErrorByUser = new Map<string, string>();
+  const autoIndexTimerByUser = new Map<string, ReturnType<typeof setTimeout>>();
+  const firstPendingAtByUser = new Map<string, number>();
+  const backoffUntilByUser = new Map<string, number>();
   let activeJob: ActiveIndexJob | null = null;
+
+  function clearScheduledAutoIndex(userId: string): void {
+    const existing = autoIndexTimerByUser.get(userId);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      autoIndexTimerByUser.delete(userId);
+    }
+    firstPendingAtByUser.delete(userId);
+  }
+
+  function scheduleUserSemanticAutoIndex(userId: string): void {
+    if (!userId || !getActiveEmbedConfig() || !isDbConfigured() || !isDbConnected()) {
+      return;
+    }
+
+    const nowMs = Date.now();
+    const firstPendingAtMs = firstPendingAtByUser.get(userId) ?? nowMs;
+    firstPendingAtByUser.set(userId, firstPendingAtMs);
+
+    const backoffUntilMs = backoffUntilByUser.get(userId) ?? 0;
+    const delayMs = computeSemanticAutoIndexDelayMs({
+      nowMs,
+      firstPendingAtMs,
+      backoffUntilMs,
+      debounceMs: SEMANTIC_AUTO_INDEX_DEBOUNCE_MS,
+      maxWaitMs: SEMANTIC_AUTO_INDEX_MAX_WAIT_MS,
+    });
+
+    const prevTimer = autoIndexTimerByUser.get(userId);
+    if (prevTimer !== undefined) {
+      clearTimeout(prevTimer);
+    }
+
+    const timer = setTimeout(() => {
+      autoIndexTimerByUser.delete(userId);
+      firstPendingAtByUser.delete(userId);
+
+      const config = getActiveEmbedConfig();
+      if (!config || !isDbConfigured() || !isDbConnected()) {
+        return;
+      }
+
+      const fireNowMs = Date.now();
+      const activeBackoffUntil = backoffUntilByUser.get(userId) ?? 0;
+      if (activeBackoffUntil > fireNowMs) {
+        scheduleUserSemanticAutoIndex(userId);
+        return;
+      }
+
+      // Respect the single-flight lock (OLLAMA_NUM_PARALLEL=1): politely re-queue if busy.
+      if (activeJob) {
+        scheduleUserSemanticAutoIndex(userId);
+        return;
+      }
+
+      activeJob = {
+        userId,
+        personaId: null,
+        model: config.model,
+        startedAtMs: fireNowMs,
+      };
+
+      void runIndexingLoop(getPool(), config, userId, null);
+    }, delayMs);
+
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+    autoIndexTimerByUser.set(userId, timer);
+  }
 
   function invalidateUserCache(userId: string): void {
     cacheVersionByUser.set(userId, (cacheVersionByUser.get(userId) ?? 0) + 1);
@@ -545,6 +624,7 @@ export function createSemanticIndexer(): SemanticIndexerService {
       }
 
       lastErrorByUser.delete(userId);
+      backoffUntilByUser.delete(userId);
       if (embeddedTotal > 0) {
         console.log(
           `[Vesper Semantic] Indexed ${embeddedTotal} messages with ${config.model} for user ${userId.slice(0, 8)}.`
@@ -553,6 +633,12 @@ export function createSemanticIndexer(): SemanticIndexerService {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       lastErrorByUser.set(userId, msg);
+      if (
+        err instanceof SemanticEmbedError &&
+        (err.code === 'ollama_timeout' || err.code === 'ollama_unreachable')
+      ) {
+        backoffUntilByUser.set(userId, Date.now() + SEMANTIC_AUTO_INDEX_BACKOFF_MS);
+      }
       console.warn(
         `[Vesper Semantic] Background indexing halted for user ${userId.slice(0, 8)} (${config.model}): ${msg}`
       );
@@ -569,6 +655,7 @@ export function createSemanticIndexer(): SemanticIndexerService {
       return getActiveEmbedConfig() !== null;
     },
     invalidateUserCache,
+    scheduleUserSemanticAutoIndex,
 
     async getStatus(
       pool: pg.Pool,
@@ -636,6 +723,8 @@ export function createSemanticIndexer(): SemanticIndexerService {
       }
 
       lastErrorByUser.delete(userId);
+      backoffUntilByUser.delete(userId);
+      clearScheduledAutoIndex(userId);
       const { indexedCount, totalCount } = await queryCounts(
         pool,
         userId,

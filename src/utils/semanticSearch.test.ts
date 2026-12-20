@@ -2,16 +2,24 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   clampSemanticSearchLimit,
+  computeSemanticAutoIndexDelayMs,
+  computeUnindexedCount,
   cosineSimilarity,
   decodeFloat32Vector,
   DEFAULT_OLLAMA_EMBED_MODEL,
   encodeFloat32Vector,
+  formatSidebarSemanticTooltip,
+  formatUnindexedMicroBadge,
   isZeroVector,
   normalizeVector,
   prepareTextForEmbedding,
   rankSemanticMatches,
   resolveOllamaEmbedConfig,
   scoreToMatchPercent,
+  SEMANTIC_AUTO_INDEX_DEBOUNCE_MS,
+  SEMANTIC_AUTO_INDEX_MAX_WAIT_MS,
+  SEMANTIC_SIDEBAR_UNINDEXED_THRESHOLD,
+  shouldShowSidebarSemanticDot,
   shouldUseNomicTaskPrefix,
 } from './semanticSearch.ts';
 import type { SemanticRankCandidate } from './semanticSearch.ts';
@@ -327,4 +335,100 @@ test('scoreToMatchPercent and clampSemanticSearchLimit clamp boundaries safely',
   assert.equal(clampSemanticSearchLimit(-5), 1);
   assert.equal(clampSemanticSearchLimit(200), 50);
   assert.equal(clampSemanticSearchLimit('12'), 12);
+});
+
+// ---------------------------------------------------------------------------
+// 5. Background Auto-Index Debounce / Backoff & Unindexed Badge Formatting
+// ---------------------------------------------------------------------------
+
+test('computeSemanticAutoIndexDelayMs debounces, caps max-wait, and respects backoff', () => {
+  const t0 = 1_000_000;
+
+  // Fresh message uses standard 60s debounce
+  assert.equal(
+    computeSemanticAutoIndexDelayMs({ nowMs: t0, firstPendingAtMs: t0 }),
+    SEMANTIC_AUTO_INDEX_DEBOUNCE_MS
+  );
+
+  // Near 5-min max-wait cap trims remaining delay down to 15s
+  assert.equal(
+    computeSemanticAutoIndexDelayMs({
+      nowMs: t0 + SEMANTIC_AUTO_INDEX_MAX_WAIT_MS - 15_000,
+      firstPendingAtMs: t0,
+    }),
+    15_000
+  );
+
+  // Past max-wait fires immediately (0ms) unless backoff is active
+  assert.equal(
+    computeSemanticAutoIndexDelayMs({
+      nowMs: t0 + SEMANTIC_AUTO_INDEX_MAX_WAIT_MS + 10_000,
+      firstPendingAtMs: t0,
+    }),
+    0
+  );
+
+  // Active failure backoff overrides both debounce and expired max-wait
+  assert.equal(
+    computeSemanticAutoIndexDelayMs({
+      nowMs: t0 + SEMANTIC_AUTO_INDEX_MAX_WAIT_MS + 10_000,
+      firstPendingAtMs: t0,
+      backoffUntilMs: t0 + SEMANTIC_AUTO_INDEX_MAX_WAIT_MS + 130_000,
+    }),
+    120_000
+  );
+});
+
+test('unindexed count, micro-badge, sidebar dot, and tooltip format cleanly', () => {
+  assert.equal(computeUnindexedCount(null), 0);
+  assert.equal(
+    computeUnindexedCount({ enabled: false, indexedCount: 0, totalCount: 500 }),
+    0
+  );
+  assert.equal(
+    computeUnindexedCount({ enabled: true, indexedCount: 120, totalCount: 100 }),
+    0
+  );
+  assert.equal(
+    computeUnindexedCount({ enabled: true, indexedCount: 120, totalCount: 175 }),
+    55
+  );
+
+  assert.equal(formatUnindexedMicroBadge(0), null);
+  assert.equal(formatUnindexedMicroBadge(-4), null);
+  assert.equal(formatUnindexedMicroBadge(12), '+12');
+  assert.equal(formatUnindexedMicroBadge(999), '+999');
+  assert.equal(formatUnindexedMicroBadge(1_000), '+1k');
+  assert.equal(formatUnindexedMicroBadge(1_450), '+1.5k');
+  assert.equal(formatUnindexedMicroBadge(12_345), '+12k');
+
+  assert.equal(
+    shouldShowSidebarSemanticDot({ enabled: false, indexedCount: 0, totalCount: 500 }),
+    false
+  );
+  assert.equal(
+    shouldShowSidebarSemanticDot({
+      enabled: true,
+      indexedCount: 100,
+      totalCount: 100 + SEMANTIC_SIDEBAR_UNINDEXED_THRESHOLD - 1,
+    }),
+    false
+  );
+  assert.equal(
+    shouldShowSidebarSemanticDot({
+      enabled: true,
+      indexedCount: 100,
+      totalCount: 100 + SEMANTIC_SIDEBAR_UNINDEXED_THRESHOLD,
+    }),
+    true
+  );
+
+  assert.equal(
+    formatSidebarSemanticTooltip(1),
+    '1 message not yet semantically indexed — open Search to scan'
+  );
+  assert.equal(
+    formatSidebarSemanticTooltip(1240),
+    '1,240 messages not yet semantically indexed — open Search to scan'
+  );
 });

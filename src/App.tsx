@@ -261,6 +261,7 @@ import {
   fetchDbStats,
   fetchHealth,
   fetchOlderDbMessages,
+  fetchSemanticSearchStatus,
   hasAcknowledgedLocalImport,
   logoutAccount,
   markLocalImportAcknowledged,
@@ -282,6 +283,7 @@ import {
   shouldPersistWorkspaceLocally,
 } from './utils/workspaceBoot';
 import type { DbHydrationState } from './utils/workspaceBoot';
+import type { SemanticSearchStatusResponse } from './utils/semanticSearch';
 import type { AuthUser, LegacyLocalDataSummary } from './utils/syncClient';
 
 interface ToastBanner extends CallNotice {
@@ -374,6 +376,7 @@ export default function App() {
   const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
   const [statsOpen, setStatsOpen] = useState(false);
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
+  const [semanticStatus, setSemanticStatus] = useState<SemanticSearchStatusResponse | null>(null);
   const [historicalJumpView, setHistoricalJumpView] = useState<HistoricalJumpViewState | null>(null);
   const historicalJumpViewRef = useRef<HistoricalJumpViewState | null>(null);
   historicalJumpViewRef.current = historicalJumpView;
@@ -847,6 +850,27 @@ export default function App() {
   const callMemoryBundle = getPersonaMemoryBundle(memoryStore, callPersona.id);
 
   // Hydrate active persona's Memory History when Living Memory drawer is open or after memory updates
+  // Lightly check optional Ollama semantic indexing status on synced boot (silent fallback)
+  useEffect(() => {
+    if (!authEnabled || !authUser || !dbHydrated) {
+      setSemanticStatus(null);
+      return;
+    }
+    const controller = new AbortController();
+    void fetchSemanticSearchStatus({ signal: controller.signal })
+      .then((status) => {
+        if (controller.signal.aborted) return;
+        setSemanticStatus(status);
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        setSemanticStatus(null);
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [authEnabled, authUser, dbHydrated]);
+
   useEffect(() => {
     if (!memoryDrawerOpen || !authEnabled || !authUser || !dbHydrated) return;
     const personaId = activePersona.id;
@@ -4903,6 +4927,7 @@ export default function App() {
         isCallActive={isCallActive}
         mobileOpen={mobilePersonasOpen}
         authUser={authEnabled ? authUser : null}
+        semanticStatus={isSyncedDbMode ? semanticStatus : null}
         onLogout={authEnabled ? () => void handleLogout() : undefined}
         onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
         onOpenStats={() => setStatsOpen(true)}
@@ -5854,6 +5879,8 @@ export default function App() {
         isSyncedMode={isSyncedDbMode}
         personas={personaStore.personas}
         duplexLockedPersonaId={isCallActive && isDuplexMode ? activeCallPersonaId : null}
+        initialSemanticStatus={isSyncedDbMode ? semanticStatus : null}
+        onSemanticStatusChange={setSemanticStatus}
         onJumpToMessage={(personaId, messageId) => {
           void handleJumpToMessage(personaId, messageId);
         }}
