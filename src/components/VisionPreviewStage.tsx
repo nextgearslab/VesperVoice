@@ -22,9 +22,11 @@ import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerE
 import {
   clampVisionPan,
   clampVisionZoom,
+  DEFAULT_LIVE_VISION_CADENCE_SEC,
   formatByteSizeKb,
   formatVisionSkippedSummary,
   formatVisionZoomPercent,
+  LIVE_VISION_CADENCE_OPTIONS,
   stepVisionZoom,
   VISION_ZOOM_MAX,
   VISION_ZOOM_MIN,
@@ -32,6 +34,7 @@ import {
 } from '../utils/imageFrame';
 import type {
   CameraFacingMode,
+  LiveVisionCadenceSec,
   TransmittedVisionFrame,
   VisionPanOffset,
   VisionWatchSource,
@@ -61,6 +64,8 @@ interface VisionPreviewStageProps {
   visionFrames?: readonly VisionHistoryFrame[];
   voiceMode: VoiceEngineMode;
   watchNextFrameSeconds: number | null;
+  visionCadenceSec?: LiveVisionCadenceSec;
+  onChangeVisionCadence?: (nextSec: LiveVisionCadenceSec) => void;
   onSwitchScreen: () => void;
   onFlipCamera: () => void;
   onStopSharing: () => void;
@@ -86,6 +91,8 @@ export function VisionPreviewStage({
   visionFrames = EMPTY_VISION_HISTORY,
   voiceMode,
   watchNextFrameSeconds,
+  visionCadenceSec = DEFAULT_LIVE_VISION_CADENCE_SEC,
+  onChangeVisionCadence,
   onSwitchScreen,
   onFlipCamera,
   onStopSharing,
@@ -624,7 +631,13 @@ export function VisionPreviewStage({
     ? '1 FPS'
     : watchNextFrameSeconds !== null
       ? `Next in ${watchNextFrameSeconds}s`
-      : '1 frame / 8s';
+      : `1 frame / ${visionCadenceSec}s`;
+
+  const cadenceTooltips: Record<LiveVisionCadenceSec, string> = {
+    8: '8s · Chill default (~1.9k tok/min max)',
+    4: '4s · Gaming (~3.9k tok/min max)',
+    2: '2s · Fast action (~7.7k tok/min max · faster 14k→8k context churn)',
+  };
 
   const sourceTitle = isCamera
     ? cameraFacingMode === 'environment'
@@ -706,6 +719,42 @@ export function VisionPreviewStage({
 
           {/* Mode Toggle + Controls */}
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            {/* Live 1 Vision Cadence Switcher (8s | 4s | 2s) — hidden in Duplex 1 */}
+            {!isDuplex && onChangeVisionCadence && (
+              <div
+                role="group"
+                aria-label="Live 1 vision capture cadence"
+                data-testid="vision-cadence-switcher"
+                className="inline-flex shrink-0 items-center rounded-lg border border-hairline bg-canvas p-0.5 text-[11px] font-mono font-medium tabular-nums"
+              >
+                {LIVE_VISION_CADENCE_OPTIONS.map((sec) => {
+                  const isActive = visionCadenceSec === sec;
+                  const activeClass =
+                    sec === 2
+                      ? 'bg-[#F0B232]/20 text-[#FFD88A]'
+                      : sec === 4
+                        ? 'bg-[#5865F2]/25 text-[#D8DCFF]'
+                        : 'bg-elevated-2 text-[#F2F3F5]';
+                  return (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() => onChangeVisionCadence(sec)}
+                      aria-pressed={isActive}
+                      aria-label={`Capture 1 frame every ${sec} seconds`}
+                      title={cadenceTooltips[sec]}
+                      data-testid={`vision-cadence-${sec}s`}
+                      className={`rounded-md px-1.5 py-1 transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
+                        isActive ? activeClass : 'text-[#80848E] hover:text-[#DBDEE1]'
+                      }`}
+                    >
+                      {sec}s
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
             {/* Live Video / AI Frame View Segmented Toggle */}
             <div
               role="group"

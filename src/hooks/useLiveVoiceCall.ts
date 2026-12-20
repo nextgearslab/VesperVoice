@@ -47,11 +47,14 @@ import {
 import type { LiveContextTrackingState } from '../utils/contextWindow';
 import {
   captureSingleScreenFrame,
+  loadLiveVisionCadence,
+  sanitizeLiveVisionCadence,
+  saveLiveVisionCadence,
   ScreenWatchController,
-  WATCH_SCREEN_INTERVAL_MS,
 } from '../utils/imageFrame';
 import type {
   CameraFacingMode,
+  LiveVisionCadenceSec,
   TransmittedVisionFrame,
   VisionWatchSource,
 } from '../utils/imageFrame';
@@ -204,6 +207,8 @@ export interface UseLiveVoiceCallResult {
   liveContextState: LiveContextTrackingState;
   goAwaySecondsLeft: number | null;
   watchNextFrameSeconds: number | null;
+  visionCadenceSec: LiveVisionCadenceSec;
+  setVisionCadenceSec: (nextSec: LiveVisionCadenceSec) => void;
   activityEvents: ActivityEvent[];
   errorMessage: string | null;
   startCall: (personaOverride?: Persona) => Promise<void>;
@@ -321,6 +326,9 @@ export function useLiveVoiceCall({
   );
   const [goAwaySecondsLeft, setGoAwaySecondsLeft] = useState<number | null>(null);
   const [watchNextFrameSeconds, setWatchNextFrameSeconds] = useState<number | null>(null);
+  const [visionCadenceSec, setVisionCadenceSecState] = useState<LiveVisionCadenceSec>(() =>
+    loadLiveVisionCadence()
+  );
   const [activityEvents, setActivityEvents] = useState<ActivityEvent[]>([]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -402,6 +410,8 @@ export function useLiveVoiceCall({
   const goAwayDeadlineRef = useRef<number | null>(null);
   const watchCountdownTimerRef = useRef<number | null>(null);
   const watchNextFrameAtRef = useRef<number | null>(null);
+  const visionCadenceSecRef = useRef<LiveVisionCadenceSec>(visionCadenceSec);
+  visionCadenceSecRef.current = visionCadenceSec;
   const visionTransitionSourceRef = useRef<VisionWatchSource | null>(null);
   const frameSeqRef = useRef(0);
   const cameraFacingModeRef = useRef<CameraFacingMode>('user');
@@ -624,10 +634,16 @@ export function useLiveVoiceCall({
     setWatchNextFrameSeconds(null);
   }, []);
 
-  const resetWatchCountdown = useCallback(() => {
-    const nextAt = Date.now() + WATCH_SCREEN_INTERVAL_MS;
+  const resetWatchCountdown = useCallback((intervalMsOverride?: number) => {
+    const intervalMs =
+      typeof intervalMsOverride === 'number' &&
+      Number.isFinite(intervalMsOverride) &&
+      intervalMsOverride >= 250
+        ? intervalMsOverride
+        : visionCadenceSecRef.current * 1000;
+    const nextAt = Date.now() + intervalMs;
     watchNextFrameAtRef.current = nextAt;
-    setWatchNextFrameSeconds(Math.ceil(WATCH_SCREEN_INTERVAL_MS / 1000));
+    setWatchNextFrameSeconds(Math.ceil(intervalMs / 1000));
     if (watchCountdownTimerRef.current !== null) {
       window.clearInterval(watchCountdownTimerRef.current);
       watchCountdownTimerRef.current = null;
@@ -638,6 +654,32 @@ export function useLiveVoiceCall({
       setWatchNextFrameSeconds(remaining);
     }, 500);
   }, []);
+
+  const setVisionCadenceSec = useCallback(
+    (nextSec: LiveVisionCadenceSec) => {
+      const safeSec = sanitizeLiveVisionCadence(nextSec);
+      const prevSec = visionCadenceSecRef.current;
+      visionCadenceSecRef.current = safeSec;
+      setVisionCadenceSecState(safeSec);
+      saveLiveVisionCadence(safeSec);
+
+      const controller = screenWatchRef.current;
+      if (
+        controller?.isWatching() &&
+        visionTransitionSourceRef.current === null &&
+        callActiveRef.current
+      ) {
+        const restarted = controller.setIntervalMs(safeSec * 1000);
+        if (restarted) {
+          resetWatchCountdown(safeSec * 1000);
+          if (prevSec !== safeSec) {
+            logActivityEvent('vision', `Vision cadence set to 1 frame / ${safeSec}s`);
+          }
+        }
+      }
+    },
+    [logActivityEvent, resetWatchCountdown]
+  );
 
   const sendAudioStreamEnd = useCallback(() => {
     const ws = wsRef.current;
@@ -2301,12 +2343,15 @@ export function useLiveVoiceCall({
       }
 
       const isCamera = source === 'camera';
+      const activeCadenceSec = visionCadenceSecRef.current;
+      const activeFpsLabel = `${Number((1 / activeCadenceSec).toFixed(3))} FPS`;
       visionTransitionSourceRef.current = source;
       setSkippedVisionFrames(0);
       try {
         await controller.start({
           source,
           facingMode,
+          intervalMs: activeCadenceSec * 1000,
           onFrame: (frame, isFirstFrame) => {
             resetWatchCountdown();
             const sent = sendImageFrame(
@@ -2316,9 +2361,9 @@ export function useLiveVoiceCall({
                     thumbnailDataUrl: frame.thumbnailDataUrl,
                     fullDataUrl: frame.dataUrl,
                     captionLabel: isCamera
-                      ? 'Started sharing camera (1 frame / 8s)'
-                      : 'Started watching screen (1 frame / 8s)',
-                    dimensionsLabel: `${frame.width}×${frame.height} JPEG · 0.125 FPS`,
+                      ? `Started sharing camera (1 frame / ${activeCadenceSec}s)`
+                      : `Started watching screen (1 frame / ${activeCadenceSec}s)`,
+                    dimensionsLabel: `${frame.width}×${frame.height} JPEG · ${activeFpsLabel}`,
                   }
                 : {
                     captionLabel: isCamera ? 'Camera frame sent' : 'Watch Screen frame sent',
@@ -2599,6 +2644,8 @@ export function useLiveVoiceCall({
     liveContextState,
     goAwaySecondsLeft,
     watchNextFrameSeconds,
+    visionCadenceSec,
+    setVisionCadenceSec,
     activityEvents,
     errorMessage,
     startCall,

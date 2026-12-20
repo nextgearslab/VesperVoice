@@ -5212,6 +5212,8 @@ export default function App() {
                   visionFrames={callPersonaVisionFrames}
                   voiceMode={voiceMode}
                   watchNextFrameSeconds={watchNextFrameSeconds}
+                  visionCadenceSec={liveCall.visionCadenceSec}
+                  onChangeVisionCadence={liveCall.setVisionCadenceSec}
                   isDockedRight={isVisionSplitActive}
                   onToggleDockRight={handleToggleVisionDock}
                   onSwitchScreen={() => void switchWatchScreen()}

@@ -3,6 +3,93 @@ export const VISION_JPEG_QUALITY = 0.75;
 export const THUMBNAIL_MAX_DIMENSION = 180;
 export const WATCH_SCREEN_INTERVAL_MS = 8000; // 0.125 FPS (1 frame every 8 seconds)
 
+export const LIVE_VISION_CADENCE_OPTIONS = [8, 4, 2] as const;
+export type LiveVisionCadenceSec = 8 | 4 | 2;
+export const DEFAULT_LIVE_VISION_CADENCE_SEC: LiveVisionCadenceSec = 8;
+export const LIVE_VISION_CADENCE_STORAGE_KEY = 'vesper_live_vision_cadence_v1';
+export const LIVE_VISION_KEEPALIVE_TARGET_SEC = 64;
+
+export interface CadenceStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+/**
+ * Strictly normalizes an unknown value into a supported Live 1 vision cadence (8, 4, or 2 sec).
+ */
+export function sanitizeLiveVisionCadence(raw: unknown): LiveVisionCadenceSec {
+  const num =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string' && raw.trim() !== ''
+        ? Number(raw)
+        : NaN;
+  if (num === 8 || num === 4 || num === 2) {
+    return num;
+  }
+  return DEFAULT_LIVE_VISION_CADENCE_SEC;
+}
+
+/**
+ * Computes the max consecutive unchanged ticks that may be skipped before sending a
+ * keepalive refresh frame, keeping the refresh cadence roughly time-based (~64s).
+ * 8s -> 7 skips, 4s -> 15 skips, 2s -> 31 skips.
+ */
+export function computeMaxConsecutiveVisionSkips(
+  intervalSec: LiveVisionCadenceSec,
+  keepaliveTargetSec = LIVE_VISION_KEEPALIVE_TARGET_SEC
+): number {
+  const safeInterval = sanitizeLiveVisionCadence(intervalSec);
+  const safeTarget =
+    typeof keepaliveTargetSec === 'number' &&
+    Number.isFinite(keepaliveTargetSec) &&
+    keepaliveTargetSec > 0
+      ? keepaliveTargetSec
+      : LIVE_VISION_KEEPALIVE_TARGET_SEC;
+  return Math.max(0, Math.ceil(safeTarget / safeInterval) - 1);
+}
+
+function resolveCadenceStorage(storage?: CadenceStorageLike | null): CadenceStorageLike | null {
+  if (storage !== undefined) {
+    return storage;
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      return window.localStorage;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function loadLiveVisionCadence(storage?: CadenceStorageLike | null): LiveVisionCadenceSec {
+  const target = resolveCadenceStorage(storage);
+  if (!target) {
+    return DEFAULT_LIVE_VISION_CADENCE_SEC;
+  }
+  try {
+    return sanitizeLiveVisionCadence(target.getItem(LIVE_VISION_CADENCE_STORAGE_KEY));
+  } catch {
+    return DEFAULT_LIVE_VISION_CADENCE_SEC;
+  }
+}
+
+export function saveLiveVisionCadence(
+  cadenceSec: LiveVisionCadenceSec,
+  storage?: CadenceStorageLike | null
+): void {
+  const target = resolveCadenceStorage(storage);
+  if (!target) {
+    return;
+  }
+  try {
+    target.setItem(LIVE_VISION_CADENCE_STORAGE_KEY, String(sanitizeLiveVisionCadence(cadenceSec)));
+  } catch {
+    // Ignore storage quota or private-browsing errors
+  }
+}
+
 export const VISION_DIFF_WIDTH = 32;
 export const VISION_DIFF_HEIGHT = 18;
 export const VISION_DIFF_CELL_COUNT = VISION_DIFF_WIDTH * VISION_DIFF_HEIGHT;
@@ -98,6 +185,7 @@ export interface ShouldSendVisionFrameInput {
   prevLuma: Uint8Array | null;
   nextLuma: Uint8Array;
   consecutiveSkips: number;
+  maxConsecutiveSkips?: number;
   forceSend?: boolean;
 }
 
@@ -177,6 +265,7 @@ export function shouldSendVisionFrame({
   prevLuma,
   nextLuma,
   consecutiveSkips,
+  maxConsecutiveSkips = MAX_CONSECUTIVE_VISION_SKIPS,
   forceSend = false,
 }: ShouldSendVisionFrameInput): ShouldSendVisionFrameDecision {
   if (!prevLuma || prevLuma.length === 0) {
@@ -215,7 +304,13 @@ export function shouldSendVisionFrame({
 
   const safeSkips =
     Number.isFinite(consecutiveSkips) && consecutiveSkips > 0 ? Math.floor(consecutiveSkips) : 0;
-  if (safeSkips >= MAX_CONSECUTIVE_VISION_SKIPS) {
+  const effectiveMaxSkips =
+    typeof maxConsecutiveSkips === 'number' &&
+    Number.isFinite(maxConsecutiveSkips) &&
+    maxConsecutiveSkips >= 0
+      ? Math.floor(maxConsecutiveSkips)
+      : MAX_CONSECUTIVE_VISION_SKIPS;
+  if (safeSkips >= effectiveMaxSkips) {
     return {
       shouldSend: true,
       reason: 'keepalive',
@@ -565,6 +660,7 @@ export class ScreenWatchController {
   private source: VisionWatchSource | null = null;
   private facingMode: CameraFacingMode = 'user';
   private activeOptions: WatchRuntimeOptions | null = null;
+  private activeTickFn: (() => void) | null = null;
   private diffCanvas: HTMLCanvasElement | null = null;
   private diffCtx: CanvasRenderingContext2D | null = null;
   private lastSentLuma: Uint8Array | null = null;
@@ -594,6 +690,29 @@ export class ScreenWatchController {
    */
   forceNextFrame(): void {
     this.forceNextFrameFlag = true;
+  }
+
+  /**
+   * Restarts only the single guarded capture interval at a new intervalMs without
+   * stopping or re-prompting the active MediaStream.
+   */
+  setIntervalMs(nextIntervalMs: number): boolean {
+    if (
+      !this.stream ||
+      !this.activeOptions ||
+      !this.activeTickFn ||
+      typeof nextIntervalMs !== 'number' ||
+      !Number.isFinite(nextIntervalMs) ||
+      nextIntervalMs < 250
+    ) {
+      return false;
+    }
+    this.activeOptions = {
+      ...this.activeOptions,
+      intervalMs: nextIntervalMs,
+    };
+    this.captureInterval.start(this.activeTickFn, nextIntervalMs);
+    return true;
   }
 
   private async acquireStream(
@@ -720,7 +839,7 @@ export class ScreenWatchController {
       return false;
     }
 
-    this.captureInterval.start(() => {
+    const tick = () => {
       if (opSeq !== this.operationSeq || this.stream !== stream) {
         this.captureInterval.clear();
         return;
@@ -731,11 +850,18 @@ export class ScreenWatchController {
       try {
         const nextLuma = this.sampleVideoLuma(this.video);
         if (nextLuma) {
+          const activeIntervalMs = this.activeOptions?.intervalMs ?? runtime.intervalMs;
+          const intervalSec = Math.round(activeIntervalMs / 1000);
+          const maxConsecutiveSkips =
+            intervalSec === 8 || intervalSec === 4 || intervalSec === 2
+              ? computeMaxConsecutiveVisionSkips(intervalSec)
+              : MAX_CONSECUTIVE_VISION_SKIPS;
           const decision = shouldSendVisionFrame({
             source,
             prevLuma: this.lastSentLuma,
             nextLuma,
             consecutiveSkips: this.consecutiveSkips,
+            maxConsecutiveSkips,
             forceSend: this.forceNextFrameFlag,
           });
           if (!decision.shouldSend) {
@@ -776,7 +902,9 @@ export class ScreenWatchController {
       } catch {
         // Ignore transient frame draw errors
       }
-    }, runtime.intervalMs);
+    };
+    this.activeTickFn = tick;
+    this.captureInterval.start(tick, runtime.intervalMs);
 
     return true;
   }
@@ -919,6 +1047,7 @@ export class ScreenWatchController {
     this.clearActiveMediaOnly();
     this.source = null;
     this.activeOptions = null;
+    this.activeTickFn = null;
     this.lastSentLuma = null;
     this.consecutiveSkips = 0;
     this.totalSkipped = 0;

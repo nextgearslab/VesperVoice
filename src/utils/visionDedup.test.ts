@@ -1,11 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  computeMaxConsecutiveVisionSkips,
   computeVisionFrameDiff,
+  DEFAULT_LIVE_VISION_CADENCE_SEC,
   estimateSavedVisionTokens,
   formatVisionSkippedSummary,
+  LIVE_VISION_CADENCE_OPTIONS,
+  LIVE_VISION_CADENCE_STORAGE_KEY,
+  loadLiveVisionCadence,
   MAX_CONSECUTIVE_VISION_SKIPS,
   rgbaToLuma,
+  sanitizeLiveVisionCadence,
+  saveLiveVisionCadence,
   shouldSendVisionFrame,
   VISION_DIFF_CELL_COUNT,
   VISION_DIFF_THRESHOLDS,
@@ -270,4 +277,125 @@ test('estimateSavedVisionTokens and formatVisionSkippedSummary format quiet savi
   assert.equal(formatVisionSkippedSummary(1), 'Skipped 1 unchanged · ~258 tok saved');
   assert.equal(formatVisionSkippedSummary(4), 'Skipped 4 unchanged · ~1k tok saved');
   assert.equal(formatVisionSkippedSummary(12), 'Skipped 12 unchanged · ~3.1k tok saved');
+});
+
+test('sanitizeLiveVisionCadence strictly allows 8, 4, or 2 and defaults to 8', () => {
+  assert.deepEqual(LIVE_VISION_CADENCE_OPTIONS, [8, 4, 2]);
+  assert.equal(DEFAULT_LIVE_VISION_CADENCE_SEC, 8);
+  assert.equal(sanitizeLiveVisionCadence(8), 8);
+  assert.equal(sanitizeLiveVisionCadence(4), 4);
+  assert.equal(sanitizeLiveVisionCadence(2), 2);
+  assert.equal(sanitizeLiveVisionCadence('4'), 4);
+  assert.equal(sanitizeLiveVisionCadence('2'), 2);
+  assert.equal(sanitizeLiveVisionCadence(1), 8);
+  assert.equal(sanitizeLiveVisionCadence(16), 8);
+  assert.equal(sanitizeLiveVisionCadence(0), 8);
+  assert.equal(sanitizeLiveVisionCadence(-4), 8);
+  assert.equal(sanitizeLiveVisionCadence(''), 8);
+  assert.equal(sanitizeLiveVisionCadence(null), 8);
+  assert.equal(sanitizeLiveVisionCadence(undefined), 8);
+  assert.equal(sanitizeLiveVisionCadence(true), 8);
+  assert.equal(sanitizeLiveVisionCadence(NaN), 8);
+});
+
+test('loadLiveVisionCadence and saveLiveVisionCadence persist fail-safely', () => {
+  const store = new Map<string, string>();
+  const mockStorage = {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      store.set(key, value);
+    },
+  };
+
+  assert.equal(loadLiveVisionCadence(mockStorage), 8);
+  saveLiveVisionCadence(4, mockStorage);
+  assert.equal(store.get(LIVE_VISION_CADENCE_STORAGE_KEY), '4');
+  assert.equal(loadLiveVisionCadence(mockStorage), 4);
+
+  saveLiveVisionCadence(2, mockStorage);
+  assert.equal(loadLiveVisionCadence(mockStorage), 2);
+
+  // Corrupted stored value falls back cleanly to 8
+  store.set(LIVE_VISION_CADENCE_STORAGE_KEY, '99');
+  assert.equal(loadLiveVisionCadence(mockStorage), 8);
+
+  // Throwing storage never throws
+  const brokenStorage = {
+    getItem: () => {
+      throw new Error('blocked');
+    },
+    setItem: () => {
+      throw new Error('quota');
+    },
+  };
+  assert.equal(loadLiveVisionCadence(brokenStorage), 8);
+  assert.doesNotThrow(() => saveLiveVisionCadence(4, brokenStorage));
+  assert.equal(loadLiveVisionCadence(null), 8);
+});
+
+test('computeMaxConsecutiveVisionSkips keeps keepalive target ~64s across cadences', () => {
+  assert.equal(computeMaxConsecutiveVisionSkips(8), 7);
+  assert.equal(computeMaxConsecutiveVisionSkips(4), 15);
+  assert.equal(computeMaxConsecutiveVisionSkips(2), 31);
+  // Invalid target falls back to 64s
+  assert.equal(computeMaxConsecutiveVisionSkips(4, 0), 15);
+  assert.equal(computeMaxConsecutiveVisionSkips(2, Number.NaN), 31);
+});
+
+test('shouldSendVisionFrame honors custom maxConsecutiveSkips for 4s (15) and 2s (31)', () => {
+  const staticFrame = makeUniformLuma(90);
+
+  const skips4s = computeMaxConsecutiveVisionSkips(4);
+  assert.equal(skips4s, 15);
+  assert.equal(
+    shouldSendVisionFrame({
+      source: 'screen',
+      prevLuma: staticFrame,
+      nextLuma: makeUniformLuma(90),
+      consecutiveSkips: 7,
+      maxConsecutiveSkips: skips4s,
+    }).shouldSend,
+    false
+  );
+  assert.equal(
+    shouldSendVisionFrame({
+      source: 'screen',
+      prevLuma: staticFrame,
+      nextLuma: makeUniformLuma(90),
+      consecutiveSkips: 14,
+      maxConsecutiveSkips: skips4s,
+    }).shouldSend,
+    false
+  );
+  const keepalive4s = shouldSendVisionFrame({
+    source: 'screen',
+    prevLuma: staticFrame,
+    nextLuma: makeUniformLuma(90),
+    consecutiveSkips: 15,
+    maxConsecutiveSkips: skips4s,
+  });
+  assert.equal(keepalive4s.shouldSend, true);
+  assert.equal(keepalive4s.reason, 'keepalive');
+
+  const skips2s = computeMaxConsecutiveVisionSkips(2);
+  assert.equal(skips2s, 31);
+  assert.equal(
+    shouldSendVisionFrame({
+      source: 'screen',
+      prevLuma: staticFrame,
+      nextLuma: makeUniformLuma(90),
+      consecutiveSkips: 30,
+      maxConsecutiveSkips: skips2s,
+    }).shouldSend,
+    false
+  );
+  const keepalive2s = shouldSendVisionFrame({
+    source: 'screen',
+    prevLuma: staticFrame,
+    nextLuma: makeUniformLuma(90),
+    consecutiveSkips: 31,
+    maxConsecutiveSkips: skips2s,
+  });
+  assert.equal(keepalive2s.shouldSend, true);
+  assert.equal(keepalive2s.reason, 'keepalive');
 });
