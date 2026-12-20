@@ -16,6 +16,8 @@ export interface LiveContextCompressionEvent {
 export interface LiveContextTrackingState {
   /** Persona ID owning this active Live 1 context tracker, or null when idle. */
   personaId: string | null;
+  /** Wall-clock timestamp (ms) when this active Live 1 session or fresh fallback reset began. */
+  sessionStartedAtMs: number | null;
   /** Exact or estimated first caption ID inside the active Live 1 context window. */
   anchorCaptionId: string | null;
   /** Fallback timestamp if `anchorCaptionId` is manually deleted from the transcript. */
@@ -59,6 +61,7 @@ export function isContextEligibleCaption(entry: CaptionEntry): boolean {
 export function createEmptyLiveContextState(): LiveContextTrackingState {
   return {
     personaId: null,
+    sessionStartedAtMs: null,
     anchorCaptionId: null,
     anchorTimestamp: null,
     freshAfterCaptionId: null,
@@ -85,6 +88,7 @@ export function createLiveContextOnConnect(
     const anchor = eligible[anchorIndex];
     return {
       personaId,
+      sessionStartedAtMs: nowMs,
       anchorCaptionId: anchor.id,
       anchorTimestamp: resolveCaptionTimestamp(anchor),
       freshAfterCaptionId: null,
@@ -97,6 +101,7 @@ export function createLiveContextOnConnect(
     const lastOlder = eligible[eligible.length - 1];
     return {
       personaId,
+      sessionStartedAtMs: nowMs,
       anchorCaptionId: null,
       anchorTimestamp: nowMs,
       freshAfterCaptionId: lastOlder.id,
@@ -107,6 +112,7 @@ export function createLiveContextOnConnect(
 
   return {
     personaId,
+    sessionStartedAtMs: nowMs,
     anchorCaptionId: null,
     anchorTimestamp: nowMs,
     freshAfterCaptionId: null,

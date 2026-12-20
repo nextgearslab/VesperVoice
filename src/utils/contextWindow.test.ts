@@ -94,7 +94,9 @@ test('Live 1 pre-compression hides boundary when entire chat fits in 30-line see
 
 test('Live 1 pre-compression anchors strictly at 30-line seed / session start boundary', () => {
   const captions = Array.from({ length: 50 }, (_, i) => makeMsg(i + 1));
-  const state = createLiveContextOnConnect(captions, 'p1', 30);
+  const sessionStartMs = 1_766_000_999_000;
+  const state = createLiveContextOnConnect(captions, 'p1', 30, sessionStartMs);
+  assert.equal(state.sessionStartedAtMs, sessionStartMs);
 
   // Add 4 new live turns after connecting
   const extended = [...captions, makeMsg(51), makeMsg(52), makeMsg(53), makeMsg(54)];

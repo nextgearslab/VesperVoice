@@ -341,3 +341,72 @@ export function formatVisionFrameSourceLabel(source: VisionFrameSource): string 
 export function formatVisionFrameMeta(frame: VisionHistoryFrame): string {
   return `#${frame.frameNumber} · ${formatVisionFrameSourceLabel(frame.source)} · ${formatVisionFrameTime(frame.timestamp)} · ${frame.width}×${frame.height} · ${formatByteSizeKb(frame.byteLength)}`;
 }
+
+export type VisionFrameContextState = 'in_context' | 'likely_trimmed' | 'prior_call';
+
+export interface VisionFrameContextOptions {
+  isCallActive: boolean;
+  sessionStartedAtMs?: number | null;
+  lastCompressionAtMs?: number | null;
+}
+
+export interface VisionHistoryContextCounts {
+  inContext: number;
+  likelyTrimmed: number;
+  priorCall: number;
+  total: number;
+}
+
+/**
+ * Classifies whether a RAM-cached vision frame is still likely inside Live 1's active context,
+ * likely flushed by a 14k→8k sliding-window compression drop, or captured before the current call.
+ */
+export function classifyVisionFrameContextState(
+  frameCapturedAtMs: number,
+  options: VisionFrameContextOptions
+): VisionFrameContextState {
+  if (
+    !options.isCallActive ||
+    (options.sessionStartedAtMs != null && frameCapturedAtMs < options.sessionStartedAtMs)
+  ) {
+    return 'prior_call';
+  }
+  if (options.lastCompressionAtMs != null && frameCapturedAtMs < options.lastCompressionAtMs) {
+    return 'likely_trimmed';
+  }
+  return 'in_context';
+}
+
+/**
+ * Summarizes how many retained vision frames fall into each context state.
+ */
+export function countVisionHistoryContextStates(
+  frames: readonly VisionHistoryFrame[],
+  options: VisionFrameContextOptions
+): VisionHistoryContextCounts {
+  let inContext = 0;
+  let likelyTrimmed = 0;
+  let priorCall = 0;
+  for (const frame of frames) {
+    const state = classifyVisionFrameContextState(frame.timestamp, options);
+    if (state === 'prior_call') {
+      priorCall += 1;
+    } else if (state === 'likely_trimmed') {
+      likelyTrimmed += 1;
+    } else {
+      inContext += 1;
+    }
+  }
+  return { inContext, likelyTrimmed, priorCall, total: frames.length };
+}
+
+export const VISION_CONTEXT_TOOLTIP_PRIOR_CALL =
+  'Sent before the current live session — not in active context';
+export const VISION_CONTEXT_TOOLTIP_LIKELY_TRIMMED =
+  'Sent before the latest 14k→8k compression drop — likely compressed out of live context';
+
+export function getVisionFrameContextTooltip(state: VisionFrameContextState): string | null {
+  if (state === 'prior_call') return VISION_CONTEXT_TOOLTIP_PRIOR_CALL;
+  if (state === 'likely_trimmed') return VISION_CONTEXT_TOOLTIP_LIKELY_TRIMMED;
+  return null;
+}

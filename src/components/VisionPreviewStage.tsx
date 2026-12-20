@@ -41,16 +41,18 @@ import type {
 } from '../utils/imageFrame';
 import type { VoiceEngineMode } from '../utils/settingsStorage';
 import {
+  classifyVisionFrameContextState,
   computeHorizontalWheelScrollDelta,
   EMPTY_VISION_HISTORY,
   formatVisionFrameMeta,
   formatVisionFrameTime,
+  getVisionFrameContextTooltip,
   isFilmstripNearEnd,
   resolveSelectedVisionFrame,
   shouldAutoScrollFilmstripOnNewFrame,
   stepVisionFrameScrub,
 } from '../utils/visionHistory';
-import type { VisionHistoryFrame } from '../utils/visionHistory';
+import type { VisionFrameContextState, VisionHistoryFrame } from '../utils/visionHistory';
 
 type PreviewMode = 'live' | 'ai-frame';
 
@@ -65,6 +67,9 @@ interface VisionPreviewStageProps {
   voiceMode: VoiceEngineMode;
   watchNextFrameSeconds: number | null;
   visionCadenceSec?: LiveVisionCadenceSec;
+  isCallActive?: boolean;
+  sessionStartedAtMs?: number | null;
+  lastCompressionAtMs?: number | null;
   onChangeVisionCadence?: (nextSec: LiveVisionCadenceSec) => void;
   onSwitchScreen: () => void;
   onFlipCamera: () => void;
@@ -92,6 +97,9 @@ export function VisionPreviewStage({
   voiceMode,
   watchNextFrameSeconds,
   visionCadenceSec = DEFAULT_LIVE_VISION_CADENCE_SEC,
+  isCallActive = true,
+  sessionStartedAtMs = null,
+  lastCompressionAtMs = null,
   onChangeVisionCadence,
   onSwitchScreen,
   onFlipCamera,
@@ -169,6 +177,41 @@ export function VisionPreviewStage({
     : lastSentFrame
       ? `#${lastSentFrame.seq} · ${isCamera ? 'Camera' : 'Screen'} · ${formatVisionFrameTime(lastSentFrame.sentAt)} · ${lastSentFrame.width}×${lastSentFrame.height} · ${formatByteSizeKb(lastSentFrame.byteSize)}`
       : null;
+  const contextOptions = {
+    isCallActive,
+    sessionStartedAtMs,
+    lastCompressionAtMs,
+  };
+  const activeFrameTimestamp = activeHistoryFrame?.timestamp ?? lastSentFrame?.sentAt ?? null;
+  const activeFrameContextState: VisionFrameContextState =
+    activeFrameTimestamp !== null
+      ? classifyVisionFrameContextState(activeFrameTimestamp, contextOptions)
+      : 'in_context';
+  const activeFrameContextTooltip = getVisionFrameContextTooltip(activeFrameContextState);
+  const renderContextBadge = (state: VisionFrameContextState, testId?: string) => {
+    if (state === 'in_context') return null;
+    const tooltip = getVisionFrameContextTooltip(state) ?? undefined;
+    if (state === 'prior_call') {
+      return (
+        <span
+          data-testid={testId}
+          title={tooltip}
+          className="inline-flex shrink-0 items-center rounded-md border border-hairline/90 bg-elevated/95 px-1.5 py-0.5 font-sans text-[10px] font-medium text-[#B5BAC1] backdrop-blur-md whitespace-nowrap"
+        >
+          Prior call
+        </span>
+      );
+    }
+    return (
+      <span
+        data-testid={testId}
+        title={tooltip}
+        className="inline-flex shrink-0 items-center rounded-md border border-[#F0B232]/45 bg-[#2A2213]/95 px-1.5 py-0.5 font-sans text-[10px] font-medium text-[#FFD88A] backdrop-blur-md whitespace-nowrap"
+      >
+        ~ Likely trimmed
+      </span>
+    );
+  };
 
   // Auto-unminimize when docking to the right pane so the dedicated split column never collapses empty
   useEffect(() => {
@@ -1002,7 +1045,7 @@ export function VisionPreviewStage({
               )}
 
               {/* Top-left Mode Badge inside stage */}
-              <div className="absolute top-2.5 left-3 flex items-center gap-1.5">
+              <div className="absolute top-2.5 left-3 flex flex-wrap items-center gap-1.5">
                 <span className="pointer-events-none rounded-md border border-hairline/80 bg-canvas/80 px-2 py-0.5 text-[10px] font-medium text-[#B5BAC1] backdrop-blur-md">
                   {viewMode === 'live'
                     ? isCamera
@@ -1012,6 +1055,8 @@ export function VisionPreviewStage({
                       ? 'Inspecting Past AI Frame'
                       : 'Exact 768px JPEG Sent to AI'}
                 </span>
+                {viewMode === 'ai-frame' &&
+                  renderContextBadge(activeFrameContextState, 'vision-inline-context-badge')}
                 {isInspectingHistory && (
                   <button
                     type="button"
@@ -1110,20 +1155,32 @@ export function VisionPreviewStage({
                       const isSelected =
                         activeHistoryFrame !== null && activeHistoryFrame.id === frame.id;
                       const isLiveSelected = isSelected && selectedFrameId === null && isNewest;
+                      const frameCtxState = classifyVisionFrameContextState(
+                        frame.timestamp,
+                        contextOptions
+                      );
+                      const isMutedState = frameCtxState !== 'in_context';
+                      const ctxTooltip = getVisionFrameContextTooltip(frameCtxState);
+                      const tileTitle = ctxTooltip
+                        ? `${formatVisionFrameMeta(frame)} — ${ctxTooltip}`
+                        : formatVisionFrameMeta(frame);
                       return (
                         <button
                           key={frame.id}
                           type="button"
                           data-vision-tile-id={frame.id}
+                          data-context-state={frameCtxState}
                           onClick={() => setSelectedFrameId(isNewest ? null : frame.id)}
                           aria-pressed={isSelected}
-                          title={formatVisionFrameMeta(frame)}
+                          title={tileTitle}
                           className={`relative flex h-11 w-[72px] shrink-0 overflow-hidden rounded-md border bg-[#08090B] transition-all focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
                             isSelected
                               ? isLiveSelected
                                 ? 'border-[#23A55A] ring-1 ring-[#23A55A]/70'
                                 : 'border-[#5865F2] ring-1 ring-[#5865F2]/80'
-                              : 'border-white/10 opacity-70 hover:border-white/25 hover:opacity-100'
+                              : isMutedState
+                                ? 'border-white/10 opacity-55 hover:border-white/25 hover:opacity-100'
+                                : 'border-white/10 opacity-70 hover:border-white/25 hover:opacity-100'
                           }`}
                         >
                           <img
@@ -1374,7 +1431,7 @@ export function VisionPreviewStage({
           </div>
 
           {/* Non-blocking Mode Pill */}
-          <div className="absolute top-3 left-3 flex items-center gap-1.5">
+          <div className="absolute top-3 left-3 flex flex-wrap items-center gap-1.5">
             <span className="pointer-events-none rounded-md border border-hairline/90 bg-canvas/85 px-2.5 py-1 text-[11px] font-medium text-[#B5BAC1] backdrop-blur-md">
               {viewMode === 'live'
                 ? isCamera
@@ -1384,6 +1441,8 @@ export function VisionPreviewStage({
                   ? 'Inspecting Past AI Frame'
                   : 'Exact 768px JPEG Sent to AI'}
             </span>
+            {viewMode === 'ai-frame' &&
+              renderContextBadge(activeFrameContextState, 'vision-modal-context-badge')}
             {isInspectingHistory && (
               <button
                 type="button"
@@ -1435,24 +1494,36 @@ export function VisionPreviewStage({
                 const isSelected =
                   activeHistoryFrame !== null && activeHistoryFrame.id === frame.id;
                 const isLiveSelected = isSelected && selectedFrameId === null && isNewest;
+                const frameCtxState = classifyVisionFrameContextState(
+                  frame.timestamp,
+                  contextOptions
+                );
+                const isMutedState = frameCtxState !== 'in_context';
+                const ctxTooltip = getVisionFrameContextTooltip(frameCtxState);
+                const tileTitle = ctxTooltip
+                  ? `${formatVisionFrameMeta(frame)} — ${ctxTooltip}`
+                  : formatVisionFrameMeta(frame);
                 return (
                   <button
                     key={frame.id}
                     type="button"
                     data-vision-tile-id={frame.id}
+                    data-context-state={frameCtxState}
                     onClick={() => {
                       setSelectedFrameId(isNewest ? null : frame.id);
                       const dims = getStageDimensions();
                       setPan((prev) => clampVisionPan(prev, zoomRef.current, dims));
                     }}
                     aria-pressed={isSelected}
-                    title={formatVisionFrameMeta(frame)}
+                    title={tileTitle}
                     className={`relative flex h-12 w-[76px] shrink-0 overflow-hidden rounded-md border bg-[#08090B] transition-all focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
                       isSelected
                         ? isLiveSelected
                           ? 'border-[#23A55A] ring-2 ring-[#23A55A]/60'
                           : 'border-[#5865F2] ring-2 ring-[#5865F2]/65'
-                        : 'border-white/10 opacity-70 hover:border-white/25 hover:opacity-100'
+                        : isMutedState
+                          ? 'border-white/10 opacity-55 hover:border-white/25 hover:opacity-100'
+                          : 'border-white/10 opacity-70 hover:border-white/25 hover:opacity-100'
                     }`}
                   >
                     <img
@@ -1490,7 +1561,7 @@ export function VisionPreviewStage({
         {/* Footer Bar: Exact Transmitted Frame Specs + Zoom Controls */}
         <footer className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-t border-hairline bg-sidebar px-3.5 py-2.5 sm:px-5">
           {/* Exact AI Frame Resolution & KB Size */}
-          <div className="flex min-w-0 items-center gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             {displayedFrameMeta ? (
               <div
                 data-testid="vision-modal-frame-meta"
@@ -1517,6 +1588,16 @@ export function VisionPreviewStage({
             ) : (
               <span className="font-mono text-[11px] text-[#80848E]">
                 Waiting for first AI frame...
+              </span>
+            )}
+            {viewMode === 'ai-frame' && activeFrameContextTooltip && (
+              <span
+                title={activeFrameContextTooltip}
+                className="hidden text-[11px] text-[#80848E] xl:inline"
+              >
+                {activeFrameContextState === 'prior_call'
+                  ? 'Not in active context'
+                  : 'Before latest 14k→8k drop'}
               </span>
             )}
             <span className="hidden text-[11px] text-[#6D717A] lg:inline">

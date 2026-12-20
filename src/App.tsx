@@ -5213,6 +5213,17 @@ export default function App() {
                   voiceMode={voiceMode}
                   watchNextFrameSeconds={watchNextFrameSeconds}
                   visionCadenceSec={liveCall.visionCadenceSec}
+                  isCallActive={isCallActive}
+                  sessionStartedAtMs={
+                    liveCall.liveContextState.personaId === resolvedCallPersona.id
+                      ? liveCall.liveContextState.sessionStartedAtMs
+                      : null
+                  }
+                  lastCompressionAtMs={
+                    liveCall.liveContextState.personaId === resolvedCallPersona.id
+                      ? (liveCall.liveContextState.lastCompression?.atMs ?? null)
+                      : null
+                  }
                   onChangeVisionCadence={liveCall.setVisionCadenceSec}
                   isDockedRight={isVisionSplitActive}
                   onToggleDockRight={handleToggleVisionDock}
@@ -5779,6 +5790,21 @@ export default function App() {
         isOpen={visionTimelineOpen}
         personaName={activePersona.name}
         frames={activePersonaVisionFrames}
+        isCallActive={Boolean(isCallActive && activeCallPersonaId === activePersona.id)}
+        sessionStartedAtMs={
+          isCallActive &&
+          activeCallPersonaId === activePersona.id &&
+          liveCall.liveContextState.personaId === activePersona.id
+            ? liveCall.liveContextState.sessionStartedAtMs
+            : null
+        }
+        lastCompressionAtMs={
+          isCallActive &&
+          activeCallPersonaId === activePersona.id &&
+          liveCall.liveContextState.personaId === activePersona.id
+            ? (liveCall.liveContextState.lastCompression?.atMs ?? null)
+            : null
+        }
         onClearHistory={() => handleClearVisionHistory(activePersona.id, activePersona.name)}
         onClose={() => setVisionTimelineOpen(false)}
       />

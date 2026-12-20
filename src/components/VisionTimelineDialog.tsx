@@ -25,9 +25,12 @@ import {
 } from '../utils/imageFrame';
 import type { VisionPanOffset } from '../utils/imageFrame';
 import {
+  classifyVisionFrameContextState,
   computeHorizontalWheelScrollDelta,
+  countVisionHistoryContextStates,
   formatVisionFrameMeta,
   formatVisionFrameTime,
+  getVisionFrameContextTooltip,
   MAX_VISION_HISTORY,
   resolveSelectedVisionFrame,
   stepVisionFrameScrub,
@@ -38,6 +41,9 @@ interface VisionTimelineDialogProps {
   isOpen: boolean;
   personaName: string;
   frames: readonly VisionHistoryFrame[];
+  isCallActive?: boolean;
+  sessionStartedAtMs?: number | null;
+  lastCompressionAtMs?: number | null;
   onClearHistory: () => void;
   onClose: () => void;
 }
@@ -53,6 +59,9 @@ export function VisionTimelineDialog({
   isOpen,
   personaName,
   frames,
+  isCallActive = false,
+  sessionStartedAtMs = null,
+  lastCompressionAtMs = null,
   onClearHistory,
   onClose,
 }: VisionTimelineDialogProps) {
@@ -380,6 +389,23 @@ export function VisionTimelineDialog({
   const isAtFit = zoom <= VISION_ZOOM_MIN && pan.x === 0 && pan.y === 0;
   const canStepPrev = activeIndex > 0;
   const canStepNext = activeIndex >= 0 && activeIndex < frames.length - 1;
+  const contextOptions = {
+    isCallActive,
+    sessionStartedAtMs,
+    lastCompressionAtMs,
+  };
+  const contextCounts = countVisionHistoryContextStates(frames, contextOptions);
+  const nonActiveCount = contextCounts.likelyTrimmed + contextCounts.priorCall;
+  const contextSummaryText =
+    nonActiveCount === 0
+      ? null
+      : contextCounts.priorCall === contextCounts.total
+        ? 'All from prior call'
+        : `${contextCounts.inContext} in context · ${nonActiveCount} trimmed/prior`;
+  const activeFrameContextState = activeFrame
+    ? classifyVisionFrameContextState(activeFrame.timestamp, contextOptions)
+    : 'in_context';
+  const activeFrameContextTooltip = getVisionFrameContextTooltip(activeFrameContextState);
   const dialogExtraProps = { closedby: 'any' } as Record<string, string>;
 
   return (
@@ -409,13 +435,26 @@ export function VisionTimelineDialog({
                 <Eye className="h-3.5 w-3.5" aria-hidden="true" />
               </span>
               <div className="min-w-0">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
                   <h1 id={modalTitleId} className="truncate font-semibold text-[#F2F3F5]">
                     What It Saw · {personaName}
                   </h1>
                   <span className="shrink-0 rounded-full border border-hairline bg-canvas px-2 py-0.5 font-mono text-[10px] tabular-nums text-[#B5BAC1]">
                     {activeIndex + 1} / {frames.length}
                   </span>
+                  {contextSummaryText && (
+                    <span
+                      data-testid="vision-timeline-context-summary"
+                      title={`${contextCounts.inContext} in active context · ${contextCounts.likelyTrimmed} likely trimmed by 14k→8k compression · ${contextCounts.priorCall} from prior call`}
+                      className={`shrink-0 rounded-full border px-2 py-0.5 font-mono text-[10px] tabular-nums whitespace-nowrap ${
+                        contextCounts.inContext === 0 && contextCounts.priorCall > 0
+                          ? 'border-hairline bg-elevated text-[#B5BAC1]'
+                          : 'border-[#F0B232]/35 bg-[#2A2213]/85 text-[#FFD88A]'
+                      }`}
+                    >
+                      {contextSummaryText}
+                    </span>
+                  )}
                 </div>
                 <p className="hidden truncate text-[11px] text-[#80848E] sm:block">
                   In-memory ring buffer (last {MAX_VISION_HISTORY} sent Watch / Camera frames · never saved to DB)
@@ -531,22 +570,34 @@ export function VisionTimelineDialog({
           >
             {frames.map((frame) => {
               const isSelected = frame.id === activeFrame.id;
+              const frameCtxState = classifyVisionFrameContextState(
+                frame.timestamp,
+                contextOptions
+              );
+              const isMutedState = frameCtxState !== 'in_context';
+              const ctxTooltip = getVisionFrameContextTooltip(frameCtxState);
+              const tileTitle = ctxTooltip
+                ? `${formatVisionFrameMeta(frame)} — ${ctxTooltip}`
+                : formatVisionFrameMeta(frame);
               return (
                 <button
                   key={frame.id}
                   type="button"
                   data-vision-tile-id={frame.id}
+                  data-context-state={frameCtxState}
                   onClick={() => {
                     setSelectedFrameId(frame.id);
                     const dims = getStageDimensions();
                     setPan((prev) => clampVisionPan(prev, zoomRef.current, dims));
                   }}
                   aria-pressed={isSelected}
-                  title={formatVisionFrameMeta(frame)}
+                  title={tileTitle}
                   className={`group relative flex h-14 w-[96px] shrink-0 overflow-hidden rounded-lg border bg-[#08090B] transition-all focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
                     isSelected
                       ? 'border-[#5865F2] ring-2 ring-[#5865F2]/55'
-                      : 'border-white/10 opacity-75 hover:border-white/25 hover:opacity-100'
+                      : isMutedState
+                        ? 'border-white/10 opacity-55 hover:border-white/25 hover:opacity-100'
+                        : 'border-white/10 opacity-75 hover:border-white/25 hover:opacity-100'
                   }`}
                 >
                   <img
@@ -575,7 +626,7 @@ export function VisionTimelineDialog({
 
           {/* Footer: Exact Frame Metadata + Zoom Controls */}
           <footer className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-t border-hairline bg-sidebar px-3.5 py-2.5 sm:px-5">
-            <div className="flex min-w-0 items-center gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
               <div
                 data-testid="vision-timeline-meta"
                 className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-hairline bg-canvas px-2.5 py-1 font-mono text-[11px] tabular-nums text-[#DBDEE1]"
@@ -587,6 +638,24 @@ export function VisionTimelineDialog({
                 )}
                 <span className="truncate">{formatVisionFrameMeta(activeFrame)}</span>
               </div>
+              {activeFrameContextState === 'prior_call' && (
+                <span
+                  data-testid="vision-timeline-context-badge"
+                  title={activeFrameContextTooltip ?? undefined}
+                  className="inline-flex shrink-0 items-center rounded-md border border-hairline/90 bg-elevated px-1.5 py-0.5 text-[10px] font-medium text-[#B5BAC1] whitespace-nowrap"
+                >
+                  Prior call
+                </span>
+              )}
+              {activeFrameContextState === 'likely_trimmed' && (
+                <span
+                  data-testid="vision-timeline-context-badge"
+                  title={activeFrameContextTooltip ?? undefined}
+                  className="inline-flex shrink-0 items-center rounded-md border border-[#F0B232]/45 bg-[#2A2213]/95 px-1.5 py-0.5 text-[10px] font-medium text-[#FFD88A] whitespace-nowrap"
+                >
+                  ~ Likely trimmed
+                </span>
+              )}
               <span className="hidden text-[11px] text-[#6D717A] lg:inline">
                 ←/→ scrub · Scroll or pinch to zoom · Drag to pan · Esc to close
               </span>

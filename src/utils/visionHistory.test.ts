@@ -3,19 +3,24 @@ import test from 'node:test';
 import {
   appendVisionHistoryForPersona,
   appendVisionHistoryFrame,
+  classifyVisionFrameContextState,
   clearVisionHistoryForPersona,
   computeHorizontalWheelScrollDelta,
+  countVisionHistoryContextStates,
   EMPTY_VISION_HISTORY,
   FILMSTRIP_NEAR_END_THRESHOLD_PX,
   FILMSTRIP_WHEEL_LINE_PX,
   formatVisionFrameMeta,
   formatVisionFrameTime,
+  getVisionFrameContextTooltip,
   getVisionHistoryForPersona,
   isFilmstripNearEnd,
   MAX_VISION_HISTORY,
   resolveSelectedVisionFrame,
   shouldAutoScrollFilmstripOnNewFrame,
   stepVisionFrameScrub,
+  VISION_CONTEXT_TOOLTIP_LIKELY_TRIMMED,
+  VISION_CONTEXT_TOOLTIP_PRIOR_CALL,
 } from './visionHistory.ts';
 import type { VisionHistoryByPersona, VisionHistoryFrame } from './visionHistory.ts';
 
@@ -342,4 +347,152 @@ test('selected frame stays locked to stable frame.id across 40-frame FIFO evicti
   assert.equal(resolved.frame?.id, target.id);
   assert.equal(resolved.frame?.frameNumber, 25);
   assert.equal(frames[resolved.index].id, target.id);
+});
+
+test('classifyVisionFrameContextState distinguishes prior_call, likely_trimmed, and in_context at exact boundaries', () => {
+  const sessionStart = 1_766_000_100_000;
+  const compressionAt = 1_766_000_200_000;
+
+  // Ended call: every frame is prior_call regardless of timestamps
+  assert.equal(
+    classifyVisionFrameContextState(compressionAt + 5_000, {
+      isCallActive: false,
+      sessionStartedAtMs: sessionStart,
+      lastCompressionAtMs: compressionAt,
+    }),
+    'prior_call'
+  );
+  assert.equal(
+    classifyVisionFrameContextState(compressionAt + 5_000, {
+      isCallActive: false,
+      sessionStartedAtMs: null,
+      lastCompressionAtMs: null,
+    }),
+    'prior_call'
+  );
+
+  // Active call: strictly before sessionStartedAtMs -> prior_call
+  assert.equal(
+    classifyVisionFrameContextState(sessionStart - 1, {
+      isCallActive: true,
+      sessionStartedAtMs: sessionStart,
+      lastCompressionAtMs: null,
+    }),
+    'prior_call'
+  );
+  // Exact boundary at sessionStartedAtMs -> in_context (when no compression has fired after it)
+  assert.equal(
+    classifyVisionFrameContextState(sessionStart, {
+      isCallActive: true,
+      sessionStartedAtMs: sessionStart,
+      lastCompressionAtMs: null,
+    }),
+    'in_context'
+  );
+
+  // Active call with compression: strictly before lastCompressionAtMs (but >= sessionStart) -> likely_trimmed
+  assert.equal(
+    classifyVisionFrameContextState(sessionStart, {
+      isCallActive: true,
+      sessionStartedAtMs: sessionStart,
+      lastCompressionAtMs: compressionAt,
+    }),
+    'likely_trimmed'
+  );
+  assert.equal(
+    classifyVisionFrameContextState(compressionAt - 1, {
+      isCallActive: true,
+      sessionStartedAtMs: sessionStart,
+      lastCompressionAtMs: compressionAt,
+    }),
+    'likely_trimmed'
+  );
+  // Exact boundary at lastCompressionAtMs -> in_context
+  assert.equal(
+    classifyVisionFrameContextState(compressionAt, {
+      isCallActive: true,
+      sessionStartedAtMs: sessionStart,
+      lastCompressionAtMs: compressionAt,
+    }),
+    'in_context'
+  );
+  // After lastCompressionAtMs -> in_context
+  assert.equal(
+    classifyVisionFrameContextState(compressionAt + 1_000, {
+      isCallActive: true,
+      sessionStartedAtMs: sessionStart,
+      lastCompressionAtMs: compressionAt,
+    }),
+    'in_context'
+  );
+
+  // Prior call takes precedence over likely_trimmed when frame precedes session start
+  assert.equal(
+    classifyVisionFrameContextState(sessionStart - 100, {
+      isCallActive: true,
+      sessionStartedAtMs: sessionStart,
+      lastCompressionAtMs: compressionAt,
+    }),
+    'prior_call'
+  );
+
+  // Active call without session/compression timestamps (e.g. Duplex 1) -> in_context
+  assert.equal(
+    classifyVisionFrameContextState(sessionStart - 10_000, {
+      isCallActive: true,
+      sessionStartedAtMs: null,
+      lastCompressionAtMs: null,
+    }),
+    'in_context'
+  );
+
+  // Tooltip helper matches honest UX copy
+  assert.equal(getVisionFrameContextTooltip('prior_call'), VISION_CONTEXT_TOOLTIP_PRIOR_CALL);
+  assert.equal(
+    getVisionFrameContextTooltip('likely_trimmed'),
+    VISION_CONTEXT_TOOLTIP_LIKELY_TRIMMED
+  );
+  assert.equal(getVisionFrameContextTooltip('in_context'), null);
+});
+
+test('countVisionHistoryContextStates summarizes mixed and all-prior ring buffers accurately', () => {
+  const sessionStart = 1_766_000_100_000;
+  const compressionAt = 1_766_000_200_000;
+  const makeFrame = (n: number, timestamp: number): VisionHistoryFrame => ({
+    id: `vf-${n}`,
+    frameNumber: n,
+    timestamp,
+    source: 'screen',
+    dataUrl: 'data:image/jpeg;base64,AAA',
+    width: 768,
+    height: 432,
+    byteLength: 1024,
+  });
+
+  const frames = [
+    makeFrame(1, sessionStart - 5_000), // prior_call
+    makeFrame(2, sessionStart - 1), // prior_call
+    makeFrame(3, sessionStart), // likely_trimmed
+    makeFrame(4, compressionAt - 1), // likely_trimmed
+    makeFrame(5, compressionAt), // in_context
+    makeFrame(6, compressionAt + 8_000), // in_context
+  ];
+
+  assert.deepEqual(
+    countVisionHistoryContextStates(frames, {
+      isCallActive: true,
+      sessionStartedAtMs: sessionStart,
+      lastCompressionAtMs: compressionAt,
+    }),
+    { inContext: 2, likelyTrimmed: 2, priorCall: 2, total: 6 }
+  );
+
+  assert.deepEqual(
+    countVisionHistoryContextStates(frames, {
+      isCallActive: false,
+      sessionStartedAtMs: sessionStart,
+      lastCompressionAtMs: compressionAt,
+    }),
+    { inContext: 0, likelyTrimmed: 0, priorCall: 6, total: 6 }
+  );
 });
