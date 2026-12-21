@@ -10,7 +10,6 @@ import {
   Monitor,
   PanelRight,
   RefreshCw,
-  RotateCcw,
   Rows2,
   Square,
   SwitchCamera,
@@ -32,6 +31,7 @@ import {
   LIVE_VISION_CADENCE_OPTIONS,
   normalizePointerCropRect,
   stepVisionZoom,
+  translateCropRect,
   VISION_ZOOM_MAX,
   VISION_ZOOM_MIN,
   VISION_ZOOM_PRESETS,
@@ -130,9 +130,11 @@ export function VisionPreviewStage({
   const [pan, setPan] = useState<VisionPanOffset>({ x: 0, y: 0 });
   const [isInteracting, setIsInteracting] = useState(false);
   const [isCropMode, setIsCropMode] = useState(false);
+  const [isDraggingCropBox, setIsDraggingCropBox] = useState(false);
   const [cropDraft, setCropDraft] = useState<{
     rect: NormalizedCropRect;
     isValidSize: boolean;
+    isMove?: boolean;
   } | null>(null);
   const [liveContentRect, setLiveContentRect] = useState<RenderedMediaContentRect>({
     left: 0,
@@ -144,10 +146,15 @@ export function VisionPreviewStage({
   const modalTitleId = useId();
   const inlineBodyRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const suppressNextPreviewClickUntilRef = useRef<number>(0);
   const cropDragRef = useRef<{
+    mode: 'draw' | 'move';
     pointerId: number;
     startPt: PointerPoint;
     contentRect: RenderedMediaContentRect;
+    baseDisplayCrop: NormalizedCropRect | null;
+    hasMoved: boolean;
+    fromLockedBox: boolean;
   } | null>(null);
   const modalVideoRef = useRef<HTMLVideoElement | null>(null);
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -260,37 +267,131 @@ export function VisionPreviewStage({
     return { x: clientX - box.left, y: clientY - box.top };
   }, []);
 
+  const lockedDisplayCrop: NormalizedCropRect | null = visionCropRect
+    ? shouldMirrorLive
+      ? {
+          x: Math.max(0, Math.min(1 - visionCropRect.w, 1 - visionCropRect.x - visionCropRect.w)),
+          y: visionCropRect.y,
+          w: visionCropRect.w,
+          h: visionCropRect.h,
+        }
+      : visionCropRect
+    : null;
+
+  const suppressNextPreviewClick = useCallback(() => {
+    suppressNextPreviewClickUntilRef.current = Date.now() + 300;
+  }, []);
+
+  const isPreviewClickSuppressed = useCallback(() => {
+    return Date.now() < suppressNextPreviewClickUntilRef.current;
+  }, []);
+
+  const isPointInsideDisplayCrop = useCallback(
+    (
+      pt: PointerPoint,
+      contentRect: RenderedMediaContentRect,
+      crop: NormalizedCropRect | null
+    ): boolean => {
+      if (!crop || contentRect.width <= 0 || contentRect.height <= 0) return false;
+      const left = contentRect.left + crop.x * contentRect.width;
+      const top = contentRect.top + crop.y * contentRect.height;
+      const right = left + crop.w * contentRect.width;
+      const bottom = top + crop.h * contentRect.height;
+      return pt.x >= left && pt.x <= right && pt.y >= top && pt.y <= bottom;
+    },
+    []
+  );
+
   const handleCropPointerDown = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
-      if (!isCropMode || viewMode !== 'live' || !onChangeVisionCropRect) return;
+      if (viewMode !== 'live' || !onChangeVisionCropRect || !canCropLive) return;
       if (event.button !== 0 && event.pointerType === 'mouse') return;
-      event.preventDefault();
-      event.stopPropagation();
+
       const contentRect = measureLiveContentRect();
       if (contentRect.width <= 0 || contentRect.height <= 0) return;
       const startPt = toContainerPoint(event.clientX, event.clientY);
+      const insideLockedBox = isPointInsideDisplayCrop(startPt, contentRect, lockedDisplayCrop);
+
+      if (!isCropMode && !insideLockedBox) {
+        return;
+      }
+
+      event.preventDefault();
+      event.stopPropagation();
+
+      if (isCropMode) {
+        suppressNextPreviewClick();
+      }
+
+      const mode: 'draw' | 'move' = insideLockedBox && lockedDisplayCrop ? 'move' : 'draw';
       cropDragRef.current = {
+        mode,
         pointerId: event.pointerId,
         startPt,
         contentRect,
+        baseDisplayCrop: mode === 'move' ? lockedDisplayCrop : null,
+        hasMoved: false,
+        fromLockedBox: !isCropMode && mode === 'move',
       };
       setCropDraft(null);
+      if (mode === 'move' && isCropMode) {
+        setIsDraggingCropBox(true);
+      }
       try {
         event.currentTarget.setPointerCapture(event.pointerId);
       } catch {
         // Ignore capture errors on synthetic events
       }
     },
-    [isCropMode, measureLiveContentRect, onChangeVisionCropRect, toContainerPoint, viewMode]
+    [
+      canCropLive,
+      isCropMode,
+      isPointInsideDisplayCrop,
+      lockedDisplayCrop,
+      measureLiveContentRect,
+      onChangeVisionCropRect,
+      suppressNextPreviewClick,
+      toContainerPoint,
+      viewMode,
+    ]
   );
 
   const handleCropPointerMove = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
       const drag = cropDragRef.current;
       if (!drag || drag.pointerId !== event.pointerId) return;
+      const endPt = toContainerPoint(event.clientX, event.clientY);
+      const dxPx = endPt.x - drag.startPt.x;
+      const dyPx = endPt.y - drag.startPt.y;
+      const movedDistance = Math.hypot(dxPx, dyPx);
+
+      if (!drag.hasMoved && movedDistance > 4) {
+        drag.hasMoved = true;
+        suppressNextPreviewClick();
+        if (drag.mode === 'move') {
+          setIsDraggingCropBox(true);
+        }
+      }
+
+      if (drag.mode === 'move' && drag.baseDisplayCrop) {
+        if (!drag.hasMoved) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const moved = translateCropRect(
+          drag.baseDisplayCrop,
+          dxPx / drag.contentRect.width,
+          dyPx / drag.contentRect.height
+        );
+        setCropDraft({
+          rect: moved,
+          isValidSize: true,
+          isMove: true,
+        });
+        return;
+      }
+
       event.preventDefault();
       event.stopPropagation();
-      const endPt = toContainerPoint(event.clientX, event.clientY);
       const previewRect = normalizePointerCropRect(drag.startPt, endPt, drag.contentRect, 0.001);
       if (!previewRect) {
         setCropDraft(null);
@@ -300,28 +401,74 @@ export function VisionPreviewStage({
       setCropDraft({
         rect: previewRect,
         isValidSize: validRect !== null,
+        isMove: false,
       });
     },
-    [toContainerPoint]
+    [suppressNextPreviewClick, toContainerPoint]
   );
 
   const handleCropPointerUp = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
       const drag = cropDragRef.current;
       if (!drag || drag.pointerId !== event.pointerId) return;
-      event.preventDefault();
-      event.stopPropagation();
       cropDragRef.current = null;
       setCropDraft(null);
+      setIsDraggingCropBox(false);
       try {
         event.currentTarget.releasePointerCapture(event.pointerId);
       } catch {
         // Ignore release errors on synthetic events
       }
+
       if (event.type === 'pointercancel') {
+        if (!drag.fromLockedBox || drag.hasMoved) {
+          suppressNextPreviewClick();
+        }
         return;
       }
+
       const endPt = toContainerPoint(event.clientX, event.clientY);
+      const dxPx = endPt.x - drag.startPt.x;
+      const dyPx = endPt.y - drag.startPt.y;
+
+      if (drag.mode === 'move' && drag.baseDisplayCrop) {
+        if (drag.hasMoved) {
+          event.preventDefault();
+          event.stopPropagation();
+          suppressNextPreviewClick();
+          const movedDisplay = translateCropRect(
+            drag.baseDisplayCrop,
+            dxPx / drag.contentRect.width,
+            dyPx / drag.contentRect.height
+          );
+          if (onChangeVisionCropRect) {
+            const finalCrop: NormalizedCropRect = shouldMirrorLive
+              ? {
+                  x: Math.max(0, Math.min(1 - movedDisplay.w, 1 - movedDisplay.x - movedDisplay.w)),
+                  y: movedDisplay.y,
+                  w: movedDisplay.w,
+                  h: movedDisplay.h,
+                }
+              : movedDisplay;
+            onChangeVisionCropRect(finalCrop);
+          }
+          if (!drag.fromLockedBox) {
+            setIsCropMode(false);
+          }
+        } else if (!drag.fromLockedBox) {
+          // Clicking inside the locked box while in crop mode cancels the synthetic click
+          event.preventDefault();
+          event.stopPropagation();
+          suppressNextPreviewClick();
+          setIsCropMode(false);
+        }
+        return;
+      }
+
+      // Draw mode
+      event.preventDefault();
+      event.stopPropagation();
+      suppressNextPreviewClick();
       const rawCrop = normalizePointerCropRect(drag.startPt, endPt, drag.contentRect);
       if (rawCrop && onChangeVisionCropRect) {
         const finalCrop: NormalizedCropRect = shouldMirrorLive
@@ -336,7 +483,7 @@ export function VisionPreviewStage({
         setIsCropMode(false);
       }
     },
-    [onChangeVisionCropRect, shouldMirrorLive, toContainerPoint]
+    [onChangeVisionCropRect, shouldMirrorLive, suppressNextPreviewClick, toContainerPoint]
   );
 
   const handleToggleCropMode = useCallback(() => {
@@ -345,6 +492,7 @@ export function VisionPreviewStage({
     if (isCropMode) {
       cropDragRef.current = null;
       setCropDraft(null);
+      setIsDraggingCropBox(false);
       setIsCropMode(false);
       return;
     }
@@ -356,20 +504,11 @@ export function VisionPreviewStage({
   const handleResetCrop = useCallback(() => {
     cropDragRef.current = null;
     setCropDraft(null);
+    setIsDraggingCropBox(false);
     setIsCropMode(false);
+    suppressNextPreviewClick();
     onChangeVisionCropRect?.(null);
-  }, [onChangeVisionCropRect]);
-
-  const lockedDisplayCrop: NormalizedCropRect | null = visionCropRect
-    ? shouldMirrorLive
-      ? {
-          x: Math.max(0, Math.min(1 - visionCropRect.w, 1 - visionCropRect.x - visionCropRect.w)),
-          y: visionCropRect.y,
-          w: visionCropRect.w,
-          h: visionCropRect.h,
-        }
-      : visionCropRect
-    : null;
+  }, [onChangeVisionCropRect, suppressNextPreviewClick]);
   const resolvedSelection = resolveSelectedVisionFrame(visionFrames, selectedFrameId);
   const activeHistoryFrame = resolvedSelection.frame;
   const isInspectingHistory =
@@ -1091,45 +1230,30 @@ export function VisionPreviewStage({
               </button>
             )}
 
-            {/* Live 1 OBS-style Crop / Focus Region Controls (hidden in Duplex 1) */}
+            {/* Live 1 OBS-style Crop / Focus Region Toggle (hidden in Duplex 1) */}
             {canCropLive && (
-              <>
-                <button
-                  type="button"
-                  onClick={handleToggleCropMode}
-                  aria-pressed={isCropMode}
-                  data-testid="vision-crop-toggle"
-                  aria-label={isCropMode ? 'Cancel crop selection' : 'Crop focus region'}
-                  title={
-                    isCropMode
-                      ? 'Drag a rectangle on Live Video to focus (Esc to cancel)'
-                      : 'Crop / zoom the outgoing 768px AI frame onto a region (0 extra tokens)'
-                  }
-                  className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
-                    isCropMode
-                      ? 'border-[#57F287]/60 bg-[#14261B] text-[#8FE8AE] hover:bg-[#1B3324]'
-                      : visionCropRect
-                        ? 'border-[#23A55A]/45 bg-[#14261B]/65 text-[#B8F5CC] hover:bg-[#1B3324]'
-                        : 'border-hairline bg-elevated text-[#DBDEE1] hover:bg-elevated-2 hover:text-white'
-                  }`}
-                >
-                  <Crop className="h-3 w-3 shrink-0" aria-hidden="true" />
-                  <span>{isCropMode ? 'Cropping' : 'Crop'}</span>
-                </button>
-                {visionCropRect && (
-                  <button
-                    type="button"
-                    onClick={handleResetCrop}
-                    data-testid="vision-crop-reset"
-                    aria-label="Reset crop region"
-                    title="Reset crop back to full frame"
-                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2]"
-                  >
-                    <RotateCcw className="h-3 w-3 shrink-0 text-[#949BA4]" aria-hidden="true" />
-                    <span>Reset Crop</span>
-                  </button>
-                )}
-              </>
+              <button
+                type="button"
+                onClick={handleToggleCropMode}
+                aria-pressed={isCropMode}
+                data-testid="vision-crop-toggle"
+                aria-label={isCropMode ? 'Cancel crop selection' : 'Crop focus region'}
+                title={
+                  isCropMode
+                    ? 'Drag inside box to move, outside to redraw (Esc to cancel)'
+                    : 'Crop / zoom the outgoing 768px AI frame onto a region (0 extra tokens)'
+                }
+                className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
+                  isCropMode
+                    ? 'border-[#57F287]/60 bg-[#14261B] text-[#8FE8AE] hover:bg-[#1B3324]'
+                    : visionCropRect
+                      ? 'border-[#23A55A]/45 bg-[#14261B]/65 text-[#B8F5CC] hover:bg-[#1B3324]'
+                      : 'border-hairline bg-elevated text-[#DBDEE1] hover:bg-elevated-2 hover:text-white'
+                }`}
+              >
+                <Crop className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span>{isCropMode ? 'Cropping' : 'Crop'}</span>
+              </button>
             )}
 
             {/* Expand Fullscreen Lightbox */}
@@ -1240,8 +1364,12 @@ export function VisionPreviewStage({
               ref={inlineBodyRef}
               role={isCropMode && viewMode === 'live' ? 'region' : 'button'}
               tabIndex={0}
-              onClick={() => {
-                if (isCropMode && viewMode === 'live') return;
+              onClick={(e) => {
+                if ((isCropMode && viewMode === 'live') || isPreviewClickSuppressed()) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  return;
+                }
                 openFullscreen();
               }}
               onKeyDown={(e) => {
@@ -1265,14 +1393,18 @@ export function VisionPreviewStage({
               className={
                 isDockedRight
                   ? `group relative flex min-h-0 w-full flex-1 items-center justify-center overflow-hidden bg-[#0D0E10] p-3 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2] ${
-                      isCropMode && viewMode === 'live'
-                        ? 'cursor-crosshair touch-none select-none'
-                        : 'cursor-zoom-in'
+                      isDraggingCropBox
+                        ? 'cursor-grabbing touch-none select-none'
+                        : isCropMode && viewMode === 'live'
+                          ? 'cursor-crosshair touch-none select-none'
+                          : 'cursor-zoom-in'
                     }`
                   : `group relative flex h-44 sm:h-56 max-h-[240px] w-full items-center justify-center bg-[#0D0E10] p-2 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2] ${
-                      isCropMode && viewMode === 'live'
-                        ? 'cursor-crosshair touch-none select-none'
-                        : 'cursor-zoom-in'
+                      isDraggingCropBox
+                        ? 'cursor-grabbing touch-none select-none'
+                        : isCropMode && viewMode === 'live'
+                          ? 'cursor-crosshair touch-none select-none'
+                          : 'cursor-zoom-in'
                     }`
               }
             >
@@ -1326,9 +1458,11 @@ export function VisionPreviewStage({
                       <div
                         data-testid="vision-crop-selection-box"
                         className={`absolute rounded-[3px] ${
-                          cropDraft.isValidSize
-                            ? 'border-2 border-[#57F287] shadow-[0_0_0_9999px_rgba(0,0,0,0.58)]'
-                            : 'border-2 border-dashed border-[#F0B232] shadow-[0_0_0_9999px_rgba(0,0,0,0.45)]'
+                          cropDraft.isMove
+                            ? 'cursor-grabbing border-2 border-[#57F287] shadow-[0_0_0_9999px_rgba(0,0,0,0.48)]'
+                            : cropDraft.isValidSize
+                              ? 'border-2 border-[#57F287] shadow-[0_0_0_9999px_rgba(0,0,0,0.58)]'
+                              : 'border-2 border-dashed border-[#F0B232] shadow-[0_0_0_9999px_rgba(0,0,0,0.45)]'
                         }`}
                         style={{
                           left: `${cropDraft.rect.x * 100}%`,
@@ -1340,7 +1474,24 @@ export function VisionPreviewStage({
                     ) : lockedDisplayCrop ? (
                       <div
                         data-testid="vision-crop-locked-box"
-                        className="absolute rounded-[3px] border border-[#57F287]/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.42)] ring-1 ring-black/40"
+                        onClick={(e) => {
+                          if (isCropMode || isPreviewClickSuppressed()) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                          }
+                        }}
+                        title={
+                          canCropLive
+                            ? 'Drag to move focus region'
+                            : undefined
+                        }
+                        className={`absolute rounded-[3px] border border-[#57F287]/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.42)] ring-1 ring-black/40 ${
+                          canCropLive
+                            ? isDraggingCropBox
+                              ? 'pointer-events-auto cursor-grabbing touch-none'
+                              : 'pointer-events-auto cursor-grab touch-none'
+                            : ''
+                        }`}
                         style={{
                           left: `${lockedDisplayCrop.x * 100}%`,
                           top: `${lockedDisplayCrop.y * 100}%`,
@@ -1359,7 +1510,11 @@ export function VisionPreviewStage({
                   className="pointer-events-none absolute bottom-2.5 left-3 inline-flex items-center gap-1.5 rounded-full border border-[#57F287]/50 bg-[#14261B]/92 px-2.5 py-1 text-[10px] font-medium text-[#B8F5CC] backdrop-blur-md"
                 >
                   <Crop className="h-3 w-3 shrink-0" aria-hidden="true" />
-                  <span>Drag to focus · Esc cancels</span>
+                  <span>
+                    {lockedDisplayCrop
+                      ? 'Drag box to move · Outside to redraw · Esc cancels'
+                      : 'Drag to focus · Esc cancels'}
+                  </span>
                 </div>
               )}
 

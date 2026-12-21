@@ -576,6 +576,26 @@ export function normalizePointerCropRect(
 }
 
 /**
+ * Translates a normalized crop rectangle by `(dxNorm, dyNorm)`, clamping `x` within
+ * `[0, 1 - rect.w]` and `y` within `[0, 1 - rect.h]` while preserving `rect.w` and `rect.h`.
+ */
+export function translateCropRect(
+  rect: NormalizedCropRect,
+  dxNorm: number,
+  dyNorm: number
+): NormalizedCropRect {
+  const safeW = clamp01(rect.w);
+  const safeH = clamp01(rect.h);
+  const dx = Number.isFinite(dxNorm) ? dxNorm : 0;
+  const dy = Number.isFinite(dyNorm) ? dyNorm : 0;
+  const maxX = Math.max(0, 1 - safeW);
+  const maxY = Math.max(0, 1 - safeH);
+  const x = Math.max(0, Math.min(maxX, (Number.isFinite(rect.x) ? rect.x : 0) + dx));
+  const y = Math.max(0, Math.min(maxY, (Number.isFinite(rect.y) ? rect.y : 0) + dy));
+  return { x, y, w: safeW, h: safeH };
+}
+
+/**
  * Converts an optional normalized crop rect (0..1) into integer source pixels
  * strictly clamped within `videoW × videoH`.
  */

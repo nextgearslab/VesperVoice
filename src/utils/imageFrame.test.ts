@@ -7,6 +7,7 @@ import {
   MIN_VISION_CROP_SIZE,
   normalizePointerCropRect,
   resolveCropSourcePixels,
+  translateCropRect,
 } from './imageFrame.ts';
 
 function assertNear(actual: number, expected: number, eps = 1e-6) {
@@ -208,4 +209,30 @@ test('computeCroppedOutputDimensions preserves aspect ratio, caps at 768px, and 
   // Custom maxDim works properly
   const custom = computeCroppedOutputDimensions(1000, 500, 500);
   assert.deepEqual(custom, { width: 500, height: 250 });
+});
+
+test('translateCropRect moves a crop rect while clamping to all 4 edges and preserving w/h', () => {
+  const base = { x: 0.25, y: 0.3, w: 0.4, h: 0.3 };
+
+  // Normal move inside bounds
+  const moved = translateCropRect(base, 0.1, -0.05);
+  assertNear(moved.x, 0.35);
+  assertNear(moved.y, 0.25);
+  assertNear(moved.w, 0.4);
+  assertNear(moved.h, 0.3);
+
+  // Clamp left & top edges
+  const topLeft = translateCropRect(base, -1.5, -2.0);
+  assert.deepEqual(topLeft, { x: 0, y: 0, w: 0.4, h: 0.3 });
+
+  // Clamp right & bottom edges
+  const bottomRight = translateCropRect(base, 2.0, 2.0);
+  assertNear(bottomRight.x, 0.6);
+  assertNear(bottomRight.y, 0.7);
+  assertNear(bottomRight.w, 0.4);
+  assertNear(bottomRight.h, 0.3);
+
+  // Non-finite deltas act as no-op
+  const noop = translateCropRect(base, Number.NaN, Number.POSITIVE_INFINITY);
+  assert.deepEqual(noop, base);
 });
