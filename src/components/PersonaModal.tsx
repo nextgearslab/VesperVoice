@@ -52,8 +52,10 @@ import {
   buildUniqueCloneName,
   MAX_PERSONA_GROUP_CHARS,
   MAX_PERSONA_NOTE_CHARS,
+  MAX_PERSONA_VIBE_PROMPT_CHARS,
   normalizePersonaGroupName,
   normalizePersonaSidebarNote,
+  normalizePersonaVibePrompt,
   STARTER_PERSONA_GROUPS,
 } from '../utils/personaStorage';
 import type { Persona, PersonaDraftInput, PersonaMode } from '../utils/personaStorage';
@@ -134,7 +136,7 @@ interface GeneratePersonaResponse {
   error?: string;
 }
 
-const AI_PROMPT_MAX_LENGTH = 600;
+const AI_PROMPT_MAX_LENGTH = MAX_PERSONA_VIBE_PROMPT_CHARS;
 
 interface SpeechRecognitionAlternativeLike {
   readonly transcript: string;
@@ -432,7 +434,7 @@ export function PersonaModal({
       return;
     }
     setActiveTab(editingPersona ? 'custom' : initialTab);
-    setAiPrompt('');
+    setAiPrompt(editingPersona ? editingPersona.vibePrompt ?? '' : '');
     setGenerateProvider('gemini');
     setIsGenerating(false);
     setGenerateError(null);
@@ -1043,6 +1045,7 @@ export function PersonaModal({
     setSaveTemplateOpen(false);
     setTemplateError(null);
     setName(draft.name);
+    setAiPrompt('');
     setAvatarColor(draft.avatarColor);
     if (draft.avatarImageUrl) {
       setAvatarMode('image');
@@ -1233,6 +1236,7 @@ export function PersonaModal({
         name: trimmedName,
         groupName: normalizePersonaGroupName(groupName),
         sidebarNote: normalizePersonaSidebarNote(sidebarNote),
+        vibePrompt: normalizePersonaVibePrompt(aiPrompt),
         avatarColor,
         avatarIcon: avatarMode === 'icon' ? avatarIcon : null,
         avatarImageUrl: avatarMode === 'image' && avatarImageUrl ? avatarImageUrl : null,
@@ -1871,6 +1875,25 @@ export function PersonaModal({
                         aria-label="Describe persona to generate with AI"
                         className="min-w-0 flex-1 bg-transparent text-sm text-[#F2F3F5] placeholder-[#6D717A] focus:outline-none disabled:opacity-60"
                       />
+                      {aiPrompt && !isGenerating && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isDictating) {
+                              stopDictation({ abort: true });
+                            }
+                            if (dictationError) {
+                              setDictationError(null);
+                            }
+                            setAiPrompt('');
+                          }}
+                          aria-label="Clear vibe description"
+                          data-testid="ai-prompt-clear"
+                          className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[#8B909A] transition-colors hover:bg-white/10 hover:text-white"
+                        >
+                          <X className="h-3 w-3" aria-hidden="true" />
+                        </button>
+                      )}
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5 ml-auto sm:ml-0">
                       {ollamaAvailable && (

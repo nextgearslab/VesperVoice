@@ -250,6 +250,7 @@ export async function createDbPersona(persona: Persona, sortOrder = 0): Promise<
       avatarImageUrl: persona.avatarImageUrl ?? null,
       groupName: persona.groupName ?? null,
       sidebarNote: persona.sidebarNote ?? null,
+      vibePrompt: persona.vibePrompt ?? null,
       isLocked: persona.isLocked === true,
       voiceName: persona.voiceName,
       mode: persona.mode,
@@ -270,6 +271,7 @@ export async function updateDbPersona(
     avatarImageUrl: string | null;
     groupName: string | null;
     sidebarNote: string | null;
+    vibePrompt: string | null;
     isLocked: boolean;
     password: string;
     voiceName: string;
@@ -284,6 +286,7 @@ export async function updateDbPersona(
   pinned: boolean;
   groupName?: string | null;
   sidebarNote?: string | null;
+  vibePrompt?: string | null;
   isLocked?: boolean;
   createdAt?: string | null;
   memoryUpdated?: boolean;
@@ -296,6 +299,7 @@ export async function updateDbPersona(
     pinned: boolean;
     groupName?: string | null;
     sidebarNote?: string | null;
+    vibePrompt?: string | null;
     isLocked?: boolean;
     createdAt?: string | null;
     memoryUpdated?: boolean;

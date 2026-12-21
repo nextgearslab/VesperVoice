@@ -26,8 +26,10 @@ import {
   duplicatePersonaInStore,
   MAX_PERSONA_GROUP_CHARS,
   MAX_PERSONA_NOTE_CHARS,
+  MAX_PERSONA_VIBE_PROMPT_CHARS,
   normalizePersonaGroupName,
   normalizePersonaSidebarNote,
+  normalizePersonaVibePrompt,
   STARTER_PERSONA_GROUPS,
   updatePersonaInStore,
 } from './personaStorage.ts';
@@ -345,4 +347,66 @@ test('clampContextMenuPosition clamps bottom/right overflow and respects margins
     }),
     { left: 8, top: 8 }
   );
+});
+
+test('normalizePersonaVibePrompt trims, converts empty/non-string to null, and caps at 600 chars', () => {
+  assert.equal(normalizePersonaVibePrompt(undefined), null);
+  assert.equal(normalizePersonaVibePrompt(null), null);
+  assert.equal(normalizePersonaVibePrompt(42), null);
+  assert.equal(normalizePersonaVibePrompt('   \n\t  '), null);
+  assert.equal(
+    normalizePersonaVibePrompt('  Dry late-night film nerd who roasts bad pacing  '),
+    'Dry late-night film nerd who roasts bad pacing'
+  );
+  const long = 'V'.repeat(MAX_PERSONA_VIBE_PROMPT_CHARS + 50);
+  assert.equal(normalizePersonaVibePrompt(long)?.length, MAX_PERSONA_VIBE_PROMPT_CHARS);
+});
+
+test('vibePrompt is preserved on omitted updates, cleared on explicit null, cloned, and round-trips through backups', () => {
+  const originalVibe = 'Sharp interview coach who asks one hard follow-up at a time.';
+  const source = makePersona({
+    id: 'p-vibe',
+    name: 'Coach',
+    groupName: 'Serious',
+    sidebarNote: 'Prep',
+    vibePrompt: originalVibe,
+    isLocked: true,
+  });
+
+  // Omitted vibePrompt preserves existing value
+  const movedGroup = updatePersonaInStore(
+    { personas: [source], activePersonaId: source.id },
+    source.id,
+    { groupName: 'General' }
+  );
+  assert.equal(movedGroup.personas[0].vibePrompt, originalVibe);
+  assert.equal(movedGroup.personas[0].isLocked, true);
+
+  // Explicit null or whitespace clears vibePrompt
+  const cleared = updatePersonaInStore(movedGroup, source.id, { vibePrompt: '   ' });
+  assert.equal(cleared.personas[0].vibePrompt, undefined);
+
+  // buildClonedPersona and duplicatePersonaInStore copy vibePrompt
+  const cloned = buildClonedPersona(source, { existingNames: [source.name] });
+  assert.equal(cloned.vibePrompt, originalVibe);
+  assert.equal(cloned.isLocked, false);
+
+  const dupedStore = duplicatePersonaInStore(
+    { personas: [source], activePersonaId: source.id },
+    source.id
+  );
+  assert.equal(dupedStore.personas[1].vibePrompt, originalVibe);
+  assert.equal(dupedStore.personas[1].isLocked, false);
+
+  // Backup export/import round-trips vibePrompt cleanly
+  const payload = buildFullBackupPayload({
+    personas: [source],
+    activePersonaId: source.id,
+  });
+  assert.equal(payload.personas[0].vibePrompt, originalVibe);
+  const parsed = parseAndValidateBackupJson(JSON.stringify(payload));
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.equal(parsed.personas[0].vibePrompt, originalVibe);
+  }
 });

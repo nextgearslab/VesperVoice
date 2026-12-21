@@ -73,6 +73,7 @@ import {
   MAX_PERSONA_NAME_CHARS,
   normalizePersonaGroupName,
   normalizePersonaSidebarNote,
+  normalizePersonaVibePrompt,
 } from '../utils/personaStorage.ts';
 import {
   clampAroundWindowCount,
@@ -199,6 +200,7 @@ interface PersonaRow {
   avatar_image_url: string | null;
   group_name: string | null;
   sidebar_note: string | null;
+  vibe_prompt: string | null;
   is_locked: boolean;
   voice_name: string;
   mode: string;
@@ -435,6 +437,7 @@ function sanitizePersonaInput(raw: unknown, fallbackIndex = 0) {
   const avatarImageUrl = sanitizeAvatarImageUrl(obj.avatarImageUrl);
   const groupName = normalizePersonaGroupName(obj.groupName ?? obj.group_name);
   const sidebarNote = normalizePersonaSidebarNote(obj.sidebarNote ?? obj.sidebar_note);
+  const vibePrompt = normalizePersonaVibePrompt(obj.vibePrompt ?? obj.vibe_prompt);
   const isLocked = obj.isLocked === true || obj.is_locked === true;
   const voiceName = isValidVoiceName(obj.voiceName) ? obj.voiceName : 'Aoede';
   const mode = obj.mode === 'duplex' ? 'duplex' : 'live';
@@ -457,6 +460,7 @@ function sanitizePersonaInput(raw: unknown, fallbackIndex = 0) {
     avatarImageUrl,
     groupName,
     sidebarNote,
+    vibePrompt,
     isLocked,
     voiceName,
     mode,
@@ -889,7 +893,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     try {
       const pool = getPool();
       const personasRes = await pool.query<PersonaRow>(
-        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, is_locked, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
+        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
          FROM personas
          WHERE user_id = $1
          ORDER BY pinned DESC, GREATEST(COALESCE(last_message_at, created_at), created_at) DESC, updated_at DESC, sort_order ASC, created_at ASC`,
@@ -948,6 +952,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         const avatarImageUrl = sanitizeAvatarImageUrl(p.avatar_image_url);
         const groupName = normalizePersonaGroupName(p.group_name);
         const sidebarNote = normalizePersonaSidebarNote(p.sidebar_note);
+        const vibePrompt = normalizePersonaVibePrompt(p.vibe_prompt);
         const isLocked = Boolean(p.is_locked);
         const captions = messagesByPersona.get(p.id) ?? [];
         const loadedCount = countNonDividerCaptions(captions);
@@ -961,6 +966,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           ...(avatarImageUrl ? { avatarImageUrl } : {}),
           ...(groupName ? { groupName } : {}),
           ...(sidebarNote ? { sidebarNote } : {}),
+          ...(vibePrompt ? { vibePrompt } : {}),
           isLocked,
           voiceName: isValidVoiceName(p.voice_name) ? p.voice_name : 'Aoede',
           mode: p.mode === 'duplex' ? 'duplex' : 'live',
@@ -999,8 +1005,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     try {
       const pool = getPool();
       const insertRes = await pool.query<{ created_at: Date | string; is_locked: boolean }>(
-        `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, is_locked, voice_name, mode, system_instruction, sort_order, pinned, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, COALESCE($15::timestamptz, NOW()))
+        `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, voice_name, mode, system_instruction, sort_order, pinned, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE($16::timestamptz, NOW()))
          ON CONFLICT (user_id, id) DO UPDATE SET
            name = EXCLUDED.name,
            avatar_color = EXCLUDED.avatar_color,
@@ -1008,6 +1014,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
            avatar_image_url = EXCLUDED.avatar_image_url,
            group_name = EXCLUDED.group_name,
            sidebar_note = EXCLUDED.sidebar_note,
+           vibe_prompt = EXCLUDED.vibe_prompt,
            voice_name = EXCLUDED.voice_name,
            mode = EXCLUDED.mode,
            system_instruction = EXCLUDED.system_instruction,
@@ -1024,6 +1031,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           clean.avatarImageUrl,
           clean.groupName,
           clean.sidebarNote,
+          clean.vibePrompt,
           clean.isLocked,
           clean.voiceName,
           clean.mode,
@@ -1066,7 +1074,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     try {
       const pool = getPool();
       const existingRes = await pool.query<PersonaRow>(
-        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, is_locked, voice_name, mode, system_instruction, sort_order, pinned, created_at
+        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, voice_name, mode, system_instruction, sort_order, pinned, created_at
          FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1`,
         [auth.userId, personaId]
       );
@@ -1078,8 +1086,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           return;
         }
         const insertRes = await pool.query<{ created_at: Date | string }>(
-          `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, is_locked, voice_name, mode, system_instruction, sort_order, pinned, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, COALESCE($15::timestamptz, NOW()))
+          `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, voice_name, mode, system_instruction, sort_order, pinned, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE($16::timestamptz, NOW()))
            RETURNING created_at`,
           [
             created.id,
@@ -1090,6 +1098,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             created.avatarImageUrl,
             created.groupName,
             created.sidebarNote,
+            created.vibePrompt,
             created.isLocked,
             created.voiceName,
             created.mode,
@@ -1105,6 +1114,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           pinned: created.pinned,
           groupName: created.groupName,
           sidebarNote: created.sidebarNote,
+          vibePrompt: created.vibePrompt,
           isLocked: created.isLocked,
           createdAt: toIsoOrNull(insertRes.rows[0]?.created_at) ?? created.createdAt,
         });
@@ -1155,6 +1165,16 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           : 'sidebar_note' in body
             ? normalizePersonaSidebarNote(body.sidebar_note)
             : normalizePersonaSidebarNote(existing.sidebar_note);
+      const nextVibePrompt =
+        'vibePrompt' in body
+          ? body.vibePrompt === undefined
+            ? normalizePersonaVibePrompt(existing.vibe_prompt)
+            : normalizePersonaVibePrompt(body.vibePrompt)
+          : 'vibe_prompt' in body
+            ? body.vibe_prompt === undefined
+              ? normalizePersonaVibePrompt(existing.vibe_prompt)
+              : normalizePersonaVibePrompt(body.vibe_prompt)
+            : normalizePersonaVibePrompt(existing.vibe_prompt);
       const nextVoice =
         body.voiceName !== undefined && isValidVoiceName(body.voiceName)
           ? body.voiceName
@@ -1179,6 +1199,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         nextAvatarImageUrl !== sanitizeAvatarImageUrl(existing.avatar_image_url) ||
         nextGroupName !== normalizePersonaGroupName(existing.group_name) ||
         nextSidebarNote !== normalizePersonaSidebarNote(existing.sidebar_note) ||
+        nextVibePrompt !== normalizePersonaVibePrompt(existing.vibe_prompt) ||
         nextIsLocked !== existingLocked ||
         nextVoice !== existing.voice_name ||
         nextMode !== existing.mode ||
@@ -1189,9 +1210,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         hasContentChange
           ? `UPDATE personas
              SET name = $3, avatar_color = $4, avatar_icon = $5, avatar_image_url = $6,
-                 group_name = $7, sidebar_note = $8, is_locked = $9,
-                 voice_name = $10, mode = $11, system_instruction = $12, sort_order = $13,
-                 pinned = $14, updated_at = NOW()
+                 group_name = $7, sidebar_note = $8, vibe_prompt = $9, is_locked = $10,
+                 voice_name = $11, mode = $12, system_instruction = $13, sort_order = $14,
+                 pinned = $15, updated_at = NOW()
              WHERE user_id = $1 AND id = $2`
           : `UPDATE personas
              SET pinned = $3
@@ -1206,6 +1227,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
               nextAvatarImageUrl,
               nextGroupName,
               nextSidebarNote,
+              nextVibePrompt,
               nextIsLocked,
               nextVoice,
               nextMode,
@@ -1360,6 +1382,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         pinned: nextPinned,
         groupName: nextGroupName,
         sidebarNote: nextSidebarNote,
+        vibePrompt: nextVibePrompt,
         isLocked: nextIsLocked,
         createdAt: toIsoOrNull(existing.created_at),
         ...(memoryUpdated ? { memoryUpdated: true } : {}),
@@ -1398,7 +1421,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       await client.query('BEGIN');
 
       const sourceRes = await client.query<PersonaRow>(
-        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, is_locked, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
+        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
          FROM personas
          WHERE user_id = $1 AND id = $2
          LIMIT 1`,
@@ -1444,6 +1467,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const avatarImageUrl = sanitizeAvatarImageUrl(source.avatar_image_url);
       const groupName = normalizePersonaGroupName(source.group_name);
       const sidebarNote = normalizePersonaSidebarNote(source.sidebar_note);
+      const vibePrompt = normalizePersonaVibePrompt(source.vibe_prompt);
       const voiceName = isValidVoiceName(source.voice_name) ? source.voice_name : 'Aoede';
       const mode = source.mode === 'duplex' ? 'duplex' : 'live';
       const systemInstruction =
@@ -1454,12 +1478,12 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const insertRes = await client.query<PersonaRow>(
         `INSERT INTO personas (
            id, user_id, name, avatar_color, avatar_icon, avatar_image_url,
-           group_name, sidebar_note, is_locked,
+           group_name, sidebar_note, vibe_prompt, is_locked,
            voice_name, mode, system_instruction, sort_order, pinned, last_message_at,
            created_at, updated_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, false, $9, $10, $11, $12, false, NULL, NOW(), NOW())
-         RETURNING id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, is_locked, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at`,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, false, $10, $11, $12, $13, false, NULL, NOW(), NOW())
+         RETURNING id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at`,
         [
           cloneId,
           auth.userId,
@@ -1469,6 +1493,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           avatarImageUrl,
           groupName,
           sidebarNote,
+          vibePrompt,
           voiceName,
           mode,
           systemInstruction,
@@ -1538,6 +1563,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           ...(avatarImageUrl ? { avatarImageUrl } : {}),
           ...(groupName ? { groupName } : {}),
           ...(sidebarNote ? { sidebarNote } : {}),
+          ...(vibePrompt ? { vibePrompt } : {}),
           isLocked: false,
           voiceName,
           mode,
@@ -3980,8 +4006,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
         // created_at and existing is_locked are preserved on conflict (never overwritten by re-imports)
         const upsertRes = await client.query<{ created_at: Date | string }>(
-          `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, is_locked, voice_name, mode, system_instruction, sort_order, pinned, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, COALESCE($15::timestamptz, NOW()))
+          `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, voice_name, mode, system_instruction, sort_order, pinned, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE($16::timestamptz, NOW()))
            ON CONFLICT (user_id, id) DO UPDATE SET
              name = EXCLUDED.name,
              avatar_color = EXCLUDED.avatar_color,
@@ -3989,6 +4015,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              avatar_image_url = COALESCE(EXCLUDED.avatar_image_url, personas.avatar_image_url),
              group_name = COALESCE(EXCLUDED.group_name, personas.group_name),
              sidebar_note = COALESCE(EXCLUDED.sidebar_note, personas.sidebar_note),
+             vibe_prompt = COALESCE(EXCLUDED.vibe_prompt, personas.vibe_prompt),
              voice_name = EXCLUDED.voice_name,
              mode = EXCLUDED.mode,
              system_instruction = EXCLUDED.system_instruction,
@@ -4005,6 +4032,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             cleanPersona.avatarImageUrl,
             cleanPersona.groupName,
             cleanPersona.sidebarNote,
+            cleanPersona.vibePrompt,
             cleanPersona.isLocked,
             cleanPersona.voiceName,
             cleanPersona.mode,

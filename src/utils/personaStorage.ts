@@ -23,6 +23,7 @@ export const PERSONAS_STORAGE_KEY = 'vesper_personas_state_v1';
 export const MAX_PERSONA_NAME_CHARS = 60;
 export const MAX_PERSONA_GROUP_CHARS = 32;
 export const MAX_PERSONA_NOTE_CHARS = 60;
+export const MAX_PERSONA_VIBE_PROMPT_CHARS = 600;
 export const STARTER_PERSONA_GROUPS = ['Serious', 'General', 'Troll', 'Tests'] as const;
 
 export type PersonaMode = 'live' | 'duplex';
@@ -45,6 +46,13 @@ export function normalizePersonaSidebarNote(value: unknown): string | null {
   return cleaned.slice(0, MAX_PERSONA_NOTE_CHARS);
 }
 
+export function normalizePersonaVibePrompt(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  return trimmed.slice(0, MAX_PERSONA_VIBE_PROMPT_CHARS);
+}
+
 export interface Persona {
   id: string;
   name: string;
@@ -53,6 +61,7 @@ export interface Persona {
   avatarImageUrl?: string | null;
   groupName?: string | null;
   sidebarNote?: string | null;
+  vibePrompt?: string | null;
   isLocked?: boolean;
   voiceName: GeminiLiveVoiceName;
   mode: PersonaMode;
@@ -83,6 +92,7 @@ export interface PersonaDraftInput {
   avatarImageUrl?: string | null;
   groupName?: string | null;
   sidebarNote?: string | null;
+  vibePrompt?: string | null;
   isLocked?: boolean;
   voiceName: GeminiLiveVoiceName;
   mode?: PersonaMode;
@@ -228,6 +238,7 @@ function sanitizePersona(raw: unknown, index: number): Persona | null {
   const avatarImageUrl = sanitizeAvatarImageUrl(candidate.avatarImageUrl);
   const groupName = normalizePersonaGroupName(candidate.groupName);
   const sidebarNote = normalizePersonaSidebarNote(candidate.sidebarNote);
+  const vibePrompt = normalizePersonaVibePrompt(candidate.vibePrompt);
   const isLocked = candidate.isLocked === true;
 
   return {
@@ -238,6 +249,7 @@ function sanitizePersona(raw: unknown, index: number): Persona | null {
     ...(avatarImageUrl ? { avatarImageUrl } : {}),
     ...(groupName ? { groupName } : {}),
     ...(sidebarNote ? { sidebarNote } : {}),
+    ...(vibePrompt ? { vibePrompt } : {}),
     ...(isLocked ? { isLocked: true } : {}),
     voiceName,
     mode: normalizePersonaMode(candidate.mode),
@@ -353,6 +365,7 @@ export function createPersonaInStore(
   const avatarImageUrl = sanitizeAvatarImageUrl(input.avatarImageUrl);
   const groupName = normalizePersonaGroupName(input.groupName);
   const sidebarNote = normalizePersonaSidebarNote(input.sidebarNote);
+  const vibePrompt = normalizePersonaVibePrompt(input.vibePrompt);
   const nextPersona: Persona = {
     id: generatePersonaId(trimmedName),
     name: trimmedName,
@@ -363,6 +376,7 @@ export function createPersonaInStore(
     ...(avatarImageUrl ? { avatarImageUrl } : {}),
     ...(groupName ? { groupName } : {}),
     ...(sidebarNote ? { sidebarNote } : {}),
+    ...(vibePrompt ? { vibePrompt } : {}),
     ...(input.isLocked === true ? { isLocked: true } : {}),
     voiceName: isValidVoiceName(input.voiceName) ? input.voiceName : 'Aoede',
     mode: normalizePersonaMode(input.mode),
@@ -421,6 +435,10 @@ export function updatePersonaInStore(
         'sidebarNote' in patch
           ? normalizePersonaSidebarNote(patch.sidebarNote)
           : normalizePersonaSidebarNote(persona.sidebarNote);
+      const nextVibePrompt =
+        'vibePrompt' in patch
+          ? normalizePersonaVibePrompt(patch.vibePrompt)
+          : normalizePersonaVibePrompt(persona.vibePrompt);
       const nextIsLocked =
         typeof patch.isLocked === 'boolean' ? patch.isLocked : Boolean(persona.isLocked);
 
@@ -507,6 +525,11 @@ export function updatePersonaInStore(
         updated.sidebarNote = nextSidebarNote;
       } else {
         delete updated.sidebarNote;
+      }
+      if (nextVibePrompt) {
+        updated.vibePrompt = nextVibePrompt;
+      } else {
+        delete updated.vibePrompt;
       }
       if (nextIsLocked) {
         updated.isLocked = true;
@@ -601,6 +624,7 @@ export function buildClonedPersona(
   const avatarImageUrl = sanitizeAvatarImageUrl(source.avatarImageUrl);
   const groupName = normalizePersonaGroupName(source.groupName);
   const sidebarNote = normalizePersonaSidebarNote(source.sidebarNote);
+  const vibePrompt = normalizePersonaVibePrompt(source.vibePrompt);
   const voiceName: GeminiLiveVoiceName = isValidVoiceName(source.voiceName)
     ? source.voiceName
     : 'Aoede';
@@ -626,6 +650,7 @@ export function buildClonedPersona(
     ...(avatarImageUrl ? { avatarImageUrl } : {}),
     ...(groupName ? { groupName } : {}),
     ...(sidebarNote ? { sidebarNote } : {}),
+    ...(vibePrompt ? { vibePrompt } : {}),
     isLocked: false,
     voiceName,
     mode,
@@ -682,6 +707,7 @@ export function duplicatePersonaInStore(
   const copyName = `${source.name} Copy`;
   const groupName = normalizePersonaGroupName(source.groupName);
   const sidebarNote = normalizePersonaSidebarNote(source.sidebarNote);
+  const vibePrompt = normalizePersonaVibePrompt(source.vibePrompt);
   const cloned: Persona = {
     id: generatePersonaId(copyName),
     name: copyName,
@@ -690,6 +716,7 @@ export function duplicatePersonaInStore(
     ...(source.avatarImageUrl ? { avatarImageUrl: source.avatarImageUrl } : {}),
     ...(groupName ? { groupName } : {}),
     ...(sidebarNote ? { sidebarNote } : {}),
+    ...(vibePrompt ? { vibePrompt } : {}),
     isLocked: false,
     voiceName: source.voiceName,
     mode: source.mode,

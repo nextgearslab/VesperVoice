@@ -11,6 +11,7 @@ import {
   normalizePersonaGroupName,
   normalizePersonaMode,
   normalizePersonaSidebarNote,
+  normalizePersonaVibePrompt,
 } from './personaStorage.ts';
 import type { Persona, PersonaMode, PersonaStoreState } from './personaStorage.ts';
 
@@ -26,6 +27,7 @@ export interface ExportedPersona {
   avatarImageUrl?: string | null;
   groupName?: string | null;
   sidebarNote?: string | null;
+  vibePrompt?: string | null;
   isLocked?: boolean;
   voiceName: GeminiLiveVoiceName;
   mode?: PersonaMode;
@@ -86,6 +88,7 @@ export function serializePersonaForExport(persona: Persona): ExportedPersona {
   const avatarImageUrl = sanitizeAvatarImageUrl(persona.avatarImageUrl);
   const groupName = normalizePersonaGroupName(persona.groupName);
   const sidebarNote = normalizePersonaSidebarNote(persona.sidebarNote);
+  const vibePrompt = normalizePersonaVibePrompt(persona.vibePrompt);
   return {
     id: persona.id,
     name: persona.name,
@@ -94,6 +97,7 @@ export function serializePersonaForExport(persona: Persona): ExportedPersona {
     ...(avatarImageUrl ? { avatarImageUrl } : {}),
     ...(groupName ? { groupName } : {}),
     ...(sidebarNote ? { sidebarNote } : {}),
+    ...(vibePrompt ? { vibePrompt } : {}),
     ...(persona.isLocked === true ? { isLocked: true } : {}),
     voiceName: persona.voiceName,
     mode: normalizePersonaMode(persona.mode),
@@ -272,6 +276,7 @@ function sanitizeImportedPersona(raw: unknown, index: number): Persona | null {
   const avatarImageUrl = sanitizeAvatarImageUrl(candidate.avatarImageUrl);
   const groupName = normalizePersonaGroupName(candidate.groupName);
   const sidebarNote = normalizePersonaSidebarNote(candidate.sidebarNote);
+  const vibePrompt = normalizePersonaVibePrompt(candidate.vibePrompt);
 
   return {
     id,
@@ -281,6 +286,7 @@ function sanitizeImportedPersona(raw: unknown, index: number): Persona | null {
     ...(avatarImageUrl ? { avatarImageUrl } : {}),
     ...(groupName ? { groupName } : {}),
     ...(sidebarNote ? { sidebarNote } : {}),
+    ...(vibePrompt ? { vibePrompt } : {}),
     ...(candidate.isLocked === true ? { isLocked: true } : {}),
     voiceName,
     mode: normalizePersonaMode(candidate.mode),
