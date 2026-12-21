@@ -65,6 +65,11 @@ import {
   prepareLiveSeedCaptionsForStart,
   resolveClientTimeZone,
 } from '../utils/memoryHelpers';
+import {
+  getDefaultMuteKeepalivePcmBase64,
+  MUTE_KEEPALIVE_INTERVAL_MS,
+  shouldSendMuteKeepalivePulse,
+} from '../utils/liveMuteKeepalive';
 import type { Persona } from '../utils/personaStorage';
 import {
   detectTokenCompressionDrop,
@@ -163,6 +168,7 @@ export interface UseLiveVoiceCallParams {
   googleSearchEnabled: boolean;
   pushToTalkEnabled: boolean;
   callChimesEnabled: boolean;
+  muteKeepaliveEnabled?: boolean;
   aiVolume: number;
   onUpdatePersonaCaptions: (
     personaId: string,
@@ -286,6 +292,7 @@ export function useLiveVoiceCall({
   googleSearchEnabled,
   pushToTalkEnabled,
   callChimesEnabled,
+  muteKeepaliveEnabled = true,
   aiVolume,
   onUpdatePersonaCaptions,
   onUpdatePersonaHandle,
@@ -419,6 +426,11 @@ export function useLiveVoiceCall({
   const goAwayDeadlineRef = useRef<number | null>(null);
   const watchCountdownTimerRef = useRef<number | null>(null);
   const watchNextFrameAtRef = useRef<number | null>(null);
+  const muteKeepaliveTimerRef = useRef<number | null>(null);
+  const mutedSinceMsRef = useRef<number | null>(null);
+  const muteKeepaliveCapLoggedRef = useRef(false);
+  const muteKeepaliveEnabledRef = useRef(muteKeepaliveEnabled);
+  muteKeepaliveEnabledRef.current = muteKeepaliveEnabled;
   const visionCadenceSecRef = useRef<LiveVisionCadenceSec>(visionCadenceSec);
   visionCadenceSecRef.current = visionCadenceSec;
   const visionCropRectRef = useRef<NormalizedCropRect | null>(visionCropRect);
@@ -499,6 +511,71 @@ export function useLiveVoiceCall({
   useEffect(() => {
     audioEngineRef.current?.setOutputVolume(aiVolume);
   }, [aiVolume]);
+
+  // Anti-AFK Mute Keepalive: send a 200ms pure-zero PCM16 pulse every 20s while connected & muted
+  // (without re-sending audioStreamEnd: true), capped at 60m continuously muted.
+  useEffect(() => {
+    const clearTimer = () => {
+      if (muteKeepaliveTimerRef.current !== null) {
+        window.clearInterval(muteKeepaliveTimerRef.current);
+        muteKeepaliveTimerRef.current = null;
+      }
+    };
+
+    if (!isMuted) {
+      mutedSinceMsRef.current = null;
+      muteKeepaliveCapLoggedRef.current = false;
+      clearTimer();
+      return clearTimer;
+    }
+
+    if (status !== 'connected' || !callActiveRef.current || !muteKeepaliveEnabled) {
+      clearTimer();
+      return clearTimer;
+    }
+
+    if (mutedSinceMsRef.current === null) {
+      mutedSinceMsRef.current = Date.now();
+      muteKeepaliveCapLoggedRef.current = false;
+    }
+
+    clearTimer();
+    muteKeepaliveTimerRef.current = window.setInterval(() => {
+      const ws = wsRef.current;
+      const evaluation = shouldSendMuteKeepalivePulse({
+        enabled: muteKeepaliveEnabledRef.current,
+        isConnected: callActiveRef.current && statusRef.current === 'connected',
+        isMuted: isMutedRef.current,
+        mutedSinceMs: mutedSinceMsRef.current,
+        nowMs: Date.now(),
+      });
+
+      if (evaluation.capReached) {
+        clearTimer();
+        if (!muteKeepaliveCapLoggedRef.current) {
+          muteKeepaliveCapLoggedRef.current = true;
+          logActivityEvent('info', 'Mute keepalive paused after 60m continuously muted');
+        }
+        return;
+      }
+
+      if (!evaluation.shouldSend || userEndedRef.current) {
+        return;
+      }
+
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
+
+      try {
+        ws.send(JSON.stringify({ type: 'audio', data: getDefaultMuteKeepalivePcmBase64() }));
+      } catch {
+        // Ignore transient send errors
+      }
+    }, MUTE_KEEPALIVE_INTERVAL_MS);
+
+    return clearTimer;
+  }, [isMuted, logActivityEvent, muteKeepaliveEnabled, status]);
 
   // Keep activeLiveModel synced with Settings when idle
   useEffect(() => {
@@ -1026,6 +1103,12 @@ export function useLiveVoiceCall({
       window.clearInterval(telemetryTickTimerRef.current);
       telemetryTickTimerRef.current = null;
     }
+    if (muteKeepaliveTimerRef.current !== null) {
+      window.clearInterval(muteKeepaliveTimerRef.current);
+      muteKeepaliveTimerRef.current = null;
+    }
+    mutedSinceMsRef.current = null;
+    muteKeepaliveCapLoggedRef.current = false;
     stopThinkingTimer(false);
     stopGoAwayCountdown();
     stopWatchCountdown();

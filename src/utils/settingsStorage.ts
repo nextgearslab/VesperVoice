@@ -26,6 +26,7 @@ export interface VoiceSettings {
   callChimesEnabled?: boolean;
   alwaysShowTelemetry?: boolean;
   snowfallEnabled?: boolean;
+  muteKeepaliveEnabled?: boolean;
   aiVolume?: number;
 }
 
@@ -53,6 +54,7 @@ export function getDefaultVoiceSettings(): VoiceSettings {
     callChimesEnabled: true,
     alwaysShowTelemetry: false,
     snowfallEnabled: true,
+    muteKeepaliveEnabled: true,
     aiVolume: 1,
   };
 }
@@ -95,6 +97,8 @@ export function loadVoiceSettings(storage?: StorageLike | null): VoiceSettings {
         typeof parsed.alwaysShowTelemetry === 'boolean' ? parsed.alwaysShowTelemetry : false,
       snowfallEnabled:
         typeof parsed.snowfallEnabled === 'boolean' ? parsed.snowfallEnabled : true,
+      muteKeepaliveEnabled:
+        typeof parsed.muteKeepaliveEnabled === 'boolean' ? parsed.muteKeepaliveEnabled : true,
       aiVolume: clampVolume(parsed.aiVolume, 1),
     };
   } catch {
@@ -154,6 +158,10 @@ export function saveVoiceSettings(
       settings.snowfallEnabled !== undefined
         ? Boolean(settings.snowfallEnabled)
         : (existing.snowfallEnabled ?? true),
+    muteKeepaliveEnabled:
+      settings.muteKeepaliveEnabled !== undefined
+        ? Boolean(settings.muteKeepaliveEnabled)
+        : (existing.muteKeepaliveEnabled ?? true),
     aiVolume:
       settings.aiVolume !== undefined
         ? clampVolume(settings.aiVolume, 1)

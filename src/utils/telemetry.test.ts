@@ -34,6 +34,7 @@ import {
   formatTelemetryVisionLabel,
   getContextUsagePercent,
   isContextNearCompression,
+  isInactivityCloseError,
   TELEMETRY_TOOLTIPS,
 } from './telemetry';
 
@@ -97,6 +98,37 @@ test('formatPlainEnglishError maps 429, mic permission, 1008 auth, and 1011 drop
   const auth1008 = formatPlainEnglishError('Policy violation', { code: 1008 });
   assert.match(auth1008.title, /code 1008/);
   assert.equal(auth1008.action, 'settings');
+
+  const permDenied1008 = formatPlainEnglishError('PERMISSION_DENIED: invalid key', { code: 1008 });
+  assert.match(permDenied1008.title, /API key rejected \(code 1008\)/);
+  assert.equal(permDenied1008.action, 'settings');
+  assert.equal(permDenied1008.severity, 'error');
+
+  // Code 1008 inactivity / idle disconnects must NOT show API key rejected or Open Settings
+  assert.equal(isInactivityCloseError('Session closed due to client inactivity.'), true);
+  assert.equal(isInactivityCloseError('Idle session closed'), true);
+  assert.equal(isInactivityCloseError('Connection timed out'), false);
+  assert.equal(isInactivityCloseError('Policy violation'), false);
+  assert.equal(isInactivityCloseError(''), false);
+
+  const inactivity1008 = formatPlainEnglishError('Session closed due to client inactivity.', {
+    code: 1008,
+  });
+  assert.equal(inactivity1008.title, 'Call ended due to inactivity');
+  assert.doesNotMatch(inactivity1008.title, /API key rejected/i);
+  assert.match(inactivity1008.detail, /Mute Keepalive/i);
+  assert.equal(inactivity1008.severity, 'warning');
+  assert.equal(inactivity1008.action, undefined);
+
+  const idle1008 = formatPlainEnglishError('Closed after idle period', { code: 1008 });
+  assert.equal(idle1008.title, 'Call ended due to inactivity');
+  assert.equal(idle1008.action, undefined);
+
+  // Generic timeout text does NOT match narrowed inactivity pattern
+  const genericTimeout1008 = formatPlainEnglishError('Request timed out', { code: 1008 });
+  assert.notEqual(genericTimeout1008.title, 'Call ended due to inactivity');
+  assert.match(genericTimeout1008.title, /API key rejected \(code 1008\)/);
+  assert.equal(genericTimeout1008.action, 'settings');
 });
 
 test('activity log ring buffer prepends newest events and caps strictly at 60', () => {

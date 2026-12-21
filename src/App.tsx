@@ -339,6 +339,9 @@ export default function App() {
   const [snowfallEnabled, setSnowfallEnabled] = useState<boolean>(
     initialSettings.snowfallEnabled ?? true
   );
+  const [muteKeepaliveEnabled, setMuteKeepaliveEnabled] = useState<boolean>(
+    initialSettings.muteKeepaliveEnabled ?? true
+  );
   const [aiVolume, setAiVolume] = useState<number>(initialSettings.aiVolume ?? 1);
   const lastNonZeroVolumeRef = useRef<number>(
     (initialSettings.aiVolume ?? 1) > 0 ? (initialSettings.aiVolume ?? 1) : 0.8
@@ -1046,6 +1049,7 @@ export default function App() {
     googleSearchEnabled,
     pushToTalkEnabled,
     callChimesEnabled,
+    muteKeepaliveEnabled,
     aiVolume,
     onUpdatePersonaCaptions: handleUpdatePersonaCaptions,
     onUpdatePersonaHandle: handleUpdatePersonaHandle,
@@ -2061,6 +2065,7 @@ export default function App() {
       callChimesEnabled?: boolean;
       alwaysShowTelemetry?: boolean;
       snowfallEnabled?: boolean;
+      muteKeepaliveEnabled?: boolean;
       aiVolume?: number;
     }) => {
       const saved = saveVoiceSettings({
@@ -2073,6 +2078,7 @@ export default function App() {
         callChimesEnabled: patch.callChimesEnabled ?? callChimesEnabled,
         alwaysShowTelemetry: patch.alwaysShowTelemetry ?? alwaysShowTelemetry,
         snowfallEnabled: patch.snowfallEnabled ?? snowfallEnabled,
+        muteKeepaliveEnabled: patch.muteKeepaliveEnabled ?? muteKeepaliveEnabled,
         aiVolume: patch.aiVolume ?? aiVolume,
       });
 
@@ -2126,6 +2132,7 @@ export default function App() {
       micDeviceId,
       pushToTalkEnabled,
       snowfallEnabled,
+      muteKeepaliveEnabled,
     ]
   );
 
@@ -3512,6 +3519,7 @@ export default function App() {
       callChimesEnabled?: boolean;
       alwaysShowTelemetry?: boolean;
       snowfallEnabled?: boolean;
+      muteKeepaliveEnabled?: boolean;
     }) => {
       const saved = persistPrefs(patch);
       setGoogleSearchEnabled(saved.googleSearchEnabled ?? false);
@@ -3519,6 +3527,7 @@ export default function App() {
       setCallChimesEnabled(saved.callChimesEnabled ?? true);
       setAlwaysShowTelemetry(saved.alwaysShowTelemetry ?? false);
       setSnowfallEnabled(saved.snowfallEnabled ?? true);
+      setMuteKeepaliveEnabled(saved.muteKeepaliveEnabled ?? true);
     },
     [persistPrefs]
   );
@@ -6145,6 +6154,7 @@ export default function App() {
         callChimesEnabled={callChimesEnabled}
         alwaysShowTelemetry={alwaysShowTelemetry}
         snowfallEnabled={snowfallEnabled}
+        muteKeepaliveEnabled={muteKeepaliveEnabled}
         personaStore={personaStore}
         activePersona={activePersona}
         isCallActive={isCallActive}

@@ -325,6 +325,19 @@ export function evaluateLastServerPacketState(
   return { secondsAgo, tone: 'normal' };
 }
 
+const INACTIVITY_CLOSE_PATTERN = /inactivit|idle/i;
+
+/**
+ * Detects Gemini Live close reasons caused by client inactivity or idle timeouts
+ * (sent with WebSocket close code 1008 after ~60s of muted/silent input).
+ * Intentionally narrowed to avoid matching generic network/request timeouts.
+ */
+export function isInactivityCloseError(reason?: string): boolean {
+  const text = typeof reason === 'string' ? reason.trim() : '';
+  if (!text) return false;
+  return INACTIVITY_CLOSE_PATTERN.test(text);
+}
+
 /**
  * Converts raw WebSocket close codes, Gemini Live API errors, and browser mic errors
  * into clear, plain-English toast messages with suggested next actions.
@@ -385,11 +398,23 @@ export function formatPlainEnglishError(
     };
   }
 
+  // Inactivity / idle session close (Gemini Live sends code 1008 after ~60s muted/silent)
+  // Must run BEFORE the generic code === 1008 auth rejection fallback.
+  if (isInactivityCloseError(msg)) {
+    return {
+      title: 'Call ended due to inactivity',
+      detail: 'Stay unmuted or keep Mute Keepalive enabled to avoid idle disconnects.',
+      severity: 'warning',
+    };
+  }
+
   // Missing or invalid API key / auth rejection (1008)
   if (
     lower.includes('no gemini api key') ||
     lower.includes('api key not valid') ||
     lower.includes('invalid api key') ||
+    lower.includes('invalid key') ||
+    lower.includes('permission_denied') ||
     lower.includes('authentication') ||
     lower.includes('unauthenticated') ||
     code === 1008
