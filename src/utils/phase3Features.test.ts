@@ -9,10 +9,12 @@ import {
 } from '../server/memoryEngine';
 import {
   buildLastConversationEndedLine,
+  buildTemporalBoundaryNote,
   DEFAULT_MAX_INJECTED_SUMMARIES,
   formatLastConversationEndedPhrase,
   getLatestSavedMessageTimestamp,
   LAST_CONVERSATION_GAP_RULE,
+  prepareLiveSeedCaptionsForStart,
   refreshSystemInstructionLocalTime,
 } from './memoryHelpers';
 import { splitTextByHighlightQuery } from './captions';
@@ -162,14 +164,31 @@ test('passive Last conversation ended helper respects >=2h threshold, local time
     '~13 hours ago'
   );
 
-  // Multi-day gap -> "3 days ago"
+  // Multi-day gap -> exact days + short date (no imprecise "2 weeks ago" rounding)
   assert.equal(
     formatLastConversationEndedPhrase(
       '2026-12-15T18:00:00.000Z',
       '2026-12-18T20:00:00.000Z',
       tz
     ),
-    '3 days ago'
+    '3 days ago (Dec 15)'
+  );
+  assert.equal(
+    formatLastConversationEndedPhrase(
+      '2026-12-06T23:42:00.000Z', // Dec 6, 6:42 PM EST
+      '2026-12-21T16:53:00.000Z', // Dec 21, 11:53 AM EST
+      tz
+    ),
+    '15 days ago (Dec 6)'
+  );
+  // Cross-year gap includes the year
+  assert.equal(
+    formatLastConversationEndedPhrase(
+      '2025-12-06T23:42:00.000Z',
+      '2026-12-21T16:53:00.000Z',
+      tz
+    ),
+    'about a year ago (Dec 6, 2025)'
   );
 
   // getLatestSavedMessageTimestamp ignores dividers and empty history
@@ -235,6 +254,110 @@ test('passive Last conversation ended helper respects >=2h threshold, local time
   assert.ok(afterRollover);
   assert.ok(afterRollover.includes('10:10 AM EST'));
   assert.ok(!afterRollover.includes('Last conversation ended:'));
+});
+
+test('prepareLiveSeedCaptionsForStart preserves <2h calls, frames 2h-48h gaps, and compacts >=2d stale banter with closing boundary', () => {
+  const tz = 'America/New_York';
+  const now = '2026-12-21T16:53:00.000Z'; // Dec 21, 11:53 AM EST
+
+  // Empty / divider-only
+  assert.deepEqual(prepareLiveSeedCaptionsForStart([], { now, timeZone: tz }), {
+    seedCaptions: [],
+    gapKind: 'none',
+    gapPhrase: '',
+  });
+  assert.deepEqual(
+    prepareLiveSeedCaptionsForStart(
+      [{ kind: 'divider', speaker: 'system', text: 'Call ended', createdAt: now }],
+      { now, timeZone: tz }
+    ),
+    { seedCaptions: [], gapKind: 'none', gapPhrase: '' }
+  );
+
+  // Recent (< 2h): raw lines untouched
+  const recentCaptions = Array.from({ length: 4 }, (_, idx) => ({
+    kind: 'message',
+    speaker: idx % 2 === 0 ? 'user' : 'model',
+    text: `Recent line ${idx + 1}`,
+    createdAt: new Date(Date.parse(now) - (40 - idx) * 60_000).toISOString(),
+  }));
+  const recentRes = prepareLiveSeedCaptionsForStart(recentCaptions, {
+    now,
+    timeZone: tz,
+    personaName: 'Maya',
+  });
+  assert.equal(recentRes.gapKind, 'recent');
+  assert.equal(recentRes.seedCaptions.length, 4);
+  assert.equal(recentRes.seedCaptions[0].text, 'Recent line 1');
+
+  // Short gap (~5h same day): opening header + raw turns + dedicated closing boundary user line
+  const shortGapCaptions = [
+    {
+      kind: 'message',
+      speaker: 'user',
+      text: 'Earlier thought',
+      createdAt: '2026-12-21T11:30:00.000Z',
+    },
+    {
+      kind: 'message',
+      speaker: 'model',
+      text: 'Sounds good',
+      createdAt: '2026-12-21T11:31:00.000Z',
+    },
+  ];
+  const shortRes = prepareLiveSeedCaptionsForStart(shortGapCaptions, {
+    now,
+    timeZone: tz,
+    personaName: 'Maya',
+  });
+  assert.equal(shortRes.gapKind, 'short_gap');
+  assert.equal(shortRes.seedCaptions.length, 4);
+  assert.equal(shortRes.seedCaptions[0].speaker, 'user');
+  assert.ok(shortRes.seedCaptions[0].text.includes('~5 hours ago'));
+  assert.equal(shortRes.seedCaptions[shortRes.seedCaptions.length - 1].speaker, 'user');
+  assert.ok(
+    shortRes.seedCaptions[shortRes.seedCaptions.length - 1].text.includes(
+      'End of past history — ~5 hours have passed. Brand-new live call starting now on Dec 21, 11:53 AM.'
+    )
+  );
+
+  // Stale gap (15 days ago — Screenshot #1 scenario): single framed user block + final closing boundary user line
+  const staleCaptions = Array.from({ length: 14 }, (_, idx) => ({
+    kind: 'message',
+    speaker: idx % 2 === 0 ? 'user' : 'model',
+    text: idx === 12 ? 'Make me.' : idx === 13 ? 'Get lost.' : `Old line ${idx + 1}`,
+    createdAt: '2026-12-06T23:42:00.000Z', // Dec 6, 6:42 PM EST
+  }));
+  const staleRes = prepareLiveSeedCaptionsForStart(staleCaptions, {
+    now,
+    timeZone: tz,
+    personaName: 'Jax',
+    staleMaxLines: 10,
+  });
+  assert.equal(staleRes.gapKind, 'stale_gap');
+  assert.equal(staleRes.gapPhrase, '15 days ago (Dec 6)');
+  assert.equal(staleRes.seedCaptions.length, 2);
+  assert.equal(staleRes.seedCaptions[0].speaker, 'user');
+  assert.equal(staleRes.seedCaptions[1].speaker, 'user');
+  assert.ok(staleRes.seedCaptions[0].text.includes('PAST CONVERSATION — Dec 6, 6:42 PM (15 days ago (Dec 6))'));
+  assert.ok(staleRes.seedCaptions[0].text.includes('You: Make me.'));
+  assert.ok(staleRes.seedCaptions[0].text.includes('Jax: Get lost.'));
+  assert.ok(!staleRes.seedCaptions[0].text.includes('Old line 1\n'));
+  assert.ok(
+    staleRes.seedCaptions[1].text.includes(
+      'End of past history — 15 days have passed. Brand-new live call starting now on Dec 21, 11:53 AM.'
+    )
+  );
+
+  // Text DM temporal boundary wording
+  const dmNote = buildTemporalBoundaryNote({
+    lastMessageAt: '2026-12-06T23:42:00.000Z',
+    now,
+    timeZone: tz,
+    channel: 'text_dm',
+  });
+  assert.ok(dmNote.includes('15 days have passed'));
+  assert.ok(dmNote.includes('Brand-new text exchange starting now on Dec 21, 11:53 AM.'));
 });
 
 test('memory consolidation uses gemini-3.5-flash-lite and parseMemoryConsolidationPayload sanitizes JSON, caps ~400 words, and preserves global memory when null', () => {

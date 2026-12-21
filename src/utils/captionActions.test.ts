@@ -8,6 +8,7 @@ import {
   DELETE_CONFIRM_AUTO_RESET_MS,
   dismissCaptionActions,
   extractSpokenCaptions,
+  formatCaptionMessageTimestamp,
   formatCaptionTime,
   INITIAL_CAPTION_ACTION_STATE,
   isCaptionActionsRevealed,
@@ -236,6 +237,21 @@ test('appendCallEndedDivider formats durations with 12-hour AM/PM clock and avoi
   assert.equal(afterNextCall.length, 4);
   assert.equal(afterNextCall[2].text, 'Call ended · 49m · 5:01 PM');
   assert.equal(afterNextCall[3].text, 'New call started (memory loaded)');
+});
+
+test('formatCaptionMessageTimestamp keeps today crisp and adds date for yesterday, older, and cross-year messages', () => {
+  const now = new Date(2026, 11, 21, 11, 53, 0).getTime(); // Dec 21, 2026 11:53 AM local
+  const todayMsg = new Date(2026, 11, 21, 9, 5, 0).getTime();
+  const yesterdayMsg = new Date(2026, 11, 20, 18, 42, 0).getTime();
+  const dec6Msg = new Date(2026, 11, 6, 18, 42, 0).getTime();
+  const lastYearMsg = new Date(2025, 11, 6, 18, 42, 0).getTime();
+
+  assert.equal(formatCaptionMessageTimestamp(todayMsg, now), '9:05 AM');
+  assert.equal(formatCaptionMessageTimestamp(yesterdayMsg, now), 'Yesterday, 6:42 PM');
+  assert.equal(formatCaptionMessageTimestamp(dec6Msg, now), 'Dec 6, 6:42 PM');
+  assert.equal(formatCaptionMessageTimestamp(lastYearMsg, now), 'Dec 6, 2025, 6:42 PM');
+  // formatCaptionTime stays pure 12h clock time
+  assert.equal(formatCaptionTime(dec6Msg), '6:42 PM');
 });
 
 test('appendCallEndedDivider is excluded from extractSpokenCaptions and extractMomentRecall', () => {

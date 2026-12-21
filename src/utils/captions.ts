@@ -634,6 +634,43 @@ export function formatCaptionTime(timestamp: number): string {
 }
 
 /**
+ * Formats a message header timestamp for the transcript:
+ * - Today (same local calendar day): crisp 12h clock (e.g. "11:53 AM")
+ * - Yesterday: "Yesterday, 6:42 PM"
+ * - Older, same calendar year: "Dec 6, 6:42 PM"
+ * - Different calendar year: "Dec 6, 2025, 6:42 PM"
+ */
+export function formatCaptionMessageTimestamp(timestamp: number, now = Date.now()): string {
+  const timeLabel = formatCaptionTime(timestamp);
+  const targetDate = new Date(timestamp);
+  const nowDate = new Date(now);
+
+  const startOfTarget = new Date(
+    targetDate.getFullYear(),
+    targetDate.getMonth(),
+    targetDate.getDate()
+  );
+  const startOfToday = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate());
+  const diffDays = Math.round((startOfToday.getTime() - startOfTarget.getTime()) / 86_400_000);
+
+  if (diffDays === 0) {
+    return timeLabel;
+  }
+  if (diffDays === 1) {
+    return `Yesterday, ${timeLabel}`;
+  }
+
+  const sameYear = targetDate.getFullYear() === nowDate.getFullYear();
+  const dateLabel = new Intl.DateTimeFormat(
+    'en-US',
+    sameYear
+      ? { month: 'short', day: 'numeric' }
+      : { month: 'short', day: 'numeric', year: 'numeric' }
+  ).format(targetDate);
+  return `${dateLabel}, ${timeLabel}`;
+}
+
+/**
  * Resolves a numeric epoch timestamp from a CaptionEntry, honoring ISO `createdAt`
  * when present while staying backward-compatible with legacy numeric-only entries.
  */

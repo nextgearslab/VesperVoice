@@ -3079,6 +3079,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             role: row.role,
             text: row.text,
             hasImage: Boolean(row.has_image || row.image_data_url),
+            createdAt: toIsoOrNull(row.created_at),
             cameoSpeaker:
               row.role === 'model' ? sanitizeCameoSpeaker(rowMeta.cameoSpeaker) : null,
             kind: rowMeta.kind === 'divider' ? 'divider' : 'message',
@@ -3216,6 +3217,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           cameoContext,
           reuseExistingUserMessage,
           existingUserMessageId: rawClientUserMsgId || null,
+          now,
+          timeZone: resolvedTimeZone,
         }
       );
 

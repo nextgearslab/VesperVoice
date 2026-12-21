@@ -7,7 +7,11 @@ import {
   sanitizeCameoSpeaker,
 } from './cameoMentions.ts';
 import type { CaptionCameoSpeaker } from './cameoMentions.ts';
-import { composeSystemInstructionWithMemory } from './memoryHelpers.ts';
+import {
+  buildTemporalBoundaryNote,
+  composeSystemInstructionWithMemory,
+  getLatestSavedMessageTimestamp,
+} from './memoryHelpers.ts';
 import type { ComposeMemoryInstructionInput } from './memoryHelpers.ts';
 
 export const DEFAULT_TEXT_CHAT_MODEL = 'gemini-3.5-flash-lite';
@@ -46,6 +50,7 @@ export interface TextChatHistoryItem {
   hasImage?: boolean | null;
   imageDataUrl?: string | null;
   imageThumbnail?: string | null;
+  createdAt?: string | null;
   cameoSpeaker?: CaptionCameoSpeaker | null;
 }
 
@@ -53,6 +58,7 @@ export interface TrimmedTextChatHistoryItem {
   id?: string;
   role: 'user' | 'model';
   text: string;
+  createdAt?: string;
   cameoSpeaker?: CaptionCameoSpeaker;
 }
 
@@ -187,6 +193,9 @@ export function trimTextChatHistory(
       ...(cleanedId ? { id: cleanedId } : {}),
       role: rawRole,
       text: effectiveText,
+      ...(typeof item.createdAt === 'string' && item.createdAt.trim()
+        ? { createdAt: item.createdAt.trim() }
+        : {}),
       ...(cameoSpeaker ? { cameoSpeaker } : {}),
     });
   }
@@ -214,6 +223,8 @@ export function buildTextChatContents(
     cameoContext?: TextChatCameoContext | null;
     reuseExistingUserMessage?: boolean;
     existingUserMessageId?: string | null;
+    now?: Date | number | string | null;
+    timeZone?: string;
   } = {}
 ): GeminiTextChatContent[] {
   const trimmedHistory = trimTextChatHistory(
@@ -221,22 +232,43 @@ export function buildTextChatContents(
     options.maxMessages ?? DEFAULT_TEXT_CHAT_CONTEXT_WINDOW
   );
 
+  const targetUserId = options.existingUserMessageId?.trim() || null;
+  const lastHistoryTs =
+    options.now !== undefined && options.now !== null
+      ? getLatestSavedMessageTimestamp(
+          targetUserId
+            ? trimmedHistory.filter((item) => item.id !== targetUserId)
+            : trimmedHistory
+        )
+      : null;
+  const temporalBoundaryNote =
+    lastHistoryTs !== null && options.now !== undefined && options.now !== null
+      ? buildTemporalBoundaryNote({
+          lastMessageAt: lastHistoryTs,
+          now: options.now,
+          timeZone: options.timeZone,
+          channel: 'text_dm',
+        })
+      : '';
+
   const cleanedLinkContext =
     typeof currentTurn.linkContext === 'string' ? currentTurn.linkContext.trim() : '';
   const cleanedRecallContext =
     typeof currentTurn.recallContext === 'string' ? currentTurn.recallContext.trim() : '';
-  const targetUserId = options.existingUserMessageId?.trim() || null;
   const shouldReuseExistingUser = Boolean(options.reuseExistingUserMessage);
 
-  // If reusing an already-persisted user turn (Turn 2+ of a multi-mention send), attach recall/link
+  // If reusing an already-persisted user turn (Turn 2+ of a multi-mention send), attach temporal/recall/link
   // context onto that existing turn before formatting so we never duplicate the user prompt.
   const enrichedHistory =
-    shouldReuseExistingUser && targetUserId && (cleanedRecallContext || cleanedLinkContext)
+    shouldReuseExistingUser && targetUserId && (temporalBoundaryNote || cleanedRecallContext || cleanedLinkContext)
       ? trimmedHistory.map((turn) => {
           if (turn.role !== 'user' || turn.id !== targetUserId) return turn;
           let nextText = turn.text;
           if (cleanedRecallContext) {
             nextText = `${cleanedRecallContext}\n\n${nextText}`;
+          }
+          if (temporalBoundaryNote) {
+            nextText = `${temporalBoundaryNote}\n\n${nextText}`;
           }
           if (cleanedLinkContext) {
             nextText = `${nextText}\n\n${cleanedLinkContext}`;
@@ -311,6 +343,7 @@ export function buildTextChatContents(
   const currentParts: GeminiTextChatPart[] = [];
   if (formattedCurrentText) {
     const pieces: string[] = [];
+    if (temporalBoundaryNote) pieces.push(temporalBoundaryNote);
     if (cleanedRecallContext) pieces.push(cleanedRecallContext);
     pieces.push(formattedCurrentText);
     if (cleanedLinkContext) pieces.push(cleanedLinkContext);
@@ -321,10 +354,12 @@ export function buildTextChatContents(
     const fallbackPrompt = isCameoResponder
       ? formatCameoThreadLine('You', 'Take a look at this image.')
       : 'Take a look at this image.';
+    const pieces: string[] = [];
+    if (temporalBoundaryNote) pieces.push(temporalBoundaryNote);
+    if (cleanedRecallContext) pieces.push(cleanedRecallContext);
+    pieces.push(fallbackPrompt);
     currentParts.push({
-      text: cleanedRecallContext
-        ? `${cleanedRecallContext}\n\n${fallbackPrompt}`
-        : fallbackPrompt,
+      text: pieces.join('\n\n'),
     });
   }
   if (parsedImage) {

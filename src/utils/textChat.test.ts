@@ -207,7 +207,7 @@ test('buildTextDmSystemInstruction composes persona name, local time, Living Mem
   });
   assert.ok(
     afterGapPrompt.includes(
-      'Last conversation ended: ~5 hours ago. (Context only — do not greet by announcing the elapsed time unless it comes up naturally.)'
+      'Last conversation ended: ~5 hours ago. (A brand-new conversation is starting now; prior messages are past history, not seconds ago. Do not greet by announcing the elapsed time unless it comes up naturally.)'
     )
   );
   assert.ok(afterGapPrompt.includes('[TEXT DM MODE]'));
@@ -221,6 +221,43 @@ test('buildTextDmSystemInstruction composes persona name, local time, Living Mem
     memoryEnabled: true,
   });
   assert.ok(!sameSessionPrompt.includes('Last conversation ended:'));
+
+  // buildTextChatContents injects temporal boundary note after >= 2h / multi-day gap and omits it when < 2h
+  const staleDmContents = buildTextChatContents(
+    [
+      { role: 'user', text: 'Make me.', createdAt: '2026-12-06T23:42:00.000Z' },
+      { role: 'model', text: 'Get lost.', createdAt: '2026-12-06T23:42:10.000Z' },
+    ],
+    { text: 'Who is this?' },
+    {
+      now: '2026-12-21T16:53:00.000Z',
+      timeZone: 'America/New_York',
+    }
+  );
+  const lastPart = staleDmContents[staleDmContents.length - 1]?.parts[0];
+  assert.ok(lastPart && 'text' in lastPart);
+  assert.ok(
+    lastPart.text.includes(
+      'End of past history — 15 days have passed. Brand-new text exchange starting now on Dec 21, 11:53 AM.'
+    )
+  );
+  assert.ok(lastPart.text.includes('Who is this?'));
+
+  const recentDmContents = buildTextChatContents(
+    [
+      { role: 'user', text: 'Hey', createdAt: '2026-12-21T16:30:00.000Z' },
+      { role: 'model', text: 'Yo', createdAt: '2026-12-21T16:30:10.000Z' },
+    ],
+    { text: 'Still there?' },
+    {
+      now: '2026-12-21T16:53:00.000Z',
+      timeZone: 'America/New_York',
+    }
+  );
+  const recentLastPart = recentDmContents[recentDmContents.length - 1]?.parts[0];
+  assert.ok(recentLastPart && 'text' in recentLastPart);
+  assert.ok(!recentLastPart.text.includes('End of past history'));
+  assert.equal(recentLastPart.text, 'Still there?');
 });
 
 // ---------------------------------------------------------------------------

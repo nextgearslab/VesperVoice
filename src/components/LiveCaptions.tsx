@@ -48,6 +48,7 @@ import {
   confirmCaptionDelete,
   DELETE_CONFIRM_AUTO_RESET_MS,
   dismissCaptionActions,
+  formatCaptionMessageTimestamp,
   formatCaptionTime,
   formatMessageCount,
   groupCaptionsWithDayDividers,
@@ -2734,7 +2735,7 @@ export function LiveCaptions({
                           title={new Date(entryTs).toLocaleString()}
                           className="whitespace-nowrap font-mono text-xs tabular-nums text-[#6D717A]"
                         >
-                          {formatCaptionTime(entryTs)}
+                          {formatCaptionMessageTimestamp(entryTs)}
                         </time>
                         {cameoSpeaker && (
                           <span

@@ -1,7 +1,7 @@
 export const DEFAULT_MAX_INJECTED_SUMMARIES = 3;
 export const MIN_CONVERSATION_GAP_MS = 2 * 60 * 60 * 1000;
 export const LAST_CONVERSATION_GAP_RULE =
-  '(Context only — do not greet by announcing the elapsed time unless it comes up naturally.)';
+  '(A brand-new conversation is starting now; prior messages are past history, not seconds ago. Do not greet by announcing the elapsed time unless it comes up naturally.)';
 export const MAX_PERSONA_MEMORY_WORDS = 400;
 export const MAX_GLOBAL_MEMORY_CHARS = 2500;
 export const MAX_PERSONA_MEMORY_CHARS = 3200;
@@ -1794,8 +1794,50 @@ export function getLatestSavedMessageTimestamp(
 }
 
 /**
+ * Formats a compact calendar date (e.g. "Dec 6", or "Dec 6, 2025" when in a different year than `now`)
+ * in the requested IANA time zone.
+ */
+export function formatShortCalendarDate(
+  target?: Date | number | string | null,
+  now?: Date | number | string | null,
+  timeZone?: string
+): string {
+  const targetDate = resolveValidDate(target);
+  if (!targetDate) return '';
+  const safeTimeZone = isValidIanaTimeZone(timeZone) ? timeZone.trim() : undefined;
+  const nowDate = resolveValidDate(now);
+  const targetParts = getCalendarPartsInZone(targetDate, safeTimeZone);
+  const sameYear = nowDate
+    ? getCalendarPartsInZone(nowDate, safeTimeZone).year === targetParts.year
+    : true;
+  return formatWithSafeZone(
+    targetDate,
+    sameYear
+      ? { month: 'short', day: 'numeric' }
+      : { month: 'short', day: 'numeric', year: 'numeric' },
+    safeTimeZone
+  );
+}
+
+function getCalendarDayDiffInZone(
+  earlier: Date,
+  later: Date,
+  safeTimeZone?: string
+): number {
+  const lastParts = getCalendarPartsInZone(earlier, safeTimeZone);
+  const nowParts = getCalendarPartsInZone(later, safeTimeZone);
+  const lastDayNum = Math.floor(
+    Date.UTC(lastParts.year, lastParts.month - 1, lastParts.day) / 86_400_000
+  );
+  const nowDayNum = Math.floor(
+    Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day) / 86_400_000
+  );
+  return nowDayNum - lastDayNum;
+}
+
+/**
  * Formats a human-friendly elapsed phrase (e.g. "~5 hours ago", "yesterday at 9:14 PM",
- * "3 days ago") respecting the client's local timezone. Returns `""` when < 2 hours
+ * "15 days ago (Dec 6)") respecting the client's local timezone. Returns `""` when < 2 hours
  * have elapsed or either timestamp is missing/invalid.
  */
 export function formatLastConversationEndedPhrase(
@@ -1813,15 +1855,7 @@ export function formatLastConversationEndedPhrase(
   }
 
   const safeTimeZone = isValidIanaTimeZone(timeZone) ? timeZone.trim() : undefined;
-  const lastParts = getCalendarPartsInZone(lastDate, safeTimeZone);
-  const nowParts = getCalendarPartsInZone(nowDate, safeTimeZone);
-  const lastDayNum = Math.floor(
-    Date.UTC(lastParts.year, lastParts.month - 1, lastParts.day) / 86_400_000
-  );
-  const nowDayNum = Math.floor(
-    Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day) / 86_400_000
-  );
-  const calendarDayDiff = nowDayNum - lastDayNum;
+  const calendarDayDiff = getCalendarDayDiffInZone(lastDate, nowDate, safeTimeZone);
 
   if (calendarDayDiff <= 0) {
     const hours = Math.max(2, Math.round(elapsedMs / 3_600_000));
@@ -1837,22 +1871,226 @@ export function formatLastConversationEndedPhrase(
     return timeStr ? `yesterday at ${timeStr}` : 'yesterday';
   }
 
-  if (calendarDayDiff <= 13) {
-    return `${calendarDayDiff} days ago`;
-  }
+  const shortDate = formatShortCalendarDate(lastDate, nowDate, safeTimeZone);
+  const dateSuffix = shortDate ? ` (${shortDate})` : '';
 
   if (calendarDayDiff <= 29) {
-    const weeks = Math.max(2, Math.round(calendarDayDiff / 7));
-    return `${weeks} weeks ago`;
+    return `${calendarDayDiff} days ago${dateSuffix}`;
   }
 
   if (calendarDayDiff < 365) {
     const months = Math.max(1, Math.round(calendarDayDiff / 30));
-    return months === 1 ? 'about a month ago' : `${months} months ago`;
+    return `${months === 1 ? 'about a month ago' : `${months} months ago`}${dateSuffix}`;
   }
 
   const years = Math.max(1, Math.round(calendarDayDiff / 365));
-  return years === 1 ? 'about a year ago' : `${years} years ago`;
+  return `${years === 1 ? 'about a year ago' : `${years} years ago`}${dateSuffix}`;
+}
+
+export interface TemporalBoundaryNoteInput {
+  lastMessageAt?: Date | number | string | null;
+  now?: Date | number | string | null;
+  timeZone?: string;
+  channel?: 'live_call' | 'text_dm';
+}
+
+/**
+ * Builds an unmistakable `[End of past history — ...]` boundary note when >= 2 hours
+ * have elapsed since the previous saved message, or returns `""` otherwise.
+ */
+export function buildTemporalBoundaryNote(input: TemporalBoundaryNoteInput): string {
+  const lastDate = resolveValidDate(input.lastMessageAt);
+  const nowDate = resolveValidDate(input.now);
+  if (!lastDate || !nowDate) return '';
+
+  const elapsedMs = nowDate.getTime() - lastDate.getTime();
+  if (!Number.isFinite(elapsedMs) || elapsedMs < MIN_CONVERSATION_GAP_MS) {
+    return '';
+  }
+
+  const safeTimeZone = isValidIanaTimeZone(input.timeZone) ? input.timeZone.trim() : undefined;
+  const calendarDayDiff = getCalendarDayDiffInZone(lastDate, nowDate, safeTimeZone);
+  const nowDateLabel = formatShortCalendarDate(nowDate, nowDate, safeTimeZone);
+  const nowTimeLabel = formatWithSafeZone(
+    nowDate,
+    { hour: 'numeric', minute: '2-digit', hour12: true },
+    safeTimeZone
+  );
+  const nowStamp = [nowDateLabel, nowTimeLabel].filter(Boolean).join(', ');
+
+  let elapsedLabel = '';
+  if (calendarDayDiff <= 0) {
+    const hours = Math.max(2, Math.round(elapsedMs / 3_600_000));
+    elapsedLabel = `~${hours} hours have passed`;
+  } else if (calendarDayDiff === 1) {
+    const lastTime = formatWithSafeZone(
+      lastDate,
+      { hour: 'numeric', minute: '2-digit', hour12: true },
+      safeTimeZone
+    );
+    elapsedLabel = lastTime ? `since yesterday at ${lastTime}` : 'a day has passed';
+  } else if (calendarDayDiff <= 29) {
+    elapsedLabel = `${calendarDayDiff} days have passed`;
+  } else if (calendarDayDiff < 365) {
+    const months = Math.max(1, Math.round(calendarDayDiff / 30));
+    elapsedLabel = months === 1 ? 'about a month has passed' : `~${months} months have passed`;
+  } else {
+    const years = Math.max(1, Math.round(calendarDayDiff / 365));
+    elapsedLabel = years === 1 ? 'about a year has passed' : `~${years} years have passed`;
+  }
+
+  const sessionKind =
+    input.channel === 'text_dm'
+      ? 'Brand-new text exchange starting now'
+      : 'Brand-new live call starting now';
+  const nowSuffix = nowStamp ? ` on ${nowStamp}` : '';
+  return `[End of past history — ${elapsedLabel}. ${sessionKind}${nowSuffix}. Treat messages above as past history only, not turns from this moment.]`;
+}
+
+export type LiveSeedGapKind = 'none' | 'recent' | 'short_gap' | 'stale_gap';
+
+export interface LiveSeedCaptionInput extends TimestampedMessageLike {
+  text?: string | null;
+}
+
+export interface LiveSeedCaptionOutput {
+  speaker: 'user' | 'model';
+  text: string;
+}
+
+export interface PrepareLiveSeedResult {
+  seedCaptions: LiveSeedCaptionOutput[];
+  gapKind: LiveSeedGapKind;
+  gapPhrase: string;
+}
+
+/**
+ * Prepares `seedCaptions` for a fresh Live 1 `resume_call` start without touching
+ * `src/server/liveConfig.ts` or mid-call reconnect/rollover flows:
+ * - `< 2 hours`: returns raw recent spoken lines (up to `maxLines`) untouched.
+ * - `2 hours .. < 2 calendar days`: preserves recent lines (up to `maxLines - 2`) with a
+ *   timestamped opening header and an explicit closing boundary `user` line.
+ * - `>= 2 calendar days`: wraps the last 10 spoken lines into a single framed `user` context
+ *   note followed by a separate final closing boundary `user` line, so zero `model` turns sit
+ *   immediately before the user's first live spoken word and the closing boundary can never
+ *   be truncated.
+ */
+export function prepareLiveSeedCaptionsForStart(
+  captions: ReadonlyArray<LiveSeedCaptionInput> | null | undefined,
+  options?: {
+    now?: Date | number | string | null;
+    timeZone?: string;
+    personaName?: string | null;
+    maxLines?: number;
+    staleMaxLines?: number;
+  }
+): PrepareLiveSeedResult {
+  if (!Array.isArray(captions) || captions.length === 0) {
+    return { seedCaptions: [], gapKind: 'none', gapPhrase: '' };
+  }
+
+  const maxLines = Math.max(4, Math.floor(options?.maxLines ?? 30));
+  const staleMaxLines = Math.max(2, Math.min(12, Math.floor(options?.staleMaxLines ?? 10)));
+  const spoken = captions
+    .filter((entry): entry is LiveSeedCaptionInput => {
+      if (!entry || typeof entry !== 'object') return false;
+      if (
+        entry.kind === 'divider' ||
+        (entry.meta_json && typeof entry.meta_json === 'object' && entry.meta_json.kind === 'divider')
+      ) {
+        return false;
+      }
+      const role = typeof entry.role === 'string' ? entry.role : entry.speaker;
+      const text = typeof entry.text === 'string' ? entry.text.trim() : '';
+      return (role === 'user' || role === 'model') && text.length > 0;
+    })
+    .map((entry) => ({
+      speaker: (typeof entry.role === 'string' ? entry.role : entry.speaker) as 'user' | 'model',
+      text: String(entry.text).trim(),
+      ts: resolveValidDate(entry.createdAt ?? entry.created_at ?? entry.timestamp),
+    }));
+
+  if (spoken.length === 0) {
+    return { seedCaptions: [], gapKind: 'none', gapPhrase: '' };
+  }
+
+  const nowDate = resolveValidDate(options?.now) ?? new Date();
+  const safeTimeZone = isValidIanaTimeZone(options?.timeZone) ? options!.timeZone!.trim() : undefined;
+  let lastDate: Date | null = null;
+  for (let i = spoken.length - 1; i >= 0; i -= 1) {
+    if (spoken[i].ts) {
+      lastDate = spoken[i].ts;
+      break;
+    }
+  }
+
+  if (!lastDate) {
+    return {
+      seedCaptions: spoken.slice(-maxLines).map(({ speaker, text }) => ({ speaker, text })),
+      gapKind: 'recent',
+      gapPhrase: '',
+    };
+  }
+
+  const elapsedMs = nowDate.getTime() - lastDate.getTime();
+  if (!Number.isFinite(elapsedMs) || elapsedMs < MIN_CONVERSATION_GAP_MS) {
+    return {
+      seedCaptions: spoken.slice(-maxLines).map(({ speaker, text }) => ({ speaker, text })),
+      gapKind: 'recent',
+      gapPhrase: '',
+    };
+  }
+
+  const calendarDayDiff = getCalendarDayDiffInZone(lastDate, nowDate, safeTimeZone);
+  const gapPhrase = formatLastConversationEndedPhrase(lastDate, nowDate, safeTimeZone);
+  const closingBoundary = buildTemporalBoundaryNote({
+    lastMessageAt: lastDate,
+    now: nowDate,
+    timeZone: safeTimeZone,
+    channel: 'live_call',
+  });
+  const lastDateLabel = formatShortCalendarDate(lastDate, nowDate, safeTimeZone);
+  const lastTimeLabel = formatWithSafeZone(
+    lastDate,
+    { hour: 'numeric', minute: '2-digit', hour12: true },
+    safeTimeZone
+  );
+  const lastStamp = [lastDateLabel, lastTimeLabel].filter(Boolean).join(', ');
+
+  if (calendarDayDiff >= 2) {
+    const cleanPersonaName = (options?.personaName ?? '').trim() || 'Assistant';
+    const tail = spoken.slice(-staleMaxLines);
+    const transcriptBlock = tail
+      .map((line) => {
+        const who = line.speaker === 'user' ? 'You' : cleanPersonaName;
+        const snippet = line.text.replace(/\s+/g, ' ').slice(0, 320);
+        return `${who}: ${snippet}`;
+      })
+      .join('\n');
+    const header = `[PAST CONVERSATION — ${lastStamp || 'earlier'} (${gapPhrase}) — background context only, NOT from this call]`;
+    return {
+      seedCaptions: [
+        { speaker: 'user', text: `${header}\n${transcriptBlock}` },
+        { speaker: 'user', text: closingBoundary },
+      ],
+      gapKind: 'stale_gap',
+      gapPhrase,
+    };
+  }
+
+  // Short gap (2h .. < 2 calendar days): keep recent turns + explicit opening & closing boundaries
+  const bodyLimit = Math.max(1, maxLines - 2);
+  const tail = spoken.slice(-bodyLimit).map(({ speaker, text }) => ({ speaker, text }));
+  const openingHeader = `[Past conversation from ${lastStamp || 'earlier'} (${gapPhrase}) — prior context only]`;
+  return {
+    seedCaptions: [
+      { speaker: 'user', text: openingHeader },
+      ...tail,
+      { speaker: 'user', text: closingBoundary },
+    ],
+    gapKind: 'short_gap',
+    gapPhrase,
+  };
 }
 
 /**

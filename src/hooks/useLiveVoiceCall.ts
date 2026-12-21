@@ -61,7 +61,10 @@ import type {
   VisionWatchSource,
 } from '../utils/imageFrame';
 import type { VisionFrameCaptureInput } from '../utils/visionHistory';
-import { resolveClientTimeZone } from '../utils/memoryHelpers';
+import {
+  prepareLiveSeedCaptionsForStart,
+  resolveClientTimeZone,
+} from '../utils/memoryHelpers';
 import type { Persona } from '../utils/personaStorage';
 import {
   detectTokenCompressionDrop,
@@ -1909,18 +1912,28 @@ export function useLiveVoiceCall({
     }, 250);
 
     // Resume Memory on Start Call: if this persona already has saved captions,
-    // insert a subtle divider and silently seed the new session with the last 30 lines
-    // via sendClientContent (turnComplete: false) so the AI remembers without auto-speaking.
-    const existingSpokenHistory = extractSpokenCaptions(persona.captions, 30);
+    // insert a subtle divider and silently seed the new session via sendClientContent
+    // (turnComplete: false) with temporal gap framing so stale multi-day banter never
+    // looks like it happened seconds ago. Mid-call reconnects/rollovers are untouched.
+    const preparedSeed = prepareLiveSeedCaptionsForStart(persona.captions, {
+      now: new Date(),
+      timeZone: resolveClientTimeZone(),
+      personaName: persona.name,
+      maxLines: 30,
+    });
     updateLiveContextState(
-      createLiveContextOnConnect(persona.captions, persona.id, existingSpokenHistory.length)
+      createLiveContextOnConnect(
+        persona.captions,
+        persona.id,
+        Math.min(30, extractSpokenCaptions(persona.captions, 30).length)
+      )
     );
-    if (existingSpokenHistory.length > 0) {
-      setLoadingMemoryLines(existingSpokenHistory.length);
+    if (preparedSeed.seedCaptions.length > 0) {
+      setLoadingMemoryLines(preparedSeed.seedCaptions.length);
       onUpdateCaptionsRef.current(persona.id, (prev) => appendCallMemoryDivider(prev));
       openWebSocket({
         mode: 'resume_call',
-        seedCaptions: existingSpokenHistory,
+        seedCaptions: preparedSeed.seedCaptions,
         expectReplyIfUserLast: false,
       });
     } else {
