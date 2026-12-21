@@ -70,6 +70,11 @@ export interface HealthResponse {
   buildTime: string;
 }
 
+export interface LocalLlmCapabilities {
+  ollamaAvailable: boolean;
+  ollamaModel: string | null;
+}
+
 export interface SyncedUserSettings {
   liveModel: LiveModelId;
   googleSearchEnabled: boolean;
@@ -189,6 +194,10 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export async function fetchHealth(): Promise<HealthResponse> {
   return apiJson<HealthResponse>('/api/health', { method: 'GET' });
+}
+
+export async function fetchAiCapabilities(): Promise<LocalLlmCapabilities> {
+  return apiJson<LocalLlmCapabilities>('/api/ai/capabilities', { method: 'GET' });
 }
 
 export async function fetchAuthMe(): Promise<AuthMeResponse> {

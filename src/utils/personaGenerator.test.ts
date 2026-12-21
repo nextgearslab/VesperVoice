@@ -8,6 +8,7 @@ import {
 } from '../constants/personas';
 import { PERSONA_LIBRARY_TEMPLATES } from '../constants/personaTemplates';
 import {
+  buildOllamaPersonaGeneratorMessages,
   buildPersonaGeneratorSystemInstruction,
   parseGeneratedPersonaPayload,
   PERSONA_GENERATOR_MODEL,
@@ -43,8 +44,8 @@ test('PERSONA_LIBRARY_TEMPLATES provides all 6 distinct voice-optimized template
   }
 });
 
-test('persona generator uses gemini-3.5-flash-lite and bakes in all voice guardrails and full voice list', () => {
-  assert.equal(PERSONA_GENERATOR_MODEL, 'gemini-3.5-flash-lite');
+test('persona generator defaults to gemini-3.8-flash and bakes in all voice guardrails and full voice list', () => {
+  assert.equal(PERSONA_GENERATOR_MODEL, 'gemini-3.8-flash');
   const prompt = buildPersonaGeneratorSystemInstruction();
   assert.match(prompt, /Spoken-English delivery/i);
   assert.match(prompt, /dynamic pacing/i);
@@ -58,7 +59,26 @@ test('persona generator uses gemini-3.5-flash-lite and bakes in all voice guardr
   }
 });
 
-test('parseGeneratedPersonaPayload validates, normalizes, and handles fenced JSON or invalid fields safely', () => {
+test('buildOllamaPersonaGeneratorMessages includes spoken-style example, anti-assistant bans, and all voices/colors', () => {
+  const messages = buildOllamaPersonaGeneratorMessages('sarcastic late-night arcade buddy');
+  assert.equal(messages.length, 2);
+  assert.equal(messages[0].role, 'system');
+  assert.equal(messages[1].role, 'user');
+  assert.match(messages[1].content, /sarcastic late-night arcade buddy/);
+
+  const sys = messages[0].content;
+  assert.match(sys, /Example natural spoken-style JSON output/i);
+  assert.match(sys, /How can I help/i);
+  assert.match(sys, /PG-13/i);
+  for (const voice of GEMINI_LIVE_VOICES) {
+    assert.equal(sys.includes(voice.id), true, `Missing voice ${voice.id} in Ollama prompt`);
+  }
+  for (const color of AVATAR_COLOR_OPTIONS) {
+    assert.equal(sys.includes(color.hex), true, `Missing color ${color.hex} in Ollama prompt`);
+  }
+});
+
+test('parseGeneratedPersonaPayload validates, normalizes, and handles Qwen think tags, prose wrapping, and case-insensitive voices', () => {
   const valid = parseGeneratedPersonaPayload(
     '```json\n{"name":"Nova","avatarColor":"#8b5cf6","voiceName":"Umbriel","systemInstruction":"Role & Identity: Real friend."}\n```'
   );
@@ -66,6 +86,14 @@ test('parseGeneratedPersonaPayload validates, normalizes, and handles fenced JSO
   assert.equal(valid.avatarColor, '#8B5CF6');
   assert.equal(valid.voiceName, 'Umbriel');
   assert.equal(valid.systemInstruction, 'Role & Identity: Real friend.');
+
+  const qwenOutput = parseGeneratedPersonaPayload(
+    '<think>Picking a chill voice for this vibe.</think>\nSure! Here is your persona:\n{"name":"\\"Milo\\"","avatarColor":"#5865f2","voiceName":"fenrir","systemInstruction":"Role & Identity: Chill arcade friend."}\nHope that fits!'
+  );
+  assert.equal(qwenOutput.name, 'Milo');
+  assert.equal(qwenOutput.avatarColor, '#5865F2');
+  assert.equal(qwenOutput.voiceName, 'Fenrir');
+  assert.equal(qwenOutput.systemInstruction, 'Role & Identity: Chill arcade friend.');
 
   const normalized = parseGeneratedPersonaPayload(
     JSON.stringify({
@@ -80,6 +108,7 @@ test('parseGeneratedPersonaPayload validates, normalizes, and handles fenced JSO
   assert.equal(normalized.avatarColor, AVATAR_COLOR_OPTIONS[0].hex);
 
   assert.throws(() => parseGeneratedPersonaPayload(''), /empty/i);
+  assert.throws(() => parseGeneratedPersonaPayload('<think>only thinking</think>'), /empty/i);
   assert.throws(() => parseGeneratedPersonaPayload('{not json'), /parse/i);
   assert.throws(() => parseGeneratedPersonaPayload('{"name":"OnlyName"}'), /missing/i);
 });

@@ -18,12 +18,18 @@ import type { SeedCaptionLine, SeedMemoryMode } from './src/server/liveConfig.ts
 import { DEFAULT_LIVE_MODEL_ID, normalizeLiveModelId } from './src/constants/defaultPrompt.ts';
 import type { LiveModelId } from './src/constants/defaultPrompt.ts';
 import {
+  buildOllamaPersonaGeneratorMessages,
   buildPersonaGeneratorSystemInstruction,
   MAX_PERSONA_DESCRIPTION_LENGTH,
   parseGeneratedPersonaPayload,
-  PERSONA_GENERATOR_MODEL,
   PERSONA_GENERATOR_RESPONSE_SCHEMA,
 } from './src/server/personaGenerator.ts';
+import {
+  AiCascadeError,
+  getLocalLlmCapabilities,
+  runGeminiWithProfileCascade,
+  runOllamaJsonCompletion,
+} from './src/server/aiCascade.ts';
 import {
   buildVoicePreviewRequest,
   extractVoicePreviewAudio,
@@ -1162,14 +1168,19 @@ async function startServer(): Promise<void> {
   // Public auth endpoints
   app.use('/api/auth', createAuthRouter());
 
-  // Protected persona generator (falls back to authenticated user's decrypted DB customApiKey)
+  // Safe read-only local LLM capability metadata (never exposes internal URLs)
+  app.get('/api/ai/capabilities', requireAuth, (_req: RequestWithAuth, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getLocalLlmCapabilities());
+  });
+
+  // Protected persona generator (profile: persona_gen; explicit opt-in provider: 'ollama', zero silent fallback)
   app.post('/api/personas/generate', requireAuth, async (req: RequestWithAuth, res) => {
     const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
     const rawDescription = typeof body.description === 'string' ? body.description.trim() : '';
+    const provider: 'gemini' | 'ollama' = body.provider === 'ollama' ? 'ollama' : 'gemini';
     const clientCustomApiKey =
       typeof body.customApiKey === 'string' ? body.customApiKey.trim().slice(0, 256) : '';
-    const rawCustomApiKey =
-      clientCustomApiKey || (await getUserDecryptedApiKey(req.authUser?.id)) || '';
 
     if (!rawDescription) {
       res.status(400).json({ error: 'Describe a vibe, character, or dynamic first.' });
@@ -1183,54 +1194,96 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    if (provider === 'ollama') {
+      try {
+        const result = await runOllamaJsonCompletion({
+          profile: 'persona_gen',
+          messages: buildOllamaPersonaGeneratorMessages(rawDescription),
+          parseResult: parseGeneratedPersonaPayload,
+        });
+        res.json({
+          ...result.value,
+          persona: result.value,
+          modelUsed: result.modelUsed,
+          provider: 'ollama',
+          keySource: 'ollama',
+          model: result.modelUsed,
+          attemptsSummary: result.attemptsSummary,
+        });
+      } catch (err) {
+        if (err instanceof AiCascadeError) {
+          res.status(err.httpStatus).json({
+            error: err.userMessage,
+            provider: 'ollama',
+            canTryLocal: false,
+            attemptsSummary: err.attemptsSummary,
+          });
+          return;
+        }
+        res.status(502).json({
+          error: 'Could not generate persona with local model. Please try again.',
+          provider: 'ollama',
+          canTryLocal: false,
+        });
+      }
+      return;
+    }
+
+    const rawCustomApiKey =
+      clientCustomApiKey || (await getUserDecryptedApiKey(req.authUser?.id)) || '';
+
     const { client, source } = getTextClient(rawCustomApiKey);
     if (!client) {
+      const localCaps = getLocalLlmCapabilities();
       res.status(400).json({
         error: 'No Gemini API key configured. Open Settings to paste your Custom API Key.',
+        provider: 'gemini',
+        canTryLocal: localCaps.ollamaAvailable,
       });
       return;
     }
 
     try {
-      const response = await client.models.generateContent({
-        model: PERSONA_GENERATOR_MODEL,
+      const result = await runGeminiWithProfileCascade({
+        client,
+        profile: 'persona_gen',
         contents: `Design a Discord voice call persona for this description:\n${rawDescription}`,
+        useLightweightThinking: true,
         config: {
           systemInstruction: buildPersonaGeneratorSystemInstruction(),
           responseMimeType: 'application/json',
           responseSchema: PERSONA_GENERATOR_RESPONSE_SCHEMA,
         },
+        parseResult: (response) => parseGeneratedPersonaPayload(response.text ?? ''),
       });
 
-      const persona = parseGeneratedPersonaPayload(response.text ?? '');
       res.json({
-        persona,
+        ...result.value,
+        persona: result.value,
+        modelUsed: result.modelUsed,
+        provider: 'gemini',
         keySource: source,
-        model: PERSONA_GENERATOR_MODEL,
+        model: result.modelUsed,
+        attemptsSummary: result.attemptsSummary,
       });
     } catch (err) {
-      const rawMessage = err instanceof Error ? err.message : 'Failed to generate persona.';
-      const lower = rawMessage.toLowerCase();
-      if (lower.includes('429') || lower.includes('quota') || lower.includes('resource_exhausted')) {
-        res.status(429).json({
-          error: 'Rate limit hit (429) — wait ~30s or add your own Custom API Key in Settings.',
+      const localCaps = getLocalLlmCapabilities();
+      if (err instanceof AiCascadeError) {
+        res.status(err.httpStatus).json({
+          error: err.userMessage,
+          provider: 'gemini',
+          canTryLocal:
+            localCaps.ollamaAvailable &&
+            err.category !== 'auth' &&
+            err.category !== 'bad_request',
+          attemptsSummary: err.attemptsSummary,
         });
         return;
       }
-      if (
-        lower.includes('api_key_invalid') ||
-        lower.includes('api key not valid') ||
-        lower.includes('permission_denied') ||
-        lower.includes('403') ||
-        lower.includes('401')
-      ) {
-        res.status(401).json({
-          error: 'API key rejected — check your Custom API Key in Settings.',
-        });
-        return;
-      }
-      res.status(500).json({
-        error: rawMessage || 'Could not generate persona. Please try again.',
+      res.status(502).json({
+        error: 'Could not reach Gemini right now. Please try again.',
+        provider: 'gemini',
+        canTryLocal: localCaps.ollamaAvailable,
       });
     }
   });

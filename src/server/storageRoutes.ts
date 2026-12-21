@@ -143,6 +143,8 @@ import {
   parseImageDataUrl,
 } from '../utils/textChat.ts';
 import type { TextChatCameoContext, TextChatHistoryItem } from '../utils/textChat.ts';
+import { AiCascadeError, runGeminiWithProfileCascade } from './aiCascade.ts';
+import { formatHumanReadableAiError } from '../utils/aiCascadeProfiles.ts';
 import {
   buildOllamaChatMessages,
   buildOllamaRequestBody,
@@ -3531,7 +3533,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         }
         logSummary(502, 'none');
         res.status(502).json({
-          error: lastCascadeErrorMsg || 'No reply was returned. Please try again.',
+          error: lastCascadeErrorMsg
+            ? formatHumanReadableAiError(lastCascadeErrorMsg)
+            : 'No reply was returned. Please try again.',
         });
         return;
       }
@@ -4853,8 +4857,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
                 ? 'memory_auto'
                 : 'memory_consolidate';
 
-        const response = await client.models.generateContent({
-          model: MEMORY_CONSOLIDATION_MODEL,
+        const cascadeResult = await runGeminiWithProfileCascade({
+          client,
+          profile: 'memory_bg',
           contents: buildMemoryConsolidationUserPrompt({
             personaName,
             existingGlobalMemory,
@@ -4868,9 +4873,15 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             responseMimeType: 'application/json',
             responseSchema: MEMORY_CONSOLIDATION_RESPONSE_SCHEMA,
           },
+          parseResult: (response) =>
+            parseMemoryConsolidationPayload(response.text ?? '', existingGlobalMemory, {
+              existingPersonaItems,
+              now: consolidationNow,
+            }),
         });
 
-        const tokenUsage = extractGeminiUsageMetadata(response.usageMetadata);
+        const tokenUsage = cascadeResult.usage;
+        const usedMemoryModel = cascadeResult.modelUsed;
         if (
           dbEnabled &&
           userId &&
@@ -4890,7 +4901,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
                 crypto.randomUUID(),
                 userId,
                 personaId,
-                MEMORY_CONSOLIDATION_MODEL,
+                usedMemoryModel,
                 tokenOperation,
                 tokenUsage.inputTokens,
                 tokenUsage.outputTokens,
@@ -4903,14 +4914,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           }
         }
 
-        const parsed = parseMemoryConsolidationPayload(
-          response.text ?? '',
-          existingGlobalMemory,
-          {
-            existingPersonaItems,
-            now: consolidationNow,
-          }
-        );
+        const parsed = cascadeResult.value;
 
         if ((resetEpochByKey.get(lockKey) ?? 0) !== startResetEpoch) {
           res.status(409).json({
@@ -5053,38 +5057,20 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             ? { compactedItemIds: parsed.compactedItemIds }
             : {}),
           callSummary: savedSummary,
-          model: MEMORY_CONSOLIDATION_MODEL,
+          model: usedMemoryModel,
           tokenUsage,
         });
       } catch (err) {
-        const rawMessage = err instanceof Error ? err.message : 'Memory consolidation failed.';
-        const lower = rawMessage.toLowerCase();
         const elapsedMs = Date.now() - consolidateStartMs;
-        if (
-          lower.includes('429') ||
-          lower.includes('quota') ||
-          lower.includes('resource_exhausted')
-        ) {
+        if (err instanceof AiCascadeError) {
           console.warn(
-            `[Memory] error persona=${personaId} op=${consolidateOpForLog} model=${MEMORY_CONSOLIDATION_MODEL} status=429 elapsed=${elapsedMs}ms`
+            `[Memory] error persona=${personaId} op=${consolidateOpForLog} status=${err.httpStatus} attempts="${err.attemptsSummary}" elapsed=${elapsedMs}ms`
           );
-          res.status(429).json({
-            error: 'Rate limit hit (429) — memory update skipped for now. Try again shortly.',
-          });
-          return;
-        }
-        if (
-          lower.includes('api_key_invalid') ||
-          lower.includes('api key not valid') ||
-          lower.includes('permission_denied') ||
-          lower.includes('403') ||
-          lower.includes('401')
-        ) {
-          console.warn(
-            `[Memory] error persona=${personaId} op=${consolidateOpForLog} model=${MEMORY_CONSOLIDATION_MODEL} status=401 elapsed=${elapsedMs}ms`
-          );
-          res.status(401).json({
-            error: 'API key rejected — check your Custom API Key in Settings.',
+          res.status(err.httpStatus).json({
+            error:
+              err.httpStatus === 429
+                ? 'Rate limit hit (429) — memory update skipped for now. Try again shortly.'
+                : err.userMessage,
           });
           return;
         }
@@ -5092,7 +5078,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           `[Memory] error persona=${personaId} op=${consolidateOpForLog} model=${MEMORY_CONSOLIDATION_MODEL} status=500 elapsed=${elapsedMs}ms`
         );
         res.status(500).json({
-          error: rawMessage || 'Could not consolidate memory. Please try again.',
+          error: formatHumanReadableAiError(err),
         });
       } finally {
         inFlightConsolidations.delete(lockKey);

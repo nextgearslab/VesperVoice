@@ -99,6 +99,8 @@ interface PersonaModalProps {
   existingPersonaNames?: string[];
   existingGroupNames?: string[];
   customApiKey: string;
+  ollamaAvailable?: boolean;
+  ollamaModel?: string | null;
   personaStatsLabel?: string;
   onOpenPersonaStats?: (persona: Persona) => void;
   onClose: () => void;
@@ -124,6 +126,11 @@ interface GeneratePersonaResponse {
     voiceName: string;
     systemInstruction: string;
   };
+  modelUsed?: string;
+  model?: string;
+  provider?: 'gemini' | 'ollama';
+  canTryLocal?: boolean;
+  attemptsSummary?: string;
   error?: string;
 }
 
@@ -244,6 +251,8 @@ export function PersonaModal({
   existingPersonaNames = [],
   existingGroupNames = [],
   customApiKey,
+  ollamaAvailable = false,
+  ollamaModel = null,
   personaStatsLabel,
   onOpenPersonaStats,
   onClose,
@@ -273,9 +282,15 @@ export function PersonaModal({
   const [systemInstruction, setSystemInstruction] = useState(DEFAULT_SYSTEM_INSTRUCTIONS);
 
   const [aiPrompt, setAiPrompt] = useState('');
+  const [generateProvider, setGenerateProvider] = useState<'gemini' | 'ollama'>('gemini');
   const [isGenerating, setIsGenerating] = useState(false);
   const [generateError, setGenerateError] = useState<string | null>(null);
+  const [generateCanTryLocal, setGenerateCanTryLocal] = useState(false);
   const [generateSuccess, setGenerateSuccess] = useState<string | null>(null);
+  const [generatedModelMeta, setGeneratedModelMeta] = useState<{
+    modelUsed: string;
+    provider: 'gemini' | 'ollama';
+  } | null>(null);
   const [isDictating, setIsDictating] = useState(false);
   const [dictationError, setDictationError] = useState<string | null>(null);
   const [expandedTemplateId, setExpandedTemplateId] = useState<string | null>(null);
@@ -418,9 +433,12 @@ export function PersonaModal({
     }
     setActiveTab(editingPersona ? 'custom' : initialTab);
     setAiPrompt('');
+    setGenerateProvider('gemini');
     setIsGenerating(false);
     setGenerateError(null);
+    setGenerateCanTryLocal(false);
     setGenerateSuccess(null);
+    setGeneratedModelMeta(null);
     setDictationError(null);
     stopDictation({ abort: true });
     setVoiceGenderFilter('all');
@@ -711,11 +729,22 @@ export function PersonaModal({
     }
   };
 
-  const handleGenerateWithAi = async () => {
+  const handleGenerateWithAi = async (overrideProvider?: 'gemini' | 'ollama') => {
     stopDictation({ abort: true });
     setDictationError(null);
     const description = aiPrompt.trim();
     if (!description || isGenerating) return;
+
+    const targetProvider: 'gemini' | 'ollama' =
+      overrideProvider === 'ollama' || (!overrideProvider && generateProvider === 'ollama')
+        ? ollamaAvailable
+          ? 'ollama'
+          : 'gemini'
+        : 'gemini';
+
+    if (overrideProvider) {
+      setGenerateProvider(targetProvider);
+    }
 
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -723,7 +752,9 @@ export function PersonaModal({
 
     setIsGenerating(true);
     setGenerateError(null);
+    setGenerateCanTryLocal(false);
     setGenerateSuccess(null);
+    setGeneratedModelMeta(null);
 
     try {
       const response = await fetch('/api/personas/generate', {
@@ -731,6 +762,7 @@ export function PersonaModal({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           description,
+          provider: targetProvider,
           customApiKey: customApiKey.trim() || undefined,
         }),
         signal: controller.signal,
@@ -738,6 +770,9 @@ export function PersonaModal({
 
       const payload = (await response.json().catch(() => ({}))) as GeneratePersonaResponse;
       if (!response.ok || !payload.persona) {
+        const shouldOfferLocal =
+          targetProvider === 'gemini' && ollamaAvailable && payload.canTryLocal !== false;
+        setGenerateCanTryLocal(shouldOfferLocal);
         throw new Error(payload.error || `Generation failed (HTTP ${response.status}).`);
       }
 
@@ -749,6 +784,16 @@ export function PersonaModal({
         setVoiceGenderFilter('all');
       }
       setSystemInstruction(generated.systemInstruction);
+      const resolvedModel =
+        (typeof payload.modelUsed === 'string' && payload.modelUsed.trim()) ||
+        (typeof payload.model === 'string' && payload.model.trim()) ||
+        (targetProvider === 'ollama' ? ollamaModel || 'local' : 'gemini');
+      const resolvedProvider: 'gemini' | 'ollama' =
+        payload.provider === 'ollama' ? 'ollama' : targetProvider;
+      setGeneratedModelMeta({
+        modelUsed: resolvedModel,
+        provider: resolvedProvider,
+      });
       setGenerateSuccess(
         `Auto-filled "${generated.name}" (${generated.voiceName} voice) — review or tweak below.`
       );
@@ -1019,6 +1064,8 @@ export function PersonaModal({
     }
     setSystemInstruction(draft.systemInstruction);
     setGenerateError(null);
+    setGenerateCanTryLocal(false);
+    setGeneratedModelMeta(null);
     setGenerateSuccess(
       `Loaded "${template.title}" — review, tweak anything below, then click Create Persona.`
     );
@@ -1031,6 +1078,8 @@ export function PersonaModal({
     setSaveTemplateOpen(false);
     setTemplateError(null);
     setGenerateError(null);
+    setGenerateCanTryLocal(false);
+    setGeneratedModelMeta(null);
     setGenerateSuccess(null);
     setTemplateTitle(template.title);
     setTemplateTagline(template.tagline);
@@ -1791,89 +1840,137 @@ export function PersonaModal({
                   data-testid="ai-persona-generator"
                   className="rounded-xl border border-[#2C2F3E] bg-[#14151B] p-3"
                 >
-                  <div className="flex items-center gap-1.5 sm:gap-2">
-                    <Sparkles className="h-4 w-4 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
-                    <input
-                      type="text"
-                      value={aiPrompt}
-                      onChange={(e) => {
-                        if (isDictating) {
-                          stopDictation({ abort: true });
+                  <div className="flex flex-wrap items-center gap-1.5 sm:flex-nowrap sm:gap-2">
+                    <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
+                      <Sparkles className="h-4 w-4 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                      <input
+                        type="text"
+                        value={aiPrompt}
+                        onChange={(e) => {
+                          if (isDictating) {
+                            stopDictation({ abort: true });
+                          }
+                          if (dictationError) {
+                            setDictationError(null);
+                          }
+                          setAiPrompt(e.target.value);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleGenerateWithAi();
+                          }
+                        }}
+                        disabled={isGenerating}
+                        maxLength={AI_PROMPT_MAX_LENGTH}
+                        placeholder={
+                          isDictating
+                            ? 'Listening... describe your persona...'
+                            : 'Describe any vibe, character, or dynamic...'
                         }
-                        if (dictationError) {
-                          setDictationError(null);
-                        }
-                        setAiPrompt(e.target.value);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          void handleGenerateWithAi();
-                        }
-                      }}
-                      disabled={isGenerating}
-                      maxLength={AI_PROMPT_MAX_LENGTH}
-                      placeholder={
-                        isDictating
-                          ? 'Listening... describe your persona...'
-                          : 'Describe any vibe, character, or dynamic...'
-                      }
-                      aria-label="Describe persona to generate with AI"
-                      className="min-w-0 flex-1 bg-transparent text-sm text-[#F2F3F5] placeholder-[#6D717A] focus:outline-none disabled:opacity-60"
-                    />
-                    {isSpeechRecognitionSupported && (
+                        aria-label="Describe persona to generate with AI"
+                        className="min-w-0 flex-1 bg-transparent text-sm text-[#F2F3F5] placeholder-[#6D717A] focus:outline-none disabled:opacity-60"
+                      />
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5 ml-auto sm:ml-0">
+                      {ollamaAvailable && (
+                        <div
+                          role="radiogroup"
+                          aria-label="Persona generator source"
+                          data-testid="ai-provider-toggle"
+                          className="inline-flex h-8 shrink-0 items-center rounded-lg border border-hairline bg-canvas p-0.5 text-[11px] font-medium"
+                        >
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={generateProvider === 'gemini'}
+                            disabled={isGenerating}
+                            onClick={() => setGenerateProvider('gemini')}
+                            title="Generate with Gemini cascade"
+                            className={`inline-flex h-full items-center rounded-md px-2 transition-colors disabled:opacity-50 ${
+                              generateProvider === 'gemini'
+                                ? 'bg-[#5865F2] text-white'
+                                : 'text-[#949BA4] hover:text-[#F2F3F5]'
+                            }`}
+                          >
+                            Gemini
+                          </button>
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={generateProvider === 'ollama'}
+                            disabled={isGenerating}
+                            onClick={() => setGenerateProvider('ollama')}
+                            title={
+                              ollamaModel
+                                ? `Use local model: ${ollamaModel}`
+                                : 'Use local Ollama model'
+                            }
+                            data-testid="ai-provider-local"
+                            className={`inline-flex h-full items-center rounded-md px-2 transition-colors disabled:opacity-50 ${
+                              generateProvider === 'ollama'
+                                ? 'bg-[#3C4261] text-white'
+                                : 'text-[#949BA4] hover:text-[#F2F3F5]'
+                            }`}
+                          >
+                            Local
+                          </button>
+                        </div>
+                      )}
+                      {isSpeechRecognitionSupported && (
+                        <button
+                          type="button"
+                          onClick={handleToggleDictation}
+                          disabled={isGenerating}
+                          aria-pressed={isDictating}
+                          aria-label={
+                            isDictating ? 'Stop voice dictation' : 'Dictate persona prompt with voice'
+                          }
+                          title={
+                            isDictating
+                              ? 'Listening... click to stop dictation'
+                              : 'Dictate prompt with voice'
+                          }
+                          data-testid="ai-dictate-button"
+                          className={`relative inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] disabled:cursor-not-allowed disabled:opacity-50 ${
+                            isDictating
+                              ? 'border-[#DA373C]/70 bg-[#2E1A1C] text-[#F8D0D2] hover:bg-[#3A2023]'
+                              : 'border-hairline bg-elevated text-[#B5BAC1] hover:border-[#5865F2]/50 hover:bg-elevated-2 hover:text-white'
+                          }`}
+                        >
+                          {isDictating && (
+                            <span
+                              aria-hidden="true"
+                              className="absolute top-1 right-1 h-1.5 w-1.5 animate-pulse rounded-full bg-[#F2797D]"
+                            />
+                          )}
+                          {isDictating ? (
+                            <MicOff className="h-3.5 w-3.5" aria-hidden="true" />
+                          ) : (
+                            <Mic className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={handleToggleDictation}
-                        disabled={isGenerating}
-                        aria-pressed={isDictating}
-                        aria-label={
-                          isDictating ? 'Stop voice dictation' : 'Dictate persona prompt with voice'
-                        }
-                        title={
-                          isDictating
-                            ? 'Listening... click to stop dictation'
-                            : 'Dictate prompt with voice'
-                        }
-                        data-testid="ai-dictate-button"
-                        className={`relative inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] disabled:cursor-not-allowed disabled:opacity-50 ${
-                          isDictating
-                            ? 'border-[#DA373C]/70 bg-[#2E1A1C] text-[#F8D0D2] hover:bg-[#3A2023]'
-                            : 'border-hairline bg-elevated text-[#B5BAC1] hover:border-[#5865F2]/50 hover:bg-elevated-2 hover:text-white'
-                        }`}
+                        onClick={() => void handleGenerateWithAi()}
+                        disabled={isGenerating || aiPrompt.trim().length === 0}
+                        data-testid="ai-generate-button"
+                        className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[#5865F2] px-2.5 text-xs font-medium text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-[#262834] disabled:text-[#6D717A] whitespace-nowrap sm:px-3"
                       >
-                        {isDictating && (
-                          <span
-                            aria-hidden="true"
-                            className="absolute top-1 right-1 h-1.5 w-1.5 animate-pulse rounded-full bg-[#F2797D]"
-                          />
-                        )}
-                        {isDictating ? (
-                          <MicOff className="h-3.5 w-3.5" aria-hidden="true" />
+                        {isGenerating ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                            <span>Generating...</span>
+                          </>
                         ) : (
-                          <Mic className="h-3.5 w-3.5" aria-hidden="true" />
+                          <>
+                            <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Generate</span>
+                          </>
                         )}
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => void handleGenerateWithAi()}
-                      disabled={isGenerating || aiPrompt.trim().length === 0}
-                      data-testid="ai-generate-button"
-                      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[#5865F2] px-2.5 text-xs font-medium text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-[#262834] disabled:text-[#6D717A] whitespace-nowrap sm:px-3"
-                    >
-                      {isGenerating ? (
-                        <>
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                          <span>Generating...</span>
-                        </>
-                      ) : (
-                        <>
-                          <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Generate</span>
-                        </>
-                      )}
-                    </button>
+                    </div>
                   </div>
 
                   {dictationError && (
@@ -1889,25 +1986,48 @@ export function PersonaModal({
                   )}
 
                   {generateError && (
-                    <p
+                    <div
                       role="alert"
                       data-testid="ai-generate-error"
-                      className="mt-2 flex items-start gap-1.5 text-xs text-[#F2797D]"
+                      className="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-[#DA373C]/35 bg-[#2A1719] px-2.5 py-2 text-xs text-[#F2797D]"
                     >
-                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      <span>{generateError}</span>
-                    </p>
+                      <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span className="min-w-0 flex-1 break-words">{generateError}</span>
+                      {generateCanTryLocal && ollamaAvailable && (
+                        <button
+                          type="button"
+                          onClick={() => void handleGenerateWithAi('ollama')}
+                          disabled={isGenerating || aiPrompt.trim().length === 0}
+                          data-testid="ai-try-local-button"
+                          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#5865F2]/50 bg-[#1F2335] px-2.5 py-1 text-[11px] font-medium text-[#E0E4FF] transition-colors hover:border-[#7B86FA] hover:bg-[#2A304A] disabled:opacity-50"
+                        >
+                          {ollamaModel ? `Try Local (${ollamaModel})` : 'Try Local'}
+                        </button>
+                      )}
+                    </div>
                   )}
 
                   {generateSuccess && (
-                    <p
+                    <div
                       role="status"
                       data-testid="ai-generate-success"
-                      className="mt-2 flex items-start gap-1.5 text-xs text-[#57F287]"
+                      className="mt-2 flex flex-wrap items-center gap-2 text-xs text-[#57F287]"
                     >
-                      <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      <span>{generateSuccess}</span>
-                    </p>
+                      <span className="inline-flex items-start gap-1.5">
+                        <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>{generateSuccess}</span>
+                      </span>
+                      {generatedModelMeta && (
+                        <span
+                          data-testid="ai-generate-model-pill"
+                          className="inline-flex items-center rounded-full border border-[#2E3242] bg-[#1A1C24] px-2 py-0.5 text-[10px] font-medium text-[#B5BAC1]"
+                        >
+                          {generatedModelMeta.provider === 'ollama'
+                            ? `Generated with ${generatedModelMeta.modelUsed} (Local)`
+                            : `Generated with ${generatedModelMeta.modelUsed}`}
+                        </span>
+                      )}
+                    </div>
                   )}
                 </div>
               )}

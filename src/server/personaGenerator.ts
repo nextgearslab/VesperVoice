@@ -6,9 +6,13 @@ import {
   isValidVoiceName,
 } from '../constants/personas.ts';
 import type { GeminiLiveVoiceName } from '../constants/personas.ts';
+import { DEFAULT_PERSONA_GEN_MODEL_CHAIN } from '../utils/aiCascadeProfiles.ts';
+import { stripThinkingTags } from '../utils/textChatCascade.ts';
+import type { OllamaChatMessage } from '../utils/textChatCascade.ts';
 
-export const PERSONA_GENERATOR_MODEL = 'gemini-3.5-flash-lite';
+export const PERSONA_GENERATOR_MODEL = DEFAULT_PERSONA_GEN_MODEL_CHAIN[0];
 export const MAX_PERSONA_DESCRIPTION_LENGTH = 600;
+export const MAX_GENERATED_INSTRUCTION_LENGTH = 6000;
 
 export interface GeneratedPersonaResult {
   name: string;
@@ -19,6 +23,10 @@ export interface GeneratedPersonaResult {
 
 const VALID_AVATAR_HEXES = AVATAR_COLOR_OPTIONS.map((c) => c.hex);
 const VALID_VOICE_IDS = GEMINI_LIVE_VOICES.map((v) => v.id);
+
+const VOICE_LOOKUP_LOWER = new Map<string, GeminiLiveVoiceName>(
+  GEMINI_LIVE_VOICES.map((v) => [v.id.toLowerCase(), v.id])
+);
 
 export const PERSONA_GENERATOR_RESPONSE_SCHEMA: Schema = {
   type: Type.OBJECT,
@@ -47,7 +55,7 @@ export const PERSONA_GENERATOR_RESPONSE_SCHEMA: Schema = {
 };
 
 /**
- * Builds the system instruction for gemini-3.5-flash-lite so every generated persona
+ * Builds the system instruction for Gemini `persona_gen` so every generated persona
  * is optimized for live Discord-style voice calls with anti-assistant guardrails.
  */
 export function buildPersonaGeneratorSystemInstruction(): string {
@@ -79,24 +87,78 @@ Keep the generated systemInstruction punchy, vivid, and directly usable as a liv
 }
 
 /**
- * Validates and normalizes JSON returned by gemini-3.5-flash-lite into a safe
- * GeneratedPersonaResult with strict voice/color allowlisting.
+ * Builds compact OpenAI-compatible messages for explicit local Ollama (`qwen3.5:9b`)
+ * persona generation. Includes a brief natural spoken-style JSON example so local
+ * models match Discord-friend voice cadence instead of stiff assistant phrasing.
+ */
+export function buildOllamaPersonaGeneratorMessages(description: string): OllamaChatMessage[] {
+  const femaleVoices = GEMINI_LIVE_VOICES.filter((v) => v.gender === 'female')
+    .map((v) => `${v.id} (${v.style})`)
+    .join('; ');
+  const maleVoices = GEMINI_LIVE_VOICES.filter((v) => v.gender === 'male')
+    .map((v) => `${v.id} (${v.style})`)
+    .join('; ');
+  const colorList = AVATAR_COLOR_OPTIONS.map((c) => `${c.hex} (${c.label})`).join(', ');
+
+  const systemPrompt = `You design voice personas for a casual Discord-style voice call app.
+Return ONLY a single raw JSON object with exact keys: "name", "avatarColor", "voiceName", "systemInstruction". No markdown fences, no commentary.
+
+Allowed avatarColor hexes: ${colorList}
+Female voiceName IDs: ${femaleVoices}
+Male voiceName IDs: ${maleVoices}
+
+Rules for "systemInstruction" (180-280 words, plain string):
+- Role & Identity: A real person on a voice call — NOT an AI assistant, tutor, or therapist.
+- Conversation & Energy: Natural contractions, dynamic pacing, real opinions and playful pushback (no yes-man tone).
+- Delivery & Guardrails: Spoken English only, no lists or essay structure, no corporate/assistant drift, PG-13 safe.
+- Hard bans: Never say "How can I help?", "That's a great question", "That's totally valid", or "Let me know if you need anything else".
+- Interruptions: If cut off mid-sentence, drop the old thought and roll with what the user said without apologizing.
+
+Example natural spoken-style JSON output:
+{"name":"Jax","avatarColor":"#5865F2","voiceName":"Umbriel","systemInstruction":"Role & Identity: You are Jax, a blunt, laid-back friend hanging out on Discord after work—never an AI assistant or tutor.\\n\\nConversation & Energy: Talk off the cuff with short, punchy reactions when joking around and deeper takes when something actually hooks you. Push back with honest takes instead of agreeing with everything.\\n\\nDelivery & Guardrails: Spoken English only with natural contractions and zero podcast polish. No bullet points, numbered lists, or recaps. Even on tech or factual questions, answer like a sharp buddy talking off the top of your head. Hard bans: NEVER say \\"How can I help?\\", \\"That's a great question\\", \\"That's totally valid\\", or \\"Let me know if you need anything else\\". If interrupted mid-sentence, drop it immediately and roll with the new topic without apologizing. Strictly PG-13 safe."}`;
+
+  return [
+    { role: 'system', content: systemPrompt },
+    {
+      role: 'user',
+      content: `Design a unique Discord voice call persona JSON for this vibe:\n${description.trim()}`,
+    },
+  ];
+}
+
+function extractFirstJsonObject(text: string): string {
+  const direct = text.trim();
+  if (direct.startsWith('{') && direct.endsWith('}')) {
+    return direct;
+  }
+  const firstBrace = direct.indexOf('{');
+  const lastBrace = direct.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    return direct.slice(firstBrace, lastBrace + 1);
+  }
+  return direct;
+}
+
+/**
+ * Validates and normalizes JSON returned by Gemini or local Ollama (e.g. Qwen3.5)
+ * into a safe GeneratedPersonaResult with strict voice/color allowlisting.
  */
 export function parseGeneratedPersonaPayload(rawText: string): GeneratedPersonaResult {
-  const trimmed = (rawText || '').trim();
-  if (!trimmed) {
+  const withoutThinking = stripThinkingTags(rawText || '').trim();
+  if (!withoutThinking) {
     throw new Error('Model returned an empty response.');
   }
 
-  // Strip optional markdown code fences if present
-  const unwrapped = trimmed
+  // Strip optional markdown code fences and any brief surrounding prose
+  const unfenced = withoutThinking
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
+  const candidate = extractFirstJsonObject(unfenced);
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(unwrapped);
+    parsed = JSON.parse(candidate);
   } catch {
     throw new Error('Could not parse generated persona JSON.');
   }
@@ -106,7 +168,13 @@ export function parseGeneratedPersonaPayload(rawText: string): GeneratedPersonaR
   }
 
   const obj = parsed as Record<string, unknown>;
-  const rawName = typeof obj.name === 'string' ? obj.name.trim() : '';
+  const rawName =
+    typeof obj.name === 'string'
+      ? obj.name
+          .trim()
+          .replace(/^["'`]+|["'`]+$/g, '')
+          .trim()
+      : '';
   const rawInstruction =
     typeof obj.systemInstruction === 'string' ? obj.systemInstruction.trim() : '';
 
@@ -117,7 +185,10 @@ export function parseGeneratedPersonaPayload(rawText: string): GeneratedPersonaR
   const normalizedName = rawName.slice(0, 32);
 
   const rawVoice = typeof obj.voiceName === 'string' ? obj.voiceName.trim() : '';
-  const voiceName: GeminiLiveVoiceName = isValidVoiceName(rawVoice) ? rawVoice : 'Aoede';
+  const matchedVoice: GeminiLiveVoiceName | undefined = isValidVoiceName(rawVoice)
+    ? rawVoice
+    : VOICE_LOOKUP_LOWER.get(rawVoice.toLowerCase());
+  const voiceName: GeminiLiveVoiceName = matchedVoice ?? 'Aoede';
 
   const rawColor = typeof obj.avatarColor === 'string' ? obj.avatarColor.trim().toLowerCase() : '';
   const matchedColor = AVATAR_COLOR_OPTIONS.find((c) => c.hex.toLowerCase() === rawColor);
@@ -127,6 +198,6 @@ export function parseGeneratedPersonaPayload(rawText: string): GeneratedPersonaR
     name: normalizedName,
     avatarColor,
     voiceName,
-    systemInstruction: rawInstruction,
+    systemInstruction: rawInstruction.slice(0, MAX_GENERATED_INSTRUCTION_LENGTH),
   };
 }

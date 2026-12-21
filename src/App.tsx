@@ -256,6 +256,7 @@ import {
   deleteDbPersona,
   detectLegacyLocalData,
   exportDbPersonaMarkdown,
+  fetchAiCapabilities,
   fetchAuthMe,
   fetchDbCustomTemplates,
   fetchDbGlobalMemory,
@@ -349,6 +350,10 @@ export default function App() {
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [allowRegistration, setAllowRegistration] = useState(true);
   const [hasUsers, setHasUsers] = useState(false);
+  const [localLlm, setLocalLlm] = useState<{ ollamaAvailable: boolean; ollamaModel: string | null }>({
+    ollamaAvailable: false,
+    ollamaModel: null,
+  });
   const [dbHydrationState, setDbHydrationState] = useState<DbHydrationState>('loading');
   const [dbHydrationError, setDbHydrationError] = useState<string | null>(null);
   const [dbHydrationAttempt, setDbHydrationAttempt] = useState(0);
@@ -618,6 +623,34 @@ export default function App() {
       cancelled = true;
     };
   }, []);
+
+  // Fetch safe read-only local LLM capability metadata once authenticated (or in local-only dev mode)
+  useEffect(() => {
+    if (!authChecked) return;
+    if (authEnabled && !authUser) {
+      setLocalLlm({ ollamaAvailable: false, ollamaModel: null });
+      return;
+    }
+    let cancelled = false;
+    fetchAiCapabilities()
+      .then((caps) => {
+        if (cancelled) return;
+        setLocalLlm({
+          ollamaAvailable: Boolean(caps.ollamaAvailable),
+          ollamaModel: typeof caps.ollamaModel === 'string' && caps.ollamaModel.trim()
+            ? caps.ollamaModel.trim()
+            : null,
+        });
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLocalLlm({ ollamaAvailable: false, ollamaModel: null });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authChecked, authEnabled, authUser]);
 
   // Hydrate Postgres-backed personas & settings once authenticated
   useEffect(() => {
@@ -1899,6 +1932,7 @@ export default function App() {
       // Clear local session state even if network call fails
     }
     setAuthUser(null);
+    setLocalLlm({ ollamaAvailable: false, ollamaModel: null });
     setDbHydrationState('loading');
     setDbHydrationError(null);
     setMemoryDrawerOpen(false);
@@ -6259,6 +6293,8 @@ export default function App() {
         existingPersonaNames={personaStore.personas.map((p) => p.name)}
         existingGroupNames={collectUniqueGroupNames(personaStore.personas)}
         customApiKey={customApiKey}
+        ollamaAvailable={localLlm.ollamaAvailable}
+        ollamaModel={localLlm.ollamaModel}
         personaStatsLabel={modalEditingPersonaStatsLabel}
         onOpenPersonaStats={(targetPersona) => {
           setPersonaModalState({ open: false, editing: null });
