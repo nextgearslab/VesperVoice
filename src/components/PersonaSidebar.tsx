@@ -845,10 +845,17 @@ export function PersonaSidebar({
             />
             <input
               type="search"
+              name="persona-filter"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search personas..."
               aria-label="Search personas"
+              autoComplete="off"
+              spellCheck={false}
+              data-lpignore="true"
+              data-1p-ignore
+              data-bwignore
+              data-form-type="other"
               className="h-8 w-full rounded-xl border border-hairline bg-elevated/80 pr-7 pl-8 text-xs text-[#F2F3F5] placeholder-[#6E737E] transition-colors focus:border-[#5865F2]/60 focus:bg-elevated focus:outline-none"
             />
             {searchQuery && (

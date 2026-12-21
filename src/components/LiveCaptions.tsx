@@ -1802,6 +1802,8 @@ export function LiveCaptions({
                     }}
                     placeholder="Search transcript..."
                     aria-label="Search captions"
+                    autoComplete="off"
+                    spellCheck={false}
                     className="min-w-0 w-28 bg-transparent py-0.5 text-xs text-[#F2F3F5] placeholder-[#6E737E] focus:outline-none sm:w-44"
                   />
                   {isFiltering && (

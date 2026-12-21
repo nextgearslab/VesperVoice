@@ -30,6 +30,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type {
+  CSSProperties,
   ClipboardEvent as ReactClipboardEvent,
   KeyboardEvent as ReactKeyboardEvent,
   MouseEvent as ReactMouseEvent,
@@ -386,7 +387,7 @@ export function SettingsDrawer({
     if (isOpen && !wasOpenRef.current) {
       wasOpenRef.current = true;
       setActiveTab(initialTab);
-      setDraftApiKey(customApiKey);
+      setDraftApiKey(authEnabled ? '' : customApiKey);
       setDraftLiveModel(liveModel);
       setDraftMicDeviceId(micDeviceId);
       setShowApiKey(false);
@@ -418,6 +419,7 @@ export function SettingsDrawer({
   }, [
     isOpen,
     initialTab,
+    authEnabled,
     customApiKey,
     liveModel,
     micDeviceId,
@@ -1512,6 +1514,16 @@ export function SettingsDrawer({
 
                     {authEnabled && authUser ? (
                       <form onSubmit={(e) => void handleChangePasswordSubmit(e)} className="space-y-3">
+                        <input
+                          type="text"
+                          name="username"
+                          value={authUser.username}
+                          autoComplete="username"
+                          readOnly
+                          tabIndex={-1}
+                          aria-hidden="true"
+                          className="sr-only"
+                        />
                         <div className="space-y-1.5">
                           <label
                             htmlFor="settings-current-password"
@@ -1690,7 +1702,8 @@ export function SettingsDrawer({
                     <div className="relative flex items-center">
                       <input
                         id="custom-api-key"
-                        type={showApiKey ? 'text' : 'password'}
+                        name="vesper-api-key-entry"
+                        type="text"
                         value={draftApiKey}
                         onChange={(e) => setDraftApiKey(e.target.value)}
                         placeholder={
@@ -1700,6 +1713,17 @@ export function SettingsDrawer({
                         }
                         autoComplete="off"
                         spellCheck={false}
+                        autoCorrect="off"
+                        autoCapitalize="off"
+                        data-lpignore="true"
+                        data-1p-ignore
+                        data-bwignore
+                        data-form-type="other"
+                        style={
+                          {
+                            WebkitTextSecurity: showApiKey ? 'none' : 'disc',
+                          } as CSSProperties
+                        }
                         className="w-full rounded-lg border border-hairline bg-canvas py-2.5 pr-20 pl-3.5 font-mono text-sm text-[#F2F3F5] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
                       />
                       <div className="absolute right-2 flex items-center gap-1">
