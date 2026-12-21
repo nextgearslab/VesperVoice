@@ -69,6 +69,12 @@ import {
 import type { MemorySnapshotReason, PersonaMemorySnapshot } from '../utils/memoryHistory.ts';
 import { sanitizeAvatarIcon, sanitizeAvatarImageUrl } from '../utils/personaAvatar.ts';
 import {
+  isInvalidUserAccentColorInput,
+  isOversizedOrInvalidUserAvatarImage,
+  sanitizeUserAccentColor,
+  sanitizeUserAvatar,
+} from '../utils/userProfile.ts';
+import {
   buildUniqueCloneName,
   MAX_PERSONA_NAME_CHARS,
   normalizePersonaGroupName,
@@ -3871,8 +3877,11 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const result = await pool.query<{
         encrypted_api_key: string | null;
         settings_json: Record<string, unknown> | null;
+        user_avatar_type: string | null;
+        user_avatar_value: string | null;
+        user_accent_color: string | null;
       }>(
-        `SELECT encrypted_api_key, settings_json
+        `SELECT encrypted_api_key, settings_json, user_avatar_type, user_avatar_value, user_accent_color
          FROM user_settings
          WHERE user_id = $1
          LIMIT 1`,
@@ -3884,6 +3893,11 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const decryptedKey = row?.encrypted_api_key
         ? decryptSecret(row.encrypted_api_key, getActiveSessionSecret())
         : null;
+      const avatar = sanitizeUserAvatar({
+        type: row?.user_avatar_type,
+        value: row?.user_avatar_value,
+      });
+      const userAccentColor = sanitizeUserAccentColor(row?.user_accent_color);
 
       res.json({
         settings: {
@@ -3910,6 +3924,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
               : 1,
           activePersonaId:
             typeof rawSettings.activePersonaId === 'string' ? rawSettings.activePersonaId : null,
+          userAvatarType: avatar.avatarType,
+          userAvatarValue: avatar.avatarValue,
+          userAccentColor,
         },
         hasSavedCustomApiKey: Boolean(decryptedKey),
         apiKeyPreview: maskApiKeyPreview(decryptedKey),
@@ -3924,7 +3941,32 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     if (!auth) return;
 
     const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
-    const settingsPatch = sanitizeSyncedSettingsPatch(body.settings ?? body);
+    const rawSettingsObj =
+      body.settings && typeof body.settings === 'object' && !Array.isArray(body.settings)
+        ? (body.settings as Record<string, unknown>)
+        : body;
+    const settingsPatch = sanitizeSyncedSettingsPatch(rawSettingsObj);
+
+    const hasAvatarType = 'userAvatarType' in rawSettingsObj;
+    const hasAvatarValue = 'userAvatarValue' in rawSettingsObj;
+    const hasAccentColor = 'userAccentColor' in rawSettingsObj;
+
+    if (
+      (hasAvatarType || hasAvatarValue) &&
+      isOversizedOrInvalidUserAvatarImage(rawSettingsObj.userAvatarType, rawSettingsObj.userAvatarValue)
+    ) {
+      res.status(400).json({
+        error: 'Avatar image must be a valid PNG, JPEG, or WebP under 60 KB.',
+      });
+      return;
+    }
+
+    if (hasAccentColor && isInvalidUserAccentColorInput(rawSettingsObj.userAccentColor)) {
+      res.status(400).json({
+        error: 'Invalid accent color hex value.',
+      });
+      return;
+    }
 
     const clearCustomApiKey = body.clearCustomApiKey === true;
     const incomingApiKey =
@@ -3935,8 +3977,11 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const existingRes = await pool.query<{
         encrypted_api_key: string | null;
         settings_json: Record<string, unknown> | null;
+        user_avatar_type: string | null;
+        user_avatar_value: string | null;
+        user_accent_color: string | null;
       }>(
-        `SELECT encrypted_api_key, settings_json
+        `SELECT encrypted_api_key, settings_json, user_avatar_type, user_avatar_value, user_accent_color
          FROM user_settings
          WHERE user_id = $1
          LIMIT 1`,
@@ -3951,6 +3996,21 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         ...settingsPatch,
       };
 
+      const nextAvatar =
+        hasAvatarType || hasAvatarValue
+          ? sanitizeUserAvatar({
+              type: hasAvatarType ? rawSettingsObj.userAvatarType : existing?.user_avatar_type,
+              value: hasAvatarValue ? rawSettingsObj.userAvatarValue : existing?.user_avatar_value,
+            })
+          : sanitizeUserAvatar({
+              type: existing?.user_avatar_type,
+              value: existing?.user_avatar_value,
+            });
+
+      const nextAccentColor = hasAccentColor
+        ? sanitizeUserAccentColor(rawSettingsObj.userAccentColor)
+        : sanitizeUserAccentColor(existing?.user_accent_color);
+
       const secret = getActiveSessionSecret();
       let nextEncryptedKey = existing?.encrypted_api_key ?? null;
       if (clearCustomApiKey) {
@@ -3960,18 +4020,61 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       }
 
       await pool.query(
-        `INSERT INTO user_settings (user_id, encrypted_api_key, settings_json, updated_at)
-         VALUES ($1, $2, $3::jsonb, NOW())
+        `INSERT INTO user_settings (
+           user_id, encrypted_api_key, settings_json,
+           user_avatar_type, user_avatar_value, user_accent_color, updated_at
+         )
+         VALUES ($1, $2, $3::jsonb, $4, $5, $6, NOW())
          ON CONFLICT (user_id) DO UPDATE SET
            encrypted_api_key = EXCLUDED.encrypted_api_key,
            settings_json = EXCLUDED.settings_json,
+           user_avatar_type = EXCLUDED.user_avatar_type,
+           user_avatar_value = EXCLUDED.user_avatar_value,
+           user_accent_color = EXCLUDED.user_accent_color,
            updated_at = NOW()`,
-        [auth.userId, nextEncryptedKey, JSON.stringify(mergedSettings)]
+        [
+          auth.userId,
+          nextEncryptedKey,
+          JSON.stringify(mergedSettings),
+          nextAvatar.avatarType,
+          nextAvatar.avatarValue,
+          nextAccentColor,
+        ]
       );
 
       const decryptedKey = nextEncryptedKey ? decryptSecret(nextEncryptedKey, secret) : null;
       res.json({
-        settings: mergedSettings,
+        settings: {
+          ...mergedSettings,
+          liveModel: normalizeLiveModelId(mergedSettings.liveModel ?? DEFAULT_LIVE_MODEL_ID),
+          googleSearchEnabled:
+            typeof mergedSettings.googleSearchEnabled === 'boolean'
+              ? mergedSettings.googleSearchEnabled
+              : false,
+          pushToTalkEnabled:
+            typeof mergedSettings.pushToTalkEnabled === 'boolean'
+              ? mergedSettings.pushToTalkEnabled
+              : false,
+          callChimesEnabled:
+            typeof mergedSettings.callChimesEnabled === 'boolean'
+              ? mergedSettings.callChimesEnabled
+              : true,
+          alwaysShowTelemetry:
+            typeof mergedSettings.alwaysShowTelemetry === 'boolean'
+              ? mergedSettings.alwaysShowTelemetry
+              : false,
+          aiVolume:
+            typeof mergedSettings.aiVolume === 'number' && Number.isFinite(mergedSettings.aiVolume)
+              ? Math.max(0, Math.min(1, mergedSettings.aiVolume))
+              : 1,
+          activePersonaId:
+            typeof mergedSettings.activePersonaId === 'string'
+              ? mergedSettings.activePersonaId
+              : null,
+          userAvatarType: nextAvatar.avatarType,
+          userAvatarValue: nextAvatar.avatarValue,
+          userAccentColor: nextAccentColor,
+        },
         hasSavedCustomApiKey: Boolean(decryptedKey),
         apiKeyPreview: maskApiKeyPreview(decryptedKey),
       });

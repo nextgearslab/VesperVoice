@@ -23,6 +23,7 @@ import type {
   CustomPersonaTemplateInput,
 } from './personaTemplateStorage';
 import type { StorageLike } from './settingsStorage';
+import type { UserAvatarType } from './userProfile';
 import type { FlashLiteUsageStats, PaidApiCostBreakdown } from './costEstimator';
 import type { CaptionLinkPreview, LinkPreviewData } from './linkPreview';
 import type {
@@ -83,6 +84,9 @@ export interface SyncedUserSettings {
   alwaysShowTelemetry?: boolean;
   aiVolume: number;
   activePersonaId: string | null;
+  userAvatarType?: UserAvatarType;
+  userAvatarValue?: string | null;
+  userAccentColor?: string | null;
 }
 
 export interface AdminInviteCode {
@@ -228,6 +232,17 @@ export async function registerAccount(
 
 export async function logoutAccount(): Promise<void> {
   await apiJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
+}
+
+export async function changeAccountPassword(payload: {
+  currentPassword: string;
+  newPassword: string;
+  confirmPassword: string;
+}): Promise<{ ok: boolean; revokedOtherSessions?: number }> {
+  return apiJson<{ ok: boolean; revokedOtherSessions?: number }>('/api/auth/change-password', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function fetchDbPersonas(): Promise<{

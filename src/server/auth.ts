@@ -16,6 +16,7 @@ import {
   validateInviteCodeRecord,
   verifyPassword,
 } from './cryptoUtils.ts';
+import { validatePasswordChange } from '../utils/userProfile.ts';
 import { getPool, isDbConfigured, isDbConnected } from './db.ts';
 
 export const SESSION_COOKIE_NAME = 'vesper_session';
@@ -26,6 +27,34 @@ const SESSION_ROLLING_THRESHOLD_MS = 15 * 24 * 60 * 60 * 1000; // Roll cookie wh
 const REGISTER_LOCK_KEY = 74202601;
 const LAST_ACTIVE_THROTTLE_MS = 60_000;
 const lastActiveWriteCache = new Map<string, number>();
+
+const PASSWORD_CHANGE_WINDOW_MS = 15 * 60_000;
+const PASSWORD_CHANGE_MAX_ATTEMPTS = 8;
+const passwordChangeAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function checkPasswordChangeRateLimit(userId: string): { allowed: boolean; retryAfterSec?: number } {
+  const now = Date.now();
+  if (passwordChangeAttempts.size > 500) {
+    for (const [key, entry] of passwordChangeAttempts) {
+      if (now >= entry.resetAt) {
+        passwordChangeAttempts.delete(key);
+      }
+    }
+  }
+  const existing = passwordChangeAttempts.get(userId);
+  if (!existing || now >= existing.resetAt) {
+    passwordChangeAttempts.set(userId, { count: 1, resetAt: now + PASSWORD_CHANGE_WINDOW_MS });
+    return { allowed: true };
+  }
+  if (existing.count >= PASSWORD_CHANGE_MAX_ATTEMPTS) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)),
+    };
+  }
+  existing.count += 1;
+  return { allowed: true };
+}
 
 /**
  * Throttled fire-and-forget update for `users.last_active_at` (at most once per 60s per user)
@@ -635,6 +664,94 @@ export function createAuthRouter(): express.Router {
     }
     clearSessionCookie(req, res);
     res.json({ ok: true });
+  });
+
+  router.post('/change-password', requireAuth, async (req: RequestWithAuth, res: Response) => {
+    if (!isDbConfigured()) {
+      res.status(400).json({ error: 'Password changes are unavailable in local-only mode.' });
+      return;
+    }
+    if (!isDbConnected()) {
+      res.status(503).json({ error: 'Database is currently unavailable.' });
+      return;
+    }
+    if (!req.authUser?.id) {
+      res.status(401).json({ error: 'Authentication required. Please sign in.' });
+      return;
+    }
+
+    const userId = req.authUser.id;
+    const rate = checkPasswordChangeRateLimit(userId);
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: 'Too many password change attempts. Please wait a few minutes and try again.',
+      });
+      return;
+    }
+
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const validation = validatePasswordChange({
+      currentPassword: body.currentPassword,
+      newPassword: body.newPassword,
+      confirmPassword: body.confirmPassword,
+    });
+    if (!validation.ok) {
+      res.status(400).json({ error: validation.error });
+      return;
+    }
+
+    const pool = getPool();
+    try {
+      const userRes = await pool.query<{ id: string; password_hash: string }>(
+        `SELECT id, password_hash FROM users WHERE id = $1 LIMIT 1`,
+        [userId]
+      );
+      const userRow = userRes.rows[0];
+      if (!userRow) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+
+      const validCurrent = await verifyPassword(validation.currentPassword, userRow.password_hash);
+      if (!validCurrent) {
+        res.status(401).json({ error: 'Current password is incorrect.' });
+        return;
+      }
+
+      const nextHash = await hashPassword(validation.newPassword);
+      const cookies = parseCookieHeader(req.headers.cookie);
+      const rawCurrentToken = cookies[SESSION_COOKIE_NAME];
+      const currentTokenHash = rawCurrentToken ? hashSessionToken(rawCurrentToken) : null;
+
+      const client = await pool.connect();
+      let revokedOtherSessions = 0;
+      try {
+        await client.query('BEGIN');
+        await client.query(`UPDATE users SET password_hash = $1 WHERE id = $2`, [
+          nextHash,
+          userId,
+        ]);
+        // Guard so the caller's active session can never accidentally be invalidated
+        if (currentTokenHash) {
+          const delRes = await client.query(
+            `DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2`,
+            [userId, currentTokenHash]
+          );
+          revokedOtherSessions = delRes.rowCount ?? 0;
+        }
+        await client.query('COMMIT');
+      } catch (txErr) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw txErr;
+      } finally {
+        client.release();
+      }
+
+      passwordChangeAttempts.delete(userId);
+      res.json({ ok: true, revokedOtherSessions });
+    } catch {
+      res.status(500).json({ error: 'Could not update password. Please try again.' });
+    }
   });
 
   return router;

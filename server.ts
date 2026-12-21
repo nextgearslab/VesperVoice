@@ -1150,6 +1150,7 @@ async function startServer(): Promise<void> {
   // - /api/personas routes (including POST /api/personas/:id/messages) allow up to 2mb for base64 JPEG thumbnails
   app.use('/api/import', express.json({ limit: '15mb' }));
   app.use('/api/personas', express.json({ limit: '2mb' }));
+  app.use('/api/settings', express.json({ limit: '256kb' }));
   app.use(express.json({ limit: '64kb' }));
 
   const buildInfo = getBuildInfo();

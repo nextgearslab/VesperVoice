@@ -54,8 +54,14 @@ import {
 } from '../utils/semanticSearch';
 import type { SemanticSearchStatusResponse } from '../utils/semanticSearch';
 import type { AuthUser } from '../utils/syncClient';
+import {
+  hasCustomUserProfileAppearance,
+  toPersonaAvatarProps,
+} from '../utils/userProfile';
+import type { UserProfileAppearance } from '../utils/userProfile';
 import { hexToRgba } from '../utils/visualizerMath';
 import { PersonaAvatar } from './PersonaAvatar';
+import type { SettingsTab } from './SettingsDrawer';
 
 interface PersonaSidebarProps {
   personas: Persona[];
@@ -64,8 +70,10 @@ interface PersonaSidebarProps {
   isCallActive: boolean;
   mobileOpen: boolean;
   authUser?: AuthUser | null;
+  userProfile?: UserProfileAppearance;
   semanticStatus?: SemanticSearchStatusResponse | null;
   onLogout?: () => void;
+  onOpenSettings?: (tab?: SettingsTab) => void;
   onOpenGlobalSearch?: () => void;
   onOpenStats?: () => void;
   onOpenAdmin?: () => void;
@@ -100,8 +108,10 @@ export function PersonaSidebar({
   isCallActive,
   mobileOpen,
   authUser = null,
+  userProfile,
   semanticStatus = null,
   onLogout,
+  onOpenSettings,
   onOpenGlobalSearch,
   onOpenStats,
   onOpenAdmin,
@@ -988,22 +998,82 @@ export function PersonaSidebar({
       {/* Polished bottom User / Stats / Admin footer */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-t border-hairline bg-canvas/45 px-3 py-2.5">
         {authUser ? (
-          <div className="flex min-w-0 items-center gap-2">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-hairline bg-elevated-2 text-xs font-semibold text-[#F2F3F5]">
-              {(authUser.username[0] || '?').toUpperCase()}
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-1">
-                <span className="truncate text-xs font-semibold text-[#F2F3F5]">
-                  {authUser.username}
-                </span>
-              </div>
-              <p className="flex items-center gap-1 text-[10px] text-[#57F287]">
-                <span className="h-1.5 w-1.5 rounded-full bg-[#57F287]" aria-hidden="true" />
-                <span>Synced</span>
-              </p>
-            </div>
-          </div>
+          (() => {
+            const hasCustomUser = hasCustomUserProfileAppearance(userProfile);
+            const userAvatarProps = toPersonaAvatarProps(userProfile);
+            const accountRowContent = (
+              <>
+                {hasCustomUser ? (
+                  <PersonaAvatar
+                    name={authUser.username}
+                    avatarColor={userProfile?.accentColor ?? '#5865F2'}
+                    avatarIcon={userAvatarProps.avatarIcon}
+                    avatarImageUrl={userAvatarProps.avatarImageUrl}
+                    size="sm"
+                    className="!h-8 !w-8"
+                  />
+                ) : (
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-hairline bg-elevated-2 text-xs font-semibold text-[#F2F3F5]">
+                    {(authUser.username[0] || '?').toUpperCase()}
+                  </div>
+                )}
+                <div className="min-w-0 text-left">
+                  <div className="flex items-center gap-1">
+                    <span className="truncate text-xs font-semibold text-[#F2F3F5]">
+                      {authUser.username}
+                    </span>
+                  </div>
+                  <p className="flex items-center gap-1 text-[10px] text-[#57F287]">
+                    <span className="h-1.5 w-1.5 rounded-full bg-[#57F287]" aria-hidden="true" />
+                    <span>Synced</span>
+                  </p>
+                </div>
+              </>
+            );
+            return onOpenSettings ? (
+              <button
+                type="button"
+                onClick={() => {
+                  onCloseMobile();
+                  onOpenSettings('profile');
+                }}
+                data-testid="sidebar-account-button"
+                aria-label="Edit profile and account settings"
+                title="Profile & Account Settings"
+                className="-ml-1.5 flex min-w-0 flex-1 items-center gap-2 rounded-lg px-1.5 py-1 transition-colors hover:bg-white/[0.06] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+              >
+                {accountRowContent}
+              </button>
+            ) : (
+              <div className="flex min-w-0 items-center gap-2">{accountRowContent}</div>
+            );
+          })()
+        ) : onOpenSettings ? (
+          <button
+            type="button"
+            onClick={() => {
+              onCloseMobile();
+              onOpenSettings('profile');
+            }}
+            data-testid="sidebar-account-button"
+            aria-label="Edit profile and settings"
+            title="Profile & Settings"
+            className="-ml-1.5 flex min-w-0 flex-1 items-center gap-2 rounded-lg px-1.5 py-1 transition-colors hover:bg-white/[0.06] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+          >
+            {hasCustomUserProfileAppearance(userProfile) ? (
+              <PersonaAvatar
+                name="You"
+                avatarColor={userProfile?.accentColor ?? '#5865F2'}
+                avatarIcon={toPersonaAvatarProps(userProfile).avatarIcon}
+                avatarImageUrl={toPersonaAvatarProps(userProfile).avatarImageUrl}
+                size="sm"
+                className="!h-7 !w-7"
+              />
+            ) : (
+              <span className="h-2 w-2 shrink-0 rounded-full bg-[#4E5058]" aria-hidden="true" />
+            )}
+            <span className="truncate text-xs font-medium text-[#8B909A]">Local Mode</span>
+          </button>
         ) : (
           <div className="flex min-w-0 items-center gap-2">
             <span className="h-2 w-2 shrink-0 rounded-full bg-[#4E5058]" aria-hidden="true" />

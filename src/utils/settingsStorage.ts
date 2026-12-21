@@ -4,6 +4,11 @@ import {
   normalizeLiveModelId,
 } from '../constants/defaultPrompt.ts';
 import type { LiveModelId } from '../constants/defaultPrompt.ts';
+import {
+  sanitizeUserAccentColor,
+  sanitizeUserAvatar,
+} from './userProfile.ts';
+import type { UserAvatarType } from './userProfile.ts';
 
 export const SETTINGS_STORAGE_KEY = 'vesper_voice_settings_v1';
 
@@ -28,6 +33,9 @@ export interface VoiceSettings {
   snowfallEnabled?: boolean;
   muteKeepaliveEnabled?: boolean;
   aiVolume?: number;
+  userAvatarType?: UserAvatarType;
+  userAvatarValue?: string | null;
+  userAccentColor?: string | null;
 }
 
 export interface StorageLike {
@@ -56,6 +64,9 @@ export function getDefaultVoiceSettings(): VoiceSettings {
     snowfallEnabled: true,
     muteKeepaliveEnabled: true,
     aiVolume: 1,
+    userAvatarType: 'letter',
+    userAvatarValue: null,
+    userAccentColor: null,
   };
 }
 
@@ -78,6 +89,10 @@ export function loadVoiceSettings(storage?: StorageLike | null): VoiceSettings {
       return fallback;
     }
     const parsed = JSON.parse(raw) as Partial<VoiceSettings>;
+    const avatar = sanitizeUserAvatar({
+      type: parsed.userAvatarType,
+      value: parsed.userAvatarValue,
+    });
     return {
       customApiKey: typeof parsed.customApiKey === 'string' ? parsed.customApiKey : '',
       systemInstruction:
@@ -100,6 +115,9 @@ export function loadVoiceSettings(storage?: StorageLike | null): VoiceSettings {
       muteKeepaliveEnabled:
         typeof parsed.muteKeepaliveEnabled === 'boolean' ? parsed.muteKeepaliveEnabled : true,
       aiVolume: clampVolume(parsed.aiVolume, 1),
+      userAvatarType: avatar.avatarType,
+      userAvatarValue: avatar.avatarValue,
+      userAccentColor: sanitizeUserAccentColor(parsed.userAccentColor),
     };
   } catch {
     return fallback;
@@ -166,6 +184,33 @@ export function saveVoiceSettings(
       settings.aiVolume !== undefined
         ? clampVolume(settings.aiVolume, 1)
         : clampVolume(existing.aiVolume, 1),
+    ...(() => {
+      const hasAvatarPatch =
+        settings.userAvatarType !== undefined || settings.userAvatarValue !== undefined;
+      const sanitizedAvatar = hasAvatarPatch
+        ? sanitizeUserAvatar({
+            type:
+              settings.userAvatarType !== undefined
+                ? settings.userAvatarType
+                : existing.userAvatarType,
+            value:
+              settings.userAvatarValue !== undefined
+                ? settings.userAvatarValue
+                : existing.userAvatarValue,
+          })
+        : sanitizeUserAvatar({
+            type: existing.userAvatarType,
+            value: existing.userAvatarValue,
+          });
+      return {
+        userAvatarType: sanitizedAvatar.avatarType,
+        userAvatarValue: sanitizedAvatar.avatarValue,
+        userAccentColor:
+          settings.userAccentColor !== undefined
+            ? sanitizeUserAccentColor(settings.userAccentColor)
+            : sanitizeUserAccentColor(existing.userAccentColor),
+      };
+    })(),
   };
 
   if (target) {

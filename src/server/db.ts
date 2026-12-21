@@ -64,6 +64,10 @@ CREATE TABLE IF NOT EXISTS user_settings (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS user_avatar_type TEXT NULL;
+ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS user_avatar_value TEXT NULL;
+ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS user_accent_color TEXT NULL;
+
 CREATE TABLE IF NOT EXISTS personas (
   id TEXT NOT NULL,
   user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,

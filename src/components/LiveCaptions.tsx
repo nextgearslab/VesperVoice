@@ -73,6 +73,11 @@ import {
 import type { CaptionCameoSpeaker } from '../utils/cameoMentions';
 import type { CaptionActionState, CaptionEntry, HighlightedInlineToken } from '../utils/captions';
 import type { ContextWindowBoundaryResult } from '../utils/contextWindow';
+import {
+  hasCustomUserProfileAppearance,
+  toPersonaAvatarProps,
+} from '../utils/userProfile';
+import type { UserProfileAppearance } from '../utils/userProfile';
 import { sanitizeCaptionLinkPreview } from '../utils/linkPreview';
 import {
   buildSearchSnippet,
@@ -504,6 +509,8 @@ export interface JumpHighlightTarget {
 interface LiveCaptionsProps {
   persona: Persona;
   personas?: Persona[];
+  userProfile?: UserProfileAppearance;
+  userDisplayName?: string;
   captions: CaptionEntry[];
   totalMessageCount?: number;
   hasOlderMessages?: boolean;
@@ -656,6 +663,8 @@ function RecalledExcerptCard({
 export function LiveCaptions({
   persona,
   personas = [],
+  userProfile,
+  userDisplayName = 'You',
   captions,
   totalMessageCount,
   hasOlderMessages,
@@ -2710,7 +2719,7 @@ export function LiveCaptions({
                         );
                       })()}
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {isModel && (
+                        {isModel ? (
                           <PersonaAvatar
                             name={displayAvatarName}
                             avatarColor={displayAvatarColor}
@@ -2719,14 +2728,29 @@ export function LiveCaptions({
                             size="xs"
                             showRing={false}
                           />
+                        ) : (
+                          hasCustomUserProfileAppearance(userProfile) && (
+                            <PersonaAvatar
+                              name={userDisplayName}
+                              avatarColor={userProfile?.accentColor ?? '#5865F2'}
+                              avatarIcon={toPersonaAvatarProps(userProfile).avatarIcon}
+                              avatarImageUrl={toPersonaAvatarProps(userProfile).avatarImageUrl}
+                              size="xs"
+                              showRing={false}
+                            />
+                          )
                         )}
                         <span
                           style={
                             isModel
                               ? { color: getReadablePersonaAccentColor(displayAvatarColor) }
-                              : undefined
+                              : userProfile?.accentColor
+                                ? { color: getReadablePersonaAccentColor(userProfile.accentColor) }
+                                : undefined
                           }
-                          className={`text-sm font-semibold ${isModel ? '' : 'text-[#F2F3F5]'}`}
+                          className={`text-sm font-semibold ${
+                            isModel || userProfile?.accentColor ? '' : 'text-[#F2F3F5]'
+                          }`}
                         >
                           {speakerLabel}
                         </span>

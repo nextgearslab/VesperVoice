@@ -18,10 +18,17 @@ import {
   MIC_SPEECH_THRESHOLD,
   MODEL_AUDIBLE_THRESHOLD,
 } from '../utils/telemetry';
+import {
+  hasCustomUserProfileAppearance,
+  toPersonaAvatarProps,
+} from '../utils/userProfile';
+import type { UserProfileAppearance } from '../utils/userProfile';
 import { hexToRgba } from '../utils/visualizerMath';
 
 interface VoiceStageProps {
   persona: Persona;
+  userProfile?: UserProfileAppearance;
+  userDisplayName?: string;
   status: CallStatus;
   callPhase: CallPhase;
   isMuted: boolean;
@@ -45,6 +52,8 @@ interface VoiceStageProps {
 
 export function VoiceStage({
   persona,
+  userProfile,
+  userDisplayName = 'You',
   status,
   callPhase,
   isMuted,
@@ -271,8 +280,26 @@ export function VoiceStage({
       </div>
 
       {/* User Participant Card */}
+      {(() => {
+        const hasCustomUser = hasCustomUserProfileAppearance(userProfile);
+        const userAvatarProps = toPersonaAvatarProps(userProfile);
+        const userAccent = userProfile?.accentColor ?? null;
+        const isNeutralUserCard =
+          !userClipping &&
+          !userTalking &&
+          !(micHealth !== null && isCallActive) &&
+          !noMicSignalWarning;
+        return (
       <div
         data-testid="participant-user"
+        style={
+          userAccent
+            ? {
+                ...(isNeutralUserCard ? { borderColor: hexToRgba(userAccent, 0.28) } : {}),
+                backgroundImage: `radial-gradient(ellipse 75% 115% at 0% 0%, ${hexToRgba(userAccent, 0.11)}, transparent 65%)`,
+              }
+            : undefined
+        }
         className={`relative flex items-center gap-3.5 rounded-2xl border bg-elevated/90 px-4 py-3.5 shadow-[0_6px_24px_rgba(0,0,0,0.2)] backdrop-blur-sm transition-[border-color,box-shadow] duration-200 sm:gap-4 sm:px-5 ${
           userClipping
             ? 'border-[#DA373C]/70'
@@ -300,9 +327,19 @@ export function VoiceStage({
                 : 'none',
             }}
           />
-          <div className="flex h-14 w-14 items-center justify-center rounded-full bg-elevated-2 text-[#DBDEE1]">
-            <User className="h-6 w-6" aria-hidden="true" />
-          </div>
+          {hasCustomUser ? (
+            <PersonaAvatar
+              name={userDisplayName}
+              avatarColor={userAccent ?? '#5865F2'}
+              avatarIcon={userAvatarProps.avatarIcon}
+              avatarImageUrl={userAvatarProps.avatarImageUrl}
+              size="lg"
+            />
+          ) : (
+            <div className="flex h-14 w-14 items-center justify-center rounded-full bg-elevated-2 text-[#DBDEE1]">
+              <User className="h-6 w-6" aria-hidden="true" />
+            </div>
+          )}
           {isMuted && (
             <span
               aria-hidden="true"
@@ -367,6 +404,8 @@ export function VoiceStage({
           />
         </div>
       </div>
+        );
+      })()}
       </div>
 
       {micHealth !== null && isCallActive && onReconnectMic && (

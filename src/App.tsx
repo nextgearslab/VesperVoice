@@ -52,6 +52,7 @@ import { PersonaSidebar } from './components/PersonaSidebar';
 import { PersonaStatsModal } from './components/PersonaStatsModal';
 import { PinnedMessagesDialog } from './components/PinnedMessagesDialog';
 import { SettingsDrawer } from './components/SettingsDrawer';
+import type { SettingsTab } from './components/SettingsDrawer';
 import { SnowfallOverlay } from './components/SnowfallOverlay';
 import { StatsModal } from './components/StatsModal';
 import { TelemetryStrip } from './components/TelemetryStrip';
@@ -293,6 +294,11 @@ import {
 import type { DbHydrationState } from './utils/workspaceBoot';
 import type { SemanticSearchStatusResponse } from './utils/semanticSearch';
 import type { AuthUser, LegacyLocalDataSummary } from './utils/syncClient';
+import {
+  DEFAULT_USER_PROFILE,
+  sanitizeUserProfileAppearance,
+} from './utils/userProfile';
+import type { UserAvatarType, UserProfileAppearance } from './utils/userProfile';
 
 interface ToastBanner extends CallNotice {
   id: string;
@@ -343,6 +349,13 @@ export default function App() {
     initialSettings.muteKeepaliveEnabled ?? true
   );
   const [aiVolume, setAiVolume] = useState<number>(initialSettings.aiVolume ?? 1);
+  const [userProfile, setUserProfile] = useState<UserProfileAppearance>(() =>
+    sanitizeUserProfileAppearance({
+      userAvatarType: initialSettings.userAvatarType,
+      userAvatarValue: initialSettings.userAvatarValue,
+      userAccentColor: initialSettings.userAccentColor,
+    })
+  );
   const lastNonZeroVolumeRef = useRef<number>(
     (initialSettings.aiVolume ?? 1) > 0 ? (initialSettings.aiVolume ?? 1) : 0.8
   );
@@ -387,6 +400,11 @@ export default function App() {
   const personaStoreRef = useRef<PersonaStoreState>(personaStore);
   personaStoreRef.current = personaStore;
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('call');
+  const openSettings = useCallback((tab: SettingsTab = 'call') => {
+    setSettingsInitialTab(tab);
+    setSettingsOpen(true);
+  }, []);
   const [activityLogOpen, setActivityLogOpen] = useState(false);
   const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
   const [statsOpen, setStatsOpen] = useState(false);
@@ -691,6 +709,13 @@ export default function App() {
         setCallChimesEnabled(s.callChimesEnabled);
         setAlwaysShowTelemetry(Boolean(s.alwaysShowTelemetry));
         setAiVolume(s.aiVolume);
+        setUserProfile(
+          sanitizeUserProfileAppearance({
+            userAvatarType: s.userAvatarType,
+            userAvatarValue: s.userAvatarValue,
+            userAccentColor: s.userAccentColor,
+          })
+        );
         if (s.aiVolume > 0) {
           lastNonZeroVolumeRef.current = s.aiVolume;
         }
@@ -1971,6 +1996,7 @@ export default function App() {
     setHasSavedServerApiKey(false);
     setSavedApiKeyPreview(null);
     setCustomApiKey('');
+    setUserProfile({ ...DEFAULT_USER_PROFILE });
     setLegacyImportBanner(null);
     sendingTextChatIdsRef.current.clear();
     setSendingTextChatPersonaIds([]);
@@ -2067,6 +2093,9 @@ export default function App() {
       snowfallEnabled?: boolean;
       muteKeepaliveEnabled?: boolean;
       aiVolume?: number;
+      userAvatarType?: UserAvatarType;
+      userAvatarValue?: string | null;
+      userAccentColor?: string | null;
     }) => {
       const saved = saveVoiceSettings({
         customApiKey: authEnabled ? '' : (patch.customApiKey ?? customApiKey),
@@ -2080,9 +2109,18 @@ export default function App() {
         snowfallEnabled: patch.snowfallEnabled ?? snowfallEnabled,
         muteKeepaliveEnabled: patch.muteKeepaliveEnabled ?? muteKeepaliveEnabled,
         aiVolume: patch.aiVolume ?? aiVolume,
+        userAvatarType: patch.userAvatarType ?? userProfile.avatarType,
+        userAvatarValue:
+          patch.userAvatarValue !== undefined ? patch.userAvatarValue : userProfile.avatarValue,
+        userAccentColor:
+          patch.userAccentColor !== undefined ? patch.userAccentColor : userProfile.accentColor,
       });
 
       if (authEnabled && authUser && dbHydrated) {
+        const hasProfilePatch =
+          patch.userAvatarType !== undefined ||
+          patch.userAvatarValue !== undefined ||
+          patch.userAccentColor !== undefined;
         const hasSyncedField =
           patch.liveModel !== undefined ||
           patch.googleSearchEnabled !== undefined ||
@@ -2090,6 +2128,7 @@ export default function App() {
           patch.callChimesEnabled !== undefined ||
           patch.alwaysShowTelemetry !== undefined ||
           patch.aiVolume !== undefined ||
+          hasProfilePatch ||
           (patch.customApiKey !== undefined && patch.customApiKey.trim().length > 0);
         if (hasSyncedField) {
           void saveDbSettings({
@@ -2100,6 +2139,13 @@ export default function App() {
               callChimesEnabled: saved.callChimesEnabled,
               alwaysShowTelemetry: saved.alwaysShowTelemetry,
               aiVolume: saved.aiVolume,
+              ...(hasProfilePatch
+                ? {
+                    userAvatarType: saved.userAvatarType,
+                    userAvatarValue: saved.userAvatarValue,
+                    userAccentColor: saved.userAccentColor,
+                  }
+                : {}),
             },
             ...(patch.customApiKey && patch.customApiKey.trim().length > 0
               ? { customApiKey: patch.customApiKey.trim() }
@@ -2108,11 +2154,28 @@ export default function App() {
             .then((res) => {
               setHasSavedServerApiKey(res.hasSavedCustomApiKey);
               setSavedApiKeyPreview(res.apiKeyPreview);
-              if (res.hasSavedCustomApiKey && patch.customApiKey?.trim()) {
+              if (patch.customApiKey?.trim() && res.hasSavedCustomApiKey) {
                 setCustomApiKey('');
               }
+              if (hasProfilePatch && res.settings) {
+                setUserProfile(
+                  sanitizeUserProfileAppearance({
+                    userAvatarType: res.settings.userAvatarType,
+                    userAvatarValue: res.settings.userAvatarValue,
+                    userAccentColor: res.settings.userAccentColor,
+                  })
+                );
+              }
             })
-            .catch(() => {});
+            .catch((err) => {
+              if (hasProfilePatch) {
+                pushToast({
+                  title: 'Could not save profile settings',
+                  detail: err instanceof Error ? err.message : 'Try again in Settings.',
+                  severity: 'error',
+                });
+              }
+            });
         }
       }
 
@@ -2133,6 +2196,8 @@ export default function App() {
       pushToTalkEnabled,
       snowfallEnabled,
       muteKeepaliveEnabled,
+      userProfile,
+      pushToast,
     ]
   );
 
@@ -3594,15 +3659,28 @@ export default function App() {
       customApiKey: string;
       liveModel: LiveModelId;
       micDeviceId: string;
+      userAvatarType: UserAvatarType;
+      userAvatarValue: string | null;
+      userAccentColor: string | null;
     }) => {
       const saved = persistPrefs({
         customApiKey: payload.customApiKey,
         liveModel: payload.liveModel,
         micDeviceId: payload.micDeviceId,
+        userAvatarType: payload.userAvatarType,
+        userAvatarValue: payload.userAvatarValue,
+        userAccentColor: payload.userAccentColor,
       });
       setCustomApiKey(saved.customApiKey);
       setLiveModel(saved.liveModel ?? DEFAULT_LIVE_MODEL_ID);
       setMicDeviceId(saved.micDeviceId ?? '');
+      setUserProfile(
+        sanitizeUserProfileAppearance({
+          userAvatarType: saved.userAvatarType,
+          userAvatarValue: saved.userAvatarValue,
+          userAccentColor: saved.userAccentColor,
+        })
+      );
     },
     [persistPrefs]
   );
@@ -5219,8 +5297,10 @@ export default function App() {
         isCallActive={isCallActive}
         mobileOpen={mobilePersonasOpen}
         authUser={authEnabled ? authUser : null}
+        userProfile={userProfile}
         semanticStatus={isSyncedDbMode ? semanticStatus : null}
         onLogout={authEnabled ? () => void handleLogout() : undefined}
+        onOpenSettings={openSettings}
         onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
         onOpenStats={() => setStatsOpen(true)}
         onOpenAdmin={
@@ -5454,7 +5534,7 @@ export default function App() {
             {/* Settings Gear */}
             <button
               type="button"
-              onClick={() => setSettingsOpen(true)}
+              onClick={() => openSettings('call')}
               aria-label="Open Settings"
               title={hasCustomApiKey ? 'Settings (Custom API key active)' : 'Settings'}
               className="relative inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-[#8B909A] transition-colors hover:bg-white/[0.07] hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
@@ -5559,6 +5639,8 @@ export default function App() {
               <div className={isVisionSplitActive ? 'col-start-1 row-start-1 min-w-0' : 'shrink-0'}>
                 <VoiceStage
                   persona={resolvedCallPersona}
+                  userProfile={userProfile}
+                  userDisplayName={authUser?.username ?? 'You'}
                   status={status}
                   callPhase={callPhase}
                   isMuted={isMuted}
@@ -5701,6 +5783,8 @@ export default function App() {
               <LiveCaptions
                 persona={activePersona}
                 personas={personaStore.personas}
+                userProfile={userProfile}
+                userDisplayName={authUser?.username ?? 'You'}
                 captions={activePersona.captions}
                 totalMessageCount={activePersona.totalMessageCount}
                 hasOlderMessages={activePersona.hasOlderMessages}
@@ -6146,6 +6230,7 @@ export default function App() {
 
       <SettingsDrawer
         isOpen={settingsOpen}
+        initialTab={settingsInitialTab}
         customApiKey={customApiKey}
         liveModel={liveModel}
         micDeviceId={micDeviceId}
@@ -6155,6 +6240,8 @@ export default function App() {
         alwaysShowTelemetry={alwaysShowTelemetry}
         snowfallEnabled={snowfallEnabled}
         muteKeepaliveEnabled={muteKeepaliveEnabled}
+        userProfile={userProfile}
+        authUser={authEnabled ? authUser : null}
         personaStore={personaStore}
         activePersona={activePersona}
         isCallActive={isCallActive}
@@ -6485,7 +6572,7 @@ export default function App() {
                       type="button"
                       onClick={() => {
                         dismissToast(toast.id);
-                        setSettingsOpen(true);
+                        openSettings('call');
                       }}
                       className="text-[11px] font-semibold text-white underline underline-offset-2 hover:text-[#DBDEE1]"
                     >
