@@ -339,26 +339,34 @@ async function loadInboundOwnRoomBlock(
 
 /**
  * Read-only Outbound cameo continuity: B's last 6 cameo appearances in OTHER rooms within 48h,
- * each with the immediately preceding user message. Strictly `user_id`-scoped on messages + personas.
+ * each with the immediately preceding user message and optional immediate non-cameo host reaction.
+ * Strictly `user_id`-scoped on messages + personas.
  */
 async function loadOutboundCameoBlock(
   pool: ContinuityPool,
   userId: string,
   personaId: string,
-  timeZone: string | undefined
+  timeZone: string | undefined,
+  options: {
+    excludeRoomPersonaId?: string | null;
+    lastPrivateDmAt?: Date | string | number | null;
+  } = {}
 ): Promise<string> {
+  const excludedRoomId = options.excludeRoomPersonaId?.trim() || null;
   const res = await pool.query<{
     room_persona_id: string;
     room_persona_name: string;
     reply_text: string;
     created_at: Date | string;
     user_text: string | null;
+    host_followup_text: string | null;
   }>(
     `SELECT m.persona_id AS room_persona_id,
             p.name AS room_persona_name,
             m.text AS reply_text,
             m.created_at,
-            prev.text AS user_text
+            prev.text AS user_text,
+            CASE WHEN next_turn.role = 'model' THEN next_turn.text ELSE NULL END AS host_followup_text
      FROM messages m
      INNER JOIN personas p
        ON p.user_id = $1 AND p.id = m.persona_id
@@ -373,15 +381,37 @@ async function loadOutboundCameoBlock(
        ORDER BY u.created_at DESC, u.id DESC
        LIMIT 1
      ) prev ON TRUE
+     LEFT JOIN LATERAL (
+       SELECT n.role, n.text
+       FROM messages n
+       WHERE n.user_id = $1
+         AND n.persona_id = m.persona_id
+         AND COALESCE(n.meta_json->>'kind', 'message') <> 'divider'
+         AND (
+           n.role = 'user'
+           OR (
+             n.role = 'model'
+             AND (
+               n.meta_json IS NULL
+               OR jsonb_typeof(n.meta_json->'cameoSpeaker') IS NULL
+               OR jsonb_typeof(n.meta_json->'cameoSpeaker') = 'null'
+             )
+           )
+         )
+         AND (n.created_at, n.id) > (m.created_at, m.id)
+       ORDER BY n.created_at ASC, n.id ASC
+       LIMIT 1
+     ) next_turn ON TRUE
      WHERE m.user_id = $1
        AND m.persona_id <> $2
+       AND ($4::text IS NULL OR m.persona_id <> $4)
        AND m.role = 'model'
        AND m.meta_json->'cameoSpeaker'->>'personaId' = $2
        AND COALESCE(m.meta_json->>'kind', 'message') <> 'divider'
        AND m.created_at > now() - interval '48 hours'
      ORDER BY m.created_at DESC, m.id DESC
      LIMIT $3`,
-    [userId, personaId, MAX_OUTBOUND_CAMEO_APPEARANCES]
+    [userId, personaId, MAX_OUTBOUND_CAMEO_APPEARANCES, excludedRoomId]
   );
   if (res.rows.length === 0) return '';
   return formatOutboundCameoBlock(
@@ -391,8 +421,13 @@ async function loadOutboundCameoBlock(
       at: row.created_at,
       userText: row.user_text,
       replyText: row.reply_text,
+      hostFollowUpText: row.host_followup_text,
     })),
-    { timeZone }
+    {
+      timeZone,
+      excludeRoomPersonaId: excludedRoomId,
+      lastPrivateDmAt: options.lastPrivateDmAt,
+    }
   );
 }
 
@@ -2425,16 +2460,19 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
     try {
       const pool = getPool();
-      const ownRes = await pool.query<{ id: string }>(
-        'SELECT id FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1',
+      const ownRes = await pool.query<{ id: string; last_message_at: Date | string | null }>(
+        'SELECT id, last_message_at FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1',
         [auth.userId, personaId]
       );
-      if (!ownRes.rows[0]) {
+      const ownPersona = ownRes.rows[0];
+      if (!ownPersona) {
         res.status(404).json({ error: 'Persona not found.' });
         return;
       }
       const safeTz = await resolveSafePostgresTimeZone(pool, req.query.tz);
-      const block = await loadOutboundCameoBlock(pool, auth.userId, personaId, safeTz);
+      const block = await loadOutboundCameoBlock(pool, auth.userId, personaId, safeTz, {
+        lastPrivateDmAt: ownPersona.last_message_at,
+      });
       res.json({ block });
     } catch (err) {
       console.error('Cameo continuity error:', err instanceof Error ? err.message : err);
@@ -3095,11 +3133,23 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         resolvedTimeZone = safeTz;
 
         // Read-only cross-room cameo continuity (DB mode ignores any client-supplied blocks).
+        // On cameo turns, load BOTH B's own-room excerpt and B's prior cameos in other rooms
+        // (excluding the current room whose rolling thread is already in `contents`).
         try {
-          const continuityBlock = isCameoRequest
-            ? await loadInboundOwnRoomBlock(pool, userId, responderPersonaId, personaName)
-            : await loadOutboundCameoBlock(pool, userId, personaId, safeTz);
-          if (continuityBlock) continuityBlocks = [continuityBlock];
+          if (isCameoRequest) {
+            const [inboundBlock, outboundBlock] = await Promise.all([
+              loadInboundOwnRoomBlock(pool, userId, responderPersonaId, personaName),
+              loadOutboundCameoBlock(pool, userId, responderPersonaId, safeTz, {
+                excludeRoomPersonaId: personaId,
+              }),
+            ]);
+            continuityBlocks = [inboundBlock, outboundBlock].filter(Boolean);
+          } else {
+            const outboundBlock = await loadOutboundCameoBlock(pool, userId, personaId, safeTz, {
+              lastPrivateDmAt: lastMessageAt,
+            });
+            if (outboundBlock) continuityBlocks = [outboundBlock];
+          }
         } catch (err) {
           console.warn(
             'Cameo continuity skipped:',

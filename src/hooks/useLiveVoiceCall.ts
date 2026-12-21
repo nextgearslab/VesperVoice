@@ -354,6 +354,7 @@ export function useLiveVoiceCall({
   composedSystemInstructionRef.current = composedSystemInstruction;
 
   const cameoContinuityPromiseRef = useRef<Promise<string> | null>(null);
+  const sessionCameoContinuityRef = useRef<string>('');
   const resolveSystemInstructionRef = useRef<
     ((personaId?: string, options?: { includeConversationGap?: boolean }) => string) | undefined
   >(resolveSystemInstruction);
@@ -1149,6 +1150,8 @@ export function useLiveVoiceCall({
       wsReconnectAttemptsRef.current = 0;
       hasPlayedJoinChimeRef.current = false;
       connectedAtMsRef.current = null;
+      cameoContinuityPromiseRef.current = null;
+      sessionCameoContinuityRef.current = '';
 
       if (recordEndedDivider && wasActive && wasConnected && endedPersonaId) {
         const now = Date.now();
@@ -1271,15 +1274,17 @@ export function useLiveVoiceCall({
         const isReconnect = options.mode === 'reconnect';
         const isResumeCall = options.mode === 'resume_call';
 
-        // Fresh Live 1 start only: await the prefetched read-only cameo continuity (<= 1.5s, never throws).
+        // Fresh & resume_call Live 1 starts: await the prefetched read-only cameo continuity (<= 1.5s, never throws).
+        // Retain for the duration of the active call so mid-call reconnects/rollovers keep continuity.
         let cameoContinuityBlock = '';
         const prefetchedContinuity = cameoContinuityPromiseRef.current;
         cameoContinuityPromiseRef.current = null;
-        if (options.mode === 'fresh' && prefetchedContinuity) {
+        if ((options.mode === 'fresh' || options.mode === 'resume_call') && prefetchedContinuity) {
+          let resolvedBlock = '';
           try {
-            cameoContinuityBlock = (await prefetchedContinuity).trim();
+            resolvedBlock = (await prefetchedContinuity).trim();
           } catch {
-            cameoContinuityBlock = '';
+            resolvedBlock = '';
           }
           if (
             wsRef.current !== ws ||
@@ -1288,6 +1293,10 @@ export function useLiveVoiceCall({
           ) {
             return;
           }
+          cameoContinuityBlock = resolvedBlock;
+          sessionCameoContinuityRef.current = resolvedBlock;
+        } else if (isReconnect && sessionCameoContinuityRef.current) {
+          cameoContinuityBlock = sessionCameoContinuityRef.current;
         }
         const seedCaptions =
           options.seedCaptions ??
@@ -1918,6 +1927,7 @@ export function useLiveVoiceCall({
     let boundMicTrack: MediaStreamTrack | null = null;
     let boundMicDeviceId = '';
     // Prefetch read-only cross-room cameo continuity alongside mic acquisition (1.5s timeout, never throws).
+    sessionCameoContinuityRef.current = '';
     cameoContinuityPromiseRef.current = fetchCameoContinuity(persona.id, {
       timeZone: resolveClientTimeZone(),
       timeoutMs: 1500,

@@ -1028,6 +1028,7 @@ export default function App() {
       if (options?.includeConversationGap && !isDbModeRef.current) {
         const localBlock = buildLocalOutboundBlock(store.personas, persona.id, {
           timeZone: resolveClientTimeZone(),
+          lastPrivateDmAt: lastMessageAt,
         });
         if (localBlock) return `${composed}\n\n${localBlock}`;
       }
@@ -3880,12 +3881,21 @@ export default function App() {
                       lastMessageAt: localLastMessageAt,
                       ...(() => {
                         const localPersonas = personaStoreRef.current.personas;
-                        const block = target.isCameo
-                          ? buildLocalInboundBlock(localPersonas, target.personaId)
-                          : buildLocalOutboundBlock(localPersonas, target.personaId, {
-                              timeZone: resolveBrowserTimeZone(),
-                            });
-                        return block ? { continuityBlocks: [block] } : {};
+                        const blocks = target.isCameo
+                          ? [
+                              buildLocalInboundBlock(localPersonas, target.personaId),
+                              buildLocalOutboundBlock(localPersonas, target.personaId, {
+                                timeZone: resolveBrowserTimeZone(),
+                                excludeRoomPersonaId: targetPersonaId,
+                              }),
+                            ].filter(Boolean)
+                          : [
+                              buildLocalOutboundBlock(localPersonas, target.personaId, {
+                                timeZone: resolveBrowserTimeZone(),
+                                lastPrivateDmAt: localLastMessageAt,
+                              }),
+                            ].filter(Boolean);
+                        return blocks.length > 0 ? { continuityBlocks: blocks } : {};
                       })(),
                       ...(isFollowupTurn
                         ? { existingLinkPreview: persistedUserEntry?.linkPreview ?? null }

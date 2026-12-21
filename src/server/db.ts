@@ -274,6 +274,9 @@ CREATE INDEX IF NOT EXISTS idx_messages_user_created
   ON messages(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_persona_role
   ON messages(persona_id, role);
+CREATE INDEX IF NOT EXISTS idx_messages_user_cameo_speaker_created
+  ON messages (user_id, (meta_json->'cameoSpeaker'->>'personaId'), created_at DESC, id DESC)
+  WHERE role = 'model' AND meta_json ? 'cameoSpeaker';
 
 ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMPTZ NULL;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ NULL;

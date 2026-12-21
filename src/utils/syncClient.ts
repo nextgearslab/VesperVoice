@@ -1,4 +1,5 @@
 import type { LiveModelId } from '../constants/defaultPrompt';
+import { MAX_OUTBOUND_CAMEO_CHARS } from './cameoContinuity';
 import type { CaptionCameoSpeaker, CaptionEntry, CaptionRecalledMoment } from './captions';
 import { extractSpokenCaptions } from './captions';
 import type {
@@ -828,7 +829,7 @@ export async function fetchCameoContinuity(
       `/api/personas/${encodeURIComponent(personaId)}/cameo-continuity${tz}`,
       { method: 'GET', signal: controller.signal }
     );
-    return typeof data.block === 'string' ? data.block.trim().slice(0, 800) : '';
+    return typeof data.block === 'string' ? data.block.trim().slice(0, MAX_OUTBOUND_CAMEO_CHARS) : '';
   } catch {
     return '';
   } finally {

@@ -2,7 +2,8 @@
  * Bidirectional Cross-Room Cameo Continuity — pure, read-only prompt-context helpers.
  *
  * Inbound  (`@B` enters room A): B sees a short excerpt of its OWN room's recent chat.
- * Outbound (user talks to B in B's own room): B sees its recent cameo appearances in other rooms.
+ * Outbound (user talks to B in B's own room OR `@B` enters room C): B sees its recent
+ * cameo appearances in OTHER rooms (with optional immediate non-cameo host reaction).
  *
  * Nothing here persists or mutates anything; output strings live only inside a transient
  * `systemInstruction`.
@@ -11,14 +12,18 @@
 export const MAX_INBOUND_OWN_ROOM_MESSAGES = 6;
 export const MAX_INBOUND_OWN_ROOM_CHARS = 700;
 export const INBOUND_OWN_ROOM_WINDOW_MS = 24 * 60 * 60 * 1000;
-export const MAX_OUTBOUND_CAMEO_APPEARANCES = 6;
-export const MAX_OUTBOUND_CAMEO_CHARS = 800;
-export const OUTBOUND_CAMEO_WINDOW_MS = 48 * 60 * 60 * 1000;
-/** Hard cap for a client-supplied continuity block in local-only mode. */
-export const MAX_CLIENT_CONTINUITY_BLOCK_CHARS = 800;
 
-const MAX_LINE_CHARS = 140;
-const MAX_PROMPT_CHARS = 110;
+export const MAX_OUTBOUND_CAMEO_APPEARANCES = 6;
+export const MAX_OUTBOUND_CAMEO_CHARS = 1_600;
+export const OUTBOUND_CAMEO_WINDOW_MS = 48 * 60 * 60 * 1000;
+
+/** Hard cap for a client-supplied continuity block in local-only mode. */
+export const MAX_CLIENT_CONTINUITY_BLOCK_CHARS = 1_600;
+
+const MAX_INBOUND_LINE_CHARS = 140;
+export const MAX_OUTBOUND_PROMPT_CHARS = 140;
+export const MAX_OUTBOUND_REPLY_CHARS = 280;
+export const MAX_OUTBOUND_HOST_FOLLOWUP_CHARS = 180;
 
 export interface OwnRoomExcerptRow {
   role: 'user' | 'model';
@@ -34,6 +39,8 @@ export interface CameoAppearance {
   at: Date | string | number;
   userText?: string | null;
   replyText: string;
+  /** Optional immediate non-cameo reply from the host persona after this cameo turn. */
+  hostFollowUpText?: string | null;
 }
 
 function toMs(value: Date | string | number | null | undefined): number | null {
@@ -66,6 +73,15 @@ function formatWhen(ms: number, timeZone: string | undefined, withDate: boolean)
   }
 }
 
+/** Formats a compact relative age label (e.g. `just now`, `5m ago`, `3h ago`, `1d ago`). */
+export function formatRelativeCameoAge(eventMs: number, nowMs: number): string {
+  const diffMs = Math.max(0, nowMs - eventMs);
+  if (diffMs < 60_000) return 'just now';
+  if (diffMs < 3_600_000) return `${Math.floor(diffMs / 60_000)}m ago`;
+  if (diffMs < 86_400_000) return `${Math.floor(diffMs / 3_600_000)}h ago`;
+  return `${Math.floor(diffMs / 86_400_000)}d ago`;
+}
+
 // ---------------------------------------------------------------- Inbound
 
 const INBOUND_PREFIX =
@@ -80,7 +96,10 @@ export function formatInboundOwnRoomBlock(
   options: { selfName: string; now?: Date | number; maxChars?: number }
 ): string {
   if (!rows || rows.length === 0) return '';
-  const maxChars = Math.min(MAX_INBOUND_OWN_ROOM_CHARS, options.maxChars ?? MAX_INBOUND_OWN_ROOM_CHARS);
+  const maxChars = Math.min(
+    MAX_INBOUND_OWN_ROOM_CHARS,
+    options.maxChars ?? MAX_INBOUND_OWN_ROOM_CHARS
+  );
   const nowMs = toMs(options.now ?? Date.now()) ?? Date.now();
   const selfName = squash(options.selfName) || 'You';
 
@@ -93,8 +112,12 @@ export function formatInboundOwnRoomBlock(
     const ms = toMs(row.createdAt);
     if (ms !== null && nowMs - ms > INBOUND_OWN_ROOM_WINDOW_MS) continue;
     const label =
-      row.role === 'user' ? 'You' : row.cameoSpeaker?.name ? squash(row.cameoSpeaker.name) : selfName;
-    lines.push(`${label}: ${clamp(text, MAX_LINE_CHARS)}`);
+      row.role === 'user'
+        ? 'You'
+        : row.cameoSpeaker?.name
+          ? squash(row.cameoSpeaker.name)
+          : selfName;
+    lines.push(`${label}: ${clamp(text, MAX_INBOUND_LINE_CHARS)}`);
   }
   lines = lines.slice(-MAX_INBOUND_OWN_ROOM_MESSAGES);
   if (lines.length === 0) return '';
@@ -113,21 +136,39 @@ export function formatInboundOwnRoomBlock(
 
 // --------------------------------------------------------------- Outbound
 
-const OUTBOUND_PREFIX =
-  '[Recent cameo appearances in other chats (context only — you were actually there; reference naturally if brought up): ';
+export const OUTBOUND_HEADER = '[RECENT CAMEO APPEARANCES IN OTHER CHATS — CONTEXT ONLY]';
+const LEGACY_OUTBOUND_PREFIX = '[Recent cameo appearances in other chats';
+const OUTBOUND_INTRO =
+  'You actually joined these chats recently (even if this private DM has been quiet longer). Do not recite this unprompted, and never deny having said these things if the user brings them up or reacts to them.';
+
+export interface FormatOutboundCameoOptions {
+  now?: Date | number;
+  timeZone?: string;
+  maxChars?: number;
+  /** Excludes appearances from a room whose rolling thread is already included (Cameo → Cameo). */
+  excludeRoomPersonaId?: string | null;
+  /** Private DM last message timestamp — adds an explicit recency note when a cameo is newer. */
+  lastPrivateDmAt?: Date | string | number | null;
+}
 
 /**
  * Formats recent cameo appearances by B in OTHER rooms (last 48h, at most 6, newest kept),
- * grouped by room in chronological order. Repeat visits to one room are merged into one group.
+ * grouped by room in chronological order with relative age labels and optional immediate
+ * non-cameo host reaction. Always preserves the newest event (clamped if needed).
  * Returns `''` when nothing falls inside the window.
  */
 export function formatOutboundCameoBlock(
   appearances: readonly CameoAppearance[] | null | undefined,
-  options: { now?: Date | number; timeZone?: string; maxChars?: number } = {}
+  options: FormatOutboundCameoOptions = {}
 ): string {
   if (!appearances || appearances.length === 0) return '';
-  const maxChars = Math.min(MAX_OUTBOUND_CAMEO_CHARS, options.maxChars ?? MAX_OUTBOUND_CAMEO_CHARS);
+  const maxChars = Math.min(
+    MAX_OUTBOUND_CAMEO_CHARS,
+    options.maxChars ?? MAX_OUTBOUND_CAMEO_CHARS
+  );
   const nowMs = toMs(options.now ?? Date.now()) ?? Date.now();
+  const excludedRoomId = options.excludeRoomPersonaId?.trim() || null;
+  const lastPrivateDmMs = toMs(options.lastPrivateDmAt);
 
   interface Entry {
     ms: number;
@@ -135,10 +176,13 @@ export function formatOutboundCameoBlock(
     roomName: string;
     user: string;
     reply: string;
+    hostFollowUp: string;
   }
+
   let entries: Entry[] = [];
   for (const a of appearances) {
     if (!a) continue;
+    if (excludedRoomId && a.roomPersonaId === excludedRoomId) continue;
     const ms = toMs(a.at);
     const reply = squash(a.replyText);
     if (ms === null || !reply) continue;
@@ -147,41 +191,79 @@ export function formatOutboundCameoBlock(
       ms,
       roomId: a.roomPersonaId,
       roomName: squash(a.roomPersonaName) || 'another chat',
-      user: clamp(squash(a.userText), MAX_PROMPT_CHARS),
-      reply: clamp(reply, MAX_LINE_CHARS),
+      user: clamp(squash(a.userText), MAX_OUTBOUND_PROMPT_CHARS),
+      reply: clamp(reply, MAX_OUTBOUND_REPLY_CHARS),
+      hostFollowUp: clamp(squash(a.hostFollowUpText), MAX_OUTBOUND_HOST_FOLLOWUP_CHARS),
     });
   }
   entries.sort((x, y) => x.ms - y.ms);
   entries = entries.slice(-MAX_OUTBOUND_CAMEO_APPEARANCES);
   if (entries.length === 0) return '';
 
-  const render = (list: Entry[]): string => {
-    const order: string[] = [];
-    const byRoom = new Map<string, Entry[]>();
-    for (const e of list) {
-      if (!byRoom.has(e.roomId)) {
-        byRoom.set(e.roomId, []);
-        order.push(e.roomId);
-      }
-      byRoom.get(e.roomId)!.push(e);
-    }
-    const groups = order.map((id) => {
-      const g = byRoom.get(id)!;
-      const visits = g
-        .map((e) => {
-          const when = formatWhen(e.ms, options.timeZone, nowMs - e.ms > 12 * 3600_000);
-          const prompt = e.user ? `You: "${e.user}" → ` : '';
-          return `(${when}) ${prompt}you: "${e.reply}"`;
-        })
-        .join('; ');
-      return `In ${g[0].roomName}'s chat: ${visits}`;
-    });
-    return `${OUTBOUND_PREFIX}${groups.join(' | ')}]`;
+  const newestMs = entries[entries.length - 1].ms;
+  const recencyNote =
+    lastPrivateDmMs !== null && newestMs > lastPrivateDmMs
+      ? `Your latest appearance (${formatRelativeCameoAge(newestMs, nowMs)}) happened AFTER your older private DM messages above.`
+      : '';
+
+  const headerLines = [OUTBOUND_HEADER, OUTBOUND_INTRO];
+  if (recencyNote) headerLines.push(recencyNote);
+  const header = headerLines.join('\n');
+
+  const formatEntryLine = (e: Entry): string => {
+    const age = formatRelativeCameoAge(e.ms, nowMs);
+    const when = formatWhen(e.ms, options.timeZone, nowMs - e.ms > 12 * 3_600_000);
+    const parts = [`- In ${e.roomName}'s chat (${age}, ${when}):`];
+    if (e.user) parts.push(`  User: "${e.user}"`);
+    parts.push(`  You: "${e.reply}"`);
+    if (e.hostFollowUp) parts.push(`  ${e.roomName} reacted: "${e.hostFollowUp}"`);
+    return parts.join('\n');
   };
 
-  while (entries.length > 1 && render(entries).length > maxChars) entries.shift();
-  const out = render(entries);
-  return out.length <= maxChars ? out : `${out.slice(0, maxChars - 2).trimEnd()}…]`;
+  const render = (list: Entry[]): string => `${header}\n${list.map(formatEntryLine).join('\n')}`;
+
+  // Drop oldest events first so the newest cameo appearance is always preserved.
+  while (entries.length > 1 && render(entries).length > maxChars) {
+    entries.shift();
+  }
+
+  let out = render(entries);
+  if (out.length > maxChars) {
+    // Preserve the single newest event cleanly by progressively shrinking its variable fields.
+    const latest = { ...entries[0] };
+    const minimalPrefix = `${header}\n`;
+    if (minimalPrefix.length >= maxChars - 30) {
+      return clamp(out, maxChars);
+    }
+    while (render([latest]).length > maxChars && latest.hostFollowUp.length > 0) {
+      if (latest.hostFollowUp.length <= 24) {
+        latest.hostFollowUp = '';
+      } else {
+        latest.hostFollowUp = clamp(latest.hostFollowUp, Math.floor(latest.hostFollowUp.length * 0.7));
+      }
+    }
+    while (render([latest]).length > maxChars && latest.user.length > 0) {
+      if (latest.user.length <= 20) {
+        latest.user = '';
+      } else {
+        latest.user = clamp(latest.user, Math.floor(latest.user.length * 0.7));
+      }
+    }
+    if (render([latest]).length > maxChars) {
+      const overhead = render([{ ...latest, reply: '' }]).length;
+      const roomForReply = maxChars - overhead;
+      if (roomForReply >= 8) {
+        latest.reply = clamp(latest.reply, roomForReply);
+      } else {
+        return clamp(render([latest]), maxChars);
+      }
+    }
+    out = render([latest]);
+    if (out.length > maxChars) {
+      out = clamp(out, maxChars);
+    }
+  }
+  return out;
 }
 
 // ------------------------------------------------------------- Local-only
@@ -231,23 +313,34 @@ export function buildLocalInboundBlock(
   });
 }
 
-/** Local-only (no DB): derive B's recent cameo appearances in other rooms from in-memory captions. */
+/**
+ * Local-only (no DB): derive B's recent cameo appearances in other rooms from in-memory captions,
+ * mirroring the DB lateral queries (preceding user prompt + optional immediate non-cameo host reaction).
+ */
 export function buildLocalOutboundBlock(
   personas: readonly LocalPersona[],
   personaId: string,
-  options: { now?: Date | number; timeZone?: string } = {}
+  options: FormatOutboundCameoOptions = {}
 ): string {
+  const excludedRoomId = options.excludeRoomPersonaId?.trim() || null;
   const appearances: CameoAppearance[] = [];
   for (const room of personas) {
-    if (room.id === personaId || !room.captions) continue;
+    if (room.id === personaId || (excludedRoomId && room.id === excludedRoomId) || !room.captions) {
+      continue;
+    }
     const caps = room.captions;
     for (let i = 0; i < caps.length; i += 1) {
       const c = caps[i];
-      if (c.kind === 'divider' || c.speaker !== 'model' || c.cameoSpeaker?.personaId !== personaId) {
+      if (
+        c.kind === 'divider' ||
+        c.speaker !== 'model' ||
+        c.cameoSpeaker?.personaId !== personaId
+      ) {
         continue;
       }
       const at = captionMs(c);
       if (at === null || typeof c.text !== 'string') continue;
+
       let userText: string | null = null;
       for (let j = i - 1; j >= 0; j -= 1) {
         const p = caps[j];
@@ -257,12 +350,26 @@ export function buildLocalOutboundBlock(
           break;
         }
       }
+
+      // Skip sibling cameo replies on multi-mention turns; stop at the next user turn.
+      let hostFollowUpText: string | null = null;
+      for (let k = i + 1; k < caps.length; k += 1) {
+        const n = caps[k];
+        if (n.kind === 'divider') continue;
+        if (n.speaker === 'user') break;
+        if (n.speaker === 'model' && !n.cameoSpeaker && typeof n.text === 'string') {
+          hostFollowUpText = n.text;
+          break;
+        }
+      }
+
       appearances.push({
         roomPersonaId: room.id,
         roomPersonaName: room.name,
         at,
         userText,
         replyText: c.text,
+        hostFollowUpText,
       });
     }
   }
@@ -279,7 +386,8 @@ export function sanitizeClientContinuityBlocks(raw: unknown): string[] {
     const trimmed = item.trim();
     if (
       !trimmed.startsWith(INBOUND_PREFIX.slice(0, 30)) &&
-      !trimmed.startsWith(OUTBOUND_PREFIX.slice(0, 30))
+      !trimmed.startsWith(OUTBOUND_HEADER) &&
+      !trimmed.startsWith(LEGACY_OUTBOUND_PREFIX)
     ) {
       continue;
     }
