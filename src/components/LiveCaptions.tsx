@@ -16,6 +16,7 @@ import {
   ImagePlus,
   Info,
   Loader2,
+  Lock,
   Maximize2,
   Mic,
   Pause,
@@ -544,6 +545,9 @@ interface LiveCaptionsProps {
   layoutPinKey?: string;
   onClearChat: () => void;
   onFullReset: () => void;
+  isPersonaLocked?: boolean;
+  onRequestLockedClearChat?: () => void;
+  onRequestLockedFullReset?: () => void;
   onDeleteCaption: (captionId: string) => void;
   onSendText: (text: string) => boolean;
   onUploadImage: (file: File) => void;
@@ -693,6 +697,9 @@ export function LiveCaptions({
   layoutPinKey,
   onClearChat,
   onFullReset,
+  isPersonaLocked = false,
+  onRequestLockedClearChat,
+  onRequestLockedFullReset,
   onDeleteCaption,
   onSendText,
   onUploadImage,
@@ -1884,12 +1891,27 @@ export function LiveCaptions({
                         role="menuitem"
                         data-testid="reset-option-clear-chat"
                         disabled={!hasTranscript}
-                        onClick={() => setConfirmingReset('clear_chat')}
+                        onClick={() => {
+                          if (isPersonaLocked && onRequestLockedClearChat) {
+                            closeResetMenu();
+                            onRequestLockedClearChat();
+                            return;
+                          }
+                          setConfirmingReset('clear_chat');
+                        }}
                         className="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-white/[0.07] disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
                       >
                         <Eraser className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#B5BAC1]" aria-hidden="true" />
-                        <div className="min-w-0">
-                          <div className="text-xs font-semibold text-[#F2F3F5]">Clear Chat</div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-1.5 text-xs font-semibold text-[#F2F3F5]">
+                            <span>Clear Chat</span>
+                            {isPersonaLocked && (
+                              <Lock
+                                className="h-3 w-3 shrink-0 text-[#9BA6FA]"
+                                aria-label="Password required"
+                              />
+                            )}
+                          </div>
                           <p className="mt-0.5 text-[11px] leading-snug text-[#8B909A]">
                             Clears visible transcript only. Keeps prompt &amp; saved memory.
                           </p>
@@ -1901,12 +1923,27 @@ export function LiveCaptions({
                         role="menuitem"
                         data-testid="reset-option-full-reset"
                         disabled={!canResetAny}
-                        onClick={() => setConfirmingReset('full_reset')}
+                        onClick={() => {
+                          if (isPersonaLocked && onRequestLockedFullReset) {
+                            closeResetMenu();
+                            onRequestLockedFullReset();
+                            return;
+                          }
+                          setConfirmingReset('full_reset');
+                        }}
                         className="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[#2E1A1C] disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#DA373C]"
                       >
                         <RotateCcw className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#F2797D]" aria-hidden="true" />
-                        <div className="min-w-0">
-                          <div className="text-xs font-semibold text-[#F8D0D2]">Full Reset</div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-1.5 text-xs font-semibold text-[#F8D0D2]">
+                            <span>Full Reset</span>
+                            {isPersonaLocked && (
+                              <Lock
+                                className="h-3 w-3 shrink-0 text-[#F2797D]"
+                                aria-label="Password required"
+                              />
+                            )}
+                          </div>
                           <p className="mt-0.5 text-[11px] leading-snug text-[#949BA4]">
                             Clears transcript, persona memory &amp; call recaps. Global Memory stays intact.
                           </p>

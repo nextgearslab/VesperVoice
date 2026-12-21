@@ -7,7 +7,11 @@ import { sanitizeCameoSpeaker } from './cameoMentions.ts';
 import { sanitizeCaptionLinkPreview } from './linkPreview.ts';
 import { sanitizeAvatarIcon, sanitizeAvatarImageUrl } from './personaAvatar.ts';
 import type { PersonaAvatarIconId } from './personaAvatar.ts';
-import { normalizePersonaMode } from './personaStorage.ts';
+import {
+  normalizePersonaGroupName,
+  normalizePersonaMode,
+  normalizePersonaSidebarNote,
+} from './personaStorage.ts';
 import type { Persona, PersonaMode, PersonaStoreState } from './personaStorage.ts';
 
 export const BACKUP_FORMAT_ID = 'vesper-voice-backup';
@@ -20,6 +24,9 @@ export interface ExportedPersona {
   avatarColor: string;
   avatarIcon?: PersonaAvatarIconId | null;
   avatarImageUrl?: string | null;
+  groupName?: string | null;
+  sidebarNote?: string | null;
+  isLocked?: boolean;
   voiceName: GeminiLiveVoiceName;
   mode?: PersonaMode;
   pinned?: boolean;
@@ -77,12 +84,17 @@ export interface MergeImportResult {
 export function serializePersonaForExport(persona: Persona): ExportedPersona {
   const avatarIcon = sanitizeAvatarIcon(persona.avatarIcon);
   const avatarImageUrl = sanitizeAvatarImageUrl(persona.avatarImageUrl);
+  const groupName = normalizePersonaGroupName(persona.groupName);
+  const sidebarNote = normalizePersonaSidebarNote(persona.sidebarNote);
   return {
     id: persona.id,
     name: persona.name,
     avatarColor: persona.avatarColor,
     ...(avatarIcon ? { avatarIcon } : {}),
     ...(avatarImageUrl ? { avatarImageUrl } : {}),
+    ...(groupName ? { groupName } : {}),
+    ...(sidebarNote ? { sidebarNote } : {}),
+    ...(persona.isLocked === true ? { isLocked: true } : {}),
     voiceName: persona.voiceName,
     mode: normalizePersonaMode(persona.mode),
     ...(persona.pinned === true ? { pinned: true } : {}),
@@ -258,6 +270,8 @@ function sanitizeImportedPersona(raw: unknown, index: number): Persona | null {
 
   const avatarIcon = sanitizeAvatarIcon(candidate.avatarIcon);
   const avatarImageUrl = sanitizeAvatarImageUrl(candidate.avatarImageUrl);
+  const groupName = normalizePersonaGroupName(candidate.groupName);
+  const sidebarNote = normalizePersonaSidebarNote(candidate.sidebarNote);
 
   return {
     id,
@@ -265,6 +279,9 @@ function sanitizeImportedPersona(raw: unknown, index: number): Persona | null {
     avatarColor,
     ...(avatarIcon ? { avatarIcon } : {}),
     ...(avatarImageUrl ? { avatarImageUrl } : {}),
+    ...(groupName ? { groupName } : {}),
+    ...(sidebarNote ? { sidebarNote } : {}),
+    ...(candidate.isLocked === true ? { isLocked: true } : {}),
     voiceName,
     mode: normalizePersonaMode(candidate.mode),
     ...(candidate.pinned === true ? { pinned: true } : {}),

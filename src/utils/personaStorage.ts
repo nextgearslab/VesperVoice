@@ -21,11 +21,28 @@ import type { StorageLike } from './settingsStorage.ts';
 
 export const PERSONAS_STORAGE_KEY = 'vesper_personas_state_v1';
 export const MAX_PERSONA_NAME_CHARS = 60;
+export const MAX_PERSONA_GROUP_CHARS = 32;
+export const MAX_PERSONA_NOTE_CHARS = 60;
+export const STARTER_PERSONA_GROUPS = ['Serious', 'General', 'Troll', 'Tests'] as const;
 
 export type PersonaMode = 'live' | 'duplex';
 
 export function normalizePersonaMode(value: unknown): PersonaMode {
   return value === 'duplex' ? 'duplex' : 'live';
+}
+
+export function normalizePersonaGroupName(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const cleaned = value.trim().replace(/\s+/g, ' ');
+  if (!cleaned) return null;
+  return cleaned.slice(0, MAX_PERSONA_GROUP_CHARS);
+}
+
+export function normalizePersonaSidebarNote(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const cleaned = value.trim().replace(/\s+/g, ' ');
+  if (!cleaned) return null;
+  return cleaned.slice(0, MAX_PERSONA_NOTE_CHARS);
 }
 
 export interface Persona {
@@ -34,6 +51,9 @@ export interface Persona {
   avatarColor: string;
   avatarIcon?: PersonaAvatarIconId | null;
   avatarImageUrl?: string | null;
+  groupName?: string | null;
+  sidebarNote?: string | null;
+  isLocked?: boolean;
   voiceName: GeminiLiveVoiceName;
   mode: PersonaMode;
   systemInstruction: string;
@@ -61,6 +81,9 @@ export interface PersonaDraftInput {
   avatarColor: string;
   avatarIcon?: PersonaAvatarIconId | null;
   avatarImageUrl?: string | null;
+  groupName?: string | null;
+  sidebarNote?: string | null;
+  isLocked?: boolean;
   voiceName: GeminiLiveVoiceName;
   mode?: PersonaMode;
   systemInstruction: string;
@@ -203,6 +226,9 @@ function sanitizePersona(raw: unknown, index: number): Persona | null {
 
   const avatarIcon = sanitizeAvatarIcon(candidate.avatarIcon);
   const avatarImageUrl = sanitizeAvatarImageUrl(candidate.avatarImageUrl);
+  const groupName = normalizePersonaGroupName(candidate.groupName);
+  const sidebarNote = normalizePersonaSidebarNote(candidate.sidebarNote);
+  const isLocked = candidate.isLocked === true;
 
   return {
     id,
@@ -210,6 +236,9 @@ function sanitizePersona(raw: unknown, index: number): Persona | null {
     avatarColor,
     ...(avatarIcon ? { avatarIcon } : {}),
     ...(avatarImageUrl ? { avatarImageUrl } : {}),
+    ...(groupName ? { groupName } : {}),
+    ...(sidebarNote ? { sidebarNote } : {}),
+    ...(isLocked ? { isLocked: true } : {}),
     voiceName,
     mode: normalizePersonaMode(candidate.mode),
     systemInstruction,
@@ -322,6 +351,8 @@ export function createPersonaInStore(
   const trimmedName = input.name.trim() || 'New Persona';
   const avatarIcon = sanitizeAvatarIcon(input.avatarIcon);
   const avatarImageUrl = sanitizeAvatarImageUrl(input.avatarImageUrl);
+  const groupName = normalizePersonaGroupName(input.groupName);
+  const sidebarNote = normalizePersonaSidebarNote(input.sidebarNote);
   const nextPersona: Persona = {
     id: generatePersonaId(trimmedName),
     name: trimmedName,
@@ -330,6 +361,9 @@ export function createPersonaInStore(
       : AVATAR_COLOR_OPTIONS[0].hex,
     ...(avatarIcon ? { avatarIcon } : {}),
     ...(avatarImageUrl ? { avatarImageUrl } : {}),
+    ...(groupName ? { groupName } : {}),
+    ...(sidebarNote ? { sidebarNote } : {}),
+    ...(input.isLocked === true ? { isLocked: true } : {}),
     voiceName: isValidVoiceName(input.voiceName) ? input.voiceName : 'Aoede',
     mode: normalizePersonaMode(input.mode),
     systemInstruction:
@@ -379,6 +413,16 @@ export function updatePersonaInStore(
         patch.avatarImageUrl !== undefined
           ? sanitizeAvatarImageUrl(patch.avatarImageUrl)
           : (persona.avatarImageUrl ?? null);
+      const nextGroupName =
+        'groupName' in patch
+          ? normalizePersonaGroupName(patch.groupName)
+          : normalizePersonaGroupName(persona.groupName);
+      const nextSidebarNote =
+        'sidebarNote' in patch
+          ? normalizePersonaSidebarNote(patch.sidebarNote)
+          : normalizePersonaSidebarNote(persona.sidebarNote);
+      const nextIsLocked =
+        typeof patch.isLocked === 'boolean' ? patch.isLocked : Boolean(persona.isLocked);
 
       let nextTotalMessageCount = persona.totalMessageCount;
       let nextHasOlderMessages = persona.hasOlderMessages;
@@ -453,6 +497,21 @@ export function updatePersonaInStore(
         updated.avatarImageUrl = nextAvatarImageUrl;
       } else {
         delete updated.avatarImageUrl;
+      }
+      if (nextGroupName) {
+        updated.groupName = nextGroupName;
+      } else {
+        delete updated.groupName;
+      }
+      if (nextSidebarNote) {
+        updated.sidebarNote = nextSidebarNote;
+      } else {
+        delete updated.sidebarNote;
+      }
+      if (nextIsLocked) {
+        updated.isLocked = true;
+      } else {
+        delete updated.isLocked;
       }
       return updated;
     }),
@@ -540,6 +599,8 @@ export function buildClonedPersona(
     : AVATAR_COLOR_OPTIONS[0].hex;
   const avatarIcon = sanitizeAvatarIcon(source.avatarIcon);
   const avatarImageUrl = sanitizeAvatarImageUrl(source.avatarImageUrl);
+  const groupName = normalizePersonaGroupName(source.groupName);
+  const sidebarNote = normalizePersonaSidebarNote(source.sidebarNote);
   const voiceName: GeminiLiveVoiceName = isValidVoiceName(source.voiceName)
     ? source.voiceName
     : 'Aoede';
@@ -563,6 +624,9 @@ export function buildClonedPersona(
     avatarColor,
     ...(avatarIcon ? { avatarIcon } : {}),
     ...(avatarImageUrl ? { avatarImageUrl } : {}),
+    ...(groupName ? { groupName } : {}),
+    ...(sidebarNote ? { sidebarNote } : {}),
+    isLocked: false,
     voiceName,
     mode,
     systemInstruction,
@@ -616,12 +680,17 @@ export function duplicatePersonaInStore(
   if (!source) return state;
 
   const copyName = `${source.name} Copy`;
+  const groupName = normalizePersonaGroupName(source.groupName);
+  const sidebarNote = normalizePersonaSidebarNote(source.sidebarNote);
   const cloned: Persona = {
     id: generatePersonaId(copyName),
     name: copyName,
     avatarColor: source.avatarColor,
     ...(source.avatarIcon ? { avatarIcon: source.avatarIcon } : {}),
     ...(source.avatarImageUrl ? { avatarImageUrl: source.avatarImageUrl } : {}),
+    ...(groupName ? { groupName } : {}),
+    ...(sidebarNote ? { sidebarNote } : {}),
+    isLocked: false,
     voiceName: source.voiceName,
     mode: source.mode,
     systemInstruction: source.systemInstruction,

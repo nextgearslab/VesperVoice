@@ -154,14 +154,26 @@ export interface LegacyLocalDataSummary {
   activePersonaId: string;
 }
 
+export class ApiHttpError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiHttpError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
 async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: 'include',
+    ...init,
     headers: {
       'Content-Type': 'application/json',
       ...(init?.headers ?? {}),
     },
-    ...init,
   });
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
@@ -169,7 +181,8 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
       typeof data.error === 'string' && data.error.trim()
         ? data.error
         : `Request failed (${res.status})`;
-    throw new Error(errMsg);
+    const code = typeof data.code === 'string' && data.code.trim() ? data.code.trim() : undefined;
+    throw new ApiHttpError(errMsg, res.status, code);
   }
   return data as T;
 }
@@ -226,6 +239,9 @@ export async function createDbPersona(persona: Persona, sortOrder = 0): Promise<
       avatarColor: persona.avatarColor,
       avatarIcon: persona.avatarIcon ?? null,
       avatarImageUrl: persona.avatarImageUrl ?? null,
+      groupName: persona.groupName ?? null,
+      sidebarNote: persona.sidebarNote ?? null,
+      isLocked: persona.isLocked === true,
       voiceName: persona.voiceName,
       mode: persona.mode,
       systemInstruction: persona.systemInstruction,
@@ -243,6 +259,10 @@ export async function updateDbPersona(
     avatarColor: string;
     avatarIcon: PersonaAvatarIconId | null;
     avatarImageUrl: string | null;
+    groupName: string | null;
+    sidebarNote: string | null;
+    isLocked: boolean;
+    password: string;
     voiceName: string;
     mode: PersonaMode;
     systemInstruction: string;
@@ -253,6 +273,9 @@ export async function updateDbPersona(
   ok: boolean;
   id: string;
   pinned: boolean;
+  groupName?: string | null;
+  sidebarNote?: string | null;
+  isLocked?: boolean;
   createdAt?: string | null;
   memoryUpdated?: boolean;
   memory?: PersonaMemoryState;
@@ -262,6 +285,9 @@ export async function updateDbPersona(
     ok: boolean;
     id: string;
     pinned: boolean;
+    groupName?: string | null;
+    sidebarNote?: string | null;
+    isLocked?: boolean;
     createdAt?: string | null;
     memoryUpdated?: boolean;
     memory?: PersonaMemoryState;
@@ -303,9 +329,15 @@ export async function cloneDbPersona(
   );
 }
 
-export async function deleteDbPersona(id: string): Promise<void> {
+export async function deleteDbPersona(
+  id: string,
+  options?: { password?: string }
+): Promise<void> {
+  const hasPassword = typeof options?.password === 'string' && options.password.length > 0;
   await apiJson(`/api/personas/${encodeURIComponent(id)}`, {
     method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    ...(hasPassword ? { body: JSON.stringify({ password: options!.password }) } : {}),
   });
 }
 
@@ -783,9 +815,15 @@ export async function deleteDbMessage(personaId: string, messageId: string): Pro
   );
 }
 
-export async function clearDbMessages(personaId: string): Promise<void> {
+export async function clearDbMessages(
+  personaId: string,
+  options?: { password?: string }
+): Promise<void> {
+  const hasPassword = typeof options?.password === 'string' && options.password.length > 0;
   await apiJson(`/api/personas/${encodeURIComponent(personaId)}/messages`, {
     method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    ...(hasPassword ? { body: JSON.stringify({ password: options!.password }) } : {}),
   });
 }
 
@@ -800,11 +838,16 @@ export interface ResetPersonaResponse {
 
 export async function resetDbPersona(
   personaId: string,
-  scope: PersonaResetScope
+  scope: PersonaResetScope,
+  options?: { password?: string }
 ): Promise<ResetPersonaResponse> {
+  const hasPassword = typeof options?.password === 'string' && options.password.length > 0;
   return apiJson<ResetPersonaResponse>(`/api/personas/${encodeURIComponent(personaId)}/reset`, {
     method: 'POST',
-    body: JSON.stringify({ scope }),
+    body: JSON.stringify({
+      scope,
+      ...(hasPassword ? { password: options!.password } : {}),
+    }),
   });
 }
 

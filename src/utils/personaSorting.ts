@@ -113,18 +113,20 @@ export function sortPersonasForSidebar<T extends Persona>(personas: readonly T[]
 }
 
 /**
- * Filters personas by case-insensitive substring match against name or voiceName.
+ * Filters personas by case-insensitive substring match against name, groupName, sidebarNote, or voiceName.
  */
-export function filterPersonasByQuery<T extends Pick<Persona, 'name' | 'voiceName'>>(
-  personas: readonly T[],
-  query: string
-): T[] {
+export function filterPersonasByQuery<
+  T extends Pick<Persona, 'name' | 'voiceName' | 'groupName' | 'sidebarNote'>,
+>(personas: readonly T[], query: string): T[] {
   const needle = query.trim().toLowerCase();
   if (!needle) return [...personas];
   return personas.filter(
     (persona) =>
       persona.name.toLowerCase().includes(needle) ||
-      persona.voiceName.toLowerCase().includes(needle)
+      persona.voiceName.toLowerCase().includes(needle) ||
+      (typeof persona.groupName === 'string' && persona.groupName.toLowerCase().includes(needle)) ||
+      (typeof persona.sidebarNote === 'string' &&
+        persona.sidebarNote.toLowerCase().includes(needle))
   );
 }
 

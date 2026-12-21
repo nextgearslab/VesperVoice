@@ -45,6 +45,7 @@ import { LiveCaptions } from './components/LiveCaptions';
 import type { JumpHighlightTarget, StagedTextChatImage } from './components/LiveCaptions';
 import { MemoryDrawer } from './components/MemoryDrawer';
 import { PersonaAvatar } from './components/PersonaAvatar';
+import { PasswordConfirmModal } from './components/PasswordConfirmModal';
 import { PersonaModal } from './components/PersonaModal';
 import { PersonaSidebar } from './components/PersonaSidebar';
 import { PersonaStatsModal } from './components/PersonaStatsModal';
@@ -190,6 +191,7 @@ import {
   formatPersonaMarkdownExport,
   sanitizeMarkdownExportFilename,
 } from './utils/markdownExport';
+import { collectUniqueGroupNames } from './utils/personaGroups';
 import {
   buildClonedPersona,
   buildUniqueCloneName,
@@ -481,6 +483,23 @@ export default function App() {
     editing: Persona | null;
     initialTab?: 'custom' | 'templates';
   }>({ open: false, editing: null });
+  const [passwordConfirmState, setPasswordConfirmState] = useState<{
+    open: boolean;
+    action: 'delete_persona' | 'clear_chat' | 'full_reset' | 'unlock_persona';
+    personaId: string;
+    personaName: string;
+    messageCount: number;
+    error: string | null;
+    isSubmitting: boolean;
+  }>({
+    open: false,
+    action: 'unlock_persona',
+    personaId: '',
+    personaName: '',
+    messageCount: 0,
+    error: null,
+    isSubmitting: false,
+  });
   const [toasts, setToasts] = useState<ToastBanner[]>([]);
   const toastTimersRef = useRef<Map<string, number>>(new Map());
   const activityLogOpenRef = useRef(activityLogOpen);
@@ -2543,7 +2562,7 @@ export default function App() {
     [authEnabled, authUser, dbHydrated]
   );
 
-  const handleDeletePersona = useCallback(
+  const performLocalPersonaDeletion = useCallback(
     (id: string) => {
       if (
         shouldEndCallOnPersonaMutation(isCallActive, activeCallPersonaId, {
@@ -2600,20 +2619,68 @@ export default function App() {
           return nextMap;
         });
       }
+      return { deleted, nextActivePersonaId: next.activePersonaId };
+    },
+    [activeCallPersonaId, endCall, exitHistoricalJumpView, isCallActive]
+  );
+
+  const openPasswordConfirmForPersona = useCallback(
+    (
+      action: 'delete_persona' | 'clear_chat' | 'full_reset' | 'unlock_persona',
+      persona: Persona
+    ) => {
+      const msgCount =
+        typeof persona.totalMessageCount === 'number' && Number.isFinite(persona.totalMessageCount)
+          ? Math.max(persona.totalMessageCount, countNonDividerCaptions(persona.captions))
+          : countNonDividerCaptions(persona.captions);
+      setPasswordConfirmState({
+        open: true,
+        action,
+        personaId: persona.id,
+        personaName: persona.name,
+        messageCount: msgCount,
+        error: null,
+        isSubmitting: false,
+      });
+    },
+    []
+  );
+
+  const handleDeletePersona = useCallback(
+    (id: string) => {
+      const target = personaStoreRef.current.personas.find((p) => p.id === id);
+      if (target?.isLocked) {
+        openPasswordConfirmForPersona('delete_persona', target);
+        return;
+      }
+      const { deleted, nextActivePersonaId } = performLocalPersonaDeletion(id);
       if (deleted && authEnabled && authUser && dbHydrated) {
         void deleteDbPersona(id).catch(() => {});
-        void saveDbSettings({ settings: { activePersonaId: next.activePersonaId } }).catch(() => {});
+        void saveDbSettings({ settings: { activePersonaId: nextActivePersonaId } }).catch(() => {});
       }
     },
-    [
-      activeCallPersonaId,
-      authEnabled,
-      authUser,
-      dbHydrated,
-      endCall,
-      exitHistoricalJumpView,
-      isCallActive,
-    ]
+    [authEnabled, authUser, dbHydrated, openPasswordConfirmForPersona, performLocalPersonaDeletion]
+  );
+
+  const handleToggleLockPersona = useCallback(
+    (persona: Persona, nextLocked: boolean) => {
+      if (nextLocked) {
+        // Locking is 1-click — no password required
+        setPersonaStore((prev) => updatePersonaInStore(prev, persona.id, { isLocked: true }));
+        setPersonaModalState((prev) =>
+          prev.editing && prev.editing.id === persona.id
+            ? { ...prev, editing: { ...prev.editing, isLocked: true } }
+            : prev
+        );
+        if (authEnabled && authUser && dbHydrated) {
+          void updateDbPersona(persona.id, { isLocked: true }).catch(() => {});
+        }
+        showToast(`Locked ${persona.name} — password required to delete, clear, or reset.`);
+        return;
+      }
+      openPasswordConfirmForPersona('unlock_persona', persona);
+    },
+    [authEnabled, authUser, dbHydrated, openPasswordConfirmForPersona, showToast]
   );
 
   const handleTogglePinPersona = useCallback(
@@ -2964,97 +3031,128 @@ export default function App() {
     }
   }, []);
 
+  const performLocalClearChat = useCallback(
+    (personaId: string, personaName: string) => {
+      if (
+        shouldExitHistoricalJumpViewOnEvent(historicalJumpViewRef.current, {
+          type: 'reset_or_clear',
+          personaId,
+        })
+      ) {
+        exitHistoricalJumpView();
+        setJumpHighlight(null);
+      }
+      suppressConsolidationAndEndCallForReset(personaId);
+      textDmTurnsSinceConsolidationRef.current.delete(personaId);
+      setStagedTextChatImageByPersona((prev) =>
+        prev[personaId] ? { ...prev, [personaId]: null } : prev
+      );
+      setStagedRecallByPersona((prev) =>
+        prev[personaId] ? { ...prev, [personaId]: null } : prev
+      );
+      setPersonaStore((prev) => clearPersonaChatInStore(prev, personaId));
+      clearSyncedFingerprintsForPersona(personaId);
+      setPinnedMessagesByPersona((prev) => ({
+        ...prev,
+        [personaId]: [],
+      }));
+      setMemoryStore((prev) => {
+        const prevBundle = getPersonaMemoryBundle(prev, personaId);
+        if (prevBundle.summaries.length === 0) return prev;
+        return {
+          ...prev,
+          byPersona: {
+            ...prev.byPersona,
+            [personaId]: {
+              ...prevBundle,
+              summaries: prevBundle.summaries.map((s) =>
+                s.startMessageId ? { ...s, startMessageAvailable: false } : s
+              ),
+            },
+          },
+        };
+      });
+      showToast(`Cleared chat for ${personaName} (memory kept).`);
+    },
+    [
+      clearSyncedFingerprintsForPersona,
+      exitHistoricalJumpView,
+      showToast,
+      suppressConsolidationAndEndCallForReset,
+    ]
+  );
+
+  const performLocalFullReset = useCallback(
+    (personaId: string, personaName: string) => {
+      if (
+        shouldExitHistoricalJumpViewOnEvent(historicalJumpViewRef.current, {
+          type: 'reset_or_clear',
+          personaId,
+        })
+      ) {
+        exitHistoricalJumpView();
+        setJumpHighlight(null);
+      }
+      const resetGen = suppressConsolidationAndEndCallForReset(personaId);
+      textDmTurnsSinceConsolidationRef.current.delete(personaId);
+      setStagedTextChatImageByPersona((prev) =>
+        prev[personaId] ? { ...prev, [personaId]: null } : prev
+      );
+      setStagedRecallByPersona((prev) =>
+        prev[personaId] ? { ...prev, [personaId]: null } : prev
+      );
+      setPersonaStore((prev) => clearPersonaChatInStore(prev, personaId));
+      clearSyncedFingerprintsForPersona(personaId);
+      setPinnedMessagesByPersona((prev) => ({
+        ...prev,
+        [personaId]: [],
+      }));
+      setVisionHistoryByPersona((prev) => clearVisionHistoryForPersona(prev, personaId));
+      setVisionTimelineOpen(false);
+      setMemoryStore((prev) => resetPersonaMemoryInStore(prev, personaId));
+      setMemoryHistoryByPersona((prev) => ({
+        ...prev,
+        [personaId]: [],
+      }));
+      showToast(`Full reset complete for ${personaName} (transcript & persona memory wiped).`);
+      return resetGen;
+    },
+    [
+      clearSyncedFingerprintsForPersona,
+      exitHistoricalJumpView,
+      showToast,
+      suppressConsolidationAndEndCallForReset,
+    ]
+  );
+
   const handleClearChat = useCallback(() => {
     const personaId = activePersona.id;
     const personaName = activePersona.name;
-    if (
-      shouldExitHistoricalJumpViewOnEvent(historicalJumpViewRef.current, {
-        type: 'reset_or_clear',
-        personaId,
-      })
-    ) {
-      exitHistoricalJumpView();
-      setJumpHighlight(null);
+    if (activePersona.isLocked) {
+      openPasswordConfirmForPersona('clear_chat', activePersona);
+      return;
     }
-    suppressConsolidationAndEndCallForReset(personaId);
-    textDmTurnsSinceConsolidationRef.current.delete(personaId);
-    setStagedTextChatImageByPersona((prev) =>
-      prev[personaId] ? { ...prev, [personaId]: null } : prev
-    );
-    setStagedRecallByPersona((prev) =>
-      prev[personaId] ? { ...prev, [personaId]: null } : prev
-    );
-    setPersonaStore((prev) => clearPersonaChatInStore(prev, personaId));
-    clearSyncedFingerprintsForPersona(personaId);
-    setPinnedMessagesByPersona((prev) => ({
-      ...prev,
-      [personaId]: [],
-    }));
-    setMemoryStore((prev) => {
-      const prevBundle = getPersonaMemoryBundle(prev, personaId);
-      if (prevBundle.summaries.length === 0) return prev;
-      return {
-        ...prev,
-        byPersona: {
-          ...prev.byPersona,
-          [personaId]: {
-            ...prevBundle,
-            summaries: prevBundle.summaries.map((s) =>
-              s.startMessageId ? { ...s, startMessageAvailable: false } : s
-            ),
-          },
-        },
-      };
-    });
+    performLocalClearChat(personaId, personaName);
     if (authEnabled && authUser && dbHydrated) {
       void resetDbPersona(personaId, 'chat').catch(() => {});
     }
-    showToast(`Cleared chat for ${personaName} (memory kept).`);
   }, [
-    activePersona.id,
-    activePersona.name,
+    activePersona,
     authEnabled,
     authUser,
-    clearSyncedFingerprintsForPersona,
     dbHydrated,
-    exitHistoricalJumpView,
-    showToast,
-    suppressConsolidationAndEndCallForReset,
+    openPasswordConfirmForPersona,
+    performLocalClearChat,
   ]);
 
   const handleFullReset = useCallback(() => {
     const personaId = activePersona.id;
     const personaName = activePersona.name;
-    if (
-      shouldExitHistoricalJumpViewOnEvent(historicalJumpViewRef.current, {
-        type: 'reset_or_clear',
-        personaId,
-      })
-    ) {
-      exitHistoricalJumpView();
-      setJumpHighlight(null);
+    if (activePersona.isLocked) {
+      openPasswordConfirmForPersona('full_reset', activePersona);
+      return;
     }
-    const resetGen = suppressConsolidationAndEndCallForReset(personaId);
-    textDmTurnsSinceConsolidationRef.current.delete(personaId);
-    setStagedTextChatImageByPersona((prev) =>
-      prev[personaId] ? { ...prev, [personaId]: null } : prev
-    );
-    setStagedRecallByPersona((prev) =>
-      prev[personaId] ? { ...prev, [personaId]: null } : prev
-    );
-    setPersonaStore((prev) => clearPersonaChatInStore(prev, personaId));
-    clearSyncedFingerprintsForPersona(personaId);
-    setPinnedMessagesByPersona((prev) => ({
-      ...prev,
-      [personaId]: [],
-    }));
-    setVisionHistoryByPersona((prev) => clearVisionHistoryForPersona(prev, personaId));
-    setVisionTimelineOpen(false);
-    setMemoryStore((prev) => resetPersonaMemoryInStore(prev, personaId));
-    setMemoryHistoryByPersona((prev) => ({
-      ...prev,
-      [personaId]: [],
-    }));
+    const resetGen = performLocalFullReset(personaId, personaName);
     if (authEnabled && authUser && dbHydrated) {
       void resetDbPersona(personaId, 'full')
         .then((res) => {
@@ -3076,18 +3174,112 @@ export default function App() {
         })
         .catch(() => {});
     }
-    showToast(`Full reset complete for ${personaName} (transcript & persona memory wiped).`);
   }, [
-    activePersona.id,
-    activePersona.name,
+    activePersona,
     authEnabled,
     authUser,
-    clearSyncedFingerprintsForPersona,
     dbHydrated,
-    exitHistoricalJumpView,
-    showToast,
-    suppressConsolidationAndEndCallForReset,
+    openPasswordConfirmForPersona,
+    performLocalFullReset,
   ]);
+
+  const handlePasswordConfirmSubmit = useCallback(
+    async (password: string) => {
+      const { action, personaId, personaName } = passwordConfirmState;
+      if (!personaId) return;
+      const isDbSynced = authEnabled && authUser && dbHydrated;
+
+      setPasswordConfirmState((prev) => ({ ...prev, isSubmitting: true, error: null }));
+
+      try {
+        if (action === 'unlock_persona') {
+          if (isDbSynced) {
+            await updateDbPersona(personaId, { isLocked: false, password });
+          }
+          setPersonaStore((prev) => updatePersonaInStore(prev, personaId, { isLocked: false }));
+          setPersonaModalState((prev) =>
+            prev.editing && prev.editing.id === personaId
+              ? { ...prev, editing: { ...prev.editing, isLocked: false } }
+              : prev
+          );
+          showToast(`Unlocked ${personaName}.`);
+        } else if (action === 'delete_persona') {
+          if (isDbSynced) {
+            await deleteDbPersona(personaId, { password });
+          }
+          const { deleted, nextActivePersonaId } = performLocalPersonaDeletion(personaId);
+          if (deleted && isDbSynced) {
+            void saveDbSettings({ settings: { activePersonaId: nextActivePersonaId } }).catch(
+              () => {}
+            );
+          }
+          if (deleted) {
+            setPersonaModalState((prev) =>
+              prev.editing && prev.editing.id === personaId
+                ? { open: false, editing: null }
+                : prev
+            );
+            showToast(`Deleted ${personaName}.`);
+          }
+        } else if (action === 'clear_chat') {
+          if (isDbSynced) {
+            await resetDbPersona(personaId, 'chat', { password });
+          }
+          performLocalClearChat(personaId, personaName);
+        } else if (action === 'full_reset') {
+          let resetResponse: Awaited<ReturnType<typeof resetDbPersona>> | null = null;
+          if (isDbSynced) {
+            resetResponse = await resetDbPersona(personaId, 'full', { password });
+          }
+          const resetGen = performLocalFullReset(personaId, personaName);
+          if (
+            resetResponse?.memory &&
+            (resetGenerationByPersonaRef.current.get(personaId) ?? 0) === resetGen
+          ) {
+            setMemoryStore((prev) => ({
+              ...prev,
+              byPersona: {
+                ...prev.byPersona,
+                [personaId]: {
+                  memory: resetResponse!.memory!,
+                  summaries: Array.isArray(resetResponse!.summaries)
+                    ? resetResponse!.summaries
+                    : [],
+                },
+              },
+            }));
+          }
+        }
+
+        setPasswordConfirmState((prev) => ({
+          ...prev,
+          open: false,
+          error: null,
+          isSubmitting: false,
+        }));
+      } catch (err) {
+        const message =
+          err instanceof Error && err.message.trim()
+            ? err.message
+            : 'Verification failed. Please try again.';
+        setPasswordConfirmState((prev) => ({
+          ...prev,
+          isSubmitting: false,
+          error: message,
+        }));
+      }
+    },
+    [
+      authEnabled,
+      authUser,
+      dbHydrated,
+      passwordConfirmState,
+      performLocalClearChat,
+      performLocalFullReset,
+      performLocalPersonaDeletion,
+      showToast,
+    ]
+  );
 
   const handleDeleteCaption = useCallback(
     (captionId: string) => {
@@ -5462,6 +5654,13 @@ export default function App() {
                 }
                 onClearChat={handleClearChat}
                 onFullReset={handleFullReset}
+                isPersonaLocked={Boolean(activePersona.isLocked)}
+                onRequestLockedClearChat={() =>
+                  openPasswordConfirmForPersona('clear_chat', activePersona)
+                }
+                onRequestLockedFullReset={() =>
+                  openPasswordConfirmForPersona('full_reset', activePersona)
+                }
                 onDeleteCaption={handleDeleteCaption}
                 onSendText={sendTextMessage}
                 onUploadImage={(file) => void handleImageBlobSend(file, 'Shared an image')}
@@ -5991,6 +6190,7 @@ export default function App() {
         initialTab={personaModalState.initialTab}
         customTemplates={customTemplates}
         existingPersonaNames={personaStore.personas.map((p) => p.name)}
+        existingGroupNames={collectUniqueGroupNames(personaStore.personas)}
         customApiKey={customApiKey}
         personaStatsLabel={modalEditingPersonaStatsLabel}
         onOpenPersonaStats={(targetPersona) => {
@@ -6000,11 +6200,62 @@ export default function App() {
         }}
         onClose={() => setPersonaModalState({ open: false, editing: null })}
         onSave={handleSavePersonaModal}
+        onToggleLockPersona={handleToggleLockPersona}
         onSaveCustomTemplate={handleSaveCustomTemplate}
         onDeleteCustomTemplate={handleDeleteCustomTemplate}
         onExportMarkdown={handleExportPersonaMarkdown}
         onClonePersona={handleClonePersona}
         onNotifyToast={showToast}
+      />
+
+      <PasswordConfirmModal
+        isOpen={passwordConfirmState.open}
+        title={
+          passwordConfirmState.action === 'unlock_persona'
+            ? 'Unlock Persona'
+            : passwordConfirmState.action === 'delete_persona'
+              ? 'Delete Locked Persona'
+              : passwordConfirmState.action === 'full_reset'
+                ? 'Full Reset Locked Persona'
+                : 'Clear Chat (Locked Persona)'
+        }
+        actionLabel={
+          passwordConfirmState.action === 'unlock_persona'
+            ? 'Unlock Persona'
+            : passwordConfirmState.action === 'delete_persona'
+              ? 'Delete Persona'
+              : passwordConfirmState.action === 'full_reset'
+                ? 'Confirm Full Reset'
+                : 'Clear Chat'
+        }
+        personaName={passwordConfirmState.personaName}
+        description={
+          passwordConfirmState.action === 'unlock_persona'
+            ? 'Enter your account password to remove the lock and re-enable delete/reset controls.'
+            : passwordConfirmState.action === 'delete_persona'
+              ? 'This permanently removes the persona, all chat history, pins, and persona memory.'
+              : passwordConfirmState.action === 'full_reset'
+                ? 'This wipes the visible transcript, persona memory notes, and call recaps. Global Memory and prompt stay intact.'
+                : 'This clears the visible transcript only. Persona prompt and saved memory stay intact.'
+        }
+        messageCount={
+          passwordConfirmState.action === 'unlock_persona'
+            ? undefined
+            : passwordConfirmState.messageCount
+        }
+        destructive={passwordConfirmState.action !== 'unlock_persona'}
+        requirePassword={Boolean(authEnabled && authUser && dbHydrated)}
+        error={passwordConfirmState.error}
+        isSubmitting={passwordConfirmState.isSubmitting}
+        onConfirm={handlePasswordConfirmSubmit}
+        onCancel={() =>
+          setPasswordConfirmState((prev) => ({
+            ...prev,
+            open: false,
+            error: null,
+            isSubmitting: false,
+          }))
+        }
       />
 
       {isCallActive &&

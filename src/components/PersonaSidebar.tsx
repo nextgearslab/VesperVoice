@@ -1,8 +1,10 @@
 import {
   BarChart3,
   ChevronDown,
+  ChevronRight,
   Copy,
   Layers,
+  Lock,
   LogOut,
   Pencil,
   Pin,
@@ -17,10 +19,14 @@ import {
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { computeHonestMessageCounts, formatMessageCount } from '../utils/captions';
 import {
+  buildSidebarSections,
+  loadCollapsedGroups,
+  saveCollapsedGroups,
+} from '../utils/personaGroups';
+import {
   filterPersonasByQuery,
   formatRelativeLastActive,
   resolvePersonaLastActiveMs,
-  sortPersonasForSidebar,
 } from '../utils/personaSorting';
 import type { Persona } from '../utils/personaStorage';
 import {
@@ -78,6 +84,9 @@ export function PersonaSidebar({
 }: PersonaSidebarProps) {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() =>
+    loadCollapsedGroups()
+  );
   const [newMenuOpen, setNewMenuOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const backdropMouseDownRef = useRef(false);
@@ -123,10 +132,290 @@ export function PersonaSidebar({
     };
   }, [newMenuOpen]);
 
-  const displayedPersonas = useMemo(() => {
-    const filtered = showSearch ? filterPersonasByQuery(personas, searchQuery) : personas;
-    return sortPersonasForSidebar(filtered);
+  const isSearching = showSearch && searchQuery.trim().length > 0;
+
+  const filteredPersonas = useMemo(() => {
+    return showSearch ? filterPersonasByQuery(personas, searchQuery) : personas;
   }, [personas, searchQuery, showSearch]);
+
+  const sidebarModel = useMemo(() => {
+    return buildSidebarSections(filteredPersonas, {
+      allPersonas: personas,
+      callPersonaId,
+      isCallActive,
+    });
+  }, [callPersonaId, filteredPersonas, isCallActive, personas]);
+
+  const toggleGroupCollapsed = (groupKey: string) => {
+    setCollapsedGroups((prev) => {
+      const next = new Set(prev);
+      const normalized = groupKey.toLowerCase();
+      if (next.has(normalized)) {
+        next.delete(normalized);
+      } else {
+        next.add(normalized);
+      }
+      saveCollapsedGroups(next);
+      return next;
+    });
+  };
+
+  const renderPersonaRow = (persona: Persona) => {
+    const isActive = persona.id === activePersonaId;
+    const isLive = isCallActive && (callPersonaId ? persona.id === callPersonaId : isActive);
+    const isPinned = Boolean(persona.pinned);
+    const isLocked = Boolean(persona.isLocked);
+    const sidebarNote =
+      typeof persona.sidebarNote === 'string' && persona.sidebarNote.trim().length > 0
+        ? persona.sidebarNote.trim()
+        : null;
+    const { totalCount: spokenCount } = computeHonestMessageCounts({
+      captions: persona.captions,
+      totalMessageCount: persona.totalMessageCount,
+      hasOlderMessages: persona.hasOlderMessages,
+    });
+    const lastActiveMs = resolvePersonaLastActiveMs(persona);
+    const relativeTime = formatRelativeLastActive(lastActiveMs, nowMs);
+    const confirmingDelete = confirmDeleteId === persona.id;
+    const modeLabel = persona.mode === 'duplex' ? 'Duplex 1' : 'Live 1';
+    const countLabel =
+      spokenCount > 0 ? `${formatMessageCount(spokenCount)} ${spokenCount === 1 ? 'msg' : 'msgs'}` : 'New';
+
+    return (
+      <div
+        key={persona.id}
+        data-testid={`persona-item-${persona.id}`}
+        data-in-call={isLive ? 'true' : 'false'}
+        data-locked={isLocked ? 'true' : 'false'}
+        title={`${persona.name}${sidebarNote ? ` · ${sidebarNote}` : ''} · ${persona.voiceName} · ${modeLabel}${isLive ? ' · In Call' : ''}${isLocked ? ' · Locked' : ''}`}
+        className={`group relative flex h-[52px] items-center overflow-hidden rounded-xl transition-colors ${
+          isActive
+            ? 'bg-elevated text-[#F2F3F5]'
+            : isLive
+              ? 'bg-[#15221B]/80 text-[#F2F3F5] hover:bg-[#192A21]'
+              : 'text-[#B5BAC1] hover:bg-white/[0.04] hover:text-[#F2F3F5]'
+        }`}
+        style={
+          isActive
+            ? {
+                backgroundImage: `linear-gradient(90deg, ${hexToRgba(persona.avatarColor, 0.18)}, ${hexToRgba(persona.avatarColor, 0.04)} 52%, transparent 82%)`,
+                boxShadow: `inset 3px 0 0 ${
+                  isLive ? 'rgba(35, 165, 90, 0.92)' : hexToRgba(persona.avatarColor, 0.92)
+                }, inset 0 0 0 1px ${
+                  isLive ? 'rgba(35, 165, 90, 0.28)' : hexToRgba(persona.avatarColor, 0.26)
+                }`,
+              }
+            : isLive
+              ? {
+                  boxShadow: 'inset 2.5px 0 0 rgba(35, 165, 90, 0.85)',
+                }
+              : undefined
+        }
+      >
+        <button
+          type="button"
+          onClick={() => {
+            setConfirmDeleteId(null);
+            onSelectPersona(persona.id);
+            onCloseMobile();
+          }}
+          aria-current={isActive ? 'true' : undefined}
+          aria-label={isLive && !isActive ? `Return to active call with ${persona.name}` : `Switch to ${persona.name}`}
+          className="flex h-full min-w-0 flex-1 items-center gap-2.5 px-2.5 text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
+        >
+          <div className="relative flex h-8 w-8 shrink-0 items-center justify-center">
+            <PersonaAvatar
+              name={persona.name}
+              avatarColor={persona.avatarColor}
+              avatarIcon={persona.avatarIcon}
+              avatarImageUrl={persona.avatarImageUrl}
+              size="sm"
+              showRing={isActive || isLive}
+            />
+            {isLive && (
+              <span
+                aria-hidden="true"
+                className="absolute -right-0.5 -bottom-0.5 flex h-2.5 w-2.5 items-center justify-center"
+              >
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#57F287] opacity-60" />
+                <span className="relative inline-flex h-2.5 w-2.5 rounded-full border-2 border-elevated bg-[#23A55A]" />
+              </span>
+            )}
+          </div>
+
+          <div className="min-w-0 flex-1">
+            <div className="flex min-w-0 items-center justify-between gap-1.5">
+              <div className="flex min-w-0 items-center gap-1.5">
+                {isPinned && (
+                  <Pin
+                    className="h-3 w-3 shrink-0 text-[#9BA6FA]"
+                    aria-label="Pinned"
+                  />
+                )}
+                <span className="truncate text-[13px] font-medium leading-tight text-[#F2F3F5]">
+                  {persona.name}
+                </span>
+                {isLocked && (
+                  <Lock
+                    className="h-2.5 w-2.5 shrink-0 text-[#8B909A]"
+                    aria-label="Locked"
+                  />
+                )}
+                {persona.mode === 'duplex' && !isLive && (
+                  <span
+                    data-testid={`persona-duplex-badge-${persona.id}`}
+                    title="Duplex 1"
+                    className="inline-flex shrink-0 items-center rounded-full bg-[#5865F2]/20 px-1.5 py-0.5 text-[9px] font-semibold leading-none tracking-wide text-[#B4BDFF]"
+                  >
+                    D1
+                  </span>
+                )}
+              </div>
+              {isLive ? (
+                <span
+                  data-testid={`persona-in-call-badge-${persona.id}`}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[#23A55A]/40 bg-[#23A55A]/20 px-1.5 py-0.5 text-[9px] font-semibold leading-none tracking-wide text-[#57F287] whitespace-nowrap"
+                >
+                  <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[#57F287]" />
+                  <span>In Call</span>
+                </span>
+              ) : relativeTime ? (
+                <span
+                  data-testid={`persona-relative-time-${persona.id}`}
+                  title={lastActiveMs ? new Date(lastActiveMs).toLocaleString() : undefined}
+                  className="shrink-0 font-mono text-[10px] tabular-nums text-[#6E737E]"
+                >
+                  {relativeTime}
+                </span>
+              ) : null}
+            </div>
+
+            <div className="mt-0.5 flex min-w-0 items-center gap-1 text-[11px] leading-tight text-[#6E737E]">
+              {isLive ? (
+                <span className="truncate font-medium text-[#7FE8A2]">
+                  {isActive ? 'Voice connected' : 'Tap to return to call'}
+                </span>
+              ) : sidebarNote ? (
+                <>
+                  <span className="min-w-0 truncate text-[#8B909A]">{sidebarNote}</span>
+                  <span aria-hidden="true" className="shrink-0 text-[#525660]">·</span>
+                  <span className="shrink-0 tabular-nums whitespace-nowrap">{countLabel}</span>
+                </>
+              ) : spokenCount > 0 ? (
+                <span className="truncate tabular-nums">{countLabel}</span>
+              ) : (
+                <span className="truncate text-[#7E8594]">New</span>
+              )}
+            </div>
+          </div>
+        </button>
+
+        {/* Inline hover/focus overlay — never changes row height */}
+        {confirmingDelete && !isLocked ? (
+          <div className="absolute inset-0 z-10 flex items-center justify-between gap-2 bg-[#23171A] px-3 text-xs">
+            <span className="truncate font-medium text-[#F8D0D2]">Delete?</span>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteId(null)}
+                className="rounded-md px-2 py-1 text-[#B5BAC1] transition-colors hover:bg-white/[0.08] hover:text-white"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmDeleteId(null);
+                  onDeletePersona(persona.id);
+                }}
+                aria-label={`Confirm delete ${persona.name}`}
+                className="rounded-md bg-[#DA373C] px-2 py-1 font-semibold text-white transition-colors hover:bg-[#C12F34]"
+              >
+                Delete
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div
+            className={`pointer-events-none absolute inset-y-0 right-0 flex items-center gap-0.5 pr-1.5 pl-6 opacity-0 transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 ${
+              isActive
+                ? 'bg-gradient-to-l from-elevated via-elevated/95 to-transparent'
+                : 'bg-gradient-to-l from-[#181A20] via-[#181A20]/95 to-transparent'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onTogglePinPersona(persona.id);
+              }}
+              aria-pressed={isPinned}
+              aria-label={isPinned ? `Unpin ${persona.name}` : `Pin ${persona.name}`}
+              title={isPinned ? `Unpin ${persona.name}` : `Pin ${persona.name}`}
+              className={`inline-flex h-7 w-7 items-center justify-center rounded-lg transition-colors focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
+                isPinned
+                  ? 'text-[#9BA6FA] hover:bg-white/[0.09] hover:text-white'
+                  : 'text-[#8B909A] hover:bg-white/[0.09] hover:text-[#F2F3F5]'
+              }`}
+            >
+              {isPinned ? (
+                <PinOff className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <Pin className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onEditPersona(persona);
+              }}
+              aria-label={`Edit ${persona.name}`}
+              title={`Customize ${persona.name}`}
+              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[#8B909A] transition-colors hover:bg-white/[0.09] hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+            >
+              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDuplicatePersona(persona.id);
+              }}
+              aria-label={`Duplicate ${persona.name}`}
+              title={`Duplicate ${persona.name}`}
+              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[#8B909A] transition-colors hover:bg-white/[0.09] hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+            >
+              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+            {isLocked ? (
+              <span
+                data-testid={`persona-locked-action-${persona.id}`}
+                title="Locked — unlock in Customize to delete"
+                aria-label={`${persona.name} is locked`}
+                className="inline-flex h-7 w-7 cursor-default items-center justify-center rounded-lg text-[#9BA6FA]/85"
+              >
+                <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+              </span>
+            ) : canDelete ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setConfirmDeleteId(persona.id);
+                }}
+                aria-label={`Delete ${persona.name}`}
+                title={`Delete ${persona.name}`}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[#8B909A] transition-colors hover:bg-[#3A2023] hover:text-[#F2797D] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            ) : null}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const sidebarContent = (
     <div className="flex h-full w-64 flex-col border-r border-hairline bg-sidebar">
@@ -301,240 +590,54 @@ export function PersonaSidebar({
         aria-label="Persona switcher"
         className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-2 py-1"
       >
-        {displayedPersonas.length === 0 ? (
+        {filteredPersonas.length === 0 ? (
           <div className="px-3 py-6 text-center text-xs text-[#6E737E]">
             No personas match &ldquo;{searchQuery.trim()}&rdquo;
           </div>
+        ) : !sidebarModel.hasAnyGroups ? (
+          sidebarModel.flatPersonas.map(renderPersonaRow)
         ) : (
-          displayedPersonas.map((persona) => {
-            const isActive = persona.id === activePersonaId;
-            const isLive = isCallActive && (callPersonaId ? persona.id === callPersonaId : isActive);
-            const isPinned = Boolean(persona.pinned);
-            const { totalCount: spokenCount } = computeHonestMessageCounts({
-              captions: persona.captions,
-              totalMessageCount: persona.totalMessageCount,
-              hasOlderMessages: persona.hasOlderMessages,
-            });
-            const lastActiveMs = resolvePersonaLastActiveMs(persona);
-            const relativeTime = formatRelativeLastActive(lastActiveMs, nowMs);
-            const confirmingDelete = confirmDeleteId === persona.id;
-            const modeLabel = persona.mode === 'duplex' ? 'Duplex 1' : 'Live 1';
-
-            return (
-              <div
-                key={persona.id}
-                data-testid={`persona-item-${persona.id}`}
-                data-in-call={isLive ? 'true' : 'false'}
-                title={`${persona.name} · ${persona.voiceName} · ${modeLabel}${isLive ? ' · In Call' : ''}`}
-                className={`group relative flex h-[52px] items-center overflow-hidden rounded-xl transition-colors ${
-                  isActive
-                    ? 'bg-elevated text-[#F2F3F5]'
-                    : isLive
-                      ? 'bg-[#15221B]/80 text-[#F2F3F5] hover:bg-[#192A21]'
-                      : 'text-[#B5BAC1] hover:bg-white/[0.04] hover:text-[#F2F3F5]'
-                }`}
-                style={
-                  isActive
-                    ? {
-                        backgroundImage: `linear-gradient(90deg, ${hexToRgba(persona.avatarColor, 0.18)}, ${hexToRgba(persona.avatarColor, 0.04)} 52%, transparent 82%)`,
-                        boxShadow: `inset 3px 0 0 ${
-                          isLive ? 'rgba(35, 165, 90, 0.92)' : hexToRgba(persona.avatarColor, 0.92)
-                        }, inset 0 0 0 1px ${
-                          isLive ? 'rgba(35, 165, 90, 0.28)' : hexToRgba(persona.avatarColor, 0.26)
-                        }`,
-                      }
-                    : isLive
-                      ? {
-                          boxShadow: 'inset 2.5px 0 0 rgba(35, 165, 90, 0.85)',
-                        }
-                      : undefined
-                }
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setConfirmDeleteId(null);
-                    onSelectPersona(persona.id);
-                    onCloseMobile();
-                  }}
-                  aria-current={isActive ? 'true' : undefined}
-                  aria-label={isLive && !isActive ? `Return to active call with ${persona.name}` : `Switch to ${persona.name}`}
-                  className="flex h-full min-w-0 flex-1 items-center gap-2.5 px-2.5 text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
-                >
-                  <div className="relative flex h-8 w-8 shrink-0 items-center justify-center">
-                    <PersonaAvatar
-                      name={persona.name}
-                      avatarColor={persona.avatarColor}
-                      avatarIcon={persona.avatarIcon}
-                      avatarImageUrl={persona.avatarImageUrl}
-                      size="sm"
-                      showRing={isActive || isLive}
-                    />
-                    {isLive && (
-                      <span
-                        aria-hidden="true"
-                        className="absolute -right-0.5 -bottom-0.5 flex h-2.5 w-2.5 items-center justify-center"
-                      >
-                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#57F287] opacity-60" />
-                        <span className="relative inline-flex h-2.5 w-2.5 rounded-full border-2 border-elevated bg-[#23A55A]" />
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="min-w-0 flex-1">
-                    <div className="flex min-w-0 items-center justify-between gap-1.5">
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        {isPinned && (
-                          <Pin
-                            className="h-3 w-3 shrink-0 text-[#9BA6FA]"
-                            aria-label="Pinned"
-                          />
-                        )}
-                        <span className="truncate text-[13px] font-medium leading-tight text-[#F2F3F5]">
-                          {persona.name}
-                        </span>
-                        {persona.mode === 'duplex' && !isLive && (
-                          <span
-                            data-testid={`persona-duplex-badge-${persona.id}`}
-                            title="Duplex 1"
-                            className="inline-flex shrink-0 items-center rounded-full bg-[#5865F2]/20 px-1.5 py-0.5 text-[9px] font-semibold leading-none tracking-wide text-[#B4BDFF]"
-                          >
-                            D1
-                          </span>
-                        )}
-                      </div>
-                      {isLive ? (
-                        <span
-                          data-testid={`persona-in-call-badge-${persona.id}`}
-                          className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[#23A55A]/40 bg-[#23A55A]/20 px-1.5 py-0.5 text-[9px] font-semibold leading-none tracking-wide text-[#57F287] whitespace-nowrap"
-                        >
-                          <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[#57F287]" />
-                          <span>In Call</span>
-                        </span>
-                      ) : relativeTime ? (
-                        <span
-                          data-testid={`persona-relative-time-${persona.id}`}
-                          title={lastActiveMs ? new Date(lastActiveMs).toLocaleString() : undefined}
-                          className="shrink-0 font-mono text-[10px] tabular-nums text-[#6E737E]"
-                        >
-                          {relativeTime}
-                        </span>
-                      ) : null}
-                    </div>
-
-                    <div className="mt-0.5 flex items-center gap-1.5 text-[11px] leading-tight text-[#6E737E]">
-                      {isLive ? (
-                        <span className="truncate font-medium text-[#7FE8A2]">
-                          {isActive ? 'Voice connected' : 'Tap to return to call'}
-                        </span>
-                      ) : spokenCount > 0 ? (
-                        <span className="truncate tabular-nums">
-                          {formatMessageCount(spokenCount)} {spokenCount === 1 ? 'msg' : 'msgs'}
-                        </span>
-                      ) : (
-                        <span className="truncate text-[#7E8594]">New</span>
-                      )}
-                    </div>
-                  </div>
-                </button>
-
-                {/* Inline hover/focus overlay — never changes row height */}
-                {confirmingDelete ? (
-                  <div className="absolute inset-0 z-10 flex items-center justify-between gap-2 bg-[#23171A] px-3 text-xs">
-                    <span className="truncate font-medium text-[#F8D0D2]">Delete?</span>
-                    <div className="flex shrink-0 items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteId(null)}
-                        className="rounded-md px-2 py-1 text-[#B5BAC1] transition-colors hover:bg-white/[0.08] hover:text-white"
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setConfirmDeleteId(null);
-                          onDeletePersona(persona.id);
-                        }}
-                        aria-label={`Confirm delete ${persona.name}`}
-                        className="rounded-md bg-[#DA373C] px-2 py-1 font-semibold text-white transition-colors hover:bg-[#C12F34]"
-                      >
-                        Delete
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <div
-                    className={`pointer-events-none absolute inset-y-0 right-0 flex items-center gap-0.5 pr-1.5 pl-6 opacity-0 transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 ${
-                      isActive
-                        ? 'bg-gradient-to-l from-elevated via-elevated/95 to-transparent'
-                        : 'bg-gradient-to-l from-[#181A20] via-[#181A20]/95 to-transparent'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onTogglePinPersona(persona.id);
-                      }}
-                      aria-pressed={isPinned}
-                      aria-label={isPinned ? `Unpin ${persona.name}` : `Pin ${persona.name}`}
-                      title={isPinned ? `Unpin ${persona.name}` : `Pin ${persona.name}`}
-                      className={`inline-flex h-7 w-7 items-center justify-center rounded-lg transition-colors focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
-                        isPinned
-                          ? 'text-[#9BA6FA] hover:bg-white/[0.09] hover:text-white'
-                          : 'text-[#8B909A] hover:bg-white/[0.09] hover:text-[#F2F3F5]'
-                      }`}
-                    >
-                      {isPinned ? (
-                        <PinOff className="h-3.5 w-3.5" aria-hidden="true" />
-                      ) : (
-                        <Pin className="h-3.5 w-3.5" aria-hidden="true" />
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onEditPersona(persona);
-                      }}
-                      aria-label={`Edit ${persona.name}`}
-                      title={`Customize ${persona.name}`}
-                      className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[#8B909A] transition-colors hover:bg-white/[0.09] hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                    >
-                      <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onDuplicatePersona(persona.id);
-                      }}
-                      aria-label={`Duplicate ${persona.name}`}
-                      title={`Duplicate ${persona.name}`}
-                      className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[#8B909A] transition-colors hover:bg-white/[0.09] hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                    >
-                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
-                    {canDelete && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setConfirmDeleteId(persona.id);
-                        }}
-                        aria-label={`Delete ${persona.name}`}
-                        title={`Delete ${persona.name}`}
-                        className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[#8B909A] transition-colors hover:bg-[#3A2023] hover:text-[#F2797D] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
-                    )}
-                  </div>
-                )}
+          <div className="space-y-1.5">
+            {sidebarModel.activeCallPersona && (
+              <div className="space-y-0.5">
+                {renderPersonaRow(sidebarModel.activeCallPersona)}
               </div>
-            );
-          })
+            )}
+
+            {sidebarModel.sections.map((section) => {
+              const isCollapsed = !isSearching && collapsedGroups.has(section.key);
+              return (
+                <div
+                  key={section.key}
+                  data-testid={`sidebar-section-${section.key}`}
+                  className="space-y-0.5"
+                >
+                  <button
+                    type="button"
+                    onClick={() => toggleGroupCollapsed(section.key)}
+                    aria-expanded={!isCollapsed}
+                    data-testid={`sidebar-section-toggle-${section.key}`}
+                    className="flex w-full items-center gap-1 rounded-md px-1.5 py-1 text-left text-[10px] font-semibold tracking-wider text-[#7E8594] uppercase transition-colors hover:bg-white/[0.04] hover:text-[#DBDEE1] focus-visible:outline-2 focus-visible:outline-offset-[-1px] focus-visible:outline-[#5865F2]"
+                  >
+                    {isCollapsed ? (
+                      <ChevronRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    )}
+                    <span className="truncate">{section.label}</span>
+                    <span className="ml-0.5 shrink-0 font-mono text-[10px] font-medium tabular-nums text-[#5D626E]">
+                      {section.personas.length}
+                    </span>
+                  </button>
+                  {!isCollapsed && (
+                    <div className="space-y-0.5">
+                      {section.personas.map(renderPersonaRow)}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         )}
       </nav>
 

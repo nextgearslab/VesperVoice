@@ -16,6 +16,7 @@ import {
   encryptSecret,
   maskApiKeyPreview,
   resolveSessionSecret,
+  verifyPassword,
 } from './cryptoUtils.ts';
 import { fetchSafeLinkPreview } from './linkReader.ts';
 import {
@@ -70,6 +71,8 @@ import { sanitizeAvatarIcon, sanitizeAvatarImageUrl } from '../utils/personaAvat
 import {
   buildUniqueCloneName,
   MAX_PERSONA_NAME_CHARS,
+  normalizePersonaGroupName,
+  normalizePersonaSidebarNote,
 } from '../utils/personaStorage.ts';
 import {
   clampAroundWindowCount,
@@ -192,6 +195,9 @@ interface PersonaRow {
   avatar_color: string;
   avatar_icon: string | null;
   avatar_image_url: string | null;
+  group_name: string | null;
+  sidebar_note: string | null;
+  is_locked: boolean;
   voice_name: string;
   mode: string;
   system_instruction: string;
@@ -425,6 +431,9 @@ function sanitizePersonaInput(raw: unknown, fallbackIndex = 0) {
       : AVATAR_COLOR_OPTIONS[fallbackIndex % AVATAR_COLOR_OPTIONS.length].hex;
   const avatarIcon = sanitizeAvatarIcon(obj.avatarIcon);
   const avatarImageUrl = sanitizeAvatarImageUrl(obj.avatarImageUrl);
+  const groupName = normalizePersonaGroupName(obj.groupName ?? obj.group_name);
+  const sidebarNote = normalizePersonaSidebarNote(obj.sidebarNote ?? obj.sidebar_note);
+  const isLocked = obj.isLocked === true || obj.is_locked === true;
   const voiceName = isValidVoiceName(obj.voiceName) ? obj.voiceName : 'Aoede';
   const mode = obj.mode === 'duplex' ? 'duplex' : 'live';
   const systemInstruction =
@@ -444,6 +453,9 @@ function sanitizePersonaInput(raw: unknown, fallbackIndex = 0) {
     avatarColor,
     avatarIcon,
     avatarImageUrl,
+    groupName,
+    sidebarNote,
+    isLocked,
     voiceName,
     mode,
     systemInstruction,
@@ -833,6 +845,41 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
   // ---- Personas CRUD ----
 
+  async function verifyUserPasswordForLockedAction(
+    executor: SqlExecutor,
+    userId: string,
+    rawPassword: unknown,
+    actionLabel: string
+  ): Promise<
+    | { ok: true }
+    | { ok: false; status: 423; code: 'PERSONA_LOCKED' | 'INVALID_PASSWORD'; error: string }
+  > {
+    if (typeof rawPassword !== 'string' || rawPassword.length === 0) {
+      return {
+        ok: false,
+        status: 423,
+        code: 'PERSONA_LOCKED',
+        error: `This persona is locked. Enter your password to ${actionLabel}.`,
+      };
+    }
+
+    const userRes = await executor.query<{ password_hash: string }>(
+      'SELECT password_hash FROM users WHERE id = $1 LIMIT 1',
+      [userId]
+    );
+    const passwordHash = userRes.rows[0]?.password_hash;
+    const valid = passwordHash ? await verifyPassword(rawPassword, passwordHash) : false;
+    if (!valid) {
+      return {
+        ok: false,
+        status: 423,
+        code: 'INVALID_PASSWORD',
+        error: 'Incorrect password. Please try again.',
+      };
+    }
+    return { ok: true };
+  }
+
   router.get('/personas', async (req: RequestWithAuth, res: Response) => {
     const auth = requireAuthedDbUser(req, res);
     if (!auth) return;
@@ -840,7 +887,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     try {
       const pool = getPool();
       const personasRes = await pool.query<PersonaRow>(
-        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
+        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, is_locked, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
          FROM personas
          WHERE user_id = $1
          ORDER BY pinned DESC, GREATEST(COALESCE(last_message_at, created_at), created_at) DESC, updated_at DESC, sort_order ASC, created_at ASC`,
@@ -897,6 +944,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         const updatedDate = new Date(p.updated_at);
         const avatarIcon = sanitizeAvatarIcon(p.avatar_icon);
         const avatarImageUrl = sanitizeAvatarImageUrl(p.avatar_image_url);
+        const groupName = normalizePersonaGroupName(p.group_name);
+        const sidebarNote = normalizePersonaSidebarNote(p.sidebar_note);
+        const isLocked = Boolean(p.is_locked);
         const captions = messagesByPersona.get(p.id) ?? [];
         const loadedCount = countNonDividerCaptions(captions);
         const totalMessageCount = Math.max(loadedCount, countByPersona.get(p.id) ?? 0);
@@ -907,6 +957,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           avatarColor: p.avatar_color,
           ...(avatarIcon ? { avatarIcon } : {}),
           ...(avatarImageUrl ? { avatarImageUrl } : {}),
+          ...(groupName ? { groupName } : {}),
+          ...(sidebarNote ? { sidebarNote } : {}),
+          isLocked,
           voiceName: isValidVoiceName(p.voice_name) ? p.voice_name : 'Aoede',
           mode: p.mode === 'duplex' ? 'duplex' : 'live',
           systemInstruction: p.system_instruction,
@@ -943,21 +996,23 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
     try {
       const pool = getPool();
-      const insertRes = await pool.query<{ created_at: Date | string }>(
-        `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, voice_name, mode, system_instruction, sort_order, pinned, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE($12::timestamptz, NOW()))
+      const insertRes = await pool.query<{ created_at: Date | string; is_locked: boolean }>(
+        `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, is_locked, voice_name, mode, system_instruction, sort_order, pinned, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, COALESCE($15::timestamptz, NOW()))
          ON CONFLICT (user_id, id) DO UPDATE SET
            name = EXCLUDED.name,
            avatar_color = EXCLUDED.avatar_color,
            avatar_icon = EXCLUDED.avatar_icon,
            avatar_image_url = EXCLUDED.avatar_image_url,
+           group_name = EXCLUDED.group_name,
+           sidebar_note = EXCLUDED.sidebar_note,
            voice_name = EXCLUDED.voice_name,
            mode = EXCLUDED.mode,
            system_instruction = EXCLUDED.system_instruction,
            sort_order = EXCLUDED.sort_order,
            pinned = EXCLUDED.pinned,
            updated_at = NOW()
-         RETURNING created_at`,
+         RETURNING created_at, is_locked`,
         [
           clean.id,
           auth.userId,
@@ -965,6 +1020,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           clean.avatarColor,
           clean.avatarIcon,
           clean.avatarImageUrl,
+          clean.groupName,
+          clean.sidebarNote,
+          clean.isLocked,
           clean.voiceName,
           clean.mode,
           clean.systemInstruction,
@@ -977,6 +1035,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       res.status(201).json({
         persona: {
           ...clean,
+          isLocked: Boolean(insertRes.rows[0]?.is_locked ?? clean.isLocked),
           captions: [],
           totalMessageCount: 0,
           hasOlderMessages: false,
@@ -991,7 +1050,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     }
   });
 
-  router.put('/personas/:id', async (req: RequestWithAuth, res: Response) => {
+  async function handleUpdatePersona(req: RequestWithAuth, res: Response): Promise<void> {
     const auth = requireAuthedDbUser(req, res);
     if (!auth) return;
 
@@ -1005,7 +1064,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     try {
       const pool = getPool();
       const existingRes = await pool.query<PersonaRow>(
-        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, voice_name, mode, system_instruction, sort_order, pinned, created_at
+        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, is_locked, voice_name, mode, system_instruction, sort_order, pinned, created_at
          FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1`,
         [auth.userId, personaId]
       );
@@ -1017,8 +1076,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           return;
         }
         const insertRes = await pool.query<{ created_at: Date | string }>(
-          `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, voice_name, mode, system_instruction, sort_order, pinned, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE($12::timestamptz, NOW()))
+          `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, is_locked, voice_name, mode, system_instruction, sort_order, pinned, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, COALESCE($15::timestamptz, NOW()))
            RETURNING created_at`,
           [
             created.id,
@@ -1027,6 +1086,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             created.avatarColor,
             created.avatarIcon,
             created.avatarImageUrl,
+            created.groupName,
+            created.sidebarNote,
+            created.isLocked,
             created.voiceName,
             created.mode,
             created.systemInstruction,
@@ -1039,9 +1101,30 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           ok: true,
           id: created.id,
           pinned: created.pinned,
+          groupName: created.groupName,
+          sidebarNote: created.sidebarNote,
+          isLocked: created.isLocked,
           createdAt: toIsoOrNull(insertRes.rows[0]?.created_at) ?? created.createdAt,
         });
         return;
+      }
+
+      const existingLocked = Boolean(existing.is_locked);
+      const isLockedProvided = typeof body.isLocked === 'boolean';
+      const nextIsLocked = isLockedProvided ? (body.isLocked as boolean) : existingLocked;
+
+      // Require password ONLY when explicitly unlocking (true -> false)
+      if (existingLocked && isLockedProvided && nextIsLocked === false) {
+        const verify = await verifyUserPasswordForLockedAction(
+          pool,
+          auth.userId,
+          body.password,
+          'unlock this persona'
+        );
+        if (!verify.ok) {
+          res.status(verify.status).json({ error: verify.error, code: verify.code });
+          return;
+        }
       }
 
       const nextName =
@@ -1058,6 +1141,18 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         'avatarImageUrl' in body
           ? sanitizeAvatarImageUrl(body.avatarImageUrl)
           : sanitizeAvatarImageUrl(existing.avatar_image_url);
+      const nextGroupName =
+        'groupName' in body
+          ? normalizePersonaGroupName(body.groupName)
+          : 'group_name' in body
+            ? normalizePersonaGroupName(body.group_name)
+            : normalizePersonaGroupName(existing.group_name);
+      const nextSidebarNote =
+        'sidebarNote' in body
+          ? normalizePersonaSidebarNote(body.sidebarNote)
+          : 'sidebar_note' in body
+            ? normalizePersonaSidebarNote(body.sidebar_note)
+            : normalizePersonaSidebarNote(existing.sidebar_note);
       const nextVoice =
         body.voiceName !== undefined && isValidVoiceName(body.voiceName)
           ? body.voiceName
@@ -1080,6 +1175,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         nextColor !== existing.avatar_color ||
         nextAvatarIcon !== sanitizeAvatarIcon(existing.avatar_icon) ||
         nextAvatarImageUrl !== sanitizeAvatarImageUrl(existing.avatar_image_url) ||
+        nextGroupName !== normalizePersonaGroupName(existing.group_name) ||
+        nextSidebarNote !== normalizePersonaSidebarNote(existing.sidebar_note) ||
+        nextIsLocked !== existingLocked ||
         nextVoice !== existing.voice_name ||
         nextMode !== existing.mode ||
         nextInstruction !== existing.system_instruction ||
@@ -1089,8 +1187,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         hasContentChange
           ? `UPDATE personas
              SET name = $3, avatar_color = $4, avatar_icon = $5, avatar_image_url = $6,
-                 voice_name = $7, mode = $8, system_instruction = $9, sort_order = $10,
-                 pinned = $11, updated_at = NOW()
+                 group_name = $7, sidebar_note = $8, is_locked = $9,
+                 voice_name = $10, mode = $11, system_instruction = $12, sort_order = $13,
+                 pinned = $14, updated_at = NOW()
              WHERE user_id = $1 AND id = $2`
           : `UPDATE personas
              SET pinned = $3
@@ -1103,6 +1202,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
               nextColor,
               nextAvatarIcon,
               nextAvatarImageUrl,
+              nextGroupName,
+              nextSidebarNote,
+              nextIsLocked,
               nextVoice,
               nextMode,
               nextInstruction,
@@ -1254,6 +1356,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         ok: true,
         id: personaId,
         pinned: nextPinned,
+        groupName: nextGroupName,
+        sidebarNote: nextSidebarNote,
+        isLocked: nextIsLocked,
         createdAt: toIsoOrNull(existing.created_at),
         ...(memoryUpdated ? { memoryUpdated: true } : {}),
         ...(updatedMemoryPayload ? { memory: updatedMemoryPayload } : {}),
@@ -1262,7 +1367,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     } catch {
       res.status(500).json({ error: 'Failed to update persona.' });
     }
-  });
+  }
+
+  router.put('/personas/:id', handleUpdatePersona);
+  router.patch('/personas/:id', handleUpdatePersona);
 
   router.post('/personas/:id/clone', async (req: RequestWithAuth, res: Response) => {
     const auth = requireAuthedDbUser(req, res);
@@ -1288,7 +1396,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       await client.query('BEGIN');
 
       const sourceRes = await client.query<PersonaRow>(
-        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
+        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, is_locked, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
          FROM personas
          WHERE user_id = $1 AND id = $2
          LIMIT 1`,
@@ -1332,6 +1440,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         : AVATAR_COLOR_OPTIONS[0].hex;
       const avatarIcon = sanitizeAvatarIcon(source.avatar_icon);
       const avatarImageUrl = sanitizeAvatarImageUrl(source.avatar_image_url);
+      const groupName = normalizePersonaGroupName(source.group_name);
+      const sidebarNote = normalizePersonaSidebarNote(source.sidebar_note);
       const voiceName = isValidVoiceName(source.voice_name) ? source.voice_name : 'Aoede';
       const mode = source.mode === 'duplex' ? 'duplex' : 'live';
       const systemInstruction =
@@ -1342,11 +1452,12 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const insertRes = await client.query<PersonaRow>(
         `INSERT INTO personas (
            id, user_id, name, avatar_color, avatar_icon, avatar_image_url,
+           group_name, sidebar_note, is_locked,
            voice_name, mode, system_instruction, sort_order, pinned, last_message_at,
            created_at, updated_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, false, NULL, NOW(), NOW())
-         RETURNING id, name, avatar_color, avatar_icon, avatar_image_url, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at`,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, false, $9, $10, $11, $12, false, NULL, NOW(), NOW())
+         RETURNING id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, is_locked, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at`,
         [
           cloneId,
           auth.userId,
@@ -1354,6 +1465,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           avatarColor,
           avatarIcon,
           avatarImageUrl,
+          groupName,
+          sidebarNote,
           voiceName,
           mode,
           systemInstruction,
@@ -1421,6 +1534,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           avatarColor: created.avatar_color,
           ...(avatarIcon ? { avatarIcon } : {}),
           ...(avatarImageUrl ? { avatarImageUrl } : {}),
+          ...(groupName ? { groupName } : {}),
+          ...(sidebarNote ? { sidebarNote } : {}),
+          isLocked: false,
           voiceName,
           mode,
           systemInstruction: created.system_instruction,
@@ -1454,8 +1570,33 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       return;
     }
 
+    const body =
+      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+
     try {
       const pool = getPool();
+      const targetRes = await pool.query<{ id: string; is_locked: boolean }>(
+        'SELECT id, is_locked FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1',
+        [auth.userId, personaId]
+      );
+      const target = targetRes.rows[0];
+      if (!target) {
+        res.status(404).json({ error: 'Persona not found.' });
+        return;
+      }
+      if (target.is_locked) {
+        const verify = await verifyUserPasswordForLockedAction(
+          pool,
+          auth.userId,
+          body.password,
+          'delete this persona'
+        );
+        if (!verify.ok) {
+          res.status(verify.status).json({ error: verify.error, code: verify.code });
+          return;
+        }
+      }
+
       await pool.query('DELETE FROM personas WHERE user_id = $1 AND id = $2', [
         auth.userId,
         personaId,
@@ -2193,9 +2334,33 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     if (!auth) return;
 
     const personaId = String(req.params.id ?? '').trim().slice(0, 120);
+    const body =
+      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
 
     try {
       const pool = getPool();
+      const targetRes = await pool.query<{ id: string; is_locked: boolean }>(
+        'SELECT id, is_locked FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1',
+        [auth.userId, personaId]
+      );
+      const target = targetRes.rows[0];
+      if (!target) {
+        res.status(404).json({ error: 'Persona not found.' });
+        return;
+      }
+      if (target.is_locked) {
+        const verify = await verifyUserPasswordForLockedAction(
+          pool,
+          auth.userId,
+          body.password,
+          'clear chat history'
+        );
+        if (!verify.ok) {
+          res.status(verify.status).json({ error: verify.error, code: verify.code });
+          return;
+        }
+      }
+
       await pool.query('DELETE FROM messages WHERE user_id = $1 AND persona_id = $2', [
         auth.userId,
         personaId,
@@ -3573,14 +3738,28 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     try {
       await client.query('BEGIN');
 
-      const ownerCheck = await client.query<{ id: string }>(
-        'SELECT id FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1',
+      const ownerCheck = await client.query<{ id: string; is_locked: boolean }>(
+        'SELECT id, is_locked FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1',
         [auth.userId, personaId]
       );
-      if (ownerCheck.rows.length === 0) {
+      const ownerRow = ownerCheck.rows[0];
+      if (!ownerRow) {
         await client.query('ROLLBACK');
         res.status(404).json({ error: 'Persona not found.' });
         return;
+      }
+      if (ownerRow.is_locked) {
+        const verify = await verifyUserPasswordForLockedAction(
+          client,
+          auth.userId,
+          body.password,
+          scope === 'full' ? 'full reset this persona' : 'clear chat history'
+        );
+        if (!verify.ok) {
+          await client.query('ROLLBACK');
+          res.status(verify.status).json({ error: verify.error, code: verify.code });
+          return;
+        }
       }
 
       await client.query('DELETE FROM messages WHERE user_id = $1 AND persona_id = $2', [
@@ -3795,15 +3974,17 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         const cleanPersona = sanitizePersonaInput(rawPersona, i);
         if (!cleanPersona) continue;
 
-        // created_at is preserved on conflict (never overwritten by re-imports)
+        // created_at and existing is_locked are preserved on conflict (never overwritten by re-imports)
         const upsertRes = await client.query<{ created_at: Date | string }>(
-          `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, voice_name, mode, system_instruction, sort_order, pinned, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE($12::timestamptz, NOW()))
+          `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, is_locked, voice_name, mode, system_instruction, sort_order, pinned, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, COALESCE($15::timestamptz, NOW()))
            ON CONFLICT (user_id, id) DO UPDATE SET
              name = EXCLUDED.name,
              avatar_color = EXCLUDED.avatar_color,
              avatar_icon = COALESCE(EXCLUDED.avatar_icon, personas.avatar_icon),
              avatar_image_url = COALESCE(EXCLUDED.avatar_image_url, personas.avatar_image_url),
+             group_name = COALESCE(EXCLUDED.group_name, personas.group_name),
+             sidebar_note = COALESCE(EXCLUDED.sidebar_note, personas.sidebar_note),
              voice_name = EXCLUDED.voice_name,
              mode = EXCLUDED.mode,
              system_instruction = EXCLUDED.system_instruction,
@@ -3818,6 +3999,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             cleanPersona.avatarColor,
             cleanPersona.avatarIcon,
             cleanPersona.avatarImageUrl,
+            cleanPersona.groupName,
+            cleanPersona.sidebarNote,
+            cleanPersona.isLocked,
             cleanPersona.voiceName,
             cleanPersona.mode,
             cleanPersona.systemInstruction,

@@ -13,6 +13,8 @@ import {
   ImagePlus,
   Layers,
   Loader2,
+  Lock,
+  LockOpen,
   Mic,
   MicOff,
   Pencil,
@@ -46,7 +48,14 @@ import {
   resizeAvatarImageFile,
 } from '../utils/personaAvatar';
 import type { PersonaAvatarIconId } from '../utils/personaAvatar';
-import { buildUniqueCloneName } from '../utils/personaStorage';
+import {
+  buildUniqueCloneName,
+  MAX_PERSONA_GROUP_CHARS,
+  MAX_PERSONA_NOTE_CHARS,
+  normalizePersonaGroupName,
+  normalizePersonaSidebarNote,
+  STARTER_PERSONA_GROUPS,
+} from '../utils/personaStorage';
 import type { Persona, PersonaDraftInput, PersonaMode } from '../utils/personaStorage';
 import {
   buildPersonaDraftFromTemplate,
@@ -88,11 +97,13 @@ interface PersonaModalProps {
   initialTab?: ModalTab;
   customTemplates?: CustomPersonaTemplate[];
   existingPersonaNames?: string[];
+  existingGroupNames?: string[];
   customApiKey: string;
   personaStatsLabel?: string;
   onOpenPersonaStats?: (persona: Persona) => void;
   onClose: () => void;
   onSave: (draft: PersonaDraftInput, editingId: string | null) => void;
+  onToggleLockPersona?: (persona: Persona, nextLocked: boolean) => void;
   onSaveCustomTemplate?: (
     input: CustomPersonaTemplateInput,
     editingTemplateId?: string | null
@@ -231,11 +242,13 @@ export function PersonaModal({
   initialTab = 'custom',
   customTemplates = [],
   existingPersonaNames = [],
+  existingGroupNames = [],
   customApiKey,
   personaStatsLabel,
   onOpenPersonaStats,
   onClose,
   onSave,
+  onToggleLockPersona,
   onSaveCustomTemplate,
   onDeleteCustomTemplate,
   onExportMarkdown,
@@ -244,6 +257,8 @@ export function PersonaModal({
 }: PersonaModalProps) {
   const [activeTab, setActiveTab] = useState<ModalTab>('custom');
   const [name, setName] = useState('');
+  const [groupName, setGroupName] = useState('');
+  const [sidebarNote, setSidebarNote] = useState('');
   const [avatarColor, setAvatarColor] = useState<string>(AVATAR_COLOR_OPTIONS[0].hex);
   const [avatarMode, setAvatarMode] = useState<AvatarPickerMode>('letter');
   const [avatarIcon, setAvatarIcon] = useState<PersonaAvatarIconId>('sparkles');
@@ -430,6 +445,8 @@ export function PersonaModal({
 
     if (editingPersona) {
       setName(editingPersona.name);
+      setGroupName(editingPersona.groupName ?? '');
+      setSidebarNote(editingPersona.sidebarNote ?? '');
       setAvatarColor(editingPersona.avatarColor);
       if (editingPersona.avatarImageUrl) {
         setAvatarMode('image');
@@ -449,6 +466,8 @@ export function PersonaModal({
       setSystemInstruction(editingPersona.systemInstruction);
     } else {
       setName('');
+      setGroupName('');
+      setSidebarNote('');
       setAvatarColor(AVATAR_COLOR_OPTIONS[2].hex);
       setAvatarMode('letter');
       setAvatarIcon('sparkles');
@@ -1163,6 +1182,8 @@ export function PersonaModal({
     onSave(
       {
         name: trimmedName,
+        groupName: normalizePersonaGroupName(groupName),
+        sidebarNote: normalizePersonaSidebarNote(sidebarNote),
         avatarColor,
         avatarIcon: avatarMode === 'icon' ? avatarIcon : null,
         avatarImageUrl: avatarMode === 'image' && avatarImageUrl ? avatarImageUrl : null,
@@ -1235,6 +1256,15 @@ export function PersonaModal({
                       ? 'Profile'
                       : 'New'}
                 </span>
+                {editingPersona && !isEditingCustomTemplate && editingPersona.isLocked && (
+                  <span
+                    data-testid="persona-modal-locked-badge"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[#5865F2]/45 bg-[#1C2038] px-2 py-0.5 text-[10px] font-semibold text-[#C9D0FF]"
+                  >
+                    <Lock className="h-2.5 w-2.5" aria-hidden="true" />
+                    <span>Locked</span>
+                  </span>
+                )}
               </div>
               <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-[#949BA4]">
                 <span>
@@ -1899,6 +1929,90 @@ export function PersonaModal({
                   className="w-full rounded-lg border border-hairline bg-canvas px-3.5 py-2.5 text-sm text-[#F2F3F5] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
                 />
               </div>
+
+              {/* Compact Organization Row: Group + Quick-Pick Chips & Optional Sidebar Note */}
+              {!isEditingCustomTemplate && (
+                <div
+                  data-testid="persona-organization-section"
+                  className="rounded-xl border border-hairline bg-sidebar p-3.5 space-y-2.5"
+                >
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="space-y-1">
+                      <label htmlFor="persona-group" className="block text-xs font-medium text-[#DBDEE1]">
+                        Group <span className="font-normal text-[#6D717A]">(optional)</span>
+                      </label>
+                      <div className="relative flex items-center">
+                        <input
+                          id="persona-group"
+                          type="text"
+                          maxLength={MAX_PERSONA_GROUP_CHARS}
+                          value={groupName}
+                          onChange={(e) => setGroupName(e.target.value)}
+                          placeholder="e.g. Serious, General, Tests"
+                          data-testid="persona-group-input"
+                          className="w-full rounded-lg border border-hairline bg-canvas py-2 pl-3 pr-8 text-xs text-[#F2F3F5] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
+                        />
+                        {groupName && (
+                          <button
+                            type="button"
+                            onClick={() => setGroupName('')}
+                            aria-label="Clear group"
+                            data-testid="persona-group-clear"
+                            className="absolute right-1.5 flex h-5 w-5 items-center justify-center rounded-full text-[#8B909A] transition-colors hover:bg-white/10 hover:text-white"
+                          >
+                            <X className="h-3 w-3" aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label htmlFor="persona-note" className="block text-xs font-medium text-[#DBDEE1]">
+                        Note <span className="font-normal text-[#6D717A]">(optional subtitle)</span>
+                      </label>
+                      <input
+                        id="persona-note"
+                        type="text"
+                        maxLength={MAX_PERSONA_NOTE_CHARS}
+                        value={sidebarNote}
+                        onChange={(e) => setSidebarNote(e.target.value)}
+                        placeholder='e.g. "Comm coach"'
+                        data-testid="persona-note-input"
+                        className="w-full rounded-lg border border-hairline bg-canvas px-3 py-2 text-xs text-[#F2F3F5] placeholder-[#6D717A] transition-colors focus:border-[#5865F2] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[10px] font-medium uppercase tracking-wide text-[#6D717A]">
+                      Quick pick:
+                    </span>
+                    {(existingGroupNames.length > 0
+                      ? existingGroupNames
+                      : [...STARTER_PERSONA_GROUPS]
+                    ).map((chip) => {
+                      const isSelected =
+                        groupName.trim().toLowerCase() === chip.trim().toLowerCase();
+                      return (
+                        <button
+                          key={chip}
+                          type="button"
+                          onClick={() => setGroupName(isSelected ? '' : chip)}
+                          aria-pressed={isSelected}
+                          data-testid={`persona-group-chip-${chip.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}
+                          className={`rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                            isSelected
+                              ? 'border-[#5865F2]/70 bg-[#5865F2]/25 text-[#E0E4FF]'
+                              : 'border-hairline bg-elevated text-[#949BA4] hover:border-[#3A3D45] hover:text-[#F2F3F5]'
+                          }`}
+                        >
+                          {chip}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {/* Gemini Live Voice Picker, Gender Filter & Rapid Auditioning */}
               <div
@@ -2669,6 +2783,37 @@ export function PersonaModal({
                   >
                     <Copy className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
                     <span>Clone</span>
+                  </button>
+                )}
+
+                {editingPersona && !isEditingCustomTemplate && onToggleLockPersona && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleLockPersona(editingPersona, !editingPersona.isLocked)}
+                    data-testid="persona-lock-toggle-button"
+                    aria-pressed={Boolean(editingPersona.isLocked)}
+                    title={
+                      editingPersona.isLocked
+                        ? 'Unlock persona (requires your password)'
+                        : 'Lock persona to protect against accidental delete or reset'
+                    }
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap ${
+                      editingPersona.isLocked
+                        ? 'border-[#5865F2]/60 bg-[#5865F2]/20 text-[#E0E4FF] hover:bg-[#5865F2]/30'
+                        : 'border-hairline bg-elevated text-[#DBDEE1] hover:border-[#5865F2]/45 hover:bg-elevated-2 hover:text-white'
+                    }`}
+                  >
+                    {editingPersona.isLocked ? (
+                      <>
+                        <LockOpen className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
+                        <span>Unlock</span>
+                      </>
+                    ) : (
+                      <>
+                        <Lock className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
+                        <span>Lock</span>
+                      </>
+                    )}
                   </button>
                 )}
               </div>
