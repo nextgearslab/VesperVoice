@@ -1,11 +1,16 @@
 import {
   BarChart3,
+  Check,
   ChevronDown,
   ChevronRight,
   Copy,
+  FolderMinus,
+  FolderPlus,
   Layers,
   Lock,
+  LockOpen,
   LogOut,
+  MoreHorizontal,
   Pencil,
   Pin,
   PinOff,
@@ -14,20 +19,33 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { computeHonestMessageCounts, formatMessageCount } from '../utils/captions';
 import {
   buildSidebarSections,
+  clampContextMenuPosition,
+  computeGroupRenameUpdates,
+  computeUngroupAllUpdates,
+  getGroupQuickPickSuggestions,
   loadCollapsedGroups,
+  PINNED_SECTION_KEY,
   saveCollapsedGroups,
+  UNGROUPED_SECTION_KEY,
 } from '../utils/personaGroups';
+import type { PersonaGroupUpdate } from '../utils/personaGroups';
 import {
   filterPersonasByQuery,
   formatRelativeLastActive,
   resolvePersonaLastActiveMs,
 } from '../utils/personaSorting';
+import {
+  MAX_PERSONA_GROUP_CHARS,
+  normalizePersonaGroupName,
+} from '../utils/personaStorage';
 import type { Persona } from '../utils/personaStorage';
 import {
   computeUnindexedCount,
@@ -59,7 +77,21 @@ interface PersonaSidebarProps {
   onDuplicatePersona: (id: string) => void;
   onDeletePersona: (id: string) => void;
   onTogglePinPersona: (id: string) => void;
+  onToggleLockPersona?: (persona: Persona, nextLocked: boolean) => void;
+  onSetPersonaGroup?: (id: string, groupName: string | null) => void;
+  onBatchUpdatePersonaGroups?: (
+    updates: PersonaGroupUpdate[],
+    summaryLabel?: string
+  ) => void;
+  onOpenGroupOrganizer?: (options?: {
+    initialGroupName?: string | null;
+    mode?: 'assign' | 'sync_members';
+  }) => void;
 }
+
+type ContextMenuState =
+  | { kind: 'persona'; personaId: string; x: number; y: number }
+  | { kind: 'group'; groupKey: string; groupLabel: string; x: number; y: number };
 
 export function PersonaSidebar({
   personas,
@@ -81,6 +113,10 @@ export function PersonaSidebar({
   onDuplicatePersona,
   onDeletePersona,
   onTogglePinPersona,
+  onToggleLockPersona,
+  onSetPersonaGroup,
+  onBatchUpdatePersonaGroups,
+  onOpenGroupOrganizer,
 }: PersonaSidebarProps) {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -89,10 +125,126 @@ export function PersonaSidebar({
   );
   const [newMenuOpen, setNewMenuOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const [inlineNewGroupOpen, setInlineNewGroupOpen] = useState(false);
+  const [inlineNewGroupValue, setInlineNewGroupValue] = useState('');
+  const [inlineRenameOpen, setInlineRenameOpen] = useState(false);
+  const [inlineRenameValue, setInlineRenameValue] = useState('');
+  const [draggedPersonaId, setDraggedPersonaId] = useState<string | null>(null);
+  const [dropTargetKey, setDropTargetKey] = useState<string | null>(null);
   const backdropMouseDownRef = useRef(false);
   const newMenuRef = useRef<HTMLDivElement | null>(null);
+  const contextMenuRef = useRef<HTMLDivElement | null>(null);
+  const navRef = useRef<HTMLElement | null>(null);
+  const inlineInputRef = useRef<HTMLInputElement | null>(null);
   const canDelete = personas.length > 1;
   const showSearch = personas.length > 1;
+
+  const closeContextMenu = useCallback(() => {
+    setContextMenu(null);
+    setMenuPos(null);
+    setInlineNewGroupOpen(false);
+    setInlineNewGroupValue('');
+    setInlineRenameOpen(false);
+    setInlineRenameValue('');
+  }, []);
+
+  const openPersonaContextMenu = useCallback(
+    (event: React.MouseEvent, personaId: string) => {
+      event.preventDefault();
+      event.stopPropagation();
+      setNewMenuOpen(false);
+      setInlineNewGroupOpen(false);
+      setInlineNewGroupValue('');
+      setInlineRenameOpen(false);
+      setInlineRenameValue('');
+      setContextMenu({
+        kind: 'persona',
+        personaId,
+        x: event.clientX,
+        y: event.clientY,
+      });
+    },
+    []
+  );
+
+  const openGroupContextMenu = useCallback(
+    (x: number, y: number, groupKey: string, groupLabel: string) => {
+      setNewMenuOpen(false);
+      setInlineNewGroupOpen(false);
+      setInlineNewGroupValue('');
+      setInlineRenameOpen(false);
+      setInlineRenameValue(groupLabel);
+      setContextMenu({
+        kind: 'group',
+        groupKey,
+        groupLabel,
+        x,
+        y,
+      });
+    },
+    []
+  );
+
+  // Clamp context menu within the viewport (re-measured when menu opens or inline inputs expand)
+  useLayoutEffect(() => {
+    if (!contextMenu) {
+      setMenuPos(null);
+      return;
+    }
+    const el = contextMenuRef.current;
+    const width = el?.offsetWidth || 236;
+    const height = el?.offsetHeight || 320;
+    setMenuPos(
+      clampContextMenuPosition({
+        x: contextMenu.x,
+        y: contextMenu.y,
+        menuWidth: width,
+        menuHeight: height,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        margin: 8,
+      })
+    );
+  }, [contextMenu, inlineNewGroupOpen, inlineRenameOpen, personas.length]);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        contextMenuRef.current &&
+        !contextMenuRef.current.contains(event.target as Node)
+      ) {
+        closeContextMenu();
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeContextMenu();
+      }
+    };
+    const handleWindowResize = () => closeContextMenu();
+    document.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('resize', handleWindowResize);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('resize', handleWindowResize);
+    };
+  }, [closeContextMenu, contextMenu]);
+
+  useEffect(() => {
+    if (inlineNewGroupOpen || inlineRenameOpen) {
+      const timer = window.setTimeout(() => {
+        inlineInputRef.current?.focus();
+        inlineInputRef.current?.select();
+      }, 10);
+      return () => window.clearTimeout(timer);
+    }
+  }, [inlineNewGroupOpen, inlineRenameOpen]);
 
   const activePersona = useMemo(
     () => personas.find((p) => p.id === activePersonaId) ?? personas[0] ?? null,
@@ -146,6 +298,16 @@ export function PersonaSidebar({
     });
   }, [callPersonaId, filteredPersonas, isCallActive, personas]);
 
+  const groupQuickPicks = useMemo(
+    () => getGroupQuickPickSuggestions(personas),
+    [personas]
+  );
+
+  const contextPersona = useMemo(() => {
+    if (!contextMenu || contextMenu.kind !== 'persona') return null;
+    return personas.find((p) => p.id === contextMenu.personaId) ?? null;
+  }, [contextMenu, personas]);
+
   const toggleGroupCollapsed = (groupKey: string) => {
     setCollapsedGroups((prev) => {
       const next = new Set(prev);
@@ -160,11 +322,93 @@ export function PersonaSidebar({
     });
   };
 
+  const migrateCollapsedGroupKey = (oldKey: string, newGroupName: string) => {
+    const oldNorm = oldKey.trim().toLowerCase();
+    const newNorm = newGroupName.trim().toLowerCase();
+    if (!oldNorm || !newNorm || oldNorm === newNorm) return;
+    setCollapsedGroups((prev) => {
+      if (!prev.has(oldNorm)) return prev;
+      const next = new Set(prev);
+      next.delete(oldNorm);
+      next.add(newNorm);
+      saveCollapsedGroups(next);
+      return next;
+    });
+  };
+
+  const handleAssignPersonaGroup = (personaId: string, groupName: string | null) => {
+    const normalized = normalizePersonaGroupName(groupName);
+    if (onSetPersonaGroup) {
+      onSetPersonaGroup(personaId, normalized);
+    } else if (onBatchUpdatePersonaGroups) {
+      onBatchUpdatePersonaGroups(
+        [{ id: personaId, groupName: normalized }],
+        normalized ? `Moved to ${normalized}` : 'Removed from group'
+      );
+    }
+  };
+
+  const handleDragStartPersona = (event: React.DragEvent, personaId: string) => {
+    setDraggedPersonaId(personaId);
+    closeContextMenu();
+    event.dataTransfer.effectAllowed = 'move';
+    try {
+      event.dataTransfer.setData('text/plain', personaId);
+      event.dataTransfer.setData('application/x-vesper-persona', personaId);
+    } catch {
+      // Ignore synthetic dragEvent errors
+    }
+  };
+
+  const handleDragEndPersona = () => {
+    setDraggedPersonaId(null);
+    setDropTargetKey(null);
+  };
+
+  const handleDragOverSection = (event: React.DragEvent, sectionKey: string) => {
+    if (sectionKey === PINNED_SECTION_KEY) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'move';
+    if (dropTargetKey !== sectionKey) {
+      setDropTargetKey(sectionKey);
+    }
+  };
+
+  const handleDragLeaveSection = (event: React.DragEvent, sectionKey: string) => {
+    const nextTarget = event.relatedTarget as Node | null;
+    if (nextTarget && event.currentTarget.contains(nextTarget)) return;
+    if (dropTargetKey === sectionKey) {
+      setDropTargetKey(null);
+    }
+  };
+
+  const handleDropOnSection = (
+    event: React.DragEvent,
+    sectionKind: 'group' | 'ungrouped',
+    sectionLabel: string
+  ) => {
+    event.preventDefault();
+    const transferId =
+      event.dataTransfer.getData('application/x-vesper-persona') ||
+      event.dataTransfer.getData('text/plain');
+    const targetId = transferId || draggedPersonaId;
+    setDropTargetKey(null);
+    setDraggedPersonaId(null);
+    if (!targetId) return;
+    const targetPersona = personas.find((p) => p.id === targetId);
+    if (!targetPersona) return;
+    const nextGroup = sectionKind === 'ungrouped' ? null : sectionLabel;
+    const currentNormalized = normalizePersonaGroupName(targetPersona.groupName);
+    if (currentNormalized === nextGroup) return;
+    handleAssignPersonaGroup(targetPersona.id, nextGroup);
+  };
+
   const renderPersonaRow = (persona: Persona) => {
     const isActive = persona.id === activePersonaId;
     const isLive = isCallActive && (callPersonaId ? persona.id === callPersonaId : isActive);
     const isPinned = Boolean(persona.pinned);
     const isLocked = Boolean(persona.isLocked);
+    const isDragging = draggedPersonaId === persona.id;
     const sidebarNote =
       typeof persona.sidebarNote === 'string' && persona.sidebarNote.trim().length > 0
         ? persona.sidebarNote.trim()
@@ -187,8 +431,14 @@ export function PersonaSidebar({
         data-testid={`persona-item-${persona.id}`}
         data-in-call={isLive ? 'true' : 'false'}
         data-locked={isLocked ? 'true' : 'false'}
+        draggable={!confirmingDelete && sidebarModel.hasAnyGroups}
+        onDragStart={(e) => handleDragStartPersona(e, persona.id)}
+        onDragEnd={handleDragEndPersona}
+        onContextMenu={(e) => openPersonaContextMenu(e, persona.id)}
         title={`${persona.name}${sidebarNote ? ` · ${sidebarNote}` : ''} · ${persona.voiceName} · ${modeLabel}${isLive ? ' · In Call' : ''}${isLocked ? ' · Locked' : ''}`}
-        className={`group relative flex h-[52px] items-center overflow-hidden rounded-xl transition-colors ${
+        className={`group relative flex h-[52px] items-center overflow-hidden rounded-xl transition-[background-color,opacity] ${
+          isDragging ? 'opacity-50' : ''
+        } ${
           isActive
             ? 'bg-elevated text-[#F2F3F5]'
             : isLive
@@ -505,6 +755,25 @@ export function PersonaSidebar({
                     <span className="truncate">Duplicate &ldquo;{activePersona.name}&rdquo;</span>
                   </button>
                 )}
+                {onOpenGroupOrganizer && (
+                  <>
+                    <div className="my-1 border-t border-hairline" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="persona-menu-organize-group"
+                      onClick={() => {
+                        setNewMenuOpen(false);
+                        onOpenGroupOrganizer({ initialGroupName: null, mode: 'assign' });
+                        onCloseMobile();
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-[#E3E5E8] transition-colors hover:bg-white/[0.07] hover:text-white"
+                    >
+                      <FolderPlus className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                      <span>Organize into group...</span>
+                    </button>
+                  </>
+                )}
                 <div className="mt-1 border-t border-hairline px-2.5 pt-1.5 pb-1 text-[10px] leading-snug text-[#6E737E]">
                   Need a clean slate? Use <strong className="text-[#949BA4]">Reset</strong> in the transcript bar to Clear Chat or Full Reset.
                 </div>
@@ -587,6 +856,10 @@ export function PersonaSidebar({
       )}
 
       <nav
+        ref={navRef}
+        onScroll={() => {
+          if (contextMenu) closeContextMenu();
+        }}
         aria-label="Persona switcher"
         className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-2 py-1"
       >
@@ -606,29 +879,100 @@ export function PersonaSidebar({
 
             {sidebarModel.sections.map((section) => {
               const isCollapsed = !isSearching && collapsedGroups.has(section.key);
+              const isDropTarget =
+                section.kind !== 'pinned' && dropTargetKey === section.key;
+              const isNamedGroup = section.kind === 'group';
               return (
                 <div
                   key={section.key}
                   data-testid={`sidebar-section-${section.key}`}
                   className="space-y-0.5"
                 >
-                  <button
-                    type="button"
-                    onClick={() => toggleGroupCollapsed(section.key)}
-                    aria-expanded={!isCollapsed}
-                    data-testid={`sidebar-section-toggle-${section.key}`}
-                    className="flex w-full items-center gap-1 rounded-md px-1.5 py-1 text-left text-[10px] font-semibold tracking-wider text-[#7E8594] uppercase transition-colors hover:bg-white/[0.04] hover:text-[#DBDEE1] focus-visible:outline-2 focus-visible:outline-offset-[-1px] focus-visible:outline-[#5865F2]"
+                  <div
+                    onDragOver={
+                      section.kind !== 'pinned'
+                        ? (e) => handleDragOverSection(e, section.key)
+                        : undefined
+                    }
+                    onDragLeave={
+                      section.kind !== 'pinned'
+                        ? (e) => handleDragLeaveSection(e, section.key)
+                        : undefined
+                    }
+                    onDrop={
+                      section.kind !== 'pinned'
+                        ? (e) =>
+                            handleDropOnSection(
+                              e,
+                              section.kind === 'ungrouped' ? 'ungrouped' : 'group',
+                              section.label
+                            )
+                        : undefined
+                    }
+                    onContextMenu={
+                      isNamedGroup
+                        ? (e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            openGroupContextMenu(
+                              e.clientX,
+                              e.clientY,
+                              section.key,
+                              section.label
+                            );
+                          }
+                        : undefined
+                    }
+                    className={`group/header flex items-center gap-0.5 rounded-md transition-all ${
+                      isDropTarget
+                        ? 'bg-[#5865F2]/20 ring-2 ring-[#5865F2]/80 ring-inset'
+                        : 'hover:bg-white/[0.04]'
+                    }`}
                   >
-                    {isCollapsed ? (
-                      <ChevronRight className="h-3 w-3 shrink-0" aria-hidden="true" />
-                    ) : (
-                      <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    <button
+                      type="button"
+                      onClick={() => toggleGroupCollapsed(section.key)}
+                      aria-expanded={!isCollapsed}
+                      data-testid={`sidebar-section-toggle-${section.key}`}
+                      className={`flex min-w-0 flex-1 items-center gap-1 rounded-md px-1.5 py-1 text-left text-[10px] font-semibold tracking-wider uppercase transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-1px] focus-visible:outline-[#5865F2] ${
+                        isDropTarget
+                          ? 'text-[#DCE1FF]'
+                          : 'text-[#7E8594] hover:text-[#DBDEE1]'
+                      }`}
+                    >
+                      {isCollapsed ? (
+                        <ChevronRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      ) : (
+                        <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      )}
+                      <span className="truncate">{section.label}</span>
+                      <span className="ml-0.5 shrink-0 font-mono text-[10px] font-medium tabular-nums text-[#5D626E]">
+                        {section.personas.length}
+                      </span>
+                    </button>
+
+                    {isNamedGroup && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          openGroupContextMenu(
+                            rect.right,
+                            rect.bottom + 4,
+                            section.key,
+                            section.label
+                          );
+                        }}
+                        aria-label={`Manage group ${section.label}`}
+                        title={`Manage "${section.label}"`}
+                        data-testid={`sidebar-section-menu-${section.key}`}
+                        className="mr-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[#7E8594] opacity-0 transition-opacity hover:bg-white/[0.08] hover:text-[#F2F3F5] group-hover/header:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                      >
+                        <MoreHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
                     )}
-                    <span className="truncate">{section.label}</span>
-                    <span className="ml-0.5 shrink-0 font-mono text-[10px] font-medium tabular-nums text-[#5D626E]">
-                      {section.personas.length}
-                    </span>
-                  </button>
+                  </div>
                   {!isCollapsed && (
                     <div className="space-y-0.5">
                       {section.personas.map(renderPersonaRow)}
@@ -740,6 +1084,387 @@ export function PersonaSidebar({
           </div>
         </div>
       )}
+
+      {/* Viewport-clamped Discord-style Context Menu */}
+      {contextMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={contextMenuRef}
+            role="menu"
+            data-testid={
+              contextMenu.kind === 'persona'
+                ? 'persona-context-menu'
+                : 'group-context-menu'
+            }
+            aria-label={
+              contextMenu.kind === 'persona' && contextPersona
+                ? `Actions for ${contextPersona.name}`
+                : contextMenu.kind === 'group'
+                  ? `Actions for group ${contextMenu.groupLabel}`
+                  : 'Sidebar menu'
+            }
+            style={{
+              left: menuPos?.left ?? contextMenu.x,
+              top: menuPos?.top ?? contextMenu.y,
+            }}
+            className="fixed z-[80] w-60 max-w-[calc(100vw-16px)] max-h-[calc(100dvh-16px)] overflow-y-auto rounded-xl border border-[#2F323C] bg-[#14161B] p-1.5 text-[#E3E5E8] shadow-[0_18px_48px_rgba(0,0,0,0.68)] backdrop-blur-md"
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            {contextMenu.kind === 'persona' && contextPersona && (() => {
+              const currentGroup = normalizePersonaGroupName(contextPersona.groupName);
+              const currentGroupKey = currentGroup ? currentGroup.toLowerCase() : null;
+              const isLocked = Boolean(contextPersona.isLocked);
+              const isPinned = Boolean(contextPersona.pinned);
+              return (
+                <>
+                  <div className="flex items-center gap-2 border-b border-hairline px-2 pt-1 pb-1.5">
+                    <PersonaAvatar
+                      name={contextPersona.name}
+                      avatarColor={contextPersona.avatarColor}
+                      avatarIcon={contextPersona.avatarIcon}
+                      avatarImageUrl={contextPersona.avatarImageUrl}
+                      size="sm"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-xs font-semibold text-[#F2F3F5]">
+                        {contextPersona.name}
+                      </p>
+                      <p className="truncate text-[10px] text-[#7E8594]">
+                        {currentGroup ? `Group: ${currentGroup}` : 'Ungrouped'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Move to Group */}
+                  <div className="px-2 pt-2 pb-1 text-[10px] font-semibold tracking-wider text-[#7E8594] uppercase">
+                    Move to Group
+                  </div>
+                  <div className="space-y-0.5">
+                    {groupQuickPicks.map((group) => {
+                      const isCurrent =
+                        currentGroupKey !== null &&
+                        group.toLowerCase() === currentGroupKey;
+                      return (
+                        <button
+                          key={group}
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            handleAssignPersonaGroup(contextPersona.id, group);
+                            closeContextMenu();
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors ${
+                            isCurrent
+                              ? 'bg-[#5865F2]/20 font-medium text-[#DCE1FF]'
+                              : 'text-[#D3D6DC] hover:bg-white/[0.07] hover:text-white'
+                          }`}
+                        >
+                          <span className="truncate">{group}</span>
+                          {isCurrent && (
+                            <Check className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                          )}
+                        </button>
+                      );
+                    })}
+
+                    {inlineNewGroupOpen ? (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const nextName = normalizePersonaGroupName(inlineNewGroupValue);
+                          if (!nextName) return;
+                          handleAssignPersonaGroup(contextPersona.id, nextName);
+                          closeContextMenu();
+                        }}
+                        className="flex items-center gap-1 px-1 py-1"
+                      >
+                        <input
+                          ref={inlineInputRef}
+                          type="text"
+                          maxLength={MAX_PERSONA_GROUP_CHARS}
+                          value={inlineNewGroupValue}
+                          onChange={(e) => setInlineNewGroupValue(e.target.value)}
+                          placeholder="New group name..."
+                          data-testid="persona-context-new-group-input"
+                          className="h-7 min-w-0 flex-1 rounded-md border border-[#5865F2]/60 bg-canvas px-2 text-xs text-[#F2F3F5] placeholder-[#6E737E] focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          disabled={!normalizePersonaGroupName(inlineNewGroupValue)}
+                          className="inline-flex h-7 shrink-0 items-center justify-center rounded-md bg-[#5865F2] px-2 text-[11px] font-semibold text-white hover:bg-[#4752C4] disabled:opacity-45"
+                        >
+                          Add
+                        </button>
+                      </form>
+                    ) : (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="persona-context-new-group-button"
+                        onClick={() => {
+                          setInlineNewGroupOpen(true);
+                          setInlineNewGroupValue('');
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs font-medium text-[#9BA6FA] transition-colors hover:bg-white/[0.07] hover:text-white"
+                      >
+                        <Plus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>New group...</span>
+                      </button>
+                    )}
+
+                    {currentGroup && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          handleAssignPersonaGroup(contextPersona.id, null);
+                          closeContextMenu();
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[#B5BAC1] transition-colors hover:bg-white/[0.07] hover:text-white"
+                      >
+                        <FolderMinus className="h-3.5 w-3.5 shrink-0 text-[#8B909A]" aria-hidden="true" />
+                        <span>Remove from group</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="my-1.5 border-t border-hairline" />
+
+                  <div className="space-y-0.5">
+                    {onToggleLockPersona && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="persona-context-lock-toggle"
+                        onClick={() => {
+                          closeContextMenu();
+                          onToggleLockPersona(contextPersona, !isLocked);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[#E3E5E8] transition-colors hover:bg-white/[0.07] hover:text-white"
+                      >
+                        {isLocked ? (
+                          <>
+                            <LockOpen className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                            <span>Unlock Persona...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Lock className="h-3.5 w-3.5 shrink-0 text-[#8B909A]" aria-hidden="true" />
+                            <span>Lock Persona</span>
+                          </>
+                        )}
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        closeContextMenu();
+                        onTogglePinPersona(contextPersona.id);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[#E3E5E8] transition-colors hover:bg-white/[0.07] hover:text-white"
+                    >
+                      {isPinned ? (
+                        <>
+                          <PinOff className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                          <span>Unpin</span>
+                        </>
+                      ) : (
+                        <>
+                          <Pin className="h-3.5 w-3.5 shrink-0 text-[#8B909A]" aria-hidden="true" />
+                          <span>Pin</span>
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        closeContextMenu();
+                        onEditPersona(contextPersona);
+                        onCloseMobile();
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[#E3E5E8] transition-colors hover:bg-white/[0.07] hover:text-white"
+                    >
+                      <Pencil className="h-3.5 w-3.5 shrink-0 text-[#8B909A]" aria-hidden="true" />
+                      <span>Customize...</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        closeContextMenu();
+                        onDuplicatePersona(contextPersona.id);
+                        onCloseMobile();
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[#E3E5E8] transition-colors hover:bg-white/[0.07] hover:text-white"
+                    >
+                      <Copy className="h-3.5 w-3.5 shrink-0 text-[#8B909A]" aria-hidden="true" />
+                      <span>Clone</span>
+                    </button>
+                  </div>
+
+                  <div className="my-1.5 border-t border-hairline" />
+
+                  {isLocked ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled
+                      data-testid="persona-context-delete-disabled"
+                      className="flex w-full cursor-not-allowed items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[#6E737E]"
+                    >
+                      <span className="flex items-center gap-2">
+                        <Trash2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>Delete</span>
+                      </span>
+                      <span className="inline-flex items-center gap-1 rounded bg-white/[0.05] px-1.5 py-0.5 text-[10px] font-medium text-[#8B909A]">
+                        <Lock className="h-2.5 w-2.5" aria-hidden="true" />
+                        <span>Locked</span>
+                      </span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={!canDelete}
+                      onClick={() => {
+                        closeContextMenu();
+                        if (canDelete) {
+                          setConfirmDeleteId(contextPersona.id);
+                        }
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs font-medium text-[#F2797D] transition-colors hover:bg-[#3A2023] hover:text-[#FFA3A6] disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      <Trash2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>Delete</span>
+                    </button>
+                  )}
+                </>
+              );
+            })()}
+
+            {contextMenu.kind === 'group' && (
+              <>
+                <div className="border-b border-hairline px-2 pt-1 pb-1.5">
+                  <p className="truncate text-xs font-semibold text-[#F2F3F5]">
+                    {contextMenu.groupLabel}
+                  </p>
+                  <p className="text-[10px] text-[#7E8594]">Group actions</p>
+                </div>
+
+                <div className="mt-1 space-y-0.5">
+                  {inlineRenameOpen ? (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const nextName = normalizePersonaGroupName(inlineRenameValue);
+                        if (!nextName) return;
+                        const updates = computeGroupRenameUpdates(
+                          personas,
+                          contextMenu.groupLabel,
+                          nextName
+                        );
+                        migrateCollapsedGroupKey(contextMenu.groupKey, nextName);
+                        if (updates.length > 0 && onBatchUpdatePersonaGroups) {
+                          onBatchUpdatePersonaGroups(
+                            updates,
+                            `Renamed "${contextMenu.groupLabel}" to "${nextName}"`
+                          );
+                        }
+                        closeContextMenu();
+                      }}
+                      className="flex items-center gap-1 px-1 py-1"
+                    >
+                      <input
+                        ref={inlineInputRef}
+                        type="text"
+                        maxLength={MAX_PERSONA_GROUP_CHARS}
+                        value={inlineRenameValue}
+                        onChange={(e) => setInlineRenameValue(e.target.value)}
+                        placeholder="Group name..."
+                        data-testid="group-context-rename-input"
+                        className="h-7 min-w-0 flex-1 rounded-md border border-[#5865F2]/60 bg-canvas px-2 text-xs text-[#F2F3F5] placeholder-[#6E737E] focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        disabled={!normalizePersonaGroupName(inlineRenameValue)}
+                        className="inline-flex h-7 shrink-0 items-center justify-center rounded-md bg-[#5865F2] px-2 text-[11px] font-semibold text-white hover:bg-[#4752C4] disabled:opacity-45"
+                      >
+                        Save
+                      </button>
+                    </form>
+                  ) : (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="group-context-rename-button"
+                      onClick={() => {
+                        setInlineRenameOpen(true);
+                        setInlineRenameValue(contextMenu.groupLabel);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[#E3E5E8] transition-colors hover:bg-white/[0.07] hover:text-white"
+                    >
+                      <Pencil className="h-3.5 w-3.5 shrink-0 text-[#8B909A]" aria-hidden="true" />
+                      <span>Rename group...</span>
+                    </button>
+                  )}
+
+                  {onOpenGroupOrganizer && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="group-context-manage-members"
+                      onClick={() => {
+                        const groupName = contextMenu.groupLabel;
+                        closeContextMenu();
+                        onOpenGroupOrganizer({
+                          initialGroupName: groupName,
+                          mode: 'sync_members',
+                        });
+                        onCloseMobile();
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[#E3E5E8] transition-colors hover:bg-white/[0.07] hover:text-white"
+                    >
+                      <Users className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                      <span>Add / remove personas...</span>
+                    </button>
+                  )}
+
+                  <div className="my-1 border-t border-hairline" />
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="group-context-ungroup-all"
+                    onClick={() => {
+                      const updates = computeUngroupAllUpdates(
+                        personas,
+                        contextMenu.groupLabel
+                      );
+                      closeContextMenu();
+                      if (updates.length > 0 && onBatchUpdatePersonaGroups) {
+                        onBatchUpdatePersonaGroups(
+                          updates,
+                          `Ungrouped ${updates.length} ${updates.length === 1 ? 'persona' : 'personas'} from "${contextMenu.groupLabel}"`
+                        );
+                      }
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[#F2B8B5] transition-colors hover:bg-[#3A2023] hover:text-white"
+                  >
+                    <FolderMinus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>Ungroup all</span>
+                  </button>
+                </div>
+              </>
+            )}
+          </div>,
+          document.body
+        )}
     </>
   );
 }

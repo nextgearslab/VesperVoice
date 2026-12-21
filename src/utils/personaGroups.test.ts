@@ -5,10 +5,16 @@ import {
   parseAndValidateBackupJson,
 } from './backupTransfer.ts';
 import {
+  applyGroupUpdatesToStore,
   buildSidebarSections,
+  clampContextMenuPosition,
   COLLAPSED_GROUPS_STORAGE_KEY,
   collectUniqueGroupNames,
+  computeBatchGroupAssignmentUpdates,
+  computeGroupRenameUpdates,
+  computeUngroupAllUpdates,
   getGroupQuickPickSuggestions,
+  getOrganizerQuickPickGroups,
   loadCollapsedGroups,
   PINNED_SECTION_KEY,
   saveCollapsedGroups,
@@ -213,4 +219,130 @@ test('backupTransfer round-trips groupName, sidebarNote, and isLocked', () => {
     assert.equal(parsed.personas[0].sidebarNote, 'Comm coach');
     assert.equal(parsed.personas[0].isLocked, true);
   }
+});
+
+test('getOrganizerQuickPickGroups combines starters and existing groups without duplicates', () => {
+  const personas = [
+    makePersona({ id: '1', name: 'A', groupName: 'serious' }),
+    makePersona({ id: '2', name: 'B', groupName: 'Work' }),
+    makePersona({ id: '3', name: 'C', groupName: 'Tests' }),
+  ];
+  assert.deepEqual(getOrganizerQuickPickGroups(personas), [
+    'Serious',
+    'General',
+    'Troll',
+    'Tests',
+    'Work',
+  ]);
+});
+
+test('computeBatchGroupAssignmentUpdates assign mode updates only selected personas', () => {
+  const personas = [
+    makePersona({ id: '1', name: 'A', groupName: 'Serious', isLocked: true }),
+    makePersona({ id: '2', name: 'B', groupName: 'Tests' }),
+    makePersona({ id: '3', name: 'C', groupName: null }),
+  ];
+  const updates = computeBatchGroupAssignmentUpdates(personas, '  Tests  ', ['1', '2', '3']);
+  assert.deepEqual(updates, [
+    { id: '1', groupName: 'Tests' },
+    { id: '3', groupName: 'Tests' },
+  ]);
+  for (const update of updates) {
+    assert.equal('isLocked' in update, false);
+  }
+});
+
+test('computeBatchGroupAssignmentUpdates sync_members mode ungroups unchecked former members and supports rename', () => {
+  const personas = [
+    makePersona({ id: '1', name: 'A', groupName: 'Tests', isLocked: true }),
+    makePersona({ id: '2', name: 'B', groupName: 'tests' }),
+    makePersona({ id: '3', name: 'C', groupName: 'Serious' }),
+    makePersona({ id: '4', name: 'D', groupName: null }),
+  ];
+  const updates = computeBatchGroupAssignmentUpdates(personas, 'QA Bots', ['1', '4'], {
+    mode: 'sync_members',
+    originalGroupName: 'Tests',
+  });
+  assert.deepEqual(updates, [
+    { id: '1', groupName: 'QA Bots' },
+    { id: '2', groupName: null },
+    { id: '4', groupName: 'QA Bots' },
+  ]);
+});
+
+test('computeGroupRenameUpdates renames case-insensitive matches and supports casing-only updates', () => {
+  const personas = [
+    makePersona({ id: '1', name: 'A', groupName: 'tests' }),
+    makePersona({ id: '2', name: 'B', groupName: 'Tests' }),
+    makePersona({ id: '3', name: 'C', groupName: 'Serious' }),
+  ];
+  assert.deepEqual(computeGroupRenameUpdates(personas, 'tests', 'Tests'), [
+    { id: '1', groupName: 'Tests' },
+  ]);
+  assert.deepEqual(computeGroupRenameUpdates(personas, 'Tests', 'QA'), [
+    { id: '1', groupName: 'QA' },
+    { id: '2', groupName: 'QA' },
+  ]);
+  assert.deepEqual(computeGroupRenameUpdates(personas, 'Tests', '   '), []);
+});
+
+test('computeUngroupAllUpdates clears matching groupName without touching others', () => {
+  const personas = [
+    makePersona({ id: '1', name: 'A', groupName: 'Tests', isLocked: true }),
+    makePersona({ id: '2', name: 'B', groupName: 'tests' }),
+    makePersona({ id: '3', name: 'C', groupName: 'Serious' }),
+  ];
+  assert.deepEqual(computeUngroupAllUpdates(personas, 'TESTS'), [
+    { id: '1', groupName: null },
+    { id: '2', groupName: null },
+  ]);
+});
+
+test('applyGroupUpdatesToStore updates groups in batch and never unsets isLocked', () => {
+  const initialState = {
+    personas: [
+      makePersona({ id: '1', name: 'Maya', groupName: 'Serious', isLocked: true }),
+      makePersona({ id: '2', name: 'Tester', groupName: null, isLocked: false }),
+      makePersona({ id: '3', name: 'Kai', groupName: 'Troll', isLocked: true }),
+    ],
+    activePersonaId: '1',
+  };
+  const next = applyGroupUpdatesToStore(initialState, [
+    { id: '1', groupName: null },
+    { id: '2', groupName: 'Tests' },
+    { id: '3', groupName: 'Serious' },
+  ]);
+  assert.equal(next.personas[0].groupName, undefined);
+  assert.equal(next.personas[0].isLocked, true);
+  assert.equal(next.personas[1].groupName, 'Tests');
+  assert.equal(Boolean(next.personas[1].isLocked), false);
+  assert.equal(next.personas[2].groupName, 'Serious');
+  assert.equal(next.personas[2].isLocked, true);
+});
+
+test('clampContextMenuPosition clamps bottom/right overflow and respects margins', () => {
+  assert.deepEqual(
+    clampContextMenuPosition({
+      x: 1200,
+      y: 780,
+      menuWidth: 230,
+      menuHeight: 360,
+      viewportWidth: 1280,
+      viewportHeight: 800,
+      margin: 8,
+    }),
+    { left: 1042, top: 432 }
+  );
+  assert.deepEqual(
+    clampContextMenuPosition({
+      x: -20,
+      y: -10,
+      menuWidth: 230,
+      menuHeight: 360,
+      viewportWidth: 360,
+      viewportHeight: 740,
+      margin: 8,
+    }),
+    { left: 8, top: 8 }
+  );
 });

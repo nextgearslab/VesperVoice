@@ -2,8 +2,9 @@ import { sortPersonasForSidebar } from './personaSorting.ts';
 import {
   normalizePersonaGroupName,
   STARTER_PERSONA_GROUPS,
+  updatePersonaInStore,
 } from './personaStorage.ts';
-import type { Persona } from './personaStorage.ts';
+import type { Persona, PersonaStoreState } from './personaStorage.ts';
 import type { StorageLike } from './settingsStorage.ts';
 
 export const COLLAPSED_GROUPS_STORAGE_KEY = 'vesper_collapsed_persona_groups_v1';
@@ -220,5 +221,167 @@ export function buildSidebarSections<T extends Persona>(
     activeCallPersona,
     sections,
     flatPersonas: sorted,
+  };
+}
+
+export interface PersonaGroupUpdate {
+  id: string;
+  groupName: string | null;
+}
+
+/**
+ * Returns quick-pick chips for `GroupOrganizerModal`:
+ * combines starter suggestions (`Serious`, `General`, `Troll`, `Tests`)
+ * with any existing unique group names (deduplicated case-insensitively).
+ */
+export function getOrganizerQuickPickGroups(
+  personas: readonly Pick<Persona, 'groupName'>[]
+): string[] {
+  const byLower = new Map<string, string>();
+  for (const starter of STARTER_PERSONA_GROUPS) {
+    byLower.set(starter.toLowerCase(), starter);
+  }
+  for (const existing of collectUniqueGroupNames(personas)) {
+    const key = existing.toLowerCase();
+    if (!byLower.has(key)) {
+      byLower.set(key, existing);
+    }
+  }
+  return Array.from(byLower.values());
+}
+
+/**
+ * Computes minimal `{ id, groupName }` updates for batch group assignment.
+ * - `mode: 'assign'` (default): assigns `targetGroupName` to every selected persona whose group differs.
+ *   Unselected personas are never touched.
+ * - `mode: 'sync_members'`: assigns `targetGroupName` to every selected persona, AND clears
+ *   `groupName` to `null` for personas previously in `originalGroupName` (defaults to `targetGroupName`)
+ *   that were unchecked.
+ * Never includes `isLocked` in the returned patch objects.
+ */
+export function computeBatchGroupAssignmentUpdates(
+  personas: readonly Pick<Persona, 'id' | 'groupName'>[],
+  targetGroupName: string | null,
+  selectedIds: Iterable<string>,
+  options: {
+    mode?: 'assign' | 'sync_members';
+    originalGroupName?: string | null;
+  } = {}
+): PersonaGroupUpdate[] {
+  const normalizedTarget = normalizePersonaGroupName(targetGroupName);
+  const selectedSet = new Set(selectedIds);
+  const mode = options.mode ?? 'assign';
+  const compareOriginal = normalizePersonaGroupName(
+    options.originalGroupName !== undefined ? options.originalGroupName : targetGroupName
+  );
+  const compareOriginalKey = compareOriginal ? compareOriginal.toLowerCase() : null;
+
+  const updates: PersonaGroupUpdate[] = [];
+  for (const persona of personas) {
+    const currentNormalized = normalizePersonaGroupName(persona.groupName);
+    const currentKey = currentNormalized ? currentNormalized.toLowerCase() : null;
+
+    if (selectedSet.has(persona.id)) {
+      if (currentNormalized !== normalizedTarget) {
+        updates.push({ id: persona.id, groupName: normalizedTarget });
+      }
+      continue;
+    }
+
+    if (
+      mode === 'sync_members' &&
+      compareOriginalKey !== null &&
+      currentKey === compareOriginalKey
+    ) {
+      updates.push({ id: persona.id, groupName: null });
+    }
+  }
+  return updates;
+}
+
+/**
+ * Computes `{ id, groupName }` updates to rename a group case-insensitively across all matching personas.
+ * Passing an empty/null `nextGroupName` returns an empty list (use `computeUngroupAllUpdates` to clear).
+ */
+export function computeGroupRenameUpdates(
+  personas: readonly Pick<Persona, 'id' | 'groupName'>[],
+  currentGroupName: string,
+  nextGroupName: string | null
+): PersonaGroupUpdate[] {
+  const normalizedCurrent = normalizePersonaGroupName(currentGroupName);
+  const normalizedNext = normalizePersonaGroupName(nextGroupName);
+  if (!normalizedCurrent || !normalizedNext) return [];
+
+  const currentKey = normalizedCurrent.toLowerCase();
+  const updates: PersonaGroupUpdate[] = [];
+  for (const persona of personas) {
+    const personaGroup = normalizePersonaGroupName(persona.groupName);
+    if (!personaGroup || personaGroup.toLowerCase() !== currentKey) continue;
+    if (personaGroup !== normalizedNext) {
+      updates.push({ id: persona.id, groupName: normalizedNext });
+    }
+  }
+  return updates;
+}
+
+/**
+ * Computes `{ id, groupName: null }` updates to ungroup every persona in the given group.
+ * Never deletes any persona and never touches `isLocked`.
+ */
+export function computeUngroupAllUpdates(
+  personas: readonly Pick<Persona, 'id' | 'groupName'>[],
+  groupName: string
+): PersonaGroupUpdate[] {
+  const normalizedTarget = normalizePersonaGroupName(groupName);
+  if (!normalizedTarget) return [];
+  const targetKey = normalizedTarget.toLowerCase();
+
+  const updates: PersonaGroupUpdate[] = [];
+  for (const persona of personas) {
+    const personaGroup = normalizePersonaGroupName(persona.groupName);
+    if (personaGroup && personaGroup.toLowerCase() === targetKey) {
+      updates.push({ id: persona.id, groupName: null });
+    }
+  }
+  return updates;
+}
+
+/**
+ * Applies a batch of `{ id, groupName }` updates to the persona store
+ * while strictly preserving `isLocked` and every other field on all personas.
+ */
+export function applyGroupUpdatesToStore(
+  state: PersonaStoreState,
+  updates: readonly PersonaGroupUpdate[]
+): PersonaStoreState {
+  if (updates.length === 0) return state;
+  let nextState = state;
+  for (const update of updates) {
+    nextState = updatePersonaInStore(nextState, update.id, {
+      groupName: update.groupName,
+    });
+  }
+  return nextState;
+}
+
+/**
+ * Clamps a floating context menu's top-left coordinates within the viewport
+ * so it never clips off the bottom, top, left, or right edges.
+ */
+export function clampContextMenuPosition(params: {
+  x: number;
+  y: number;
+  menuWidth: number;
+  menuHeight: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  margin?: number;
+}): { left: number; top: number } {
+  const margin = params.margin ?? 8;
+  const maxLeft = Math.max(margin, params.viewportWidth - params.menuWidth - margin);
+  const maxTop = Math.max(margin, params.viewportHeight - params.menuHeight - margin);
+  return {
+    left: Math.min(Math.max(margin, params.x), maxLeft),
+    top: Math.min(Math.max(margin, params.y), maxTop),
   };
 }

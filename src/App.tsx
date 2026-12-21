@@ -40,6 +40,7 @@ import { AdminModal } from './components/AdminModal';
 import { AuthScreen } from './components/AuthScreen';
 import { CallPopoutPanel } from './components/CallPopoutPanel';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
+import { GroupOrganizerModal } from './components/GroupOrganizerModal';
 import type { MessageSearchResultItem } from './utils/messageSearch';
 import { LiveCaptions } from './components/LiveCaptions';
 import type { JumpHighlightTarget, StagedTextChatImage } from './components/LiveCaptions';
@@ -191,7 +192,11 @@ import {
   formatPersonaMarkdownExport,
   sanitizeMarkdownExportFilename,
 } from './utils/markdownExport';
-import { collectUniqueGroupNames } from './utils/personaGroups';
+import {
+  applyGroupUpdatesToStore,
+  collectUniqueGroupNames,
+} from './utils/personaGroups';
+import type { PersonaGroupUpdate } from './utils/personaGroups';
 import {
   buildClonedPersona,
   buildUniqueCloneName,
@@ -483,6 +488,11 @@ export default function App() {
     editing: Persona | null;
     initialTab?: 'custom' | 'templates';
   }>({ open: false, editing: null });
+  const [groupOrganizerState, setGroupOrganizerState] = useState<{
+    open: boolean;
+    initialGroupName: string | null;
+    mode: 'assign' | 'sync_members';
+  }>({ open: false, initialGroupName: null, mode: 'assign' });
   const [passwordConfirmState, setPasswordConfirmState] = useState<{
     open: boolean;
     action: 'delete_persona' | 'clear_chat' | 'full_reset' | 'unlock_persona';
@@ -2703,6 +2713,53 @@ export default function App() {
       }
     },
     [authEnabled, authUser, dbHydrated]
+  );
+
+  const handleSetPersonaGroup = useCallback(
+    (id: string, groupName: string | null) => {
+      const target = personaStoreRef.current.personas.find((p) => p.id === id);
+      if (!target) return;
+      // Only send groupName so isLocked is never touched or accidentally unset.
+      setPersonaStore((prev) => updatePersonaInStore(prev, id, { groupName }));
+      setPersonaModalState((prev) =>
+        prev.editing && prev.editing.id === id
+          ? { ...prev, editing: { ...prev.editing, groupName: groupName ?? undefined } }
+          : prev
+      );
+      if (authEnabled && authUser && dbHydrated) {
+        void updateDbPersona(id, { groupName }).catch(() => {});
+      }
+      showToast(
+        groupName
+          ? `Moved ${target.name} to "${groupName}".`
+          : `Removed ${target.name} from group.`
+      );
+    },
+    [authEnabled, authUser, dbHydrated, showToast]
+  );
+
+  const handleBatchUpdatePersonaGroups = useCallback(
+    (updates: PersonaGroupUpdate[], summaryLabel?: string) => {
+      if (updates.length === 0) return;
+      const updateMap = new Map(updates.map((u) => [u.id, u.groupName]));
+      // Batch update only groupName so isLocked is strictly preserved on every persona.
+      setPersonaStore((prev) => applyGroupUpdatesToStore(prev, updates));
+      setPersonaModalState((prev) => {
+        if (!prev.editing || !updateMap.has(prev.editing.id)) return prev;
+        const nextGroup = updateMap.get(prev.editing.id) ?? undefined;
+        return { ...prev, editing: { ...prev.editing, groupName: nextGroup } };
+      });
+      if (authEnabled && authUser && dbHydrated) {
+        for (const update of updates) {
+          void updateDbPersona(update.id, { groupName: update.groupName }).catch(() => {});
+        }
+      }
+      showToast(
+        summaryLabel ??
+          `Updated group for ${updates.length} ${updates.length === 1 ? 'persona' : 'personas'}.`
+      );
+    },
+    [authEnabled, authUser, dbHydrated, showToast]
   );
 
   const handleQuickSwitchMode = useCallback(
@@ -5140,6 +5197,16 @@ export default function App() {
         onDuplicatePersona={handleDuplicatePersona}
         onDeletePersona={handleDeletePersona}
         onTogglePinPersona={handleTogglePinPersona}
+        onToggleLockPersona={handleToggleLockPersona}
+        onSetPersonaGroup={handleSetPersonaGroup}
+        onBatchUpdatePersonaGroups={handleBatchUpdatePersonaGroups}
+        onOpenGroupOrganizer={(options) =>
+          setGroupOrganizerState({
+            open: true,
+            initialGroupName: options?.initialGroupName ?? null,
+            mode: options?.mode ?? 'assign',
+          })
+        }
       />
 
       <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
@@ -6206,6 +6273,24 @@ export default function App() {
         onExportMarkdown={handleExportPersonaMarkdown}
         onClonePersona={handleClonePersona}
         onNotifyToast={showToast}
+      />
+
+      <GroupOrganizerModal
+        isOpen={groupOrganizerState.open}
+        personas={personaStore.personas}
+        initialGroupName={groupOrganizerState.initialGroupName}
+        mode={groupOrganizerState.mode}
+        onApply={(updates, groupName) =>
+          handleBatchUpdatePersonaGroups(
+            updates,
+            groupName
+              ? `Updated ${updates.length} ${updates.length === 1 ? 'persona' : 'personas'} for "${groupName}".`
+              : `Updated ${updates.length} ${updates.length === 1 ? 'persona' : 'personas'}.`
+          )
+        }
+        onClose={() =>
+          setGroupOrganizerState({ open: false, initialGroupName: null, mode: 'assign' })
+        }
       />
 
       <PasswordConfirmModal
