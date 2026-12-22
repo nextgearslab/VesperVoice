@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef } from 'react';
 import type { CallStatus } from './useLiveVoiceCall';
 import { isDividerEntry } from '../utils/captions';
 import type { CaptionEntry } from '../utils/captions';
+import { createCallHeartbeatTracker } from '../utils/callHeartbeat';
+import type { CallHeartbeatTracker } from '../utils/callHeartbeat';
 import type { PersonaMode } from '../utils/personaStorage';
 import {
   endDbUsageSession,
@@ -9,7 +11,6 @@ import {
   startDbUsageSession,
 } from '../utils/syncClient';
 import {
-  computeElapsedSeconds,
   detectClientDeviceType,
   latchVisionUsageFlags,
   nextUsageAction,
@@ -23,6 +24,7 @@ interface ActiveUsageSession {
   id: string | null;
   personaId: string;
   startedAtMs: number;
+  heartbeat: CallHeartbeatTracker;
   startPromise: Promise<string | null>;
   ending: boolean;
   baselineCaptionIds: Set<string>;
@@ -123,6 +125,19 @@ export function useUsageSessionTracker({
     (keepalive = false) => {
       const current = sessionRef.current;
       if (!current || current.ending || !current.id) return;
+      const isHidden =
+        typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      const beat = current.heartbeat.tick(Date.now(), isHidden);
+      if (beat.sleepDetected) {
+        current.ending = true;
+        sessionRef.current = null;
+        const counters = buildTelemetrySnapshot(current);
+        void endDbUsageSession(current.id, beat.activeDurationSeconds, counters, {
+          keepalive,
+          endedAtMs: beat.endedAtMs,
+        }).catch(() => {});
+        return;
+      }
       current.pendingImmediateFlush = false;
       const counters = buildTelemetrySnapshot(current);
       void heartbeatDbUsageSession(current.id, counters, { keepalive }).catch(() => {});
@@ -137,19 +152,22 @@ export function useUsageSessionTracker({
       current.ending = true;
       sessionRef.current = null;
 
-      const elapsedSec = computeElapsedSeconds(current.startedAtMs);
+      const isHidden =
+        typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      const finalized = current.heartbeat.finalize(Date.now(), isHidden);
+      const elapsedSec = finalized.activeDurationSeconds;
       const counters = buildTelemetrySnapshot(current);
+      const endOpts = { ...options, endedAtMs: finalized.endedAtMs };
       if (current.id) {
-        void endDbUsageSession(current.id, elapsedSec, counters, options).catch(() => {});
+        void endDbUsageSession(current.id, elapsedSec, counters, endOpts).catch(() => {});
         return;
       }
 
       // Start request is still in flight — wait for it to resolve, then close it cleanly.
       void current.startPromise.then((resolvedId) => {
         if (!resolvedId) return;
-        const finalElapsedSec = computeElapsedSeconds(current.startedAtMs);
         const finalCounters = buildTelemetrySnapshot(current);
-        void endDbUsageSession(resolvedId, finalElapsedSec, finalCounters, options).catch(() => {});
+        void endDbUsageSession(resolvedId, elapsedSec, finalCounters, endOpts).catch(() => {});
       });
     },
     [buildTelemetrySnapshot]
@@ -184,6 +202,7 @@ export function useUsageSessionTracker({
         id: null,
         personaId,
         startedAtMs,
+        heartbeat: createCallHeartbeatTracker(startedAtMs),
         startPromise: Promise.resolve(null),
         ending: false,
         baselineCaptionIds: new Set(captionsRef.current.map((c) => c.id)),
@@ -276,8 +295,14 @@ export function useUsageSessionTracker({
     }, USAGE_HEARTBEAT_MS);
 
     const handleVisibilityChange = () => {
+      const current = sessionRef.current;
+      if (!current || current.ending) return;
       if (document.visibilityState === 'hidden') {
+        current.heartbeat.markHidden();
         sendHeartbeat(true);
+      } else {
+        // Immediate sleep-gap check on wake/focus back before next interval tick
+        sendHeartbeat(false);
       }
     };
 

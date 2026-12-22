@@ -14,6 +14,11 @@ import {
 import type { ActivityEvent, ActivityEventKind } from '../utils/activityLog';
 import { formatShortMicName } from '../utils/audioDevices';
 import {
+  CALL_HEARTBEAT_INTERVAL_MS,
+  createCallHeartbeatTracker,
+} from '../utils/callHeartbeat';
+import type { CallHeartbeatTracker } from '../utils/callHeartbeat';
+import {
   classifyMicHealthEvent,
   OS_MUTE_DEBOUNCE_MS,
   resolvePreferredReconnectDeviceId,
@@ -411,6 +416,9 @@ export function useLiveVoiceCall({
   const callActiveRef = useRef(false);
   const hasPlayedJoinChimeRef = useRef(false);
   const connectedAtMsRef = useRef<number | null>(null);
+  const callHeartbeatRef = useRef<CallHeartbeatTracker | null>(null);
+  const sleepHeartbeatTimerRef = useRef<number | null>(null);
+  const sleepVisibilityCleanupRef = useRef<(() => void) | null>(null);
   const callPersonaIdRef = useRef<string | null>(null);
   const userEndedRef = useRef(false);
   const isMutedRef = useRef(pushToTalkEnabled);
@@ -1104,6 +1112,14 @@ export function useLiveVoiceCall({
       window.clearInterval(telemetryTickTimerRef.current);
       telemetryTickTimerRef.current = null;
     }
+    if (sleepHeartbeatTimerRef.current !== null) {
+      window.clearInterval(sleepHeartbeatTimerRef.current);
+      sleepHeartbeatTimerRef.current = null;
+    }
+    if (sleepVisibilityCleanupRef.current) {
+      sleepVisibilityCleanupRef.current();
+      sleepVisibilityCleanupRef.current = null;
+    }
     if (muteKeepaliveTimerRef.current !== null) {
       window.clearInterval(muteKeepaliveTimerRef.current);
       muteKeepaliveTimerRef.current = null;
@@ -1144,21 +1160,30 @@ export function useLiveVoiceCall({
       const wasConnected = hasPlayedJoinChimeRef.current || connectedAtMsRef.current !== null;
       const endedPersonaId = callPersonaIdRef.current;
       const connectedAtMs = connectedAtMsRef.current;
+      const heartbeat = callHeartbeatRef.current;
       userEndedRef.current = true;
       callActiveRef.current = false;
       callPersonaIdRef.current = null;
       wsReconnectAttemptsRef.current = 0;
       hasPlayedJoinChimeRef.current = false;
       connectedAtMsRef.current = null;
+      callHeartbeatRef.current = null;
       cameoContinuityPromiseRef.current = null;
       sessionCameoContinuityRef.current = '';
 
       if (recordEndedDivider && wasActive && wasConnected && endedPersonaId) {
         const now = Date.now();
-        const elapsedSec =
-          connectedAtMs !== null ? Math.max(0, Math.floor((now - connectedAtMs) / 1000)) : 0;
+        const isHidden =
+          typeof document !== 'undefined' && document.visibilityState === 'hidden';
+        const finalized = heartbeat?.finalize(now, isHidden) ?? null;
+        const elapsedSec = finalized
+          ? finalized.activeDurationSeconds
+          : connectedAtMs !== null
+            ? Math.max(0, Math.floor((now - connectedAtMs) / 1000))
+            : 0;
+        const dividerTs = finalized ? finalized.endedAtMs : now;
         onUpdateCaptionsRef.current(endedPersonaId, (prev) =>
-          appendCallEndedDivider(prev, elapsedSec, now)
+          appendCallEndedDivider(prev, elapsedSec, dividerTs)
         );
       }
       pendingGroundedRef.current = false;
@@ -1414,7 +1439,9 @@ export function useLiveVoiceCall({
               );
 
               if (connectedAtMsRef.current === null) {
-                connectedAtMsRef.current = Date.now();
+                const nowMs = Date.now();
+                connectedAtMsRef.current = nowMs;
+                callHeartbeatRef.current = createCallHeartbeatTracker(nowMs);
               }
               if (!hasPlayedJoinChimeRef.current) {
                 hasPlayedJoinChimeRef.current = true;
@@ -1848,6 +1875,7 @@ export function useLiveVoiceCall({
     lastServerPacketAtRef.current = null;
     hasPlayedJoinChimeRef.current = false;
     connectedAtMsRef.current = null;
+    callHeartbeatRef.current = null;
     userEndedRef.current = false;
     callActiveRef.current = true;
     callPersonaIdRef.current = persona.id;
@@ -1970,8 +1998,53 @@ export function useLiveVoiceCall({
 
     stopTimers();
     durationTimerRef.current = window.setInterval(() => {
-      setDurationSeconds((sec) => sec + 1);
+      const tracker = callHeartbeatRef.current;
+      if (tracker) {
+        const isHidden =
+          typeof document !== 'undefined' && document.visibilityState === 'hidden';
+        setDurationSeconds(tracker.getActiveSeconds(Date.now(), isHidden));
+      } else {
+        setDurationSeconds((sec) => sec + 1);
+      }
     }, 1000);
+
+    const runSleepCheck = () => {
+      if (!callActiveRef.current) return;
+      const tracker = callHeartbeatRef.current;
+      if (!tracker) return;
+      const isHidden =
+        typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      const res = tracker.tick(Date.now(), isHidden);
+      if (res.sleepDetected) {
+        const gapMins = Math.max(1, Math.round(res.gapMs / 60_000));
+        logActivityEvent(
+          'connection',
+          `Call ended automatically after device sleep (~${gapMins}m gap)`
+        );
+        pushNotice({
+          title: 'Call ended after sleep',
+          detail: `Paused while your device was asleep (~${gapMins}m). Active duration kept accurately.`,
+          severity: 'warning',
+        });
+        teardownCall(false, false, true);
+      }
+    };
+
+    sleepHeartbeatTimerRef.current = window.setInterval(runSleepCheck, CALL_HEARTBEAT_INTERVAL_MS);
+
+    const handleVisibilityChange = () => {
+      const tracker = callHeartbeatRef.current;
+      if (!tracker || !callActiveRef.current) return;
+      if (document.visibilityState === 'hidden') {
+        tracker.markHidden();
+      } else {
+        runSleepCheck();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    sleepVisibilityCleanupRef.current = () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
 
     // Live 250ms telemetry ticker for "Waiting on Google... (Xs)" & "Last server packet: Xs ago"
     telemetryTickTimerRef.current = window.setInterval(() => {

@@ -1156,6 +1156,8 @@ export default function App() {
   const micHealth = isDuplexMode ? duplexCall.micHealth : liveCall.micHealth;
   const isReconnectingMic = isDuplexMode ? duplexCall.isReconnectingMic : liveCall.isReconnectingMic;
   const durationSeconds = isDuplexMode ? duplexCall.durationSeconds : liveCall.durationSeconds;
+  const durationSecondsRef = useRef(durationSeconds);
+  durationSecondsRef.current = durationSeconds;
   const loadingMemoryLines = isDuplexMode ? 0 : liveCall.loadingMemoryLines;
   const thinkingElapsedSec = isDuplexMode ? 0 : liveCall.thinkingElapsedSec;
   const waitingOnGoogleSec = isDuplexMode ? null : liveCall.waitingOnGoogleSec;
@@ -1500,7 +1502,7 @@ export default function App() {
         return;
       }
 
-      const elapsedSec = Math.max(1, Math.round((Date.now() - snapshot.startedAtMs) / 1000));
+      const elapsedSec = Math.max(1, Math.round(durationSecondsRef.current));
       const existingTimer = postCallConsolidationTimersRef.current.get(snapshot.personaId);
       if (existingTimer !== undefined) {
         window.clearTimeout(existingTimer);
@@ -1607,7 +1609,7 @@ export default function App() {
               MID_CALL_CHECKPOINT_TURNS
           ) {
             snapshot.lastCheckpointTurnCount = finalizedNewTurns.length;
-            const elapsedSec = Math.max(1, Math.round((Date.now() - snapshot.startedAtMs) / 1000));
+            const elapsedSec = Math.max(1, Math.round(durationSecondsRef.current));
             void runMemoryConsolidation(snapshot.personaId, {
               trigger: 'checkpoint',
               transcriptOverride: finalizedNewTurns.slice(-MAX_CONSOLIDATION_TRANSCRIPT_LINES),

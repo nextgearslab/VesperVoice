@@ -125,6 +125,7 @@ import type {
   HourlyActivityInput,
   ModelStatBreakdown,
   PersonaStatBreakdown,
+  RecentCallSession,
   RollupActivityInput,
   StatsTimeframe,
 } from '../utils/statsHelpers.ts';
@@ -181,8 +182,10 @@ import {
   sanitizeUsageTelemetryCounters,
 } from '../utils/usageTracking.ts';
 import {
+  MAX_USAGE_SESSION_SECONDS,
   reconcileStaleUsageSessions,
   resolveSafePostgresTimeZone,
+  SLEEP_STALE_USAGE_SESSION_SECONDS,
   USAGE_EFFECTIVE_SECONDS_SQL,
   USAGE_ELAPSED_SQL,
 } from './usageSessions.ts';
@@ -5331,6 +5334,30 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
     try {
       const pool = getPool();
+      // If the session already went stale (e.g. PC woke from sleep/hibernate before the client timer),
+      // close it at `last_seen_at` instead of overwriting `last_seen_at = NOW()` and inflating duration.
+      const staleClosed = await pool.query(
+        `UPDATE usage_sessions
+         SET ended_at = last_seen_at,
+             duration_seconds = GREATEST(
+               duration_seconds,
+               LEAST(
+                 ${MAX_USAGE_SESSION_SECONDS},
+                 GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (last_seen_at - started_at))))::int
+               )
+             )
+         WHERE id = $1
+           AND user_id = $2
+           AND ended_at IS NULL
+           AND last_seen_at IS NOT NULL
+           AND last_seen_at < NOW() - INTERVAL '${SLEEP_STALE_USAGE_SESSION_SECONDS} seconds'`,
+        [sessionId, auth.userId]
+      );
+      if ((staleClosed.rowCount ?? 0) > 0) {
+        res.json({ ok: true, staleClosed: true });
+        return;
+      }
+
       // Server-authoritative elapsed time from started_at + monotonic telemetry counters.
       await pool.query(
         `UPDATE usage_sessions
@@ -5343,7 +5370,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              camera_used = camera_used OR $7,
              reconnect_count = GREATEST(reconnect_count, $8),
              model = COALESCE($9, model)
-         WHERE id = $1 AND user_id = $2 AND ended_at IS NULL`,
+         WHERE id = $1
+           AND user_id = $2
+           AND ended_at IS NULL
+           AND (last_seen_at IS NULL OR last_seen_at >= NOW() - INTERVAL '${SLEEP_STALE_USAGE_SESSION_SECONDS} seconds')`,
         [
           sessionId,
           auth.userId,
@@ -5373,29 +5403,59 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       return;
     }
 
-    const counters = sanitizeUsageTelemetryCounters(req.body);
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const rawEndedAtMs = Number(body.endedAtMs);
+    const clientEndedAtIso =
+      Number.isFinite(rawEndedAtMs) && rawEndedAtMs > 0
+        ? new Date(Math.min(Date.now(), Math.round(rawEndedAtMs))).toISOString()
+        : null;
+    const counters = sanitizeUsageTelemetryCounters(body);
 
     try {
       const pool = getPool();
-      // Idempotent close: duration is computed server-side from started_at (NOW() - started_at),
-      // and never decreases below the last heartbeat value. A second /end is a no-op.
+      // Idempotent close (`AND ended_at IS NULL`):
+      // - Stale sessions (sleep/hibernate gap > SLEEP_STALE_USAGE_SESSION_SECONDS) close at `last_seen_at`.
+      // - Fresh sessions honor an optional client `endedAtMs` bounded to [GREATEST(started_at, last_seen_at), NOW()].
+      // - `duration_seconds` is computed strictly from `chosen_ended_at - started_at` (never `NOW() - started_at`
+      //   when `ended_at` was clamped!).
       await pool.query(
-        `UPDATE usage_sessions
-         SET ended_at = NOW(),
-             last_seen_at = NOW(),
+        `WITH target AS (
+           SELECT
+             id,
+             started_at,
+             CASE
+               WHEN last_seen_at IS NOT NULL
+                 AND last_seen_at < NOW() - INTERVAL '${SLEEP_STALE_USAGE_SESSION_SECONDS} seconds'
+                 THEN last_seen_at
+               WHEN $10::timestamptz IS NOT NULL
+                 AND $10::timestamptz >= started_at
+                 AND $10::timestamptz <= NOW()
+                 THEN GREATEST(COALESCE(last_seen_at, started_at), $10::timestamptz)
+               ELSE NOW()
+             END AS chosen_ended_at
+           FROM usage_sessions
+           WHERE id = $1 AND user_id = $2 AND ended_at IS NULL
+         )
+         UPDATE usage_sessions us
+         SET ended_at = t.chosen_ended_at,
+             last_seen_at = t.chosen_ended_at,
              duration_seconds = GREATEST(
-               duration_seconds,
-               ${USAGE_ELAPSED_SQL},
-               CASE WHEN NOW() > started_at THEN 1 ELSE 0 END
+               us.duration_seconds,
+               LEAST(
+                 GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (t.chosen_ended_at - t.started_at))))::int,
+                 ${MAX_USAGE_SESSION_SECONDS}
+               ),
+               CASE WHEN t.chosen_ended_at > t.started_at THEN 1 ELSE 0 END
              ),
-             user_turns = GREATEST(user_turns, $3),
-             ai_turns = GREATEST(ai_turns, $4),
-             images_sent = GREATEST(images_sent, $5),
-             screen_watch_used = screen_watch_used OR $6,
-             camera_used = camera_used OR $7,
-             reconnect_count = GREATEST(reconnect_count, $8),
-             model = COALESCE($9, model)
-         WHERE id = $1 AND user_id = $2 AND ended_at IS NULL`,
+             user_turns = GREATEST(us.user_turns, $3),
+             ai_turns = GREATEST(us.ai_turns, $4),
+             images_sent = GREATEST(us.images_sent, $5),
+             screen_watch_used = us.screen_watch_used OR $6,
+             camera_used = us.camera_used OR $7,
+             reconnect_count = GREATEST(us.reconnect_count, $8),
+             model = COALESCE($9, us.model)
+         FROM target t
+         WHERE us.id = t.id AND us.user_id = $2 AND us.ended_at IS NULL`,
         [
           sessionId,
           auth.userId,
@@ -5406,6 +5466,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           counters.cameraUsed,
           counters.reconnectCount,
           counters.model ?? null,
+          clientEndedAtIso,
         ]
       );
       touchUserLastActive(auth.userId);
@@ -5475,6 +5536,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
     const timeframe = normalizeStatsTimeframe(req.query.range);
     const dailyWindowDays = timeframe === '7d' ? 7 : timeframe === '30d' ? 30 : 14;
+    const recentPersonaId =
+      typeof req.query.personaId === 'string' && req.query.personaId.trim()
+        ? req.query.personaId.trim().slice(0, 120)
+        : null;
 
     try {
       const pool = getPool();
@@ -5485,9 +5550,20 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
       const sessionRangeSql = buildTimeframePredicateSql('started_at', timeframe, '$2');
       const messageRangeSql = buildTimeframePredicateSql('created_at', timeframe, '$2');
-      const summaryRangeSql = buildTimeframePredicateSql('created_at', timeframe, '$2');
+      const summaryRangeSql = buildTimeframePredicateSql(
+        'COALESCE(started_at, created_at)',
+        timeframe,
+        '$2'
+      );
       const tokenRangeSql = buildTimeframePredicateSql('created_at', timeframe, '$2');
       const rangeParams = timeframe === 'all' ? [auth.userId] : [auth.userId, timeZone];
+      const recentSessionRangeSql = buildTimeframePredicateSql('us.started_at', timeframe, '$2');
+      const recentSessionParams: unknown[] = [...rangeParams];
+      let recentPersonaSql = '';
+      if (recentPersonaId) {
+        recentSessionParams.push(recentPersonaId);
+        recentPersonaSql = `AND us.persona_id = $${recentSessionParams.length}`;
+      }
 
       const [
         usageTotalsRes,
@@ -5508,6 +5584,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         usageByPersonaRes,
         messagesByPersonaRes,
         summariesFallbackRes,
+        recentSessionsRes,
       ] = await Promise.all([
         pool.query<{
           total_duration: string | number;
@@ -5838,6 +5915,45 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
            GROUP BY persona_id`,
           rangeParams
         ),
+        pool.query<{
+          id: string;
+          persona_id: string;
+          persona_name_snapshot: string | null;
+          persona_name: string | null;
+          avatar_color: string | null;
+          avatar_icon: string | null;
+          avatar_image_url: string | null;
+          mode: string | null;
+          engine: string | null;
+          model: string | null;
+          device_type: string | null;
+          started_at: Date | string;
+          ended_at: Date | string | null;
+          duration_seconds: string | number;
+        }>(
+          `SELECT
+             us.id,
+             us.persona_id,
+             us.persona_name_snapshot,
+             p.name AS persona_name,
+             p.avatar_color,
+             p.avatar_icon,
+             p.avatar_image_url,
+             COALESCE(p.mode, us.mode) AS mode,
+             COALESCE(NULLIF(us.engine, ''), CASE WHEN us.mode = 'duplex' THEN 'duplex1' ELSE 'live1' END) AS engine,
+             NULLIF(TRIM(COALESCE(us.model, '')), '') AS model,
+             COALESCE(NULLIF(TRIM(us.device_type), ''), 'desktop') AS device_type,
+             us.started_at,
+             us.ended_at,
+             ${USAGE_EFFECTIVE_SECONDS_SQL.replace(/started_at/g, 'us.started_at').replace(/ended_at/g, 'us.ended_at').replace(/duration_seconds/g, 'us.duration_seconds')} AS duration_seconds
+           FROM usage_sessions us
+           LEFT JOIN personas p
+             ON p.user_id = us.user_id AND p.id = us.persona_id
+           WHERE us.user_id = $1 ${recentSessionRangeSql} ${recentPersonaSql}
+           ORDER BY us.started_at DESC
+           LIMIT 10`,
+          recentSessionParams
+        ),
       ]);
 
       const usageTotals = usageTotalsRes.rows[0];
@@ -5992,12 +6108,16 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       }
 
       const activePersonaIds = new Set(personasRes.rows.map((p) => p.id));
+      // Single source of truth: `usage_sessions` (keyed by `started_at`) drives BOTH
+      // top-level totals (`usageTotalsRes`) and `personaBreakdown` across every timeframe.
+      // Only fall back to legacy `call_summaries` in `all`-time mode for personas with zero
+      // recorded `usage_sessions` rows so `Today` / `7D` / `30D` never contradict `Stats & Insights`.
       const rawPersonaBreakdown: PersonaStatBreakdown[] = personasRes.rows.map((p) => {
         const u = usageMap.get(p.id);
-        const s = summaryMap.get(p.id);
+        const s = timeframe === 'all' && !u ? summaryMap.get(p.id) : undefined;
         const m = msgMap.get(p.id);
-        const duration = u && u.duration > 0 ? u.duration : (s?.duration ?? 0);
-        const calls = u && u.calls > 0 ? u.calls : (s?.calls ?? 0);
+        const duration = u ? u.duration : (s?.duration ?? 0);
+        const calls = u ? u.calls : (s?.calls ?? 0);
         const pUserMsgs = m?.userMessages ?? 0;
         const pAiMsgs = m?.aiMessages ?? 0;
         return {
@@ -6139,6 +6259,27 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         duplex1VisionSeconds: duplexVisionDuration,
       });
 
+      const recentSessions: RecentCallSession[] = recentSessionsRes.rows.map((r) => {
+        const engine = normalizeUsageEngine(r.engine, r.mode);
+        const isDeleted = !r.persona_name;
+        return {
+          id: r.id,
+          personaId: r.persona_id,
+          personaName: r.persona_name?.trim() || r.persona_name_snapshot?.trim() || 'Deleted Persona',
+          avatarColor: r.avatar_color || '#6D717A',
+          avatarIcon: sanitizeAvatarIcon(r.avatar_icon),
+          avatarImageUrl: sanitizeAvatarImageUrl(r.avatar_image_url),
+          engine,
+          model: r.model,
+          deviceType: normalizeDeviceType(r.device_type),
+          startedAt: new Date(r.started_at).toISOString(),
+          endedAt: r.ended_at ? new Date(r.ended_at).toISOString() : null,
+          durationSeconds: Math.max(0, Number(r.duration_seconds) || 0),
+          isActive: r.ended_at === null,
+          isDeleted,
+        };
+      });
+
       res.json({
         source: 'postgres',
         timeframe,
@@ -6190,6 +6331,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         monthlyActivity: buildMonthlyRollupSeries(monthlyInputs, 12, now, anchorDateKey),
         hourlyActivity: build24HourActivitySeries(hourlyInputs),
         personaBreakdown,
+        recentSessions,
       });
     } catch {
       res.status(500).json({ error: 'Failed to load usage stats.' });

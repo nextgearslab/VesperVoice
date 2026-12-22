@@ -3,8 +3,15 @@ import type pg from 'pg';
 /** Hard cap for a single call duration (12h) so a stuck open row can never explode totals. */
 export const MAX_USAGE_SESSION_SECONDS = 43_200;
 
-/** A session with no heartbeat for this long is considered abandoned (tab closed / crashed). */
-export const STALE_USAGE_SESSION_SECONDS = 90;
+/**
+ * A session with no heartbeat for this long is considered stale/asleep (OS sleep, hibernate,
+ * crashed tab). Kept at 210s (3.5m) so Chrome's ~60s hidden-tab timer throttling on an awake PC
+ * never falsely closes a live muted call, while real sleep gaps always freeze at `last_seen_at`.
+ */
+export const SLEEP_STALE_USAGE_SESSION_SECONDS = 210;
+
+/** Backward-compatible alias for `SLEEP_STALE_USAGE_SESSION_SECONDS`. */
+export const STALE_USAGE_SESSION_SECONDS = SLEEP_STALE_USAGE_SESSION_SECONDS;
 
 /** A session with a heartbeat within this window is shown as actively in-call in Admin telemetry. */
 export const ACTIVE_CALL_HEARTBEAT_WINDOW_SECONDS = 60;
@@ -121,7 +128,7 @@ export async function reconcileStaleUsageSessions(
        WHERE us.last_seen_at IS NULL
          AND us.ended_at IS NULL
          AND us.duration_seconds = 0
-         AND us.started_at < NOW() - INTERVAL '${STALE_USAGE_SESSION_SECONDS} seconds'
+         AND us.started_at < NOW() - INTERVAL '${SLEEP_STALE_USAGE_SESSION_SECONDS} seconds'
          ${userFilter}
      )
      UPDATE usage_sessions u
@@ -146,7 +153,7 @@ export async function reconcileStaleUsageSessions(
        ended_at = us.last_seen_at
      WHERE us.ended_at IS NULL
        AND us.last_seen_at IS NOT NULL
-       AND us.last_seen_at < NOW() - INTERVAL '${STALE_USAGE_SESSION_SECONDS} seconds'
+       AND us.last_seen_at < NOW() - INTERVAL '${SLEEP_STALE_USAGE_SESSION_SECONDS} seconds'
        ${userFilter}`,
     params
   );

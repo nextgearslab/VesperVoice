@@ -118,6 +118,23 @@ export interface PersonaStatBreakdown {
   isDeleted?: boolean;
 }
 
+export interface RecentCallSession {
+  id: string;
+  personaId: string;
+  personaName: string;
+  avatarColor: string;
+  avatarIcon?: PersonaAvatarIconId | null;
+  avatarImageUrl?: string | null;
+  engine: UsageEngineType;
+  model: string | null;
+  deviceType: UsageDeviceType;
+  startedAt: string;
+  endedAt: string | null;
+  durationSeconds: number;
+  isActive: boolean;
+  isDeleted?: boolean;
+}
+
 export interface UserStatsResponse {
   source: 'postgres' | 'local';
   timeframe: StatsTimeframe;
@@ -145,6 +162,7 @@ export interface UserStatsResponse {
   monthlyActivity: RollupActivityPoint[];
   hourlyActivity: HourlyActivityPoint[];
   personaBreakdown: PersonaStatBreakdown[];
+  recentSessions: RecentCallSession[];
 }
 
 const MONTH_SHORT_NAMES = [
@@ -747,6 +765,7 @@ export function computeClientFallbackStats(
   const rollupRows: RollupActivityInput[] = [];
   const hourlyRows: HourlyActivityInput[] = [];
   const breakdown: PersonaStatBreakdown[] = [];
+  const recentSessions: RecentCallSession[] = [];
 
   for (const persona of personas) {
     // Strictly count only real user/model messages (never system/divider rows)
@@ -797,6 +816,28 @@ export function computeClientFallbackStats(
           hour: getHourInTimeZone(ms, timeZone),
           durationSeconds: dur,
           calls: 1,
+        });
+        const startedIso =
+          summary.startedAt && Number.isFinite(Date.parse(summary.startedAt))
+            ? new Date(Date.parse(summary.startedAt)).toISOString()
+            : new Date(Math.max(0, ms - dur * 1000)).toISOString();
+        const endedIso = new Date(
+          Math.max(Date.parse(startedIso), Date.parse(startedIso) + dur * 1000)
+        ).toISOString();
+        recentSessions.push({
+          id: summary.id,
+          personaId: persona.id,
+          personaName: persona.name,
+          avatarColor: persona.avatarColor,
+          avatarIcon: persona.avatarIcon ?? null,
+          avatarImageUrl: persona.avatarImageUrl ?? null,
+          engine: summary.mode === 'duplex' ? 'duplex1' : 'live1',
+          model: summary.mode === 'duplex' ? 'gemini-live-duplex-1' : 'gemini-live-1',
+          deviceType: 'desktop',
+          startedAt: startedIso,
+          endedAt: endedIso,
+          durationSeconds: dur,
+          isActive: false,
         });
       }
     }
@@ -963,6 +1004,8 @@ export function computeClientFallbackStats(
     duplex1VisionSeconds: 0,
   });
 
+  recentSessions.sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt));
+
   return {
     source: 'local',
     timeframe,
@@ -1002,7 +1045,64 @@ export function computeClientFallbackStats(
     monthlyActivity: buildMonthlyRollupSeries(rollupRows, 12, now, anchorDateKey),
     hourlyActivity: build24HourActivitySeries(hourlyRows),
     personaBreakdown: enrichedBreakdown,
+    recentSessions: recentSessions.slice(0, 10),
   };
+}
+
+/**
+ * Formats a call session's start/end timestamps in the given IANA timezone.
+ * - Same local day: `"Dec 21, 9:42 PM → 9:50 PM"`
+ * - Cross-day:      `"Dec 21, 9:42 PM → Dec 22, 8:02 AM"`
+ * - Still open:     `"Dec 22, 8:05 AM → Active"`
+ */
+export function formatCallTimeRange(
+  startedAt: string,
+  endedAt: string | null | undefined,
+  timeZone?: string
+): string {
+  const startMs = Date.parse(startedAt);
+  if (!Number.isFinite(startMs)) return '—';
+
+  const safeTz = (() => {
+    if (!timeZone || !timeZone.trim()) return 'UTC';
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: timeZone.trim() }).format(new Date(startMs));
+      return timeZone.trim();
+    } catch {
+      return 'UTC';
+    }
+  })();
+
+  const dateTimeFmt = new Intl.DateTimeFormat('en-US', {
+    timeZone: safeTz,
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+  const timeOnlyFmt = new Intl.DateTimeFormat('en-US', {
+    timeZone: safeTz,
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+
+  const startLabel = dateTimeFmt.format(new Date(startMs));
+  if (!endedAt) {
+    return `${startLabel} → Active`;
+  }
+
+  const endMs = Date.parse(endedAt);
+  if (!Number.isFinite(endMs) || endMs < startMs) {
+    return startLabel;
+  }
+
+  const sameLocalDay =
+    toTimeZoneDateKey(startMs, safeTz) === toTimeZoneDateKey(endMs, safeTz);
+  const endLabel = sameLocalDay
+    ? timeOnlyFmt.format(new Date(endMs))
+    : dateTimeFmt.format(new Date(endMs));
+
+  return `${startLabel} → ${endLabel}`;
 }
 
 export interface ActivePersonaStatsSnapshot {

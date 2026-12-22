@@ -17,6 +17,7 @@ import {
   computePercentageShare,
   findPeakActivityHour,
   formatByteSize,
+  formatCallTimeRange,
   formatRelativeTimestamp,
   isHeartbeatActive,
   normalizeStatsTimeframe,
@@ -388,4 +389,32 @@ test('latchVisionUsageFlags latches mid-call Watch/Camera usage monotonically an
     cameraUsed: true,
     newlyLatched: false,
   });
+});
+
+test('formatCallTimeRange formats same-day, cross-day, and active call sessions in local timezone', () => {
+  // Same local day in America/New_York (Dec 21, 9:42 PM -> 9:50 PM EST)
+  assert.equal(
+    formatCallTimeRange(
+      '2026-12-22T02:42:00.000Z',
+      '2026-12-22T02:50:00.000Z',
+      'America/New_York'
+    ),
+    'Dec 21, 9:42 PM → 9:50 PM'
+  );
+
+  // Cross-day in America/New_York (Dec 21, 9:42 PM -> Dec 22, 8:02 AM EST)
+  assert.equal(
+    formatCallTimeRange(
+      '2026-12-22T02:42:00.000Z',
+      '2026-12-22T13:02:00.000Z',
+      'America/New_York'
+    ),
+    'Dec 21, 9:42 PM → Dec 22, 8:02 AM'
+  );
+
+  // Active (open) call session
+  assert.equal(
+    formatCallTimeRange('2026-12-22T13:05:00.000Z', null, 'America/New_York'),
+    'Dec 22, 8:05 AM → Active'
+  );
 });

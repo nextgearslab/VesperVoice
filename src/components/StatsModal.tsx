@@ -32,6 +32,7 @@ import {
   computeClientFallbackStats,
   computePercentageShare,
   findPeakActivityHour,
+  formatCallTimeRange,
   formatTalkDuration,
 } from '../utils/statsHelpers';
 import type {
@@ -1162,6 +1163,82 @@ export function StatsModal({
                     <span>11p</span>
                   </div>
                 </div>
+              </div>
+
+              {/* Recent Calls */}
+              <div className="space-y-2.5" data-testid="stats-recent-calls">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-medium text-[#F2F3F5]">Recent Calls</h3>
+                  <span className="text-[11px] text-[#6D717A]">
+                    Last {Math.min(10, (activeStats.recentSessions ?? []).length)} in timeframe
+                  </span>
+                </div>
+
+                {(activeStats.recentSessions ?? []).length === 0 ? (
+                  <p className="rounded-xl border border-hairline bg-sidebar px-4 py-5 text-center text-xs text-[#80848E]">
+                    No calls recorded in this timeframe.
+                  </p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {(activeStats.recentSessions ?? []).slice(0, 10).map((session) => {
+                      const isDuplex = session.engine === 'duplex1';
+                      return (
+                        <div
+                          key={session.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-hairline bg-sidebar px-3.5 py-2.5"
+                        >
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <PersonaAvatar
+                              name={session.personaName}
+                              avatarColor={session.avatarColor}
+                              avatarIcon={session.avatarIcon}
+                              avatarImageUrl={session.avatarImageUrl}
+                              size="sm"
+                            />
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="truncate text-xs font-medium text-[#F2F3F5]">
+                                  {session.personaName}
+                                </span>
+                                <span
+                                  className={`inline-flex shrink-0 items-center gap-0.5 rounded-full border px-1.5 py-0.5 text-[10px] font-medium ${
+                                    isDuplex
+                                      ? 'border-[#5865F2]/40 bg-[#5865F2]/15 text-[#B4BDFF]'
+                                      : 'border-[#23A55A]/35 bg-[#23A55A]/12 text-[#57F287]'
+                                  }`}
+                                >
+                                  {isDuplex && <Zap className="h-2.5 w-2.5" aria-hidden="true" />}
+                                  {isDuplex ? 'Duplex 1' : 'Live 1'}
+                                </span>
+                                {session.isDeleted && (
+                                  <span className="inline-flex shrink-0 items-center rounded-full border border-hairline bg-elevated-2 px-1.5 py-0.5 text-[10px] font-medium text-[#80848E]">
+                                    Deleted
+                                  </span>
+                                )}
+                              </div>
+                              <p className="mt-0.5 font-mono text-[11px] tabular-nums text-[#80848E]">
+                                {formatCallTimeRange(
+                                  session.startedAt,
+                                  session.endedAt,
+                                  activeStats.timeZone
+                                )}
+                              </p>
+                            </div>
+                          </div>
+                          <span
+                            className={`shrink-0 font-mono text-xs font-semibold tabular-nums ${
+                              session.isActive ? 'text-[#57F287]' : 'text-[#DBDEE1]'
+                            }`}
+                          >
+                            {session.isActive
+                              ? 'Active'
+                              : formatTalkDuration(session.durationSeconds)}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               {/* Per-Persona Breakdown */}

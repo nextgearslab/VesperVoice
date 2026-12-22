@@ -932,12 +932,15 @@ export async function endDbUsageSession(
   sessionId: string,
   durationSeconds: number,
   counters?: UsageSessionTelemetryCounters,
-  options: { keepalive?: boolean } = {}
+  options: { keepalive?: boolean; endedAtMs?: number } = {}
 ): Promise<void> {
   await apiJson(`/api/usage/${encodeURIComponent(sessionId)}/end`, {
     method: 'POST',
     body: JSON.stringify({
       durationSeconds,
+      ...(typeof options.endedAtMs === 'number' && Number.isFinite(options.endedAtMs)
+        ? { endedAtMs: Math.round(options.endedAtMs) }
+        : {}),
       ...(counters ?? {}),
     }),
     ...(options.keepalive ? { keepalive: true } : {}),
@@ -964,7 +967,7 @@ export async function heartbeatDbUsageSession(
 // ---- Stats & Admin API ----
 
 export async function fetchDbStats(
-  options: { range?: StatsTimeframe; timeZone?: string } = {}
+  options: { range?: StatsTimeframe; timeZone?: string; personaId?: string } = {}
 ): Promise<UserStatsResponse> {
   const params = new URLSearchParams();
   if (options.range) {
@@ -972,6 +975,9 @@ export async function fetchDbStats(
   }
   if (options.timeZone?.trim()) {
     params.set('tz', options.timeZone.trim());
+  }
+  if (options.personaId?.trim()) {
+    params.set('personaId', options.personaId.trim());
   }
   const qs = params.toString();
   return apiJson<UserStatsResponse>(qs ? `/api/stats?${qs}` : '/api/stats', { method: 'GET' });

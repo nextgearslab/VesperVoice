@@ -18,6 +18,11 @@ import { appendActivityEvent } from '../utils/activityLog';
 import type { ActivityEvent, ActivityEventKind } from '../utils/activityLog';
 import { formatShortMicName } from '../utils/audioDevices';
 import {
+  CALL_HEARTBEAT_INTERVAL_MS,
+  createCallHeartbeatTracker,
+} from '../utils/callHeartbeat';
+import type { CallHeartbeatTracker } from '../utils/callHeartbeat';
+import {
   classifyMicHealthEvent,
   OS_MUTE_DEBOUNCE_MS,
   resolvePreferredReconnectDeviceId,
@@ -233,6 +238,9 @@ export function useDuplexVoiceCall({
   const isPttHoldingRef = useRef(false);
   const hasPlayedJoinChimeRef = useRef(false);
   const connectedAtMsRef = useRef<number | null>(null);
+  const callHeartbeatRef = useRef<CallHeartbeatTracker | null>(null);
+  const sleepHeartbeatTimerRef = useRef<number | null>(null);
+  const sleepVisibilityCleanupRef = useRef<(() => void) | null>(null);
   const hasSeenMicSignalRef = useRef(false);
   const micHealthRef = useRef<MicHealthWarning | null>(null);
   const isReconnectingMicRef = useRef(false);
@@ -620,6 +628,14 @@ export function useDuplexVoiceCall({
       window.clearInterval(telemetryTickTimerRef.current);
       telemetryTickTimerRef.current = null;
     }
+    if (sleepHeartbeatTimerRef.current !== null) {
+      window.clearInterval(sleepHeartbeatTimerRef.current);
+      sleepHeartbeatTimerRef.current = null;
+    }
+    if (sleepVisibilityCleanupRef.current) {
+      sleepVisibilityCleanupRef.current();
+      sleepVisibilityCleanupRef.current = null;
+    }
     if (localSpeechStopTimerRef.current !== null) {
       window.clearTimeout(localSpeechStopTimerRef.current);
       localSpeechStopTimerRef.current = null;
@@ -633,21 +649,30 @@ export function useDuplexVoiceCall({
       const wasConnected = hasPlayedJoinChimeRef.current || connectedAtMsRef.current !== null;
       const endedPersonaId = callPersonaIdRef.current;
       const connectedAtMs = connectedAtMsRef.current;
+      const heartbeat = callHeartbeatRef.current;
       userEndedRef.current = true;
       callActiveRef.current = false;
       callPersonaIdRef.current = null;
       hasPlayedJoinChimeRef.current = false;
       connectedAtMsRef.current = null;
+      callHeartbeatRef.current = null;
       if (endedPersonaId) {
         const shouldAppendEnded = recordEndedDivider && wasActive && wasConnected;
         const now = Date.now();
-        const elapsedSec =
-          connectedAtMs !== null ? Math.max(0, Math.floor((now - connectedAtMs) / 1000)) : 0;
+        const isHidden =
+          typeof document !== 'undefined' && document.visibilityState === 'hidden';
+        const finalized = heartbeat?.finalize(now, isHidden) ?? null;
+        const elapsedSec = finalized
+          ? finalized.activeDurationSeconds
+          : connectedAtMs !== null
+            ? Math.max(0, Math.floor((now - connectedAtMs) / 1000))
+            : 0;
+        const dividerTs = finalized ? finalized.endedAtMs : now;
         onUpdateCaptionsRef.current(endedPersonaId, (prev) => {
-          const finalized = finalizeAllOpenCaptions(prev, false);
+          const finalizedCaptions = finalizeAllOpenCaptions(prev, false);
           return shouldAppendEnded
-            ? appendCallEndedDivider(finalized, elapsedSec, now)
-            : finalized;
+            ? appendCallEndedDivider(finalizedCaptions, elapsedSec, dividerTs)
+            : finalizedCaptions;
         });
       }
       hasSeenMicSignalRef.current = false;
@@ -749,7 +774,9 @@ export function useDuplexVoiceCall({
             .join(' · ')
         );
         if (connectedAtMsRef.current === null) {
-          connectedAtMsRef.current = Date.now();
+          const nowMs = Date.now();
+          connectedAtMsRef.current = nowMs;
+          callHeartbeatRef.current = createCallHeartbeatTracker(nowMs);
         }
         if (!hasPlayedJoinChimeRef.current) {
           hasPlayedJoinChimeRef.current = true;
@@ -878,6 +905,7 @@ export function useDuplexVoiceCall({
     hasSeenMicSignalRef.current = false;
     hasPlayedJoinChimeRef.current = false;
     connectedAtMsRef.current = null;
+    callHeartbeatRef.current = null;
     modelLevelRef.current = 0;
     lastServerPacketAtRef.current = null;
     turnRequestStartedAtRef.current = null;
@@ -980,8 +1008,53 @@ export function useDuplexVoiceCall({
 
     stopTimers();
     durationTimerRef.current = window.setInterval(() => {
-      setDurationSeconds((sec) => sec + 1);
+      const tracker = callHeartbeatRef.current;
+      if (tracker) {
+        const isHidden =
+          typeof document !== 'undefined' && document.visibilityState === 'hidden';
+        setDurationSeconds(tracker.getActiveSeconds(Date.now(), isHidden));
+      } else {
+        setDurationSeconds((sec) => sec + 1);
+      }
     }, 1000);
+
+    const runSleepCheck = () => {
+      if (!callActiveRef.current) return;
+      const tracker = callHeartbeatRef.current;
+      if (!tracker) return;
+      const isHidden =
+        typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      const res = tracker.tick(Date.now(), isHidden);
+      if (res.sleepDetected) {
+        const gapMins = Math.max(1, Math.round(res.gapMs / 60_000));
+        logActivityEvent(
+          'connection',
+          `Duplex 1 call ended automatically after device sleep (~${gapMins}m gap)`
+        );
+        pushNotice({
+          title: 'Call ended after sleep',
+          detail: `Paused while your device was asleep (~${gapMins}m). Active duration kept accurately.`,
+          severity: 'warning',
+        });
+        teardownCall(false, true);
+      }
+    };
+
+    sleepHeartbeatTimerRef.current = window.setInterval(runSleepCheck, CALL_HEARTBEAT_INTERVAL_MS);
+
+    const handleVisibilityChange = () => {
+      const tracker = callHeartbeatRef.current;
+      if (!tracker || !callActiveRef.current) return;
+      if (document.visibilityState === 'hidden') {
+        tracker.markHidden();
+      } else {
+        runSleepCheck();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    sleepVisibilityCleanupRef.current = () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
 
     telemetryTickTimerRef.current = window.setInterval(() => {
       if (!callActiveRef.current) return;

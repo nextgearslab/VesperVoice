@@ -22,6 +22,7 @@ import type { Persona } from '../utils/personaStorage';
 import {
   computeClientFallbackStats,
   extractActivePersonaStats,
+  formatCallTimeRange,
   formatTalkDuration,
 } from '../utils/statsHelpers';
 import type { StatsTimeframe, UserStatsResponse } from '../utils/statsHelpers';
@@ -126,6 +127,7 @@ export function PersonaStatsModal({
         const data = await fetchDbStats({
           range: targetRange,
           timeZone: browserTimeZone,
+          personaId: persona.id,
         });
         setStatsByRange((prev) => ({ ...prev, [targetRange]: data }));
         onStatsLoaded?.(data);
@@ -140,7 +142,7 @@ export function PersonaStatsModal({
         setLoading(false);
       }
     },
-    [browserTimeZone, isSyncedMode, memoryStore, onStatsLoaded, personas]
+    [browserTimeZone, isSyncedMode, memoryStore, onStatsLoaded, persona.id, personas]
   );
 
   useEffect(() => {
@@ -331,8 +333,9 @@ export function PersonaStatsModal({
               ))}
             </div>
 
-            <div className="flex items-center gap-1.5 text-[11px] text-[#80848E]">
+            <div className="flex items-center gap-2 text-[11px] text-[#80848E]">
               {loading && <Loader2 className="h-3 w-3 animate-spin text-[#9BA6FA]" aria-hidden="true" />}
+              <span className="font-mono text-[#6D717A]">TZ: {activeStats.timeZone}</span>
               {snapshot.rank !== null && (
                 <span className="font-mono tabular-nums text-[#949BA4]">
                   #{snapshot.rank} of {snapshot.totalRankedPersonas} active
@@ -475,6 +478,66 @@ export function PersonaStatsModal({
                 </span>
               </div>
             </div>
+
+            {/* Recent Calls (filtered to this persona) */}
+            {(() => {
+              const personaRecent = (activeStats.recentSessions ?? [])
+                .filter((s) => s.personaId === persona.id)
+                .slice(0, 5);
+              return (
+                <div className="space-y-2" data-testid="persona-stats-recent-calls">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-medium text-[#DBDEE1]">Recent Calls</span>
+                    <span className="text-[11px] text-[#6D717A]">
+                      {personaRecent.length > 0 ? `Last ${personaRecent.length}` : 'None in timeframe'}
+                    </span>
+                  </div>
+                  {personaRecent.length > 0 && (
+                    <div className="space-y-1.5">
+                      {personaRecent.map((session) => {
+                        const isSessionDuplex = session.engine === 'duplex1';
+                        return (
+                          <div
+                            key={session.id}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-hairline bg-sidebar px-3 py-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-mono text-[11px] tabular-nums text-[#DBDEE1]">
+                                  {formatCallTimeRange(
+                                    session.startedAt,
+                                    session.endedAt,
+                                    activeStats.timeZone
+                                  )}
+                                </span>
+                                <span
+                                  className={`inline-flex shrink-0 items-center rounded-full border px-1.5 py-0.5 text-[10px] font-medium ${
+                                    isSessionDuplex
+                                      ? 'border-[#5865F2]/40 bg-[#5865F2]/15 text-[#B4BDFF]'
+                                      : 'border-[#23A55A]/35 bg-[#23A55A]/12 text-[#57F287]'
+                                  }`}
+                                >
+                                  {isSessionDuplex ? 'Duplex 1' : 'Live 1'}
+                                </span>
+                              </div>
+                            </div>
+                            <span
+                              className={`shrink-0 font-mono text-xs font-semibold tabular-nums ${
+                                session.isActive ? 'text-[#57F287]' : 'text-[#DBDEE1]'
+                              }`}
+                            >
+                              {session.isActive
+                                ? 'Active'
+                                : formatTalkDuration(session.durationSeconds)}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* Compact Memory & Profile Footnote */}
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-hairline bg-canvas/70 px-3.5 py-2.5 text-xs text-[#949BA4]">
