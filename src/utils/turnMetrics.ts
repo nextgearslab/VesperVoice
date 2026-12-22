@@ -43,6 +43,92 @@ const VALID_THINKING_LEVELS = new Set<TurnMetricsThinkingLevel>([
 const MAX_MODEL_CHARS = 120;
 const MAX_DURATION_MS = 10 * 60 * 1000; // 10m sanity cap
 const MAX_TOKEN_COUNT = 50_000_000;
+export const MIN_RECORDED_THINK_TIME_MS = 50;
+
+export interface ReasoningTimerState {
+  startedAtPerfMs: number | null;
+}
+
+export interface ReasoningTimerTransitionResult {
+  next: ReasoningTimerState;
+  didStart: boolean;
+  didFinish: boolean;
+  rawElapsedMs: number | null;
+  thinkTimeMs: number | null;
+}
+
+export function createReasoningTimerState(): ReasoningTimerState {
+  return { startedAtPerfMs: null };
+}
+
+/**
+ * Strict `IN_PROGRESS -> IDLE` transition helper for Talker+Thinker background reasoning.
+ * - Arms `startedAtPerfMs` ONLY on the transition from not-reasoning -> `IN_PROGRESS`
+ *   (duplicate `IN_PROGRESS` frames never overwrite the start timestamp).
+ * - Finalizes `thinkTimeMs` ONLY when `IDLE` arrives, unconditionally clearing
+ *   `startedAtPerfMs` back to `null` so elapsed time can never carry over or accumulate.
+ * - Omits sub-50ms noise (`thinkTimeMs = null` when `rawElapsedMs < minThinkTimeMs`).
+ */
+export function transitionReasoningTimer(
+  current: ReasoningTimerState,
+  event: 'IN_PROGRESS' | 'IDLE',
+  nowPerfMs: number,
+  options?: { minThinkTimeMs?: number }
+): ReasoningTimerTransitionResult {
+  const minMs = options?.minThinkTimeMs ?? MIN_RECORDED_THINK_TIME_MS;
+
+  if (event === 'IN_PROGRESS') {
+    if (current.startedAtPerfMs !== null) {
+      return {
+        next: current,
+        didStart: false,
+        didFinish: false,
+        rawElapsedMs: null,
+        thinkTimeMs: null,
+      };
+    }
+    return {
+      next: { startedAtPerfMs: nowPerfMs },
+      didStart: true,
+      didFinish: false,
+      rawElapsedMs: null,
+      thinkTimeMs: null,
+    };
+  }
+
+  if (current.startedAtPerfMs === null) {
+    return {
+      next: current,
+      didStart: false,
+      didFinish: false,
+      rawElapsedMs: null,
+      thinkTimeMs: null,
+    };
+  }
+
+  const rawElapsedMs = Math.max(0, Math.round(nowPerfMs - current.startedAtPerfMs));
+  const thinkTimeMs = rawElapsedMs >= minMs ? Math.min(MAX_DURATION_MS, rawElapsedMs) : null;
+
+  return {
+    next: { startedAtPerfMs: null },
+    didStart: false,
+    didFinish: true,
+    rawElapsedMs,
+    thinkTimeMs,
+  };
+}
+
+/**
+ * Formats the concise Live Activity Log duration suffix for an `IDLE` finish event
+ * (e.g. `2.4s`, `12.5s`, `420ms`).
+ */
+export function formatReasoningActivityDuration(ms: number): string {
+  const safe = Math.max(0, Math.round(ms));
+  if (safe < 1000) {
+    return `${safe}ms`;
+  }
+  return `${(safe / 1000).toFixed(1)}s`;
+}
 
 function toNonNegInt(value: unknown, max: number): number | undefined {
   if (value === null || value === undefined || value === '') return undefined;

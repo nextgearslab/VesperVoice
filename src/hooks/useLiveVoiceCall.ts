@@ -79,10 +79,13 @@ import type { Persona, PersonaThinkingLevel } from '../utils/personaStorage';
 import { normalizePersonaThinkingLevel } from '../utils/personaStorage';
 import { MAX_THOUGHT_TOKENS_COUNTER } from '../utils/usageTracking';
 import {
+  createReasoningTimerState,
   extractTurnTokenUsage,
+  formatReasoningActivityDuration,
   mergeTurnMetrics,
   patchCaptionTurnMetricsById,
   sanitizeTurnMetrics,
+  transitionReasoningTimer,
 } from '../utils/turnMetrics';
 import type { TurnMetrics } from '../utils/turnMetrics';
 import {
@@ -309,9 +312,6 @@ interface PendingLiveTurnMetrics {
   model: LiveModelId;
   thinkingLevel: PersonaThinkingLevel;
   latencyMs: number | null;
-  sawInProgress: boolean;
-  gotIdle: boolean;
-  thinkStartedPerfMs: number | null;
   thinkTimeMs: number | null;
   promptTokens: number | null;
   outputTokens: number | null;
@@ -327,7 +327,6 @@ interface FinalizedLiveTurnMetrics {
   finalizedAtPerfMs: number;
   metrics: TurnMetrics;
   awaitingIdle: boolean;
-  thinkStartedPerfMs: number | null;
 }
 
 function getLiveWebSocketUrl(): string {
@@ -517,6 +516,7 @@ export function useLiveVoiceCall({
   );
   const isModelReasoningRef = useRef(false);
   const modelReasoningStartedAtRef = useRef<number | null>(null);
+  const reasoningStartedAtPerfMsRef = useRef<number | null>(null);
   const sessionThoughtsTokensRef = useRef(0);
   const turnLastThoughtsRef = useRef(0);
   const pendingGroundedRef = useRef(false);
@@ -533,19 +533,10 @@ export function useLiveVoiceCall({
       return activeTurnMetricsRef.current;
     }
     const model = activeLiveModelRef.current;
-    const inheritedThinkStart =
-      lastFinalizedTurnRef.current?.awaitingIdle &&
-      lastFinalizedTurnRef.current.thinkStartedPerfMs !== null &&
-      performance.now() - lastFinalizedTurnRef.current.thinkStartedPerfMs < MODEL_REASONING_STALE_MS
-        ? lastFinalizedTurnRef.current.thinkStartedPerfMs
-        : null;
     const created: PendingLiveTurnMetrics = {
       model,
       thinkingLevel: model === 'gemini-live-1' ? activeThinkingLevelRef.current : 'minimal',
       latencyMs: null,
-      sawInProgress: inheritedThinkStart !== null,
-      gotIdle: false,
-      thinkStartedPerfMs: inheritedThinkStart,
       thinkTimeMs: null,
       promptTokens: null,
       outputTokens: null,
@@ -700,9 +691,12 @@ export function useLiveVoiceCall({
     }
   }, [activePersona.id, activePersona.thinkingLevel]);
 
-  const clearModelReasoning = useCallback(() => {
+  const clearModelReasoning = useCallback((options?: { keepTimer?: boolean }) => {
     isModelReasoningRef.current = false;
     modelReasoningStartedAtRef.current = null;
+    if (!options?.keepTimer) {
+      reasoningStartedAtPerfMsRef.current = createReasoningTimerState().startedAtPerfMs;
+    }
     setIsModelReasoning(false);
   }, []);
 
@@ -1664,56 +1658,67 @@ export function useLiveVoiceCall({
           }
           case 'interaction_status': {
             if (msg.status === 'IN_PROGRESS') {
+              const transition = transitionReasoningTimer(
+                { startedAtPerfMs: reasoningStartedAtPerfMsRef.current },
+                'IN_PROGRESS',
+                performance.now()
+              );
+              reasoningStartedAtPerfMsRef.current = transition.next.startedAtPerfMs;
+              if (transition.didStart) {
+                logActivityEvent('info', 'Background thinking started (IN_PROGRESS)');
+                lastFinalizedTurnRef.current = null;
+              }
               isModelReasoningRef.current = true;
               modelReasoningStartedAtRef.current = Date.now();
               setIsModelReasoning(true);
               setWaitingOnGoogleSec(null);
-              lastFinalizedTurnRef.current = null;
               const turn = ensureActiveTurnMetrics();
               turn.hasModelActivity = true;
-              if (turn.thinkStartedPerfMs === null) {
-                turn.sawInProgress = true;
-                turn.gotIdle = false;
-                turn.thinkStartedPerfMs = performance.now();
-              }
               if (thinkingStartedAtRef.current === null && turnRequestStartedAtRef.current === null) {
                 startThinkingTimer();
               }
             } else if (msg.status === 'IDLE') {
               const nowPerf = performance.now();
-              const activeTurn = activeTurnMetricsRef.current;
-              if (
-                activeTurn &&
-                activeTurn.sawInProgress &&
-                !activeTurn.gotIdle &&
-                activeTurn.thinkStartedPerfMs !== null
-              ) {
-                activeTurn.gotIdle = true;
-                activeTurn.thinkTimeMs = Math.max(
-                  1,
-                  Math.round(nowPerf - activeTurn.thinkStartedPerfMs)
+              const transition = transitionReasoningTimer(
+                { startedAtPerfMs: reasoningStartedAtPerfMsRef.current },
+                'IDLE',
+                nowPerf
+              );
+              // Clear immediately so elapsed time can never carry over or accumulate
+              reasoningStartedAtPerfMsRef.current = transition.next.startedAtPerfMs;
+              if (transition.didFinish) {
+                const durationLabel = formatReasoningActivityDuration(transition.rawElapsedMs ?? 0);
+                logActivityEvent(
+                  'info',
+                  `Background thinking finished (IDLE · ${durationLabel})`,
+                  transition.thinkTimeMs === null ? 'Omitted (< 50 ms)' : undefined
                 );
-              } else if (
-                lastFinalizedTurnRef.current &&
-                lastFinalizedTurnRef.current.personaId === targetPersonaId &&
-                lastFinalizedTurnRef.current.awaitingIdle &&
-                lastFinalizedTurnRef.current.thinkStartedPerfMs !== null &&
-                nowPerf - lastFinalizedTurnRef.current.thinkStartedPerfMs < MODEL_REASONING_STALE_MS
-              ) {
-                const finalized = lastFinalizedTurnRef.current;
-                const elapsedMs = Math.max(1, Math.round(nowPerf - finalized.thinkStartedPerfMs!));
-                finalized.awaitingIdle = false;
-                finalized.thinkStartedPerfMs = null;
-                const updatedMetrics = mergeTurnMetrics(finalized.metrics, {
-                  thinkTimeMs: elapsedMs,
-                });
-                if (updatedMetrics) {
-                  finalized.metrics = updatedMetrics;
-                  onUpdateCaptionsRef.current(targetPersonaId, (prev) =>
-                    patchCaptionTurnMetricsById(prev, finalized.captionId, {
-                      thinkTimeMs: elapsedMs,
-                    })
-                  );
+                if (transition.thinkTimeMs !== null) {
+                  const activeTurn = activeTurnMetricsRef.current;
+                  const finalized = lastFinalizedTurnRef.current;
+                  if (activeTurn && activeTurn.hasModelActivity) {
+                    activeTurn.thinkTimeMs = transition.thinkTimeMs;
+                  } else if (
+                    finalized &&
+                    finalized.personaId === targetPersonaId &&
+                    finalized.awaitingIdle &&
+                    nowPerf - finalized.finalizedAtPerfMs <= LATE_USAGE_WINDOW_MS
+                  ) {
+                    finalized.awaitingIdle = false;
+                    const updatedMetrics = mergeTurnMetrics(finalized.metrics, {
+                      thinkTimeMs: transition.thinkTimeMs,
+                    });
+                    if (updatedMetrics) {
+                      finalized.metrics = updatedMetrics;
+                      onUpdateCaptionsRef.current(targetPersonaId, (prev) =>
+                        patchCaptionTurnMetricsById(prev, finalized.captionId, {
+                          thinkTimeMs: transition.thinkTimeMs!,
+                        })
+                      );
+                    }
+                  } else {
+                    ensureActiveTurnMetrics().thinkTimeMs = transition.thinkTimeMs;
+                  }
                 }
               }
               clearModelReasoning();
@@ -1821,8 +1826,9 @@ export function useLiveVoiceCall({
           }
           case 'audio': {
             // Measure genuine Time-to-First-Audio ONLY when this turn has a real user-turn anchor.
-            // Do NOT freeze `thinkTimeMs` here — Talker+Thinker finalizes it on `IDLE`.
-            clearModelReasoning();
+            // Keep `reasoningStartedAtPerfMsRef` alive while filler audio plays so Talker+Thinker
+            // finalizes `thinkTimeMs` strictly on `IDLE`.
+            clearModelReasoning({ keepTimer: true });
             const originPerf = turnRequestStartedAtRef.current ?? thinkingStartedAtRef.current;
             const turn = ensureActiveTurnMetrics();
             turn.hasModelActivity = true;
@@ -1876,11 +1882,7 @@ export function useLiveVoiceCall({
                   model: interruptedTurn.model,
                   thinkingLevel: interruptedTurn.thinkingLevel,
                   latencyMs: interruptedTurn.latencyMs ?? undefined,
-                  thinkTimeMs:
-                    interruptedTurn.thinkTimeMs ??
-                    (interruptedTurn.sawInProgress && interruptedTurn.thinkStartedPerfMs !== null
-                      ? Math.max(1, Math.round(performance.now() - interruptedTurn.thinkStartedPerfMs))
-                      : undefined),
+                  thinkTimeMs: interruptedTurn.thinkTimeMs ?? undefined,
                   promptTokens: interruptedTurn.promptTokens ?? undefined,
                   outputTokens: interruptedTurn.outputTokens ?? undefined,
                   thoughtsTokens: interruptedTurn.thoughtsTokens ?? undefined,
@@ -1912,7 +1914,6 @@ export function useLiveVoiceCall({
                 finalizedAtPerfMs: performance.now(),
                 metrics: interruptedMetrics,
                 awaitingIdle: false,
-                thinkStartedPerfMs: null,
               };
             } else {
               lastFinalizedTurnRef.current = null;
@@ -1934,26 +1935,14 @@ export function useLiveVoiceCall({
             const completedTurn = activeTurnMetricsRef.current;
             activeTurnMetricsRef.current = null;
             const nowPerf = performance.now();
-            const stillAwaitingIdle = Boolean(
-              completedTurn &&
-                completedTurn.sawInProgress &&
-                !completedTurn.gotIdle &&
-                completedTurn.thinkStartedPerfMs !== null
-            );
-            const fallbackThinkStart =
-              stillAwaitingIdle && completedTurn ? completedTurn.thinkStartedPerfMs : null;
-            const fallbackThinkTimeMs =
-              completedTurn?.thinkTimeMs ??
-              (fallbackThinkStart !== null
-                ? Math.max(1, Math.round(nowPerf - fallbackThinkStart))
-                : undefined);
+            const stillAwaitingIdle = reasoningStartedAtPerfMsRef.current !== null;
             const completedMetrics = completedTurn
               ? sanitizeTurnMetrics({
                   engine: 'live1',
                   model: completedTurn.model,
                   thinkingLevel: completedTurn.thinkingLevel,
                   latencyMs: completedTurn.latencyMs ?? undefined,
-                  thinkTimeMs: fallbackThinkTimeMs,
+                  thinkTimeMs: completedTurn.thinkTimeMs ?? undefined,
                   promptTokens: completedTurn.promptTokens ?? undefined,
                   outputTokens: completedTurn.outputTokens ?? undefined,
                   thoughtsTokens: completedTurn.thoughtsTokens ?? undefined,
@@ -1986,7 +1975,6 @@ export function useLiveVoiceCall({
                 finalizedAtPerfMs: nowPerf,
                 metrics: completedMetrics,
                 awaitingIdle: stillAwaitingIdle,
-                thinkStartedPerfMs: stillAwaitingIdle ? (completedTurn?.thinkStartedPerfMs ?? null) : null,
               };
             }
             break;
@@ -1995,6 +1983,7 @@ export function useLiveVoiceCall({
             if (msg.text) {
               pendingGroundedRef.current = false;
               hasActiveUserTurnTranscriptRef.current = true;
+              reasoningStartedAtPerfMsRef.current = null;
               markUserTurnRequested({ startVisualThinking: false });
               onUpdateCaptionsRef.current(targetPersonaId, (prev) =>
                 setInterimUserCaption(prev, msg.text!)
@@ -2005,9 +1994,9 @@ export function useLiveVoiceCall({
           case 'input_transcript': {
             pendingGroundedRef.current = false;
             hasActiveUserTurnTranscriptRef.current = !msg.finished;
+            reasoningStartedAtPerfMsRef.current = null;
             if (lastFinalizedTurnRef.current?.awaitingIdle) {
               lastFinalizedTurnRef.current.awaitingIdle = false;
-              lastFinalizedTurnRef.current.thinkStartedPerfMs = null;
             }
             markUserTurnRequested({ startVisualThinking: Boolean(msg.finished) });
             onUpdateCaptionsRef.current(targetPersonaId, (prev) =>
@@ -2420,13 +2409,13 @@ export function useLiveVoiceCall({
       const isConnected = statusRef.current === 'connected';
       const isModelAudible = modelLevelRef.current > MODEL_AUDIBLE_THRESHOLD;
 
-      if (isModelReasoningRef.current) {
-        const startedAt = modelReasoningStartedAtRef.current ?? nowMs;
-        if (nowMs - startedAt >= MODEL_REASONING_STALE_MS) {
-          isModelReasoningRef.current = false;
-          modelReasoningStartedAtRef.current = null;
-          setIsModelReasoning(false);
-        }
+      const staleSincePerf = reasoningStartedAtPerfMsRef.current;
+      if (
+        (isModelReasoningRef.current &&
+          nowMs - (modelReasoningStartedAtRef.current ?? nowMs) >= MODEL_REASONING_STALE_MS) ||
+        (staleSincePerf !== null && performance.now() - staleSincePerf >= MODEL_REASONING_STALE_MS)
+      ) {
+        clearModelReasoning();
       }
 
       if (isModelReasoningRef.current && isConnected && !isModelAudible) {
@@ -2690,6 +2679,7 @@ export function useLiveVoiceCall({
       // Fast synchronous path when message has no http/https URL
       if (!detectedUrl) {
         try {
+          reasoningStartedAtPerfMsRef.current = null;
           ws.send(
             JSON.stringify({
               type: 'text',
@@ -2718,6 +2708,7 @@ export function useLiveVoiceCall({
       // fetch SSRF-safe preview, attach compact card + send enriched text turn preserving recallLiveText/recallSeedText.
       const nowMs = Date.now();
       const captionId = `user-${nowMs}-${Math.random().toString(36).slice(2, 7)}`;
+      reasoningStartedAtPerfMsRef.current = null;
       onUpdateCaptionsRef.current(targetPersonaId, (prev) =>
         appendUserTextCaption(prev, text, nowMs, {
           id: captionId,
@@ -2853,6 +2844,7 @@ export function useLiveVoiceCall({
             ...(cleanSeedText ? { seedText: cleanSeedText } : {}),
           })
         );
+        reasoningStartedAtPerfMsRef.current = null;
         startThinkingTimer();
         logActivityEvent(
           'info',

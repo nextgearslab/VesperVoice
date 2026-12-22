@@ -4,7 +4,9 @@ import type { CaptionEntry } from './captions.ts';
 import {
   buildTurnMetricsFingerprint,
   buildTurnMetricsRows,
+  createReasoningTimerState,
   extractTurnTokenUsage,
+  formatReasoningActivityDuration,
   formatTurnDurationMs,
   formatTurnEngineLabel,
   formatTurnMetricsHeader,
@@ -12,8 +14,10 @@ import {
   formatTurnTokenCount,
   hasDisplayableTurnMetrics,
   mergeTurnMetrics,
+  MIN_RECORDED_THINK_TIME_MS,
   patchCaptionTurnMetricsById,
   sanitizeTurnMetrics,
+  transitionReasoningTimer,
 } from './turnMetrics.ts';
 
 test('sanitizeTurnMetrics allowlists keys, clamps numbers, and returns null when empty', () => {
@@ -289,4 +293,66 @@ test('formatting helpers and fingerprint stay crisp and deterministic', () => {
     buildTurnMetricsFingerprint({ engine: 'live1', latencyMs: 400 }),
     buildTurnMetricsFingerprint({ engine: 'live1', latencyMs: 400, thoughtsTokens: 120 })
   );
+});
+
+test('transitionReasoningTimer tracks strict IN_PROGRESS -> IDLE without cumulative filler inflation', () => {
+  // Initial idle state ignores duplicate IDLE frames
+  const idle0 = createReasoningTimerState();
+  const dupIdle = transitionReasoningTimer(idle0, 'IDLE', 1000);
+  assert.equal(dupIdle.didStart, false);
+  assert.equal(dupIdle.didFinish, false);
+  assert.equal(dupIdle.thinkTimeMs, null);
+  assert.equal(dupIdle.next.startedAtPerfMs, null);
+
+  // First IN_PROGRESS arms the timer
+  const started = transitionReasoningTimer(idle0, 'IN_PROGRESS', 1000);
+  assert.equal(started.didStart, true);
+  assert.equal(started.didFinish, false);
+  assert.equal(started.next.startedAtPerfMs, 1000);
+
+  // Duplicate IN_PROGRESS frames while already reasoning never overwrite start time or re-log
+  const dupInProgress = transitionReasoningTimer(started.next, 'IN_PROGRESS', 5710);
+  assert.equal(dupInProgress.didStart, false);
+  assert.equal(dupInProgress.didFinish, false);
+  assert.equal(dupInProgress.next.startedAtPerfMs, 1000);
+
+  // Intermediate filler turn_complete does NOT touch the timer (still armed at 1000)
+  // Final IDLE resolves ONE clean duration and resets timer to null
+  const finished = transitionReasoningTimer(dupInProgress.next, 'IDLE', 3400);
+  assert.equal(finished.didStart, false);
+  assert.equal(finished.didFinish, true);
+  assert.equal(finished.rawElapsedMs, 2400);
+  assert.equal(finished.thinkTimeMs, 2400);
+  assert.equal(finished.next.startedAtPerfMs, null);
+  assert.equal(formatReasoningActivityDuration(finished.rawElapsedMs!), '2.4s');
+
+  // Subsequent turn starts fresh and can never accumulate to 24.6s
+  const nextStart = transitionReasoningTimer(finished.next, 'IN_PROGRESS', 25_000);
+  assert.equal(nextStart.didStart, true);
+  assert.equal(nextStart.next.startedAtPerfMs, 25_000);
+  const nextFinish = transitionReasoningTimer(nextStart.next, 'IDLE', 25_600);
+  assert.equal(nextFinish.thinkTimeMs, 600);
+  assert.equal(nextFinish.next.startedAtPerfMs, null);
+  assert.equal(formatReasoningActivityDuration(nextFinish.rawElapsedMs!), '600ms');
+});
+
+test('transitionReasoningTimer omits sub-50ms noise and resets cleanly on cancellation', () => {
+  const s0 = createReasoningTimerState();
+  const s1 = transitionReasoningTimer(s0, 'IN_PROGRESS', 1000);
+
+  // Sub-50ms IDLE still clears timer and reports didFinish, but omits thinkTimeMs
+  const tiny = transitionReasoningTimer(s1.next, 'IDLE', 1000 + MIN_RECORDED_THINK_TIME_MS - 1);
+  assert.equal(tiny.didFinish, true);
+  assert.equal(tiny.rawElapsedMs, 49);
+  assert.equal(tiny.thinkTimeMs, null);
+  assert.equal(tiny.next.startedAtPerfMs, null);
+
+  // Reset on interrupt / new user turn / teardown / staleness timeout clears state completely
+  const s2 = transitionReasoningTimer(tiny.next, 'IN_PROGRESS', 5000);
+  assert.equal(s2.next.startedAtPerfMs, 5000);
+  const reset = createReasoningTimerState();
+  const idleAfterReset = transitionReasoningTimer(reset, 'IDLE', 29_600);
+  assert.equal(idleAfterReset.didFinish, false);
+  assert.equal(idleAfterReset.thinkTimeMs, null);
+  assert.equal(idleAfterReset.next.startedAtPerfMs, null);
 });
