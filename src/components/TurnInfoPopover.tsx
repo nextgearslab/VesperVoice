@@ -21,6 +21,18 @@ function isPopoverOpen(el: HTMLDivElement | null): boolean {
   }
 }
 
+function findNearestScrollableAncestor(el: HTMLElement | null): HTMLElement | null {
+  let node = el?.parentElement ?? null;
+  while (node && node !== document.body && node !== document.documentElement) {
+    const style = window.getComputedStyle(node);
+    if (/(auto|scroll|overlay)/.test(style.overflowY)) {
+      return node;
+    }
+    node = node.parentElement;
+  }
+  return null;
+}
+
 interface TurnInfoPopoverProps {
   captionId: string;
   metrics: TurnMetrics;
@@ -48,6 +60,11 @@ export function TurnInfoPopover({
   const popoverId = useId();
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const scrollContainerRef = useRef<HTMLElement | null>(null);
+  const isOpenRef = useRef(isOpen);
+  const onCloseRef = useRef(onClose);
+  isOpenRef.current = isOpen;
+  onCloseRef.current = onClose;
   const [coords, setCoords] = useState<{ top: number; left: number; width: number }>({
     top: 12,
     left: 12,
@@ -67,14 +84,49 @@ export function TurnInfoPopover({
 
   const updatePosition = useCallback(() => {
     const trigger = triggerRef.current;
-    if (!trigger || !trigger.isConnected) return;
+    if (!trigger || !trigger.isConnected) {
+      if (isOpenRef.current) {
+        onCloseRef.current();
+      }
+      return;
+    }
+
     const margin = 12;
     const gap = 8;
+    const visibilityPad = 4;
     const viewportW = window.innerWidth || 360;
     const viewportH = window.innerHeight || 740;
-    const maxWidth = Math.min(264, Math.max(200, viewportW - margin * 2));
     const rect = trigger.getBoundingClientRect();
 
+    let scrollContainer = scrollContainerRef.current;
+    if (!scrollContainer || !scrollContainer.isConnected) {
+      scrollContainer = findNearestScrollableAncestor(trigger);
+      scrollContainerRef.current = scrollContainer;
+    }
+    const containerRect =
+      scrollContainer && scrollContainer.isConnected
+        ? scrollContainer.getBoundingClientRect()
+        : null;
+
+    const isOutsideViewport =
+      rect.bottom <= visibilityPad ||
+      rect.top >= viewportH - visibilityPad ||
+      rect.right <= 0 ||
+      rect.left >= viewportW;
+
+    const isOutsideContainer =
+      containerRect !== null &&
+      (rect.bottom <= containerRect.top + visibilityPad ||
+        rect.top >= containerRect.bottom - visibilityPad);
+
+    if (isOutsideViewport || isOutsideContainer) {
+      if (isOpenRef.current) {
+        onCloseRef.current();
+      }
+      return;
+    }
+
+    const maxWidth = Math.min(264, Math.max(200, viewportW - margin * 2));
     const measuredWidth = popoverRef.current?.offsetWidth || maxWidth;
     const measuredHeight = popoverRef.current?.offsetHeight || 168;
     const popWidth = Math.min(maxWidth, Math.max(200, measuredWidth));
@@ -83,11 +135,27 @@ export function TurnInfoPopover({
     const idealLeft = rect.right - popWidth;
     const left = Math.max(margin, Math.min(viewportW - popWidth - margin, idealLeft));
 
-    let top = rect.top - measuredHeight - gap;
-    if (top < margin) {
-      top = Math.min(viewportH - measuredHeight - margin, rect.bottom + gap);
+    const topBound = containerRect
+      ? Math.max(margin, containerRect.top + margin)
+      : margin;
+    const bottomBound = containerRect
+      ? Math.min(viewportH - margin, containerRect.bottom - margin)
+      : viewportH - margin;
+
+    const aboveTop = rect.top - measuredHeight - gap;
+    const belowTop = rect.bottom + gap;
+    const fitsAbove = aboveTop >= topBound;
+    const fitsBelow = belowTop + measuredHeight <= bottomBound;
+    const fitsBelowViewport = belowTop + measuredHeight <= viewportH - margin;
+
+    let top: number;
+    if (fitsAbove) {
+      top = aboveTop;
+    } else if (fitsBelow || fitsBelowViewport) {
+      top = belowTop;
+    } else {
+      top = Math.max(margin, Math.min(viewportH - measuredHeight - margin, aboveTop));
     }
-    top = Math.max(margin, top);
 
     setCoords({ top, left, width: maxWidth });
   }, []);
@@ -145,11 +213,18 @@ export function TurnInfoPopover({
   // Keep clamped on viewport resize/scroll; handle Escape & outside click cleanly
   // (popover="manual" avoids native light-dismiss double-firing before trigger onClick toggles)
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      scrollContainerRef.current = null;
+      return;
+    }
+
+    const scrollContainer = findNearestScrollableAncestor(triggerRef.current);
+    scrollContainerRef.current = scrollContainer;
 
     const onViewportChange = () => updatePosition();
     window.addEventListener('resize', onViewportChange);
     window.addEventListener('scroll', onViewportChange, true);
+    scrollContainer?.addEventListener('scroll', onViewportChange, { passive: true });
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -174,8 +249,10 @@ export function TurnInfoPopover({
     return () => {
       window.removeEventListener('resize', onViewportChange);
       window.removeEventListener('scroll', onViewportChange, true);
+      scrollContainer?.removeEventListener('scroll', onViewportChange);
       document.removeEventListener('keydown', onKeyDown, true);
       document.removeEventListener('pointerdown', onPointerDown, true);
+      scrollContainerRef.current = null;
     };
   }, [isOpen, onClose, updatePosition]);
 
