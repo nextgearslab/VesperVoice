@@ -113,25 +113,44 @@ test('composeSystemInstructionWithMemory composes 3 layers cleanly, respects use
   assert.ok(withoutGlobal.includes('(Most recent) [2026-12-01] Call recap #1'));
 });
 
-test('passive Last conversation ended helper respects >=2h threshold, local timezone phrasing, divider skipping, and rollover safety', () => {
+test('passive Last conversation ended helper respects >=15m threshold, local timezone phrasing, divider skipping, and rollover safety', () => {
   const tz = 'America/New_York';
 
-  // Under 2 hours -> omitted cleanly (even across midnight)
+  // Under 15 minutes -> omitted cleanly
   assert.equal(
     formatLastConversationEndedPhrase(
       '2026-12-18T14:00:00.000Z',
-      '2026-12-18T15:59:59.000Z',
+      '2026-12-18T14:14:59.000Z',
       tz
     ),
     ''
   );
+  // 38-minute same-day gap (Maya 9:46 AM -> 10:24 AM scenario)
+  assert.equal(
+    formatLastConversationEndedPhrase(
+      '2026-12-22T14:46:00.000Z', // 9:46 AM EST
+      '2026-12-22T15:24:00.000Z', // 10:24 AM EST
+      tz
+    ),
+    '38 minutes ago (9:46 AM)'
+  );
+  // 75-minute same-day gap
+  assert.equal(
+    formatLastConversationEndedPhrase(
+      '2026-12-22T14:09:00.000Z', // 9:09 AM EST
+      '2026-12-22T15:24:00.000Z', // 10:24 AM EST
+      tz
+    ),
+    '1h 15m ago (9:09 AM)'
+  );
+  // 1-hour gap across midnight stays minute/hour-accurate instead of saying "yesterday"
   assert.equal(
     formatLastConversationEndedPhrase(
       '2026-12-18T04:30:00.000Z', // 11:30 PM EST Dec 17
       '2026-12-18T05:30:00.000Z', // 12:30 AM EST Dec 18 (1h gap)
       tz
     ),
-    ''
+    '1 hour ago (11:30 PM)'
   );
 
   // Same local day, ~5 hours ago
@@ -256,7 +275,7 @@ test('passive Last conversation ended helper respects >=2h threshold, local time
   assert.ok(!afterRollover.includes('Last conversation ended:'));
 });
 
-test('prepareLiveSeedCaptionsForStart preserves <2h calls, frames 2h-48h gaps, and compacts >=2d stale banter with closing boundary', () => {
+test('prepareLiveSeedCaptionsForStart preserves <15m calls, frames 15m-48h gaps, and compacts >=2d stale banter with closing boundary', () => {
   const tz = 'America/New_York';
   const now = '2026-12-21T16:53:00.000Z'; // Dec 21, 11:53 AM EST
 
@@ -274,12 +293,12 @@ test('prepareLiveSeedCaptionsForStart preserves <2h calls, frames 2h-48h gaps, a
     { seedCaptions: [], gapKind: 'none', gapPhrase: '' }
   );
 
-  // Recent (< 2h): raw lines untouched
+  // Recent (< 15m): raw lines untouched
   const recentCaptions = Array.from({ length: 4 }, (_, idx) => ({
     kind: 'message',
     speaker: idx % 2 === 0 ? 'user' : 'model',
     text: `Recent line ${idx + 1}`,
-    createdAt: new Date(Date.parse(now) - (40 - idx) * 60_000).toISOString(),
+    createdAt: new Date(Date.parse(now) - (10 - idx) * 60_000).toISOString(),
   }));
   const recentRes = prepareLiveSeedCaptionsForStart(recentCaptions, {
     now,
@@ -289,6 +308,33 @@ test('prepareLiveSeedCaptionsForStart preserves <2h calls, frames 2h-48h gaps, a
   assert.equal(recentRes.gapKind, 'recent');
   assert.equal(recentRes.seedCaptions.length, 4);
   assert.equal(recentRes.seedCaptions[0].text, 'Recent line 1');
+
+  // 38-minute same-day gap (9:46 AM -> 10:24 AM): no duplicate clock timestamp & preserves 28 body turns
+  const breakCaptions = Array.from({ length: 30 }, (_, idx) => ({
+    kind: 'message',
+    speaker: idx % 2 === 0 ? 'user' : 'model',
+    text: `Break line ${idx + 1}`,
+    createdAt: '2026-12-22T14:46:00.000Z', // 9:46 AM EST
+  }));
+  const breakRes = prepareLiveSeedCaptionsForStart(breakCaptions, {
+    now: '2026-12-22T15:24:00.000Z', // 10:24 AM EST
+    timeZone: tz,
+    personaName: 'Maya',
+    maxLines: 30,
+  });
+  assert.equal(breakRes.gapKind, 'short_gap');
+  assert.equal(breakRes.gapPhrase, '38 minutes ago (9:46 AM)');
+  assert.equal(breakRes.seedCaptions.length, 30);
+  assert.equal(
+    breakRes.seedCaptions[0].text,
+    '[Past conversation from Dec 22, 9:46 AM (38 minutes ago) — prior context only]'
+  );
+  assert.equal(breakRes.seedCaptions[1].text, 'Break line 3');
+  assert.equal(breakRes.seedCaptions[28].text, 'Break line 30');
+  assert.equal(
+    breakRes.seedCaptions[29].text,
+    '[End of past history — 38 minutes have passed (last message at 9:46 AM). Brand-new live call starting now on Dec 22, 10:24 AM. Treat messages above as past history only, not turns from this moment.]'
+  );
 
   // Short gap (~5h same day): opening header + raw turns + dedicated closing boundary user line
   const shortGapCaptions = [

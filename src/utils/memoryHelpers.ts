@@ -1,5 +1,5 @@
 export const DEFAULT_MAX_INJECTED_SUMMARIES = 3;
-export const MIN_CONVERSATION_GAP_MS = 2 * 60 * 60 * 1000;
+export const MIN_CONVERSATION_GAP_MS = 15 * 60 * 1000;
 export const LAST_CONVERSATION_GAP_RULE =
   '(A brand-new conversation is starting now; prior messages are past history, not seconds ago. Do not greet by announcing the elapsed time unless it comes up naturally.)';
 export const MAX_PERSONA_MEMORY_WORDS = 400;
@@ -85,7 +85,7 @@ export interface ComposeMemoryInstructionInput {
   timeZone?: string;
   /**
    * Optional timestamp of the persona's most recent saved message before a fresh call or Text DM.
-   * When >= 2 hours have elapsed relative to `now`, injects a passive `Last conversation ended:` line.
+   * When >= 15 minutes have elapsed relative to `now`, injects a passive `Last conversation ended:` line.
    * Omit on mid-call reconnects / sessionResumption rollovers.
    */
   lastMessageAt?: Date | number | string | null;
@@ -1835,15 +1835,29 @@ function getCalendarDayDiffInZone(
   return nowDayNum - lastDayNum;
 }
 
+function formatSubTwoHourElapsedBase(elapsedMs: number): string {
+  const totalMinutes = Math.max(15, Math.round(elapsedMs / 60_000));
+  if (totalMinutes < 60) {
+    return `${totalMinutes} minutes`;
+  }
+  const hours = Math.floor(totalMinutes / 60);
+  const remMinutes = totalMinutes % 60;
+  if (remMinutes === 0) {
+    return hours === 1 ? '1 hour' : `${hours} hours`;
+  }
+  return `${hours}h ${remMinutes}m`;
+}
+
 /**
- * Formats a human-friendly elapsed phrase (e.g. "~5 hours ago", "yesterday at 9:14 PM",
- * "15 days ago (Dec 6)") respecting the client's local timezone. Returns `""` when < 2 hours
- * have elapsed or either timestamp is missing/invalid.
+ * Formats a human-friendly elapsed phrase (e.g. "38 minutes ago (9:46 AM)", "~5 hours ago",
+ * "yesterday at 9:14 PM", "15 days ago (Dec 6)") respecting the client's local timezone.
+ * Returns `""` when < 15 minutes have elapsed or either timestamp is missing/invalid.
  */
 export function formatLastConversationEndedPhrase(
   lastMessageAt?: Date | number | string | null,
   now?: Date | number | string | null,
-  timeZone?: string
+  timeZone?: string,
+  options?: { includeTime?: boolean }
 ): string {
   const lastDate = resolveValidDate(lastMessageAt);
   const nowDate = resolveValidDate(now);
@@ -1855,6 +1869,19 @@ export function formatLastConversationEndedPhrase(
   }
 
   const safeTimeZone = isValidIanaTimeZone(timeZone) ? timeZone.trim() : undefined;
+  if (elapsedMs < 2 * 60 * 60 * 1000) {
+    const elapsedBase = formatSubTwoHourElapsedBase(elapsedMs);
+    if (options?.includeTime === false) {
+      return `${elapsedBase} ago`;
+    }
+    const timeStr = formatWithSafeZone(
+      lastDate,
+      { hour: 'numeric', minute: '2-digit', hour12: true },
+      safeTimeZone
+    );
+    return timeStr ? `${elapsedBase} ago (${timeStr})` : `${elapsedBase} ago`;
+  }
+
   const calendarDayDiff = getCalendarDayDiffInZone(lastDate, nowDate, safeTimeZone);
 
   if (calendarDayDiff <= 0) {
@@ -1895,7 +1922,7 @@ export interface TemporalBoundaryNoteInput {
 }
 
 /**
- * Builds an unmistakable `[End of past history — ...]` boundary note when >= 2 hours
+ * Builds an unmistakable `[End of past history — ...]` boundary note when >= 15 minutes
  * have elapsed since the previous saved message, or returns `""` otherwise.
  */
 export function buildTemporalBoundaryNote(input: TemporalBoundaryNoteInput): string {
@@ -1919,7 +1946,18 @@ export function buildTemporalBoundaryNote(input: TemporalBoundaryNoteInput): str
   const nowStamp = [nowDateLabel, nowTimeLabel].filter(Boolean).join(', ');
 
   let elapsedLabel = '';
-  if (calendarDayDiff <= 0) {
+  if (elapsedMs < 2 * 60 * 60 * 1000) {
+    const elapsedBase = formatSubTwoHourElapsedBase(elapsedMs);
+    const verb = elapsedBase === '1 hour' ? 'has' : 'have';
+    const lastTime = formatWithSafeZone(
+      lastDate,
+      { hour: 'numeric', minute: '2-digit', hour12: true },
+      safeTimeZone
+    );
+    elapsedLabel = lastTime
+      ? `${elapsedBase} ${verb} passed (last message at ${lastTime})`
+      : `${elapsedBase} ${verb} passed`;
+  } else if (calendarDayDiff <= 0) {
     const hours = Math.max(2, Math.round(elapsedMs / 3_600_000));
     elapsedLabel = `~${hours} hours have passed`;
   } else if (calendarDayDiff === 1) {
@@ -1967,8 +2005,8 @@ export interface PrepareLiveSeedResult {
 /**
  * Prepares `seedCaptions` for a fresh Live 1 `resume_call` start without touching
  * `src/server/liveConfig.ts` or mid-call reconnect/rollover flows:
- * - `< 2 hours`: returns raw recent spoken lines (up to `maxLines`) untouched.
- * - `2 hours .. < 2 calendar days`: preserves recent lines (up to `maxLines - 2`) with a
+ * - `< 15 minutes`: returns raw recent spoken lines (up to `maxLines`) untouched.
+ * - `15 minutes .. < 2 calendar days`: preserves recent lines (up to `maxLines - 2`) with a
  *   timestamped opening header and an explicit closing boundary `user` line.
  * - `>= 2 calendar days`: wraps the last 10 spoken lines into a single framed `user` context
  *   note followed by a separate final closing boundary `user` line, so zero `model` turns sit
@@ -2078,10 +2116,13 @@ export function prepareLiveSeedCaptionsForStart(
     };
   }
 
-  // Short gap (2h .. < 2 calendar days): keep recent turns + explicit opening & closing boundaries
+  // Short gap (15m .. < 2 calendar days): keep recent turns + explicit opening & closing boundaries
   const bodyLimit = Math.max(1, maxLines - 2);
   const tail = spoken.slice(-bodyLimit).map(({ speaker, text }) => ({ speaker, text }));
-  const openingHeader = `[Past conversation from ${lastStamp || 'earlier'} (${gapPhrase}) — prior context only]`;
+  const headerGapPhrase = formatLastConversationEndedPhrase(lastDate, nowDate, safeTimeZone, {
+    includeTime: false,
+  });
+  const openingHeader = `[Past conversation from ${lastStamp || 'earlier'} (${headerGapPhrase}) — prior context only]`;
   return {
     seedCaptions: [
       { speaker: 'user', text: openingHeader },
@@ -2094,7 +2135,7 @@ export function prepareLiveSeedCaptionsForStart(
 }
 
 /**
- * Builds the single passive `Last conversation ended: ...` prompt line when >= 2 hours
+ * Builds the single passive `Last conversation ended: ...` prompt line when >= 15 minutes
  * have elapsed since the persona's most recent saved message, or returns `""` otherwise.
  */
 export function buildLastConversationEndedLine(

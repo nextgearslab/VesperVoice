@@ -217,10 +217,22 @@ test('buildTextDmSystemInstruction composes persona name, local time, Living Mem
     personaName: 'Nova',
     now: new Date('2026-12-18T20:00:00.000Z'),
     timeZone: 'America/New_York',
-    lastMessageAt: new Date('2026-12-18T19:15:00.000Z'), // 45m ago
+    lastMessageAt: new Date('2026-12-18T19:55:00.000Z'), // 5m ago
     memoryEnabled: true,
   });
   assert.ok(!sameSessionPrompt.includes('Last conversation ended:'));
+
+  const shortBreakDmPrompt = buildTextDmSystemInstruction({
+    baseInstruction: 'You are a sharp, witty buddy.',
+    personaName: 'Nova',
+    now: new Date('2026-12-18T20:00:00.000Z'), // 3:00 PM EST
+    timeZone: 'America/New_York',
+    lastMessageAt: new Date('2026-12-18T19:15:00.000Z'), // 45m ago (2:15 PM EST)
+    memoryEnabled: true,
+  });
+  assert.ok(
+    shortBreakDmPrompt.includes('Last conversation ended: 45 minutes ago (2:15 PM).')
+  );
 
   // buildTextChatContents injects temporal boundary note after >= 2h / multi-day gap and omits it when < 2h
   const staleDmContents = buildTextChatContents(
@@ -245,8 +257,8 @@ test('buildTextDmSystemInstruction composes persona name, local time, Living Mem
 
   const recentDmContents = buildTextChatContents(
     [
-      { role: 'user', text: 'Hey', createdAt: '2026-12-21T16:30:00.000Z' },
-      { role: 'model', text: 'Yo', createdAt: '2026-12-21T16:30:10.000Z' },
+      { role: 'user', text: 'Hey', createdAt: '2026-12-21T16:48:00.000Z' },
+      { role: 'model', text: 'Yo', createdAt: '2026-12-21T16:48:10.000Z' },
     ],
     { text: 'Still there?' },
     {
@@ -258,6 +270,25 @@ test('buildTextDmSystemInstruction composes persona name, local time, Living Mem
   assert.ok(recentLastPart && 'text' in recentLastPart);
   assert.ok(!recentLastPart.text.includes('End of past history'));
   assert.equal(recentLastPart.text, 'Still there?');
+
+  const shortGapDmContents = buildTextChatContents(
+    [
+      { role: 'user', text: 'Hey', createdAt: '2026-12-21T16:30:00.000Z' },
+      { role: 'model', text: 'Yo', createdAt: '2026-12-21T16:30:10.000Z' },
+    ],
+    { text: 'Still there?' },
+    {
+      now: '2026-12-21T16:53:00.000Z',
+      timeZone: 'America/New_York',
+    }
+  );
+  const shortGapLastPart = shortGapDmContents[shortGapDmContents.length - 1]?.parts[0];
+  assert.ok(shortGapLastPart && 'text' in shortGapLastPart);
+  assert.ok(
+    shortGapLastPart.text.includes(
+      'End of past history — 23 minutes have passed (last message at 11:30 AM). Brand-new text exchange starting now on Dec 21, 11:53 AM.'
+    )
+  );
 });
 
 // ---------------------------------------------------------------------------
