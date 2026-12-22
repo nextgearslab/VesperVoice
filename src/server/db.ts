@@ -187,6 +187,7 @@ ALTER TABLE personas ADD COLUMN IF NOT EXISTS group_name TEXT NULL;
 ALTER TABLE personas ADD COLUMN IF NOT EXISTS sidebar_note TEXT NULL;
 ALTER TABLE personas ADD COLUMN IF NOT EXISTS vibe_prompt TEXT NULL;
 ALTER TABLE personas ADD COLUMN IF NOT EXISTS is_locked BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE personas ADD COLUMN IF NOT EXISTS thinking_level TEXT NULL;
 
 CREATE TABLE IF NOT EXISTS invite_codes (
   code TEXT PRIMARY KEY,
@@ -256,6 +257,8 @@ ALTER TABLE usage_sessions ADD COLUMN IF NOT EXISTS images_sent INTEGER NOT NULL
 ALTER TABLE usage_sessions ADD COLUMN IF NOT EXISTS screen_watch_used BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE usage_sessions ADD COLUMN IF NOT EXISTS camera_used BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE usage_sessions ADD COLUMN IF NOT EXISTS reconnect_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE usage_sessions ADD COLUMN IF NOT EXISTS thinking_level TEXT NULL;
+ALTER TABLE usage_sessions ADD COLUMN IF NOT EXISTS thoughts_tokens_total INTEGER NOT NULL DEFAULT 0;
 
 CREATE INDEX IF NOT EXISTS idx_usage_sessions_persona_started
   ON usage_sessions(persona_id, started_at DESC);

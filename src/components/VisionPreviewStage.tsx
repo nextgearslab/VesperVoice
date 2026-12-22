@@ -86,6 +86,7 @@ interface VisionPreviewStageProps {
   onClearVisionHistory?: () => void;
   isDockedRight?: boolean;
   onToggleDockRight?: () => void;
+  highThinkingWarning?: boolean;
 }
 
 function getPointerDistance(
@@ -118,6 +119,7 @@ export function VisionPreviewStage({
   onClearVisionHistory,
   isDockedRight = false,
   onToggleDockRight,
+  highThinkingWarning = false,
 }: VisionPreviewStageProps) {
   const [viewMode, setViewMode] = useState<PreviewMode>('live');
   const [isMinimized, setIsMinimized] = useState(false);
@@ -1337,6 +1339,15 @@ export function VisionPreviewStage({
             </button>
           </div>
         </div>
+
+        {highThinkingWarning && voiceMode === 'live1' && (
+          <div
+            data-testid="vision-high-thinking-warning"
+            className="border-b border-[#F0B232]/25 bg-[#261E0F] px-3.5 py-1.5 text-[11px] font-medium text-[#F6C860]"
+          >
+            High thinking + continuous vision may hit Free Tier 65k TPM quickly.
+          </div>
+        )}
 
         {/* Minimized compact readout strip */}
         {effectiveMinimized && lastSentFrame && (

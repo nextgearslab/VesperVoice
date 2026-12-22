@@ -206,10 +206,14 @@ import {
   createStarterPersonas,
   deletePersonaInStore,
   duplicatePersonaInStore,
+  formatThinkingLevelBadge,
   getActivePersona,
   insertClonedPersonaInStore,
   loadPersonaStore,
+  normalizePersonaThinkingLevel,
   savePersonaStore,
+  serializePersonaThinkingLevelPatch,
+  toNullablePersonaThinkingLevel,
   updatePersonaInStore,
 } from './utils/personaStorage';
 import type { Persona, PersonaDraftInput, PersonaMode, PersonaStoreState } from './utils/personaStorage';
@@ -1276,6 +1280,9 @@ export default function App() {
 
   // Track voice call usage sessions reliably in Postgres — strictly pinned to callPersonaId
   const activeSessionModel = isDuplexMode ? DUPLEX_MODEL_ID : activeLiveModel;
+  const activeSessionThinkingLevel = isDuplexMode
+    ? null
+    : toNullablePersonaThinkingLevel(liveCall.activeThinkingLevel);
   const { flushEndUsageSession, markBaselineCaptionIds } = useUsageSessionTracker({
     authEnabled,
     isAuthenticated: Boolean(authUser && dbHydrated),
@@ -1283,6 +1290,8 @@ export default function App() {
     personaName: resolvedCallPersona.name,
     mode: resolvedCallPersona.mode,
     model: activeSessionModel,
+    thinkingLevel: activeSessionThinkingLevel,
+    thoughtsTokensTotal: isDuplexMode ? 0 : liveCall.sessionThoughtsTokens,
     captions: resolvedCallPersona.captions,
     isCallActive,
     status,
@@ -2533,6 +2542,15 @@ export default function App() {
           Boolean(prevPersona) && draft.mode !== undefined && draft.mode !== prevPersona?.mode;
         const instructionChanged =
           Boolean(prevPersona) && draft.systemInstruction !== prevPersona?.systemInstruction;
+        const thinkingLevelChanged =
+          Boolean(prevPersona) &&
+          normalizePersonaThinkingLevel(draft.thinkingLevel) !==
+            normalizePersonaThinkingLevel(prevPersona?.thinkingLevel);
+        const isEditingActiveLiveCall =
+          isCallActive &&
+          activeCallPersonaId === editingId &&
+          !isDuplexMode &&
+          !modeChanged;
         if (
           shouldEndCallOnPersonaMutation(isCallActive, activeCallPersonaId, {
             type: 'edit_persona_mode',
@@ -2542,7 +2560,22 @@ export default function App() {
         ) {
           endCall();
         }
-        setPersonaStore((prev) => updatePersonaInStore(prev, editingId, draft));
+        const normalizedDraft: PersonaDraftInput = {
+          ...draft,
+          ...serializePersonaThinkingLevelPatch(draft.thinkingLevel),
+        };
+        setPersonaStore((prev) =>
+          updatePersonaInStore(
+            prev,
+            editingId,
+            thinkingLevelChanged
+              ? { ...normalizedDraft, resumptionHandle: null }
+              : normalizedDraft
+          )
+        );
+        if (isEditingActiveLiveCall && thinkingLevelChanged) {
+          showToast('Thinking level saved — end & restart the call to apply.');
+        }
 
         // Optimistically rewrite standalone references to the old name in local memory/recaps
         if (renamedFrom) {
@@ -2593,7 +2626,7 @@ export default function App() {
         }
 
         if (authEnabled && authUser && dbHydrated) {
-          void updateDbPersona(editingId, draft)
+          void updateDbPersona(editingId, normalizedDraft)
             .then((res) => {
               if (res?.createdAt && prevPersona && !prevPersona.createdAt) {
                 setPersonaStore((prev) =>
@@ -2663,6 +2696,8 @@ export default function App() {
       dbHydrated,
       endCall,
       isCallActive,
+      isDuplexMode,
+      showToast,
       syncLiveSystemInstruction,
     ]
   );
@@ -5410,6 +5445,46 @@ export default function App() {
                   >
                     {viewedIsDuplexMode ? 'Duplex 1' : 'Live 1'}
                   </span>
+                  {(() => {
+                    if (viewedIsDuplexMode) return null;
+                    const isViewingActiveLive = isViewingCallPersona && !isDuplexMode;
+                    const displayedLevel = isViewingActiveLive
+                      ? liveCall.activeThinkingLevel
+                      : activePersona.thinkingLevel;
+                    const savedLevel = normalizePersonaThinkingLevel(activePersona.thinkingLevel);
+                    const hasPendingRestart =
+                      isViewingActiveLive && savedLevel !== liveCall.activeThinkingLevel;
+                    const badge = formatThinkingLevelBadge(displayedLevel);
+                    if (!badge && !hasPendingRestart) return null;
+                    const pendingLabel =
+                      savedLevel === 'minimal'
+                        ? 'Minimal'
+                        : savedLevel === 'low'
+                          ? 'Low'
+                          : savedLevel === 'medium'
+                            ? 'Med'
+                            : 'High';
+                    return (
+                      <span
+                        data-testid="header-thinking-badge"
+                        title={
+                          hasPendingRestart
+                            ? `Running ${displayedLevel ?? 'minimal'} · Saved ${pendingLabel} (end & restart call to apply)`
+                            : `${badge?.label} (Live 1 reasoning level)`
+                        }
+                        className={`inline-flex shrink-0 items-center rounded-full border px-1.5 py-0.5 text-[10px] font-medium leading-none whitespace-nowrap ${
+                          badge?.tone === 'amber'
+                            ? 'border-[#F0B232]/40 bg-[#F0B232]/15 text-[#F6C860]'
+                            : badge?.tone === 'indigo'
+                              ? 'border-[#5865F2]/40 bg-[#5865F2]/15 text-[#C5CCFF]'
+                              : 'border-[#F0B232]/35 bg-[#F0B232]/10 text-[#F6C860]'
+                        }`}
+                      >
+                        {badge ? badge.label : 'Think: Min'}
+                        {hasPendingRestart ? ' *' : ''}
+                      </span>
+                    );
+                  })()}
                 </p>
               </div>
             </button>
@@ -5681,6 +5756,13 @@ export default function App() {
                 <TelemetryStrip
                   voiceMode={voiceMode}
                   liveModel={activeLiveModel}
+                  thinkingLevel={isDuplexMode ? null : liveCall.activeThinkingLevel}
+                  sessionThoughtsTokens={isDuplexMode ? 0 : liveCall.sessionThoughtsTokens}
+                  showHighThinkingVisionWarning={
+                    !isDuplexMode &&
+                    liveCall.activeThinkingLevel === 'high' &&
+                    (isWatchingScreen || isWatchingCamera)
+                  }
                   tokenCount={tokenCount}
                   recentlyCompressed={recentlyCompressed}
                   hasResumptionHandle={hasResumptionHandle}
@@ -5713,6 +5795,9 @@ export default function App() {
                   watchStream={watchStream}
                   watchTrackLabel={watchTrackLabel}
                   cameraFacingMode={cameraFacingMode}
+                  highThinkingWarning={
+                    !isDuplexMode && liveCall.activeThinkingLevel === 'high'
+                  }
                   lastSentFrame={lastSentFrame}
                   skippedFrameCount={skippedVisionFrames}
                   visionFrames={callPersonaVisionFrames}
@@ -6397,6 +6482,15 @@ export default function App() {
         customTemplates={customTemplates}
         existingPersonaNames={personaStore.personas.map((p) => p.name)}
         existingGroupNames={collectUniqueGroupNames(personaStore.personas)}
+        activeCallInfo={
+          isCallActive && activeCallPersonaId
+            ? {
+                personaId: activeCallPersonaId,
+                isDuplex: isDuplexMode,
+                activeThinkingLevel: liveCall.activeThinkingLevel,
+              }
+            : null
+        }
         customApiKey={customApiKey}
         ollamaAvailable={localLlm.ollamaAvailable}
         ollamaModel={localLlm.ollamaModel}

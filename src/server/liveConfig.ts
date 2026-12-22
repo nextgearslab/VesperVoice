@@ -9,13 +9,22 @@ import {
 } from '../constants/defaultPrompt.ts';
 import type { LiveModelId } from '../constants/defaultPrompt.ts';
 
+import { normalizePersonaThinkingLevel } from '../utils/personaStorage.ts';
+
 export interface BuildLiveConfigOptions {
   model?: string | null;
   systemInstruction?: string | null;
   resumeHandle?: string | null;
   voiceName?: string | null;
   googleSearchEnabled?: boolean;
+  thinkingLevel?: string | null;
 }
+
+const NON_MINIMAL_THINKING_LEVEL_MAP: Record<'low' | 'medium' | 'high', ThinkingLevel> = {
+  low: ThinkingLevel.LOW,
+  medium: ThinkingLevel.MEDIUM,
+  high: ThinkingLevel.HIGH,
+};
 
 /**
  * Resolves which Gemini API key to use.
@@ -62,6 +71,12 @@ export function buildLiveConnectConfig(options: BuildLiveConfigOptions = {}): {
       : LIVE_VOICE_NAME;
 
   const googleSearchEnabled = options.googleSearchEnabled === true;
+  const resolvedModel = normalizeLiveModelId(options.model);
+  const requestedThinkingLevel = normalizePersonaThinkingLevel(options.thinkingLevel);
+  const resolvedThinkingLevel =
+    resolvedModel === 'gemini-live-1' && requestedThinkingLevel !== 'minimal'
+      ? NON_MINIMAL_THINKING_LEVEL_MAP[requestedThinkingLevel]
+      : ThinkingLevel.MINIMAL;
 
   const config: LiveConnectConfig = {
     responseModalities: [Modality.AUDIO],
@@ -73,7 +88,7 @@ export function buildLiveConnectConfig(options: BuildLiveConfigOptions = {}): {
       },
     },
     thinkingConfig: {
-      thinkingLevel: ThinkingLevel.MINIMAL,
+      thinkingLevel: resolvedThinkingLevel,
     },
     systemInstruction: instructionText,
     ...(googleSearchEnabled ? { tools: [{ googleSearch: {} }] } : {}),
@@ -97,7 +112,7 @@ export function buildLiveConnectConfig(options: BuildLiveConfigOptions = {}): {
   };
 
   return {
-    model: normalizeLiveModelId(options.model),
+    model: resolvedModel,
     config,
   };
 }

@@ -73,6 +73,8 @@ import {
   isValidIanaTimeZone,
   refreshSystemInstructionLocalTime,
 } from './src/utils/memoryHelpers.ts';
+import { normalizePersonaThinkingLevel } from './src/utils/personaStorage.ts';
+import type { PersonaThinkingLevel } from './src/utils/personaStorage.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -241,6 +243,7 @@ interface ClientStartMessage {
   systemInstruction?: string;
   timeZone?: string;
   googleSearchEnabled?: boolean;
+  thinkingLevel?: string | null;
   resumeHandle?: string | null;
   seedCaptions?: SeedCaptionLine[];
   seedMode?: SeedMemoryMode;
@@ -318,6 +321,7 @@ function attachLiveBridge(
   let currentSystemInstruction: string | null = null;
   let currentClientTimeZone: string | null = null;
   let currentGoogleSearchEnabled = false;
+  let currentThinkingLevel: PersonaThinkingLevel = 'minimal';
   let latestResumptionHandle: string | null = null;
   let seedMemoryMode: SeedMemoryMode = 'reconnect';
   let seedMemoryMaxLines = LIVE_FALLBACK_SEED_MAX_LINES;
@@ -518,6 +522,7 @@ function attachLiveBridge(
       voiceName: currentVoiceName,
       systemInstruction: currentSystemInstruction,
       googleSearchEnabled: currentGoogleSearchEnabled,
+      thinkingLevel: currentThinkingLevel,
       resumeHandle: resumeHandleToUse,
     });
 
@@ -612,6 +617,7 @@ function attachLiveBridge(
         seededLines,
         keySource: source,
         model,
+        thinkingLevel: model === 'gemini-live-1' ? currentThinkingLevel : 'minimal',
       });
     };
 
@@ -690,12 +696,24 @@ function attachLiveBridge(
             if (message.usageMetadata) {
               const totalTokens =
                 message.usageMetadata.totalTokenCount ?? message.usageMetadata.promptTokenCount;
-              if (typeof totalTokens === 'number' && Number.isFinite(totalTokens)) {
+              const rawThoughtsTokens = message.usageMetadata.thoughtsTokenCount;
+              const thoughtsTokenCount =
+                typeof rawThoughtsTokens === 'number' && Number.isFinite(rawThoughtsTokens)
+                  ? Math.max(0, Math.floor(rawThoughtsTokens))
+                  : null;
+              if (
+                (typeof totalTokens === 'number' && Number.isFinite(totalTokens)) ||
+                thoughtsTokenCount !== null
+              ) {
                 sendJson(clientWs, {
                   type: 'usage',
-                  totalTokenCount: totalTokens,
+                  totalTokenCount:
+                    typeof totalTokens === 'number' && Number.isFinite(totalTokens)
+                      ? totalTokens
+                      : null,
                   promptTokenCount: message.usageMetadata.promptTokenCount ?? null,
                   responseTokenCount: message.usageMetadata.responseTokenCount ?? null,
+                  thoughtsTokenCount,
                 });
               }
             }
@@ -770,6 +788,16 @@ function attachLiveBridge(
 
               if (!emittedAudio && (content.modelTurn || content.generationComplete)) {
                 sendJson(clientWs, { type: 'model_activity' });
+              }
+
+              if (
+                content.interactionStatus === 'IN_PROGRESS' ||
+                content.interactionStatus === 'IDLE'
+              ) {
+                sendJson(clientWs, {
+                  type: 'interaction_status',
+                  status: content.interactionStatus,
+                });
               }
 
               if (content.turnComplete) {
@@ -1004,6 +1032,7 @@ function attachLiveBridge(
       currentSystemInstruction =
         typeof parsed.systemInstruction === 'string' ? parsed.systemInstruction : null;
       currentGoogleSearchEnabled = parsed.googleSearchEnabled === true;
+      currentThinkingLevel = normalizePersonaThinkingLevel(parsed.thinkingLevel);
       latestResumptionHandle =
         typeof parsed.resumeHandle === 'string' && parsed.resumeHandle.trim().length > 0
           ? parsed.resumeHandle.trim()

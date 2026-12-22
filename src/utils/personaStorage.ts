@@ -28,8 +28,69 @@ export const STARTER_PERSONA_GROUPS = ['Serious', 'General', 'Troll', 'Tests'] a
 
 export type PersonaMode = 'live' | 'duplex';
 
+export type PersonaThinkingLevel = 'minimal' | 'low' | 'medium' | 'high';
+export const PERSONA_THINKING_LEVELS = ['minimal', 'low', 'medium', 'high'] as const;
+export const DEFAULT_PERSONA_THINKING_LEVEL: PersonaThinkingLevel = 'minimal';
+
 export function normalizePersonaMode(value: unknown): PersonaMode {
   return value === 'duplex' ? 'duplex' : 'live';
+}
+
+export function normalizePersonaThinkingLevel(value: unknown): PersonaThinkingLevel {
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (
+      normalized === 'minimal' ||
+      normalized === 'low' ||
+      normalized === 'medium' ||
+      normalized === 'high'
+    ) {
+      return normalized;
+    }
+  }
+  return DEFAULT_PERSONA_THINKING_LEVEL;
+}
+
+/**
+ * Normalizes a thinking level for nullable persistence (`NULL` = `'minimal'` default).
+ */
+export function toNullablePersonaThinkingLevel(
+  value: unknown
+): 'low' | 'medium' | 'high' | null {
+  const normalized = normalizePersonaThinkingLevel(value);
+  return normalized === 'minimal' ? null : normalized;
+}
+
+export function isNonMinimalThinkingLevel(
+  level: PersonaThinkingLevel | null | undefined
+): level is 'low' | 'medium' | 'high' {
+  return level === 'low' || level === 'medium' || level === 'high';
+}
+
+export function formatThinkingLevelBadge(
+  level: PersonaThinkingLevel | null | undefined
+): { short: string; label: string; tone: 'indigo' | 'amber' } | null {
+  const normalized = normalizePersonaThinkingLevel(level);
+  if (normalized === 'low') {
+    return { short: 'Low', label: 'Think: Low', tone: 'indigo' };
+  }
+  if (normalized === 'medium') {
+    return { short: 'Med', label: 'Think: Med', tone: 'indigo' };
+  }
+  if (normalized === 'high') {
+    return { short: 'High', label: 'Think: High', tone: 'amber' };
+  }
+  return null;
+}
+
+/**
+ * Builds an omission-safe persona update patch where resetting thinking level
+ * back to `'minimal'` explicitly serializes `thinkingLevel: null` (never `undefined`).
+ */
+export function serializePersonaThinkingLevelPatch(
+  thinkingLevel: PersonaThinkingLevel | null | undefined
+): { thinkingLevel: 'low' | 'medium' | 'high' | null } {
+  return { thinkingLevel: toNullablePersonaThinkingLevel(thinkingLevel) };
 }
 
 export function normalizePersonaGroupName(value: unknown): string | null {
@@ -65,6 +126,7 @@ export interface Persona {
   isLocked?: boolean;
   voiceName: GeminiLiveVoiceName;
   mode: PersonaMode;
+  thinkingLevel?: PersonaThinkingLevel | null;
   systemInstruction: string;
   captions: CaptionEntry[];
   /** True Postgres count of non-divider messages for this persona (falls back to loaded count in local mode). */
@@ -96,6 +158,7 @@ export interface PersonaDraftInput {
   isLocked?: boolean;
   voiceName: GeminiLiveVoiceName;
   mode?: PersonaMode;
+  thinkingLevel?: PersonaThinkingLevel | null;
   systemInstruction: string;
 }
 
@@ -240,6 +303,7 @@ function sanitizePersona(raw: unknown, index: number): Persona | null {
   const sidebarNote = normalizePersonaSidebarNote(candidate.sidebarNote);
   const vibePrompt = normalizePersonaVibePrompt(candidate.vibePrompt);
   const isLocked = candidate.isLocked === true;
+  const thinkingLevel = toNullablePersonaThinkingLevel(candidate.thinkingLevel);
 
   return {
     id,
@@ -253,6 +317,7 @@ function sanitizePersona(raw: unknown, index: number): Persona | null {
     ...(isLocked ? { isLocked: true } : {}),
     voiceName,
     mode: normalizePersonaMode(candidate.mode),
+    ...(thinkingLevel ? { thinkingLevel } : {}),
     systemInstruction,
     captions,
     resumptionHandle:
@@ -366,6 +431,7 @@ export function createPersonaInStore(
   const groupName = normalizePersonaGroupName(input.groupName);
   const sidebarNote = normalizePersonaSidebarNote(input.sidebarNote);
   const vibePrompt = normalizePersonaVibePrompt(input.vibePrompt);
+  const thinkingLevel = toNullablePersonaThinkingLevel(input.thinkingLevel);
   const nextPersona: Persona = {
     id: generatePersonaId(trimmedName),
     name: trimmedName,
@@ -380,6 +446,7 @@ export function createPersonaInStore(
     ...(input.isLocked === true ? { isLocked: true } : {}),
     voiceName: isValidVoiceName(input.voiceName) ? input.voiceName : 'Aoede',
     mode: normalizePersonaMode(input.mode),
+    ...(thinkingLevel ? { thinkingLevel } : {}),
     systemInstruction:
       input.systemInstruction.trim().length > 0
         ? input.systemInstruction
@@ -439,6 +506,12 @@ export function updatePersonaInStore(
         'vibePrompt' in patch
           ? normalizePersonaVibePrompt(patch.vibePrompt)
           : normalizePersonaVibePrompt(persona.vibePrompt);
+      const nextThinkingLevel =
+        'thinkingLevel' in patch
+          ? patch.thinkingLevel === undefined
+            ? toNullablePersonaThinkingLevel(persona.thinkingLevel)
+            : toNullablePersonaThinkingLevel(patch.thinkingLevel)
+          : toNullablePersonaThinkingLevel(persona.thinkingLevel);
       const nextIsLocked =
         typeof patch.isLocked === 'boolean' ? patch.isLocked : Boolean(persona.isLocked);
 
@@ -536,6 +609,11 @@ export function updatePersonaInStore(
       } else {
         delete updated.isLocked;
       }
+      if (nextThinkingLevel) {
+        updated.thinkingLevel = nextThinkingLevel;
+      } else {
+        delete updated.thinkingLevel;
+      }
       return updated;
     }),
   };
@@ -625,6 +703,7 @@ export function buildClonedPersona(
   const groupName = normalizePersonaGroupName(source.groupName);
   const sidebarNote = normalizePersonaSidebarNote(source.sidebarNote);
   const vibePrompt = normalizePersonaVibePrompt(source.vibePrompt);
+  const thinkingLevel = toNullablePersonaThinkingLevel(source.thinkingLevel);
   const voiceName: GeminiLiveVoiceName = isValidVoiceName(source.voiceName)
     ? source.voiceName
     : 'Aoede';
@@ -654,6 +733,7 @@ export function buildClonedPersona(
     isLocked: false,
     voiceName,
     mode,
+    ...(thinkingLevel ? { thinkingLevel } : {}),
     systemInstruction,
     captions: [],
     totalMessageCount: 0,
@@ -708,6 +788,7 @@ export function duplicatePersonaInStore(
   const groupName = normalizePersonaGroupName(source.groupName);
   const sidebarNote = normalizePersonaSidebarNote(source.sidebarNote);
   const vibePrompt = normalizePersonaVibePrompt(source.vibePrompt);
+  const thinkingLevel = toNullablePersonaThinkingLevel(source.thinkingLevel);
   const cloned: Persona = {
     id: generatePersonaId(copyName),
     name: copyName,
@@ -720,6 +801,7 @@ export function duplicatePersonaInStore(
     isLocked: false,
     voiceName: source.voiceName,
     mode: source.mode,
+    ...(thinkingLevel ? { thinkingLevel } : {}),
     systemInstruction: source.systemInstruction,
     captions: [],
     resumptionHandle: null,

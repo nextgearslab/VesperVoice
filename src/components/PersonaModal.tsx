@@ -50,15 +50,24 @@ import {
 import type { PersonaAvatarIconId } from '../utils/personaAvatar';
 import {
   buildUniqueCloneName,
+  DEFAULT_PERSONA_THINKING_LEVEL,
   MAX_PERSONA_GROUP_CHARS,
   MAX_PERSONA_NOTE_CHARS,
   MAX_PERSONA_VIBE_PROMPT_CHARS,
   normalizePersonaGroupName,
   normalizePersonaSidebarNote,
+  normalizePersonaThinkingLevel,
   normalizePersonaVibePrompt,
+  PERSONA_THINKING_LEVELS,
+  serializePersonaThinkingLevelPatch,
   STARTER_PERSONA_GROUPS,
 } from '../utils/personaStorage';
-import type { Persona, PersonaDraftInput, PersonaMode } from '../utils/personaStorage';
+import type {
+  Persona,
+  PersonaDraftInput,
+  PersonaMode,
+  PersonaThinkingLevel,
+} from '../utils/personaStorage';
 import {
   buildPersonaDraftFromTemplate,
   createTemplateInputFromPersona,
@@ -100,6 +109,11 @@ interface PersonaModalProps {
   customTemplates?: CustomPersonaTemplate[];
   existingPersonaNames?: string[];
   existingGroupNames?: string[];
+  activeCallInfo?: {
+    personaId: string;
+    isDuplex: boolean;
+    activeThinkingLevel: PersonaThinkingLevel;
+  } | null;
   customApiKey: string;
   ollamaAvailable?: boolean;
   ollamaModel?: string | null;
@@ -252,6 +266,7 @@ export function PersonaModal({
   customTemplates = [],
   existingPersonaNames = [],
   existingGroupNames = [],
+  activeCallInfo = null,
   customApiKey,
   ollamaAvailable = false,
   ollamaModel = null,
@@ -281,6 +296,9 @@ export function PersonaModal({
   const [voiceGenderFilter, setVoiceGenderFilter] = useState<VoiceGenderFilter>('all');
   const [autoPreviewOnStep, setAutoPreviewOnStep] = useState(true);
   const [mode, setMode] = useState<PersonaMode>('live');
+  const [thinkingLevel, setThinkingLevel] = useState<PersonaThinkingLevel>(
+    DEFAULT_PERSONA_THINKING_LEVEL
+  );
   const [systemInstruction, setSystemInstruction] = useState(DEFAULT_SYSTEM_INSTRUCTIONS);
 
   const [aiPrompt, setAiPrompt] = useState('');
@@ -483,6 +501,7 @@ export function PersonaModal({
       }
       setVoiceName(editingPersona.voiceName);
       setMode(editingPersona.mode ?? 'live');
+      setThinkingLevel(normalizePersonaThinkingLevel(editingPersona.thinkingLevel));
       setSystemInstruction(editingPersona.systemInstruction);
     } else {
       setName('');
@@ -494,6 +513,7 @@ export function PersonaModal({
       setAvatarImageUrl(null);
       setVoiceName('Aoede');
       setMode('live');
+      setThinkingLevel(DEFAULT_PERSONA_THINKING_LEVEL);
       setSystemInstruction(DEFAULT_SYSTEM_INSTRUCTIONS);
     }
     window.setTimeout(() => {
@@ -1242,6 +1262,7 @@ export function PersonaModal({
         avatarImageUrl: avatarMode === 'image' && avatarImageUrl ? avatarImageUrl : null,
         voiceName,
         mode,
+        ...serializePersonaThinkingLevelPatch(thinkingLevel),
         systemInstruction:
           systemInstruction.trim().length > 0 ? systemInstruction : defaultPrompt,
       },
@@ -2670,6 +2691,94 @@ export function PersonaModal({
                     })}
                   </div>
                 </div>
+              </div>
+
+              {/* Live 1 Thinking Level Selector */}
+              <div
+                data-testid="persona-thinking-section"
+                className="rounded-xl border border-hairline bg-sidebar p-3.5 space-y-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <label className="text-xs font-medium text-[#DBDEE1]">
+                      Live 1 Thinking
+                    </label>
+                    <p className="text-[11px] text-[#80848E]">
+                      {mode === 'duplex'
+                        ? 'Applies to Live 1 only — Duplex 1 ignores thinking level.'
+                        : thinkingLevel === 'minimal'
+                          ? 'Fast default — instant banter, lowest Free Tier TPM usage.'
+                          : thinkingLevel === 'low'
+                            ? 'Brief reasoning — ideal for coaching & interview prep. Slight delay.'
+                            : thinkingLevel === 'medium'
+                              ? 'Balanced reasoning — good for technical/strategy chats. Watch 65k TPM.'
+                              : 'Deep reasoning — best audio-only; continuous Watch/Camera can hit Free Tier 65k TPM.'}
+                    </p>
+                  </div>
+
+                  <div
+                    role="group"
+                    aria-label="Live 1 thinking level"
+                    data-testid="persona-thinking-toggle"
+                    className="inline-flex h-8 shrink-0 items-center rounded-lg border border-hairline bg-canvas p-0.5"
+                  >
+                    {PERSONA_THINKING_LEVELS.map((level) => {
+                      const selected = thinkingLevel === level;
+                      const label =
+                        level === 'minimal'
+                          ? 'Minimal'
+                          : level === 'low'
+                            ? 'Low'
+                            : level === 'medium'
+                              ? 'Med'
+                              : 'High';
+                      const fullLabel =
+                        level === 'minimal'
+                          ? 'Minimal (Fast Default)'
+                          : level === 'low'
+                            ? 'Low'
+                            : level === 'medium'
+                              ? 'Medium'
+                              : 'High';
+                      return (
+                        <button
+                          key={level}
+                          type="button"
+                          onClick={() => setThinkingLevel(level)}
+                          aria-pressed={selected}
+                          aria-label={`Live 1 Thinking: ${fullLabel}`}
+                          data-testid={`persona-thinking-${level}-btn`}
+                          className={`h-full rounded-md px-2.5 text-xs font-medium transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
+                            selected
+                              ? level === 'high'
+                                ? 'bg-[#F0B232]/20 text-[#F6C860] ring-1 ring-inset ring-[#F0B232]/40'
+                                : level === 'low' || level === 'medium'
+                                  ? 'bg-[#5865F2]/25 text-[#C9D0FF] ring-1 ring-inset ring-[#5865F2]/45'
+                                  : 'bg-elevated-2 text-[#F2F3F5] shadow-xs'
+                              : 'text-[#80848E] hover:text-[#DBDEE1]'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {editingPersona &&
+                  activeCallInfo &&
+                  !activeCallInfo.isDuplex &&
+                  activeCallInfo.personaId === editingPersona.id &&
+                  mode === 'live' &&
+                  thinkingLevel !== activeCallInfo.activeThinkingLevel && (
+                    <p
+                      data-testid="persona-thinking-restart-hint"
+                      className="rounded-lg border border-[#F0B232]/35 bg-[#F0B232]/10 px-2.5 py-1.5 text-[11px] font-medium text-[#F6C860]"
+                    >
+                      Will apply on your next call — end &amp; restart the active call to switch
+                      (running: {activeCallInfo.activeThinkingLevel}).
+                    </p>
+                  )}
               </div>
 
               {/* System Instructions */}

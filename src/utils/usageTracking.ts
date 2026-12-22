@@ -9,6 +9,9 @@ export const MAX_CLIENT_USAGE_SECONDS = 43_200;
 /** Upper bound for per-session integer telemetry counters so malformed payloads never skew DB aggregates. */
 export const MAX_TELEMETRY_COUNTER = 100_000;
 
+/** Upper bound for per-session Live 1 thought token totals. */
+export const MAX_THOUGHT_TOKENS_COUNTER = 10_000_000;
+
 export type UsageTrackingAction = 'start' | 'end' | 'none';
 export type UsageDeviceType = 'desktop' | 'mobile' | 'pwa';
 export type UsageEngineType = 'live1' | 'duplex1';
@@ -21,6 +24,7 @@ export interface UsageSessionTelemetryCounters {
   cameraUsed: boolean;
   reconnectCount: number;
   model?: string | null;
+  thoughtsTokensTotal?: number;
 }
 
 export interface VisionLatchState {
@@ -59,6 +63,7 @@ export interface UsageSessionStartPayload {
   mode: 'live' | 'duplex';
   engine: UsageEngineType;
   model: string | null;
+  thinkingLevel?: 'low' | 'medium' | 'high' | null;
   deviceType: UsageDeviceType;
 }
 
@@ -178,6 +183,15 @@ export function sanitizeUsageTelemetryCounters(
     typeof obj.model === 'string' && obj.model.trim()
       ? normalizeUsageModel(obj.model, engineFallback)
       : undefined;
+  const thoughtsTokensTotal =
+    'thoughtsTokensTotal' in obj && obj.thoughtsTokensTotal !== undefined
+      ? (() => {
+          const rawThoughts = Number(obj.thoughtsTokensTotal);
+          return Number.isFinite(rawThoughts) && rawThoughts > 0
+            ? Math.min(MAX_THOUGHT_TOKENS_COUNTER, Math.floor(rawThoughts))
+            : 0;
+        })()
+      : undefined;
 
   return {
     userTurns: clampCounter(obj.userTurns),
@@ -187,6 +201,7 @@ export function sanitizeUsageTelemetryCounters(
     cameraUsed: obj.cameraUsed === true,
     reconnectCount: clampCounter(obj.reconnectCount),
     ...(normalizedModel !== undefined ? { model: normalizedModel } : {}),
+    ...(thoughtsTokensTotal !== undefined ? { thoughtsTokensTotal } : {}),
   };
 }
 

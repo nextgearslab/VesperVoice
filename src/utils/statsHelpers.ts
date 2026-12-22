@@ -3,7 +3,7 @@ import { estimatePaidApiCost, PAID_TIER_REFERENCE_RATES } from './costEstimator.
 import type { FlashLiteUsageStats, PaidApiCostBreakdown } from './costEstimator.ts';
 import type { LocalMemoryStoreState } from './memoryStorage.ts';
 import type { PersonaAvatarIconId } from './personaAvatar.ts';
-import type { Persona, PersonaMode } from './personaStorage.ts';
+import type { Persona, PersonaMode, PersonaThinkingLevel } from './personaStorage.ts';
 import {
   formatDeviceTypeLabel,
   formatModelDisplayName,
@@ -127,6 +127,8 @@ export interface RecentCallSession {
   avatarImageUrl?: string | null;
   engine: UsageEngineType;
   model: string | null;
+  thinkingLevel?: PersonaThinkingLevel | null;
+  thoughtsTokensTotal?: number;
   deviceType: UsageDeviceType;
   startedAt: string;
   endedAt: string | null;
@@ -156,6 +158,7 @@ export interface UserStatsResponse {
   deviceBreakdown: DeviceStatBreakdown[];
   visionStats: VisionTelemetrySummary;
   flashLiteUsage: FlashLiteUsageStats;
+  live1ThoughtsTokens?: number;
   costEstimate: PaidApiCostBreakdown;
   dailyActivity: DailyActivityPoint[];
   weeklyActivity: RollupActivityPoint[];

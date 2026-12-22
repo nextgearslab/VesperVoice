@@ -18,6 +18,7 @@ import type { PointerEvent as ReactPointerEvent } from 'react';
 import { resolveMemoryItems } from '../utils/memoryHelpers';
 import { getPersonaMemoryBundle } from '../utils/memoryStorage';
 import type { LocalMemoryStoreState } from '../utils/memoryStorage';
+import { formatThinkingLevelBadge } from '../utils/personaStorage';
 import type { Persona } from '../utils/personaStorage';
 import {
   computeClientFallbackStats,
@@ -496,6 +497,9 @@ export function PersonaStatsModal({
                     <div className="space-y-1.5">
                       {personaRecent.map((session) => {
                         const isSessionDuplex = session.engine === 'duplex1';
+                        const thinkingBadge = isSessionDuplex
+                          ? null
+                          : formatThinkingLevelBadge(session.thinkingLevel);
                         return (
                           <div
                             key={session.id}
@@ -519,6 +523,18 @@ export function PersonaStatsModal({
                                 >
                                   {isSessionDuplex ? 'Duplex 1' : 'Live 1'}
                                 </span>
+                                {thinkingBadge && (
+                                  <span
+                                    data-testid="persona-recent-call-thinking-badge"
+                                    className={`inline-flex shrink-0 items-center rounded-full border px-1.5 py-0.5 text-[10px] font-medium ${
+                                      thinkingBadge.tone === 'amber'
+                                        ? 'border-[#F0B232]/40 bg-[#F0B232]/15 text-[#F6C860]'
+                                        : 'border-[#5865F2]/40 bg-[#5865F2]/15 text-[#C5CCFF]'
+                                    }`}
+                                  >
+                                    {thinkingBadge.short}
+                                  </span>
+                                )}
                               </div>
                             </div>
                             <span

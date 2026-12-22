@@ -17,8 +17,9 @@ import {
   createStarterPersonas,
   loadPersonaStore,
   PERSONAS_STORAGE_KEY,
+  toNullablePersonaThinkingLevel,
 } from './personaStorage';
-import type { Persona, PersonaMode } from './personaStorage';
+import type { Persona, PersonaMode, PersonaThinkingLevel } from './personaStorage';
 import type {
   CustomPersonaTemplate,
   CustomPersonaTemplateInput,
@@ -268,6 +269,7 @@ export async function createDbPersona(persona: Persona, sortOrder = 0): Promise<
       sidebarNote: persona.sidebarNote ?? null,
       vibePrompt: persona.vibePrompt ?? null,
       isLocked: persona.isLocked === true,
+      thinkingLevel: toNullablePersonaThinkingLevel(persona.thinkingLevel),
       voiceName: persona.voiceName,
       mode: persona.mode,
       systemInstruction: persona.systemInstruction,
@@ -289,6 +291,7 @@ export async function updateDbPersona(
     sidebarNote: string | null;
     vibePrompt: string | null;
     isLocked: boolean;
+    thinkingLevel: PersonaThinkingLevel | null;
     password: string;
     voiceName: string;
     mode: PersonaMode;
@@ -304,6 +307,7 @@ export async function updateDbPersona(
   sidebarNote?: string | null;
   vibePrompt?: string | null;
   isLocked?: boolean;
+  thinkingLevel?: PersonaThinkingLevel | null;
   createdAt?: string | null;
   memoryUpdated?: boolean;
   memory?: PersonaMemoryState;
@@ -317,6 +321,7 @@ export async function updateDbPersona(
     sidebarNote?: string | null;
     vibePrompt?: string | null;
     isLocked?: boolean;
+    thinkingLevel?: PersonaThinkingLevel | null;
     createdAt?: string | null;
     memoryUpdated?: boolean;
     memory?: PersonaMemoryState;

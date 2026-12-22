@@ -57,7 +57,8 @@ export type TelemetryTooltipKey =
   | 'watch_live'
   | 'camera_live'
   | 'watch_duplex'
-  | 'camera_duplex';
+  | 'camera_duplex'
+  | 'thinking';
 
 export const TELEMETRY_TOOLTIPS: Record<TelemetryTooltipKey, string> = {
   context:
@@ -96,6 +97,8 @@ export const TELEMETRY_TOOLTIPS: Record<TelemetryTooltipKey, string> = {
     'Streams your shared screen to Duplex 1 continuously at 1 frame per second.',
   camera_duplex:
     'Streams your camera feed to Duplex 1 continuously at 1 frame per second.',
+  thinking:
+    'Per-persona Live 1 reasoning depth. Low/Med add slight latency for coaching; High uses deeper reasoning and can approach Free Tier 65k TPM faster with continuous Watch/Camera.',
 };
 
 export interface TelemetryVisionBadgeInfo {

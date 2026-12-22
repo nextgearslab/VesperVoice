@@ -80,6 +80,7 @@ import {
   normalizePersonaGroupName,
   normalizePersonaSidebarNote,
   normalizePersonaVibePrompt,
+  toNullablePersonaThinkingLevel,
 } from '../utils/personaStorage.ts';
 import {
   clampAroundWindowCount,
@@ -211,6 +212,7 @@ interface PersonaRow {
   sidebar_note: string | null;
   vibe_prompt: string | null;
   is_locked: boolean;
+  thinking_level: string | null;
   voice_name: string;
   mode: string;
   system_instruction: string;
@@ -483,6 +485,7 @@ function sanitizePersonaInput(raw: unknown, fallbackIndex = 0) {
   const sidebarNote = normalizePersonaSidebarNote(obj.sidebarNote ?? obj.sidebar_note);
   const vibePrompt = normalizePersonaVibePrompt(obj.vibePrompt ?? obj.vibe_prompt);
   const isLocked = obj.isLocked === true || obj.is_locked === true;
+  const thinkingLevel = toNullablePersonaThinkingLevel(obj.thinkingLevel ?? obj.thinking_level);
   const voiceName = isValidVoiceName(obj.voiceName) ? obj.voiceName : 'Aoede';
   const mode = obj.mode === 'duplex' ? 'duplex' : 'live';
   const systemInstruction =
@@ -506,6 +509,7 @@ function sanitizePersonaInput(raw: unknown, fallbackIndex = 0) {
     sidebarNote,
     vibePrompt,
     isLocked,
+    thinkingLevel,
     voiceName,
     mode,
     systemInstruction,
@@ -937,7 +941,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     try {
       const pool = getPool();
       const personasRes = await pool.query<PersonaRow>(
-        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
+        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, thinking_level, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
          FROM personas
          WHERE user_id = $1
          ORDER BY pinned DESC, GREATEST(COALESCE(last_message_at, created_at), created_at) DESC, updated_at DESC, sort_order ASC, created_at ASC`,
@@ -998,6 +1002,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         const sidebarNote = normalizePersonaSidebarNote(p.sidebar_note);
         const vibePrompt = normalizePersonaVibePrompt(p.vibe_prompt);
         const isLocked = Boolean(p.is_locked);
+        const thinkingLevel = toNullablePersonaThinkingLevel(p.thinking_level);
         const captions = messagesByPersona.get(p.id) ?? [];
         const loadedCount = countNonDividerCaptions(captions);
         const totalMessageCount = Math.max(loadedCount, countByPersona.get(p.id) ?? 0);
@@ -1012,6 +1017,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           ...(sidebarNote ? { sidebarNote } : {}),
           ...(vibePrompt ? { vibePrompt } : {}),
           isLocked,
+          ...(thinkingLevel ? { thinkingLevel } : {}),
           voiceName: isValidVoiceName(p.voice_name) ? p.voice_name : 'Aoede',
           mode: p.mode === 'duplex' ? 'duplex' : 'live',
           systemInstruction: p.system_instruction,
@@ -1049,8 +1055,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     try {
       const pool = getPool();
       const insertRes = await pool.query<{ created_at: Date | string; is_locked: boolean }>(
-        `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, voice_name, mode, system_instruction, sort_order, pinned, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE($16::timestamptz, NOW()))
+        `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, thinking_level, voice_name, mode, system_instruction, sort_order, pinned, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, COALESCE($17::timestamptz, NOW()))
          ON CONFLICT (user_id, id) DO UPDATE SET
            name = EXCLUDED.name,
            avatar_color = EXCLUDED.avatar_color,
@@ -1059,6 +1065,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
            group_name = EXCLUDED.group_name,
            sidebar_note = EXCLUDED.sidebar_note,
            vibe_prompt = EXCLUDED.vibe_prompt,
+           thinking_level = EXCLUDED.thinking_level,
            voice_name = EXCLUDED.voice_name,
            mode = EXCLUDED.mode,
            system_instruction = EXCLUDED.system_instruction,
@@ -1077,6 +1084,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           clean.sidebarNote,
           clean.vibePrompt,
           clean.isLocked,
+          clean.thinkingLevel,
           clean.voiceName,
           clean.mode,
           clean.systemInstruction,
@@ -1118,7 +1126,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     try {
       const pool = getPool();
       const existingRes = await pool.query<PersonaRow>(
-        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, voice_name, mode, system_instruction, sort_order, pinned, created_at
+        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, thinking_level, voice_name, mode, system_instruction, sort_order, pinned, created_at
          FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1`,
         [auth.userId, personaId]
       );
@@ -1130,8 +1138,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           return;
         }
         const insertRes = await pool.query<{ created_at: Date | string }>(
-          `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, voice_name, mode, system_instruction, sort_order, pinned, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE($16::timestamptz, NOW()))
+          `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, thinking_level, voice_name, mode, system_instruction, sort_order, pinned, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, COALESCE($17::timestamptz, NOW()))
            RETURNING created_at`,
           [
             created.id,
@@ -1144,6 +1152,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             created.sidebarNote,
             created.vibePrompt,
             created.isLocked,
+            created.thinkingLevel,
             created.voiceName,
             created.mode,
             created.systemInstruction,
@@ -1160,6 +1169,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           sidebarNote: created.sidebarNote,
           vibePrompt: created.vibePrompt,
           isLocked: created.isLocked,
+          thinkingLevel: created.thinkingLevel,
           createdAt: toIsoOrNull(insertRes.rows[0]?.created_at) ?? created.createdAt,
         });
         return;
@@ -1219,6 +1229,16 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
               ? normalizePersonaVibePrompt(existing.vibe_prompt)
               : normalizePersonaVibePrompt(body.vibe_prompt)
             : normalizePersonaVibePrompt(existing.vibe_prompt);
+      const nextThinkingLevel =
+        'thinkingLevel' in body
+          ? body.thinkingLevel === undefined
+            ? toNullablePersonaThinkingLevel(existing.thinking_level)
+            : toNullablePersonaThinkingLevel(body.thinkingLevel)
+          : 'thinking_level' in body
+            ? body.thinking_level === undefined
+              ? toNullablePersonaThinkingLevel(existing.thinking_level)
+              : toNullablePersonaThinkingLevel(body.thinking_level)
+            : toNullablePersonaThinkingLevel(existing.thinking_level);
       const nextVoice =
         body.voiceName !== undefined && isValidVoiceName(body.voiceName)
           ? body.voiceName
@@ -1245,6 +1265,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         nextSidebarNote !== normalizePersonaSidebarNote(existing.sidebar_note) ||
         nextVibePrompt !== normalizePersonaVibePrompt(existing.vibe_prompt) ||
         nextIsLocked !== existingLocked ||
+        nextThinkingLevel !== toNullablePersonaThinkingLevel(existing.thinking_level) ||
         nextVoice !== existing.voice_name ||
         nextMode !== existing.mode ||
         nextInstruction !== existing.system_instruction ||
@@ -1255,8 +1276,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           ? `UPDATE personas
              SET name = $3, avatar_color = $4, avatar_icon = $5, avatar_image_url = $6,
                  group_name = $7, sidebar_note = $8, vibe_prompt = $9, is_locked = $10,
-                 voice_name = $11, mode = $12, system_instruction = $13, sort_order = $14,
-                 pinned = $15, updated_at = NOW()
+                 thinking_level = $11, voice_name = $12, mode = $13, system_instruction = $14,
+                 sort_order = $15, pinned = $16, updated_at = NOW()
              WHERE user_id = $1 AND id = $2`
           : `UPDATE personas
              SET pinned = $3
@@ -1273,6 +1294,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
               nextSidebarNote,
               nextVibePrompt,
               nextIsLocked,
+              nextThinkingLevel,
               nextVoice,
               nextMode,
               nextInstruction,
@@ -1428,6 +1450,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         sidebarNote: nextSidebarNote,
         vibePrompt: nextVibePrompt,
         isLocked: nextIsLocked,
+        thinkingLevel: nextThinkingLevel,
         createdAt: toIsoOrNull(existing.created_at),
         ...(memoryUpdated ? { memoryUpdated: true } : {}),
         ...(updatedMemoryPayload ? { memory: updatedMemoryPayload } : {}),
@@ -1465,7 +1488,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       await client.query('BEGIN');
 
       const sourceRes = await client.query<PersonaRow>(
-        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
+        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, thinking_level, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
          FROM personas
          WHERE user_id = $1 AND id = $2
          LIMIT 1`,
@@ -1512,6 +1535,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const groupName = normalizePersonaGroupName(source.group_name);
       const sidebarNote = normalizePersonaSidebarNote(source.sidebar_note);
       const vibePrompt = normalizePersonaVibePrompt(source.vibe_prompt);
+      const thinkingLevel = toNullablePersonaThinkingLevel(source.thinking_level);
       const voiceName = isValidVoiceName(source.voice_name) ? source.voice_name : 'Aoede';
       const mode = source.mode === 'duplex' ? 'duplex' : 'live';
       const systemInstruction =
@@ -1522,12 +1546,12 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const insertRes = await client.query<PersonaRow>(
         `INSERT INTO personas (
            id, user_id, name, avatar_color, avatar_icon, avatar_image_url,
-           group_name, sidebar_note, vibe_prompt, is_locked,
+           group_name, sidebar_note, vibe_prompt, is_locked, thinking_level,
            voice_name, mode, system_instruction, sort_order, pinned, last_message_at,
            created_at, updated_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, false, $10, $11, $12, $13, false, NULL, NOW(), NOW())
-         RETURNING id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at`,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, false, $10, $11, $12, $13, $14, false, NULL, NOW(), NOW())
+         RETURNING id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, thinking_level, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at`,
         [
           cloneId,
           auth.userId,
@@ -1538,6 +1562,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           groupName,
           sidebarNote,
           vibePrompt,
+          thinkingLevel,
           voiceName,
           mode,
           systemInstruction,
@@ -1609,6 +1634,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           ...(sidebarNote ? { sidebarNote } : {}),
           ...(vibePrompt ? { vibePrompt } : {}),
           isLocked: false,
+          ...(thinkingLevel ? { thinkingLevel } : {}),
           voiceName,
           mode,
           systemInstruction: created.system_instruction,
@@ -4165,8 +4191,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
         // created_at and existing is_locked are preserved on conflict (never overwritten by re-imports)
         const upsertRes = await client.query<{ created_at: Date | string }>(
-          `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, voice_name, mode, system_instruction, sort_order, pinned, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE($16::timestamptz, NOW()))
+          `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, thinking_level, voice_name, mode, system_instruction, sort_order, pinned, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, COALESCE($17::timestamptz, NOW()))
            ON CONFLICT (user_id, id) DO UPDATE SET
              name = EXCLUDED.name,
              avatar_color = EXCLUDED.avatar_color,
@@ -4175,6 +4201,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              group_name = COALESCE(EXCLUDED.group_name, personas.group_name),
              sidebar_note = COALESCE(EXCLUDED.sidebar_note, personas.sidebar_note),
              vibe_prompt = COALESCE(EXCLUDED.vibe_prompt, personas.vibe_prompt),
+             thinking_level = COALESCE(EXCLUDED.thinking_level, personas.thinking_level),
              voice_name = EXCLUDED.voice_name,
              mode = EXCLUDED.mode,
              system_instruction = EXCLUDED.system_instruction,
@@ -4193,6 +4220,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             cleanPersona.sidebarNote,
             cleanPersona.vibePrompt,
             cleanPersona.isLocked,
+            cleanPersona.thinkingLevel,
             cleanPersona.voiceName,
             cleanPersona.mode,
             cleanPersona.systemInstruction,
@@ -5287,6 +5315,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     const mode = body.mode === 'duplex' ? 'duplex' : 'live';
     const engine = normalizeUsageEngine(body.engine, mode);
     const model = normalizeUsageModel(body.model, engine);
+    const thinkingLevel =
+      engine === 'live1' && model === 'gemini-live-1'
+        ? toNullablePersonaThinkingLevel(body.thinkingLevel)
+        : null;
     const deviceType = normalizeDeviceType(body.deviceType);
     let personaNameSnapshot =
       typeof body.personaNameSnapshot === 'string' && body.personaNameSnapshot.trim()
@@ -5308,10 +5340,20 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       await pool.query(
         `INSERT INTO usage_sessions (
            id, user_id, persona_id, persona_name_snapshot, mode, engine, model, device_type,
-           started_at, last_seen_at, duration_seconds
+           thinking_level, started_at, last_seen_at, duration_seconds
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), NOW(), 0)`,
-        [sessionId, auth.userId, personaId, personaNameSnapshot, mode, engine, model, deviceType]
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), NOW(), 0)`,
+        [
+          sessionId,
+          auth.userId,
+          personaId,
+          personaNameSnapshot,
+          mode,
+          engine,
+          model,
+          deviceType,
+          thinkingLevel,
+        ]
       );
       touchUserLastActive(auth.userId);
       res.status(201).json({ id: sessionId });
@@ -5369,7 +5411,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              screen_watch_used = screen_watch_used OR $6,
              camera_used = camera_used OR $7,
              reconnect_count = GREATEST(reconnect_count, $8),
-             model = COALESCE($9, model)
+             model = COALESCE($9, model),
+             thoughts_tokens_total = GREATEST(thoughts_tokens_total, $10)
          WHERE id = $1
            AND user_id = $2
            AND ended_at IS NULL
@@ -5384,6 +5427,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           counters.cameraUsed,
           counters.reconnectCount,
           counters.model ?? null,
+          counters.thoughtsTokensTotal ?? 0,
         ]
       );
       touchUserLastActive(auth.userId);
@@ -5453,7 +5497,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              screen_watch_used = us.screen_watch_used OR $6,
              camera_used = us.camera_used OR $7,
              reconnect_count = GREATEST(us.reconnect_count, $8),
-             model = COALESCE($9, us.model)
+             model = COALESCE($9, us.model),
+             thoughts_tokens_total = GREATEST(us.thoughts_tokens_total, $11)
          FROM target t
          WHERE us.id = t.id AND us.user_id = $2 AND us.ended_at IS NULL`,
         [
@@ -5467,6 +5512,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           counters.reconnectCount,
           counters.model ?? null,
           clientEndedAtIso,
+          counters.thoughtsTokensTotal ?? 0,
         ]
       );
       touchUserLastActive(auth.userId);
@@ -5604,6 +5650,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           screen_watch_calls: string | number;
           camera_calls: string | number;
           total_reconnects: string | number;
+          live_thoughts_tokens: string | number;
         }>(
           `SELECT
              COALESCE(SUM(${USAGE_EFFECTIVE_SECONDS_SQL}), 0)::int AS total_duration,
@@ -5622,7 +5669,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              COALESCE(SUM(GREATEST(images_sent, 0)), 0)::int AS session_images_sent,
              COUNT(*) FILTER (WHERE screen_watch_used = true)::int AS screen_watch_calls,
              COUNT(*) FILTER (WHERE camera_used = true)::int AS camera_calls,
-             COALESCE(SUM(GREATEST(reconnect_count, 0)), 0)::int AS total_reconnects
+             COALESCE(SUM(GREATEST(reconnect_count, 0)), 0)::int AS total_reconnects,
+             COALESCE(SUM(CASE WHEN engine = 'live1' OR (engine IS NULL AND mode = 'live') THEN GREATEST(thoughts_tokens_total, 0) ELSE 0 END), 0)::bigint AS live_thoughts_tokens
            FROM usage_sessions
            WHERE user_id = $1 ${sessionRangeSql}`,
           rangeParams
@@ -5927,6 +5975,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           engine: string | null;
           model: string | null;
           device_type: string | null;
+          thinking_level: string | null;
+          thoughts_tokens_total: string | number | null;
           started_at: Date | string;
           ended_at: Date | string | null;
           duration_seconds: string | number;
@@ -5943,6 +5993,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              COALESCE(NULLIF(us.engine, ''), CASE WHEN us.mode = 'duplex' THEN 'duplex1' ELSE 'live1' END) AS engine,
              NULLIF(TRIM(COALESCE(us.model, '')), '') AS model,
              COALESCE(NULLIF(TRIM(us.device_type), ''), 'desktop') AS device_type,
+             us.thinking_level,
+             COALESCE(us.thoughts_tokens_total, 0)::int AS thoughts_tokens_total,
              us.started_at,
              us.ended_at,
              ${USAGE_EFFECTIVE_SECONDS_SQL.replace(/started_at/g, 'us.started_at').replace(/ended_at/g, 'us.ended_at').replace(/duration_seconds/g, 'us.duration_seconds')} AS duration_seconds
@@ -5969,6 +6021,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const screenWatchCalls = Math.max(0, Number(usageTotals?.screen_watch_calls) || 0);
       const cameraCalls = Math.max(0, Number(usageTotals?.camera_calls) || 0);
       const totalReconnects = Math.max(0, Number(usageTotals?.total_reconnects) || 0);
+      const live1ThoughtsTokens = Math.max(0, Number(usageTotals?.live_thoughts_tokens) || 0);
 
       const msgRow = msgBreakdownRes.rows[0];
       const userMessages = Math.max(0, Number(msgRow?.user_messages) || 0);
@@ -6271,6 +6324,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           avatarImageUrl: sanitizeAvatarImageUrl(r.avatar_image_url),
           engine,
           model: r.model,
+          thinkingLevel:
+            engine === 'live1' ? toNullablePersonaThinkingLevel(r.thinking_level) : null,
+          thoughtsTokensTotal: Math.max(0, Number(r.thoughts_tokens_total) || 0),
           deviceType: normalizeDeviceType(r.device_type),
           startedAt: new Date(r.started_at).toISOString(),
           endedAt: r.ended_at ? new Date(r.ended_at).toISOString() : null,
@@ -6325,6 +6381,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           textChatInputTokens: flashLiteTextChatInputTokens,
           textChatOutputTokens: flashLiteTextChatOutputTokens,
         },
+        live1ThoughtsTokens,
         costEstimate,
         dailyActivity: buildDailyActivitySeries(dailyInputs, dailyWindowDays, now, anchorDateKey),
         weeklyActivity: buildWeeklyRollupSeries(weeklyInputs, 12, now, anchorDateKey),

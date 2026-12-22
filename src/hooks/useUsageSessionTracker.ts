@@ -44,6 +44,8 @@ interface UseUsageSessionTrackerOptions {
   personaName: string;
   mode: PersonaMode;
   model: string;
+  thinkingLevel?: 'low' | 'medium' | 'high' | null;
+  thoughtsTokensTotal?: number;
   captions: CaptionEntry[];
   isCallActive: boolean;
   status: CallStatus;
@@ -70,6 +72,8 @@ export function useUsageSessionTracker({
   personaName,
   mode,
   model,
+  thinkingLevel = null,
+  thoughtsTokensTotal = 0,
   captions,
   isCallActive,
   status,
@@ -91,6 +95,17 @@ export function useUsageSessionTracker({
   isWatchingCameraRef.current = isWatchingCamera;
   const modelRef = useRef<string>(model);
   modelRef.current = model;
+  const thinkingLevelRef = useRef<'low' | 'medium' | 'high' | null>(thinkingLevel ?? null);
+  thinkingLevelRef.current = thinkingLevel ?? null;
+  const thoughtsTokensTotalRef = useRef<number>(
+    Number.isFinite(thoughtsTokensTotal) && thoughtsTokensTotal > 0
+      ? Math.floor(thoughtsTokensTotal)
+      : 0
+  );
+  thoughtsTokensTotalRef.current =
+    Number.isFinite(thoughtsTokensTotal) && thoughtsTokensTotal > 0
+      ? Math.floor(thoughtsTokensTotal)
+      : 0;
 
   const canTrack = authEnabled && isAuthenticated;
 
@@ -116,6 +131,7 @@ export function useUsageSessionTracker({
         cameraUsed: entry.cameraUsed || isWatchingCameraRef.current,
         reconnectCount: entry.reconnectCount,
         model: modelRef.current || entry.model,
+        thoughtsTokensTotal: thoughtsTokensTotalRef.current,
       };
     },
     []
@@ -220,6 +236,10 @@ export function useUsageSessionTracker({
         mode,
         engine,
         model: normalizedModel,
+        thinkingLevel:
+          engine === 'live1' && normalizedModel === 'gemini-live-1'
+            ? thinkingLevelRef.current
+            : null,
         deviceType,
       })
         .then(({ id }) => {

@@ -27,6 +27,7 @@ import {
   formatUsd,
 } from '../utils/costEstimator';
 import type { LocalMemoryStoreState } from '../utils/memoryStorage';
+import { formatThinkingLevelBadge } from '../utils/personaStorage';
 import type { Persona } from '../utils/personaStorage';
 import {
   computeClientFallbackStats,
@@ -968,6 +969,13 @@ export function StatsModal({
                   Reference Paid-Tier API value only — Vesper runs on your Free Tier key ($0).
                   Flash-Lite uses exact logged tokens; Live 1 &amp; Duplex 1 estimate from tracked
                   duration, turns, compression/caching baseline &amp; vision flags.
+                  {(activeStats.live1ThoughtsTokens ?? 0) > 0 && (
+                    <span className="ml-1 font-mono text-[#949BA4]" data-testid="stat-live1-thoughts-tokens">
+                      Live 1 thought tokens logged separately:{' '}
+                      {(activeStats.live1ThoughtsTokens ?? 0).toLocaleString()} tok (not priced in ref
+                      rate).
+                    </span>
+                  )}
                 </p>
               </div>
 
@@ -1182,6 +1190,9 @@ export function StatsModal({
                   <div className="space-y-1.5">
                     {(activeStats.recentSessions ?? []).slice(0, 10).map((session) => {
                       const isDuplex = session.engine === 'duplex1';
+                      const thinkingBadge = isDuplex
+                        ? null
+                        : formatThinkingLevelBadge(session.thinkingLevel);
                       return (
                         <div
                           key={session.id}
@@ -1210,6 +1221,18 @@ export function StatsModal({
                                   {isDuplex && <Zap className="h-2.5 w-2.5" aria-hidden="true" />}
                                   {isDuplex ? 'Duplex 1' : 'Live 1'}
                                 </span>
+                                {thinkingBadge && (
+                                  <span
+                                    data-testid="recent-call-thinking-badge"
+                                    className={`inline-flex shrink-0 items-center rounded-full border px-1.5 py-0.5 text-[10px] font-medium ${
+                                      thinkingBadge.tone === 'amber'
+                                        ? 'border-[#F0B232]/40 bg-[#F0B232]/15 text-[#F6C860]'
+                                        : 'border-[#5865F2]/40 bg-[#5865F2]/15 text-[#C5CCFF]'
+                                    }`}
+                                  >
+                                    {thinkingBadge.short}
+                                  </span>
+                                )}
                                 {session.isDeleted && (
                                   <span className="inline-flex shrink-0 items-center rounded-full border border-hairline bg-elevated-2 px-1.5 py-0.5 text-[10px] font-medium text-[#80848E]">
                                     Deleted

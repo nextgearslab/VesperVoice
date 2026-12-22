@@ -18,6 +18,8 @@ import type { FocusEvent as ReactFocusEvent, PointerEvent as ReactPointerEvent }
 import type { LiveModelId } from '../constants/defaultPrompt';
 import { DUPLEX_MODEL_ID } from '../duplex/duplexClient';
 import type { VisionWatchSource } from '../utils/imageFrame';
+import { formatThinkingLevelBadge } from '../utils/personaStorage';
+import type { PersonaThinkingLevel } from '../utils/personaStorage';
 import type { VoiceEngineMode } from '../utils/settingsStorage';
 import {
   formatContextGaugeLabel,
@@ -31,6 +33,9 @@ import {
 interface TelemetryStripProps {
   voiceMode?: VoiceEngineMode;
   liveModel: LiveModelId;
+  thinkingLevel?: PersonaThinkingLevel | null;
+  sessionThoughtsTokens?: number;
+  showHighThinkingVisionWarning?: boolean;
   tokenCount: number | null;
   recentlyCompressed: boolean;
   hasResumptionHandle: boolean;
@@ -352,6 +357,9 @@ function TelemetryInfoTip({ label, text, testId }: TelemetryInfoTipProps) {
 export function TelemetryStrip({
   voiceMode = 'live1',
   liveModel,
+  thinkingLevel = null,
+  sessionThoughtsTokens = 0,
+  showHighThinkingVisionWarning = false,
   tokenCount,
   recentlyCompressed,
   hasResumptionHandle,
@@ -375,6 +383,7 @@ export function TelemetryStrip({
   }, [alwaysShowTelemetry]);
 
   const isDuplex = voiceMode === 'duplex1';
+  const thinkingBadge = isDuplex ? null : formatThinkingLevelBadge(thinkingLevel);
   const usagePercent = getContextUsagePercent(tokenCount);
   const nearCompression = isContextNearCompression(tokenCount);
   const contextLabel = formatContextGaugeLabel(tokenCount);
@@ -701,6 +710,35 @@ export function TelemetryStrip({
               />
             </span>
 
+            {/* Non-minimal Live 1 Thinking Level */}
+            {thinkingBadge && (
+              <span
+                data-testid="telemetry-thinking-level"
+                className={`inline-flex h-6 items-center gap-1 rounded-md px-2 font-medium whitespace-nowrap ${
+                  thinkingBadge.tone === 'amber'
+                    ? 'bg-[#F0B232]/15 text-[#F6C860]'
+                    : 'bg-[#5865F2]/20 text-[#C5CCFF]'
+                }`}
+              >
+                <span>{thinkingBadge.label}</span>
+                <TelemetryInfoTip
+                  label="Live 1 Thinking Level"
+                  text={TELEMETRY_TOOLTIPS.thinking}
+                  testId="tip-thinking"
+                />
+              </span>
+            )}
+
+            {/* Exact Live 1 Thought Tokens (only when emitted) */}
+            {!isDuplex && sessionThoughtsTokens > 0 && (
+              <span
+                data-testid="telemetry-thoughts-tokens"
+                className="inline-flex h-6 items-center rounded-md border border-white/[0.05] bg-[#1C1F26] px-2 font-mono text-[11px] tabular-nums text-[#B5BAC1] whitespace-nowrap"
+              >
+                Thoughts: {sessionThoughtsTokens.toLocaleString()} tok
+              </span>
+            )}
+
             {/* API Key Source */}
             <span
               data-testid="telemetry-key-source"
@@ -787,6 +825,15 @@ export function TelemetryStrip({
               </span>
             )}
           </div>
+
+          {showHighThinkingVisionWarning && (
+            <div
+              data-testid="telemetry-high-thinking-vision-warning"
+              className="px-2.5 py-1.5 text-[10px] font-medium text-[#F6C860]"
+            >
+              High thinking + live video can hit Free Tier 65k TPM quickly — audio-only or Med is safer.
+            </div>
+          )}
         </section>
       )}
     </div>

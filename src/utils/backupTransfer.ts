@@ -12,8 +12,9 @@ import {
   normalizePersonaMode,
   normalizePersonaSidebarNote,
   normalizePersonaVibePrompt,
+  toNullablePersonaThinkingLevel,
 } from './personaStorage.ts';
-import type { Persona, PersonaMode, PersonaStoreState } from './personaStorage.ts';
+import type { Persona, PersonaMode, PersonaStoreState, PersonaThinkingLevel } from './personaStorage.ts';
 
 export const BACKUP_FORMAT_ID = 'vesper-voice-backup';
 export const BACKUP_SCHEMA_VERSION = 1;
@@ -31,6 +32,7 @@ export interface ExportedPersona {
   isLocked?: boolean;
   voiceName: GeminiLiveVoiceName;
   mode?: PersonaMode;
+  thinkingLevel?: PersonaThinkingLevel | null;
   pinned?: boolean;
   systemInstruction: string;
   captions: CaptionEntry[];
@@ -89,6 +91,7 @@ export function serializePersonaForExport(persona: Persona): ExportedPersona {
   const groupName = normalizePersonaGroupName(persona.groupName);
   const sidebarNote = normalizePersonaSidebarNote(persona.sidebarNote);
   const vibePrompt = normalizePersonaVibePrompt(persona.vibePrompt);
+  const thinkingLevel = toNullablePersonaThinkingLevel(persona.thinkingLevel);
   return {
     id: persona.id,
     name: persona.name,
@@ -101,6 +104,7 @@ export function serializePersonaForExport(persona: Persona): ExportedPersona {
     ...(persona.isLocked === true ? { isLocked: true } : {}),
     voiceName: persona.voiceName,
     mode: normalizePersonaMode(persona.mode),
+    ...(thinkingLevel ? { thinkingLevel } : {}),
     ...(persona.pinned === true ? { pinned: true } : {}),
     systemInstruction: persona.systemInstruction,
     captions: persona.captions.map((entry) => {
@@ -277,6 +281,7 @@ function sanitizeImportedPersona(raw: unknown, index: number): Persona | null {
   const groupName = normalizePersonaGroupName(candidate.groupName);
   const sidebarNote = normalizePersonaSidebarNote(candidate.sidebarNote);
   const vibePrompt = normalizePersonaVibePrompt(candidate.vibePrompt);
+  const thinkingLevel = toNullablePersonaThinkingLevel(candidate.thinkingLevel);
 
   return {
     id,
@@ -290,6 +295,7 @@ function sanitizeImportedPersona(raw: unknown, index: number): Persona | null {
     ...(candidate.isLocked === true ? { isLocked: true } : {}),
     voiceName,
     mode: normalizePersonaMode(candidate.mode),
+    ...(thinkingLevel ? { thinkingLevel } : {}),
     ...(candidate.pinned === true ? { pinned: true } : {}),
     systemInstruction,
     captions,

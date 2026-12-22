@@ -75,7 +75,9 @@ import {
   MUTE_KEEPALIVE_INTERVAL_MS,
   shouldSendMuteKeepalivePulse,
 } from '../utils/liveMuteKeepalive';
-import type { Persona } from '../utils/personaStorage';
+import type { Persona, PersonaThinkingLevel } from '../utils/personaStorage';
+import { normalizePersonaThinkingLevel } from '../utils/personaStorage';
+import { MAX_THOUGHT_TOKENS_COUNTER } from '../utils/usageTracking';
 import {
   detectTokenCompressionDrop,
   evaluateLastServerPacketState,
@@ -123,6 +125,7 @@ interface ServerWsMessage {
     | 'searching'
     | 'usage'
     | 'grounding'
+    | 'interaction_status'
     | 'error';
   status?:
     | 'connecting'
@@ -130,7 +133,9 @@ interface ServerWsMessage {
     | 'connected'
     | 'reconnecting'
     | 'rolling_over'
-    | 'disconnected';
+    | 'disconnected'
+    | 'IN_PROGRESS'
+    | 'IDLE';
   data?: string;
   text?: string;
   finished?: boolean;
@@ -141,13 +146,15 @@ interface ServerWsMessage {
   resumed?: boolean;
   keySource?: 'custom' | 'env';
   model?: string;
+  thinkingLevel?: PersonaThinkingLevel | null;
   timeLeftMs?: number;
   code?: number | null;
   reason?: string;
   willReconnect?: boolean;
   fallbackFresh?: boolean;
   retryingHandle?: boolean;
-  totalTokenCount?: number;
+  totalTokenCount?: number | null;
+  thoughtsTokenCount?: number | null;
   queries?: string[];
   message?: string;
   fatal?: boolean;
@@ -188,6 +195,9 @@ export interface UseLiveVoiceCallResult {
   status: CallStatus;
   callPhase: CallPhase;
   activeLiveModel: LiveModelId;
+  activeThinkingLevel: PersonaThinkingLevel;
+  isModelReasoning: boolean;
+  sessionThoughtsTokens: number;
   isCallActive: boolean;
   isMuted: boolean;
   isPttHolding: boolean;
@@ -281,6 +291,7 @@ export interface UseLiveVoiceCallResult {
 
 const MANUAL_RECONNECT_WAIT_MS = 1500;
 const NO_MIC_SIGNAL_DELAY_MS = 5000;
+const MODEL_REASONING_STALE_MS = 45_000;
 
 function getLiveWebSocketUrl(): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -306,6 +317,11 @@ export function useLiveVoiceCall({
 }: UseLiveVoiceCallParams): UseLiveVoiceCallResult {
   const [status, setStatus] = useState<CallStatus>('idle');
   const [activeLiveModel, setActiveLiveModel] = useState<LiveModelId>(liveModel);
+  const [activeThinkingLevel, setActiveThinkingLevel] = useState<PersonaThinkingLevel>(() =>
+    normalizePersonaThinkingLevel(activePersona.thinkingLevel)
+  );
+  const [isModelReasoning, setIsModelReasoning] = useState(false);
+  const [sessionThoughtsTokens, setSessionThoughtsTokens] = useState(0);
   const [isLoadingMemory, setIsLoadingMemory] = useState(false);
   const [loadingMemoryLines, setLoadingMemoryLines] = useState(0);
   const [isThinking, setIsThinking] = useState(false);
@@ -457,6 +473,13 @@ export function useLiveVoiceCall({
   const micTrackSyncMuteRef = useRef<(() => void) | null>(null);
   const hasActiveUserTurnTranscriptRef = useRef(false);
   const lastTokenCountRef = useRef<number | null>(null);
+  const activeThinkingLevelRef = useRef<PersonaThinkingLevel>(
+    normalizePersonaThinkingLevel(activePersona.thinkingLevel)
+  );
+  const isModelReasoningRef = useRef(false);
+  const modelReasoningStartedAtRef = useRef<number | null>(null);
+  const sessionThoughtsTokensRef = useRef(0);
+  const turnLastThoughtsRef = useRef(0);
   const pendingGroundedRef = useRef(false);
 
   // Real-time lag / TTFA / server packet tracking refs
@@ -586,12 +609,26 @@ export function useLiveVoiceCall({
     return clearTimer;
   }, [isMuted, logActivityEvent, muteKeepaliveEnabled, status]);
 
-  // Keep activeLiveModel synced with Settings when idle
+  // Keep activeLiveModel & activeThinkingLevel synced with Settings/Persona when idle
   useEffect(() => {
     if (!callActiveRef.current) {
       setActiveLiveModel(liveModel);
     }
   }, [liveModel]);
+
+  useEffect(() => {
+    if (!callActiveRef.current) {
+      const nextLevel = normalizePersonaThinkingLevel(activePersona.thinkingLevel);
+      activeThinkingLevelRef.current = nextLevel;
+      setActiveThinkingLevel(nextLevel);
+    }
+  }, [activePersona.id, activePersona.thinkingLevel]);
+
+  const clearModelReasoning = useCallback(() => {
+    isModelReasoningRef.current = false;
+    modelReasoningStartedAtRef.current = null;
+    setIsModelReasoning(false);
+  }, []);
 
   const stopThinkingTimer = useCallback((recordLatency: boolean) => {
     if (thinkingTimerRef.current !== null) {
@@ -623,6 +660,7 @@ export function useLiveVoiceCall({
     const perfNow = options?.anchorPerfMs ?? performance.now();
     const dateNow = options?.anchorDateMs ?? Date.now();
     turnRequestStartedAtRef.current = perfNow;
+    turnLastThoughtsRef.current = 0;
     hasMeasuredAudioForCurrentTurnRef.current = false;
     if (pendingReplySinceRef.current === null) {
       pendingReplySinceRef.current = dateNow;
@@ -1233,6 +1271,8 @@ export function useLiveVoiceCall({
       setLoadingMemoryLines(0);
       setIsSearchingWeb(false);
       setIsModelSpeaking(false);
+      clearModelReasoning();
+      turnLastThoughtsRef.current = 0;
       setWaitingOnGoogleSec(null);
       setLastServerPacketAgoSec(null);
       setLastServerPacketTone('dim');
@@ -1246,6 +1286,7 @@ export function useLiveVoiceCall({
     },
     [
       clearMicWatchdog,
+      clearModelReasoning,
       closeCurrentWebSocketCleanly,
       logActivityEvent,
       releaseWakeLock,
@@ -1344,6 +1385,7 @@ export function useLiveVoiceCall({
             customApiKey: customApiKeyRef.current,
             liveModel: selectedModel,
             voiceName: persona.voiceName,
+            thinkingLevel: activeThinkingLevelRef.current,
             systemInstruction: (() => {
               const baseInstruction =
                 resolveSystemInstructionRef.current?.(targetPersonaId, {
@@ -1397,6 +1439,11 @@ export function useLiveVoiceCall({
                 ? normalizeLiveModelId(msg.model)
                 : liveModelRef.current;
               setActiveLiveModel(connectedModel);
+              if (msg.thinkingLevel !== undefined) {
+                const echoedThinking = normalizePersonaThinkingLevel(msg.thinkingLevel);
+                activeThinkingLevelRef.current = echoedThinking;
+                setActiveThinkingLevel(echoedThinking);
+              }
               setStatus('connected');
               setIsLoadingMemory(false);
               setLoadingMemoryLines(0);
@@ -1452,6 +1499,7 @@ export function useLiveVoiceCall({
             } else if (msg.status === 'rolling_over') {
               setStatus('rolling_over');
               setIsLoadingMemory(false);
+              clearModelReasoning();
               modelTurnOpenRef.current = false;
               modelTurnOpenedAtRef.current = null;
               pendingReplySinceRef.current = null;
@@ -1462,6 +1510,7 @@ export function useLiveVoiceCall({
             } else if (msg.status === 'reconnecting') {
               setStatus('reconnecting');
               setIsLoadingMemory(false);
+              clearModelReasoning();
               modelTurnOpenRef.current = false;
               modelTurnOpenedAtRef.current = null;
               pendingReplySinceRef.current = null;
@@ -1533,7 +1582,33 @@ export function useLiveVoiceCall({
             logActivityEvent('info', 'Searching web for live context...');
             break;
           }
+          case 'interaction_status': {
+            if (msg.status === 'IN_PROGRESS') {
+              isModelReasoningRef.current = true;
+              modelReasoningStartedAtRef.current = Date.now();
+              setIsModelReasoning(true);
+              setWaitingOnGoogleSec(null);
+              if (thinkingStartedAtRef.current === null) {
+                startThinkingTimer();
+              }
+            } else if (msg.status === 'IDLE') {
+              clearModelReasoning();
+            }
+            break;
+          }
           case 'usage': {
+            if (typeof msg.thoughtsTokenCount === 'number' && Number.isFinite(msg.thoughtsTokenCount)) {
+              const clampedTurnThoughts = Math.max(0, Math.floor(msg.thoughtsTokenCount));
+              if (clampedTurnThoughts > turnLastThoughtsRef.current) {
+                const delta = clampedTurnThoughts - turnLastThoughtsRef.current;
+                turnLastThoughtsRef.current = clampedTurnThoughts;
+                sessionThoughtsTokensRef.current = Math.min(
+                  MAX_THOUGHT_TOKENS_COUNTER,
+                  sessionThoughtsTokensRef.current + delta
+                );
+                setSessionThoughtsTokens(sessionThoughtsTokensRef.current);
+              }
+            }
             if (typeof msg.totalTokenCount === 'number' && Number.isFinite(msg.totalTokenCount)) {
               const prev = lastTokenCountRef.current;
               const next = msg.totalTokenCount;
@@ -1585,6 +1660,7 @@ export function useLiveVoiceCall({
           }
           case 'audio': {
             // Measure genuine Time-to-First-Audio on the very first modelTurn audio chunk
+            clearModelReasoning();
             stopThinkingTimer(true);
             pendingReplySinceRef.current = null;
             const nowMs = Date.now();
@@ -1614,6 +1690,7 @@ export function useLiveVoiceCall({
             pendingGroundedRef.current = false;
             isSearchingWebRef.current = false;
             setIsSearchingWeb(false);
+            clearModelReasoning();
             modelTurnOpenRef.current = false;
             modelTurnOpenedAtRef.current = null;
             pendingReplySinceRef.current = null;
@@ -1838,6 +1915,13 @@ export function useLiveVoiceCall({
     const persona = personaOverride ?? activePersonaRef.current;
     prevPersonaIdRef.current = persona.id;
     activePersonaRef.current = persona;
+    const pinnedThinkingLevel = normalizePersonaThinkingLevel(persona.thinkingLevel);
+    activeThinkingLevelRef.current = pinnedThinkingLevel;
+    setActiveThinkingLevel(pinnedThinkingLevel);
+    clearModelReasoning();
+    sessionThoughtsTokensRef.current = 0;
+    turnLastThoughtsRef.current = 0;
+    setSessionThoughtsTokens(0);
     resumptionHandleRef.current = persona.resumptionHandle;
     setHasResumptionHandle(Boolean(persona.resumptionHandle));
     setErrorMessage(null);
@@ -2053,18 +2137,32 @@ export function useLiveVoiceCall({
       const isConnected = statusRef.current === 'connected';
       const isModelAudible = modelLevelRef.current > MODEL_AUDIBLE_THRESHOLD;
 
-      const waitState = evaluateWaitingOnGoogleState({
-        nowMs,
-        isConnected,
-        isModelAudible,
-        modelTurnOpen: modelTurnOpenRef.current,
-        lastModelAudibleAtMs: lastModelAudibleAtRef.current,
-        modelTurnOpenedAtMs: modelTurnOpenedAtRef.current,
-        pendingReplySinceMs: pendingReplySinceRef.current,
-      });
-      setWaitingOnGoogleSec(waitState.isWaiting ? waitState.waitSeconds : null);
+      if (isModelReasoningRef.current) {
+        const startedAt = modelReasoningStartedAtRef.current ?? nowMs;
+        if (nowMs - startedAt >= MODEL_REASONING_STALE_MS) {
+          isModelReasoningRef.current = false;
+          modelReasoningStartedAtRef.current = null;
+          setIsModelReasoning(false);
+        }
+      }
+
+      if (isModelReasoningRef.current && isConnected && !isModelAudible) {
+        setWaitingOnGoogleSec(null);
+      } else {
+        const waitState = evaluateWaitingOnGoogleState({
+          nowMs,
+          isConnected,
+          isModelAudible,
+          modelTurnOpen: modelTurnOpenRef.current,
+          lastModelAudibleAtMs: lastModelAudibleAtRef.current,
+          modelTurnOpenedAtMs: modelTurnOpenedAtRef.current,
+          pendingReplySinceMs: pendingReplySinceRef.current,
+        });
+        setWaitingOnGoogleSec(waitState.isWaiting ? waitState.waitSeconds : null);
+      }
 
       const isTurnOpen =
+        isModelReasoningRef.current ||
         modelTurnOpenRef.current ||
         pendingReplySinceRef.current !== null ||
         isSearchingWebRef.current;
@@ -2848,6 +2946,8 @@ export function useLiveVoiceCall({
       callPhase = 'loading_memory';
     } else if (isModelAudible) {
       callPhase = 'speaking';
+    } else if (isModelReasoning) {
+      callPhase = 'thinking';
     } else if (waitingOnGoogleSec !== null) {
       callPhase = 'waiting_on_google';
     } else if (isSearchingWeb) {
@@ -2865,6 +2965,9 @@ export function useLiveVoiceCall({
     status,
     callPhase,
     activeLiveModel,
+    activeThinkingLevel,
+    isModelReasoning,
+    sessionThoughtsTokens,
     isCallActive: status !== 'idle',
     isMuted,
     isPttHolding,
