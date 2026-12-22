@@ -694,25 +694,39 @@ function attachLiveBridge(
             }
 
             if (message.usageMetadata) {
-              const totalTokens =
-                message.usageMetadata.totalTokenCount ?? message.usageMetadata.promptTokenCount;
+              const rawTotalTokens = message.usageMetadata.totalTokenCount;
+              const reportedTotalTokenCount =
+                typeof rawTotalTokens === 'number' && Number.isFinite(rawTotalTokens)
+                  ? Math.max(0, Math.floor(rawTotalTokens))
+                  : null;
+              const rawPromptTokens = message.usageMetadata.promptTokenCount;
+              const promptTokenCount =
+                typeof rawPromptTokens === 'number' && Number.isFinite(rawPromptTokens)
+                  ? Math.max(0, Math.floor(rawPromptTokens))
+                  : null;
+              const rawResponseTokens = message.usageMetadata.responseTokenCount;
+              const responseTokenCount =
+                typeof rawResponseTokens === 'number' && Number.isFinite(rawResponseTokens)
+                  ? Math.max(0, Math.floor(rawResponseTokens))
+                  : null;
+              const totalTokens = reportedTotalTokenCount ?? promptTokenCount;
               const rawThoughtsTokens = message.usageMetadata.thoughtsTokenCount;
               const thoughtsTokenCount =
                 typeof rawThoughtsTokens === 'number' && Number.isFinite(rawThoughtsTokens)
                   ? Math.max(0, Math.floor(rawThoughtsTokens))
                   : null;
               if (
-                (typeof totalTokens === 'number' && Number.isFinite(totalTokens)) ||
+                totalTokens !== null ||
+                promptTokenCount !== null ||
+                responseTokenCount !== null ||
                 thoughtsTokenCount !== null
               ) {
                 sendJson(clientWs, {
                   type: 'usage',
-                  totalTokenCount:
-                    typeof totalTokens === 'number' && Number.isFinite(totalTokens)
-                      ? totalTokens
-                      : null,
-                  promptTokenCount: message.usageMetadata.promptTokenCount ?? null,
-                  responseTokenCount: message.usageMetadata.responseTokenCount ?? null,
+                  totalTokenCount: totalTokens,
+                  reportedTotalTokenCount,
+                  promptTokenCount,
+                  responseTokenCount,
                   thoughtsTokenCount,
                 });
               }

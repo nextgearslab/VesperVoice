@@ -105,6 +105,8 @@ import { hexToRgba } from '../utils/visualizerMath';
 import { PersonaAvatar } from './PersonaAvatar';
 import { TranscriptImageLightbox } from './TranscriptImageLightbox';
 import type { TranscriptLightboxImage } from './TranscriptImageLightbox';
+import { TurnInfoPopover } from './TurnInfoPopover';
+import { hasDisplayableTurnMetrics } from '../utils/turnMetrics';
 
 function renderHighlightedSegments(token: HighlightedInlineToken, tokenIdx: number): ReactNode {
   const children = token.segments.map((seg, segIdx) =>
@@ -769,6 +771,7 @@ export function LiveCaptions({
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [copiedCaptionId, setCopiedCaptionId] = useState<string | null>(null);
+  const [openTurnInfoCaptionId, setOpenTurnInfoCaptionId] = useState<string | null>(null);
   const [captionActionState, setCaptionActionState] = useState<CaptionActionState>(
     INITIAL_CAPTION_ACTION_STATE
   );
@@ -1044,6 +1047,7 @@ export function LiveCaptions({
     setConfirmingReset(null);
     setConfirmingSwitchCall(false);
     setLightboxImage(null);
+    setOpenTurnInfoCaptionId(null);
     setCaptionActionState(dismissCaptionActions());
     bubblePointerDownRef.current = null;
     pendingPrependAnchorRef.current = null;
@@ -1115,6 +1119,7 @@ export function LiveCaptions({
 
   useEffect(() => {
     if (showRemoteSearchResults || isViewingHistoricalJump) {
+      setOpenTurnInfoCaptionId(null);
       setCaptionActionState(dismissCaptionActions());
     }
   }, [isViewingHistoricalJump, showRemoteSearchResults]);
@@ -2579,6 +2584,10 @@ export function LiveCaptions({
               const isPulsing = pulsingCaptionId === entry.id;
               const isPinned = pinnedMessageIdSet.has(entry.id);
               const isPinning = Boolean(pinningMessageIds?.has(entry.id));
+              const hasTurnInfoAction =
+                isModel && hasDisplayableTurnMetrics(entry.turnMetrics);
+              const isTurnInfoOpen =
+                hasTurnInfoAction && openTurnInfoCaptionId === entry.id;
               const hasRecallAction =
                 !isDuplexLocked &&
                 Boolean(onRecallMoment) &&
@@ -2587,8 +2596,13 @@ export function LiveCaptions({
               const hasPinAction = Boolean(onTogglePinMessage) && isPinnableCaption(entry);
               const hasDeleteAction = !isViewingHistoricalJump;
               const hasAnyActions =
-                hasRecallAction || hasCopyAction || hasPinAction || hasDeleteAction;
-              const isActionsRevealed = isCaptionActionsRevealed(captionActionState, entry.id);
+                hasTurnInfoAction ||
+                hasRecallAction ||
+                hasCopyAction ||
+                hasPinAction ||
+                hasDeleteAction;
+              const isActionsRevealed =
+                isCaptionActionsRevealed(captionActionState, entry.id) || isTurnInfoOpen;
               const isConfirmingDelete = captionActionState.confirmingDeleteCaptionId === entry.id;
               const isCopied = copiedCaptionId === entry.id;
               const safeLinkPreview = entry.linkPreview
@@ -2941,8 +2955,30 @@ export function LiveCaptions({
 
                     <div
                       data-caption-action-controls="true"
-                      className="mt-0.5 flex shrink-0 items-center gap-0.5"
+                      className={`mt-0.5 flex shrink-0 items-center gap-0.5 transition-opacity ${
+                        isTurnInfoOpen ? 'pointer-events-auto opacity-100' : ''
+                      }`}
                     >
+                      {hasTurnInfoAction && entry.turnMetrics && !isConfirmingDelete && (
+                        <TurnInfoPopover
+                          captionId={entry.id}
+                          metrics={entry.turnMetrics}
+                          interrupted={Boolean(entry.interrupted)}
+                          isOpen={isTurnInfoOpen}
+                          isRevealed={isActionsRevealed}
+                          onToggle={() =>
+                            setOpenTurnInfoCaptionId((prev) =>
+                              prev === entry.id ? null : entry.id
+                            )
+                          }
+                          onClose={() =>
+                            setOpenTurnInfoCaptionId((prev) =>
+                              prev === entry.id ? null : prev
+                            )
+                          }
+                        />
+                      )}
+
                       {hasRecallAction && !isConfirmingDelete && (
                         <button
                           type="button"

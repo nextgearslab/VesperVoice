@@ -298,6 +298,7 @@ import {
 import type { DbHydrationState } from './utils/workspaceBoot';
 import type { SemanticSearchStatusResponse } from './utils/semanticSearch';
 import type { AuthUser, LegacyLocalDataSummary } from './utils/syncClient';
+import { buildTurnMetricsFingerprint } from './utils/turnMetrics';
 import {
   DEFAULT_USER_PROFILE,
   sanitizeUserProfileAppearance,
@@ -320,7 +321,7 @@ function isTypingTarget(target: EventTarget | null): boolean {
 }
 
 function buildSyncedMessageFingerprint(entry: CaptionEntry): string {
-  return `${entry.text}|${entry.interrupted ? 1 : 0}|${entry.grounded ? 1 : 0}|${entry.imageThumbnail ? entry.imageThumbnail.length : 0}|${entry.linkPreview ? `${entry.linkPreview.finalUrl}::${entry.linkPreview.title}` : ''}|${entry.model ?? ''}|${entry.fallback ?? ''}|${entry.cameoSpeaker?.personaId ?? ''}|${entry.recalledMoment?.messageId ?? ''}|${entry.recalledMoment?.excerptLines?.length ?? 0}`;
+  return `${entry.text}|${entry.interrupted ? 1 : 0}|${entry.grounded ? 1 : 0}|${entry.imageThumbnail ? entry.imageThumbnail.length : 0}|${entry.linkPreview ? `${entry.linkPreview.finalUrl}::${entry.linkPreview.title}` : ''}|${entry.model ?? ''}|${entry.fallback ?? ''}|${entry.cameoSpeaker?.personaId ?? ''}|${entry.recalledMoment?.messageId ?? ''}|${entry.recalledMoment?.excerptLines?.length ?? 0}|${buildTurnMetricsFingerprint(entry.turnMetrics)}`;
 }
 
 function resolveBrowserTimeZone(): string {

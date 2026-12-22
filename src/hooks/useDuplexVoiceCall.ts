@@ -51,6 +51,10 @@ import type {
 import type { VisionFrameCaptureInput } from '../utils/visionHistory';
 import type { Persona } from '../utils/personaStorage';
 import {
+  patchCaptionTurnMetricsById,
+  sanitizeTurnMetrics,
+} from '../utils/turnMetrics';
+import {
   evaluateLastServerPacketState,
   formatPlainEnglishError,
   MIC_SPEECH_THRESHOLD,
@@ -255,6 +259,9 @@ export function useDuplexVoiceCall({
   const lastServerPacketAtRef = useRef<number | null>(null);
   const turnRequestStartedAtRef = useRef<number | null>(null);
   const hasMeasuredAudioForTurnRef = useRef(false);
+  const activeTurnLatencyMsRef = useRef<number | null>(null);
+  const activeModelCaptionIdRef = useRef<string | null>(null);
+  const activeModelTranscriptIdRef = useRef<string | null>(null);
   const userWasSpeakingLocallyRef = useRef(false);
   const lastLocalSpeechAtRef = useRef<number | null>(null);
   const localSpeechStopTimerRef = useRef<number | null>(null);
@@ -681,6 +688,9 @@ export function useDuplexVoiceCall({
       lastServerPacketAtRef.current = null;
       turnRequestStartedAtRef.current = null;
       hasMeasuredAudioForTurnRef.current = false;
+      activeTurnLatencyMsRef.current = null;
+      activeModelCaptionIdRef.current = null;
+      activeModelTranscriptIdRef.current = null;
       userWasSpeakingLocallyRef.current = false;
       lastLocalSpeechAtRef.current = null;
       isPttHoldingRef.current = false;
@@ -795,6 +805,7 @@ export function useDuplexVoiceCall({
         if (!hasMeasuredAudioForTurnRef.current && turnRequestStartedAtRef.current !== null) {
           const latencyMs = Math.max(1, Math.round(performance.now() - turnRequestStartedAtRef.current));
           setLastResponseLatencyMs(latencyMs);
+          activeTurnLatencyMsRef.current = latencyMs;
           hasMeasuredAudioForTurnRef.current = true;
           turnRequestStartedAtRef.current = null;
         }
@@ -812,15 +823,47 @@ export function useDuplexVoiceCall({
       onTranscriptAppend: ({ transcriptId, captionId, role, text, finished }) => {
         if (userEndedRef.current || duplexClientRef.current !== client) return;
         if (!text && !finished) return;
-        onUpdateCaptionsRef.current(targetPersonaId, (prev) =>
-          appendTrackedCaption(prev, captionId, role, text, finished, undefined, transcriptId)
-        );
+        if (role === 'model' && captionId) {
+          activeModelCaptionIdRef.current = captionId;
+          activeModelTranscriptIdRef.current = transcriptId || captionId;
+        }
+        onUpdateCaptionsRef.current(targetPersonaId, (prev) => {
+          const updated = appendTrackedCaption(prev, captionId, role, text, finished, undefined, transcriptId);
+          if (role === 'model' && finished && captionId) {
+            const metrics = sanitizeTurnMetrics({
+              engine: 'duplex1',
+              model: DUPLEX_MODEL_ID,
+              latencyMs: activeTurnLatencyMsRef.current ?? undefined,
+            });
+            return metrics ? patchCaptionTurnMetricsById(updated, captionId, metrics) : updated;
+          }
+          return updated;
+        });
       },
       onTranscriptStop: ({ transcriptId, captionId }) => {
         if (userEndedRef.current || duplexClientRef.current !== client) return;
-        onUpdateCaptionsRef.current(targetPersonaId, (prev) =>
-          finalizeTrackedCaption(prev, transcriptId || captionId, false)
-        );
+        const idOrTranscript = transcriptId || captionId;
+        const isActiveModel =
+          Boolean(idOrTranscript) &&
+          (idOrTranscript === activeModelTranscriptIdRef.current ||
+            idOrTranscript === activeModelCaptionIdRef.current);
+        const targetModelCaptionId = isActiveModel ? activeModelCaptionIdRef.current : null;
+        const latencyMs = isActiveModel ? activeTurnLatencyMsRef.current : null;
+        onUpdateCaptionsRef.current(targetPersonaId, (prev) => {
+          const finalized = finalizeTrackedCaption(prev, idOrTranscript, false);
+          if (!targetModelCaptionId) return finalized;
+          const metrics = sanitizeTurnMetrics({
+            engine: 'duplex1',
+            model: DUPLEX_MODEL_ID,
+            latencyMs: latencyMs ?? undefined,
+          });
+          return metrics ? patchCaptionTurnMetricsById(finalized, targetModelCaptionId, metrics) : finalized;
+        });
+        if (isActiveModel) {
+          activeTurnLatencyMsRef.current = null;
+          activeModelCaptionIdRef.current = null;
+          activeModelTranscriptIdRef.current = null;
+        }
       },
       onInputTranscript: (text, finished) => {
         if (userEndedRef.current || duplexClientRef.current !== client) return;
@@ -830,15 +873,34 @@ export function useDuplexVoiceCall({
       },
       onOutputTranscript: (text, finished) => {
         if (userEndedRef.current || duplexClientRef.current !== client) return;
-        onUpdateCaptionsRef.current(targetPersonaId, (prev) =>
-          appendCaptionDelta(prev, 'model', text, finished)
-        );
+        onUpdateCaptionsRef.current(targetPersonaId, (prev) => {
+          const updated = appendCaptionDelta(prev, 'model', text, finished);
+          const lastEntry = updated[updated.length - 1];
+          if (lastEntry && lastEntry.speaker === 'model') {
+            activeModelCaptionIdRef.current = lastEntry.id;
+          }
+          return updated;
+        });
       },
       onTurnInterrupted: (eventType) => {
         if (userEndedRef.current || duplexClientRef.current !== client) return;
         hasMeasuredAudioForTurnRef.current = false;
+        const interruptedCaptionId = activeModelCaptionIdRef.current;
+        const interruptedLatencyMs = activeTurnLatencyMsRef.current;
+        activeTurnLatencyMsRef.current = null;
+        activeModelCaptionIdRef.current = null;
+        activeModelTranscriptIdRef.current = null;
         audioEngineRef.current?.interruptPlayback();
-        onUpdateCaptionsRef.current(targetPersonaId, (prev) => finalizeAllOpenCaptions(prev, true));
+        onUpdateCaptionsRef.current(targetPersonaId, (prev) => {
+          const finalized = finalizeAllOpenCaptions(prev, true);
+          if (!interruptedCaptionId) return finalized;
+          const metrics = sanitizeTurnMetrics({
+            engine: 'duplex1',
+            model: DUPLEX_MODEL_ID,
+            latencyMs: interruptedLatencyMs ?? undefined,
+          });
+          return metrics ? patchCaptionTurnMetricsById(finalized, interruptedCaptionId, metrics) : finalized;
+        });
         logActivityEvent(
           'info',
           'Duplex 1 barge-in — playback interrupted immediately',
@@ -849,7 +911,21 @@ export function useDuplexVoiceCall({
         if (userEndedRef.current || duplexClientRef.current !== client) return;
         hasMeasuredAudioForTurnRef.current = false;
         turnRequestStartedAtRef.current = null;
-        onUpdateCaptionsRef.current(targetPersonaId, (prev) => finalizeModelCaption(prev, false));
+        const completedCaptionId = activeModelCaptionIdRef.current;
+        const completedLatencyMs = activeTurnLatencyMsRef.current;
+        activeTurnLatencyMsRef.current = null;
+        activeModelCaptionIdRef.current = null;
+        activeModelTranscriptIdRef.current = null;
+        onUpdateCaptionsRef.current(targetPersonaId, (prev) => {
+          const finalized = finalizeModelCaption(prev, false);
+          if (!completedCaptionId) return finalized;
+          const metrics = sanitizeTurnMetrics({
+            engine: 'duplex1',
+            model: DUPLEX_MODEL_ID,
+            latencyMs: completedLatencyMs ?? undefined,
+          });
+          return metrics ? patchCaptionTurnMetricsById(finalized, completedCaptionId, metrics) : finalized;
+        });
       },
       onPacketReceived: () => {
         lastServerPacketAtRef.current = Date.now();

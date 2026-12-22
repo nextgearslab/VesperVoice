@@ -1,8 +1,9 @@
 import type { CaptionCameoSpeaker } from './cameoMentions.ts';
 import type { CaptionLinkPreview } from './linkPreview.ts';
 import type { CaptionRecalledMoment } from './momentRecall.ts';
+import type { TurnMetrics } from './turnMetrics.ts';
 
-export type { CaptionCameoSpeaker, CaptionRecalledMoment };
+export type { CaptionCameoSpeaker, CaptionRecalledMoment, TurnMetrics };
 
 export type CaptionSpeaker = 'user' | 'model' | 'system';
 
@@ -26,6 +27,7 @@ export interface CaptionEntry {
   fallback?: 'ollama' | null;
   cameoSpeaker?: CaptionCameoSpeaker;
   recalledMoment?: CaptionRecalledMoment;
+  turnMetrics?: TurnMetrics;
   kind?: 'message' | 'divider';
 }
 

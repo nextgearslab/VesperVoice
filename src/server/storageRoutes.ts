@@ -145,6 +145,11 @@ import {
   sanitizeRecalledMoment,
 } from '../utils/momentRecall.ts';
 import {
+  extractTurnTokenUsage,
+  sanitizeTurnMetrics,
+} from '../utils/turnMetrics.ts';
+import type { TurnMetrics, TurnTokenUsageFields } from '../utils/turnMetrics.ts';
+import {
   buildTextChatContents,
   buildTextDmSystemInstruction,
   DEFAULT_TEXT_CHAT_CONTEXT_WINDOW,
@@ -285,6 +290,7 @@ interface MessageRow {
   has_image?: boolean | null;
   attachment_count?: number | null;
   meta_json: Record<string, unknown> | null;
+  turn_metrics?: Record<string, unknown> | null;
   created_at: Date | string;
 }
 
@@ -608,6 +614,9 @@ function sanitizeMessageInput(raw: unknown, fallbackIndex = 0) {
     }
   }
 
+  const turnMetrics =
+    rawRole === 'model' ? sanitizeTurnMetrics(obj.turnMetrics) : null;
+
   return {
     id,
     role: rawRole,
@@ -617,6 +626,7 @@ function sanitizeMessageInput(raw: unknown, fallbackIndex = 0) {
     hasImage,
     attachmentCount,
     metaJson,
+    turnMetrics,
     createdAtDate,
   };
 }
@@ -643,6 +653,8 @@ function mapMessageRowToCaption(row: MessageRow): CaptionEntry {
     speaker === 'user' || kind === 'divider'
       ? sanitizeRecalledMoment(meta.recalledMoment)
       : null;
+  const turnMetrics =
+    speaker === 'model' ? sanitizeTurnMetrics(row.turn_metrics) : null;
 
   return {
     id: row.id,
@@ -661,6 +673,7 @@ function mapMessageRowToCaption(row: MessageRow): CaptionEntry {
     ...(fallback ? { fallback } : {}),
     ...(cameoSpeaker ? { cameoSpeaker } : {}),
     ...(recalledMoment ? { recalledMoment } : {}),
+    ...(turnMetrics ? { turnMetrics } : {}),
     kind,
   };
 }
@@ -955,10 +968,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
       const [messagesRes, countsRes] = await Promise.all([
         pool.query<MessageRow>(
-          `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, created_at
+          `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, turn_metrics, created_at
            FROM (
              SELECT
-               id, persona_id, role, text, image_data_url, input_mode, meta_json, created_at,
+               id, persona_id, role, text, image_data_url, input_mode, meta_json, turn_metrics, created_at,
                ROW_NUMBER() OVER (PARTITION BY persona_id ORDER BY created_at DESC, id DESC) AS rn
              FROM messages
              WHERE user_id = $1
@@ -1918,7 +1931,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
                    $3::timestamptz
                  ) AS ts
                )
-               SELECT m.id, m.persona_id, m.role, m.text, m.image_data_url, m.input_mode, m.meta_json, m.created_at
+               SELECT m.id, m.persona_id, m.role, m.text, m.image_data_url, m.input_mode, m.meta_json, m.turn_metrics, m.created_at
                FROM messages m, cursor_ts c
                WHERE m.user_id = $1
                  AND m.persona_id = $2
@@ -1929,7 +1942,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             )
           : beforeDate
             ? pool.query<MessageRow>(
-                `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, created_at
+                `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, turn_metrics, created_at
                  FROM messages
                  WHERE user_id = $1 AND persona_id = $2 AND created_at < $3::timestamptz
                  ORDER BY created_at DESC, id DESC
@@ -1937,7 +1950,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
                 [auth.userId, personaId, beforeDate, limit + 1]
               )
             : pool.query<MessageRow>(
-                `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, created_at
+                `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, turn_metrics, created_at
                  FROM messages
                  WHERE user_id = $1 AND persona_id = $2
                  ORDER BY created_at DESC, id DESC
@@ -2222,7 +2235,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       try {
         const pool = getPool();
         const anchorRes = await pool.query<MessageRow>(
-          `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, created_at
+          `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, turn_metrics, created_at
            FROM messages
            WHERE user_id = $1
              AND persona_id = $2
@@ -2240,7 +2253,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
         const [olderRes, newerRes, countRes] = await Promise.all([
           pool.query<MessageRow>(
-            `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, created_at
+            `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, turn_metrics, created_at
              FROM messages
              WHERE user_id = $1
                AND persona_id = $2
@@ -2252,7 +2265,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             [auth.userId, personaId, anchorRow.created_at, anchorRow.id, beforeCount + 1]
           ),
           pool.query<MessageRow>(
-            `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, created_at
+            `SELECT id, persona_id, role, text, image_data_url, input_mode, meta_json, turn_metrics, created_at
              FROM messages
              WHERE user_id = $1
                AND persona_id = $2
@@ -2326,9 +2339,13 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       }
 
       let latestSpokenAt: Date | null = null;
+      let shouldScheduleSemantic = false;
       for (const msg of sanitized) {
+        const isNonDivider =
+          (msg.role === 'user' || msg.role === 'model') &&
+          msg.metaJson.kind !== 'divider';
         // Drop any semantic embedding whose source text is about to change so re-index stays honest
-        await pool.query(
+        const deletedEmbedding = await pool.query(
           `DELETE FROM message_embeddings e
            USING messages m
            WHERE e.user_id = $1 AND e.persona_id = $2 AND e.message_id = $3
@@ -2336,16 +2353,22 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              AND m.text IS DISTINCT FROM $4`,
           [auth.userId, personaId, msg.id, msg.text]
         );
-        await pool.query(
-          `INSERT INTO messages (id, persona_id, user_id, role, text, image_data_url, input_mode, has_image, attachment_count, meta_json, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11)
+        const upsertRes = await pool.query<{ inserted: boolean }>(
+          `INSERT INTO messages (id, persona_id, user_id, role, text, image_data_url, input_mode, has_image, attachment_count, meta_json, turn_metrics, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12)
            ON CONFLICT (user_id, persona_id, id) DO UPDATE SET
              text = EXCLUDED.text,
              image_data_url = COALESCE(EXCLUDED.image_data_url, messages.image_data_url),
              input_mode = COALESCE(EXCLUDED.input_mode, messages.input_mode),
              has_image = messages.has_image OR EXCLUDED.has_image,
              attachment_count = GREATEST(messages.attachment_count, EXCLUDED.attachment_count),
-             meta_json = COALESCE(messages.meta_json, '{}'::jsonb) || EXCLUDED.meta_json`,
+             meta_json = COALESCE(messages.meta_json, '{}'::jsonb) || EXCLUDED.meta_json,
+             turn_metrics = CASE
+               WHEN EXCLUDED.turn_metrics IS NULL THEN messages.turn_metrics
+               WHEN messages.turn_metrics IS NULL THEN EXCLUDED.turn_metrics
+               ELSE messages.turn_metrics || EXCLUDED.turn_metrics
+             END
+           RETURNING (xmax = 0) AS inserted`,
           [
             msg.id,
             personaId,
@@ -2357,9 +2380,13 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             msg.hasImage,
             msg.attachmentCount,
             JSON.stringify(msg.metaJson),
+            msg.turnMetrics ? JSON.stringify(msg.turnMetrics) : null,
             msg.createdAtDate,
           ]
         );
+        if (isNonDivider && (upsertRes.rows[0]?.inserted || (deletedEmbedding.rowCount ?? 0) > 0)) {
+          shouldScheduleSemantic = true;
+        }
         if (
           (msg.role === 'user' || msg.role === 'model') &&
           (!latestSpokenAt || msg.createdAtDate.getTime() > latestSpokenAt.getTime())
@@ -2377,13 +2404,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         );
       }
 
-      semanticIndexer.invalidateUserCache(auth.userId);
-      const hasNonDividerMessage = sanitized.some(
-        (msg) =>
-          (msg.role === 'user' || msg.role === 'model') &&
-          msg.metaJson.kind !== 'divider'
-      );
-      if (hasNonDividerMessage) {
+      if (shouldScheduleSemantic) {
+        semanticIndexer.invalidateUserCache(auth.userId);
         semanticIndexer.scheduleUserSemanticAutoIndex(auth.userId);
       }
 
@@ -3310,6 +3332,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       let replyText = '';
       let usedModel = modelChain[0];
       let usedFallback: TextChatFallbackKind = null;
+      let usedThinkingLevel: 'minimal' | 'low' | null = null;
+      let usedLatencyMs: number | null = null;
+      let usedTurnTokens: TurnTokenUsageFields = {};
       let imageOmittedByFallback = false;
       let tokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
       let sawRateLimit = false;
@@ -3379,6 +3404,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
           attemptCount += 1;
           let activeAttemptStartMs = Date.now();
+          let attemptUsedThinkingLevel: 'minimal' | 'low' | null = (() => {
+            const lvl = resolveThinkingLevelForModel(candidateModel);
+            return lvl === 'LOW' ? 'low' : lvl === 'MINIMAL' ? 'minimal' : null;
+          })();
           try {
             let response;
             try {
@@ -3400,6 +3429,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
                 );
                 attemptCount += 1;
                 activeAttemptStartMs = Date.now();
+                attemptUsedThinkingLevel = null;
                 response = await runGeminiModel(candidateModel, false);
               } else {
                 throw firstErr;
@@ -3435,6 +3465,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             replyText = candidateText;
             usedModel = candidateModel;
             usedFallback = null;
+            usedThinkingLevel = attemptUsedThinkingLevel;
+            usedLatencyMs = elapsedMs;
+            usedTurnTokens = extractTurnTokenUsage(response.usageMetadata, 'generate_content');
             tokenUsage = extractGeminiUsageMetadata(response.usageMetadata);
             console.log(
               formatTextDmAttemptLog({
@@ -3562,6 +3595,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           replyText = ollamaText;
           usedModel = ollamaConfig.model;
           usedFallback = 'ollama';
+          usedThinkingLevel = null;
+          usedLatencyMs = Date.now() - ollamaStartMs;
+          usedTurnTokens = {};
           imageOmittedByFallback = ollamaBuilt.imageOmitted;
           tokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
           console.log(
@@ -3569,7 +3605,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
               reqId,
               model: ollamaModelTag,
               outcome: 'ok',
-              elapsedMs: Date.now() - ollamaStartMs,
+              elapsedMs: usedLatencyMs,
             })
           );
         } catch (ollamaErr) {
@@ -3703,6 +3739,14 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         ...(usedFallback ? { fallback: usedFallback } : {}),
         ...(cameoSpeaker ? { cameoSpeaker } : {}),
       };
+      const modelTurnMetrics: TurnMetrics | null = sanitizeTurnMetrics({
+        engine: cameoSpeaker ? 'cameo' : 'text_dm',
+        model: usedModel,
+        ...(usedFallback ? { fallback: usedFallback } : {}),
+        ...(usedThinkingLevel ? { thinkingLevel: usedThinkingLevel } : {}),
+        ...(usedLatencyMs !== null ? { latencyMs: usedLatencyMs } : {}),
+        ...usedTurnTokens,
+      });
 
       if (dbEnabled && userId) {
         const pool = getPool();
@@ -3732,18 +3776,20 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         }
 
         await pool.query(
-          `INSERT INTO messages (id, persona_id, user_id, role, text, image_data_url, input_mode, has_image, attachment_count, meta_json, created_at)
-           VALUES ($1, $2, $3, 'model', $4, NULL, 'text', false, 0, $5::jsonb, $6)
+          `INSERT INTO messages (id, persona_id, user_id, role, text, image_data_url, input_mode, has_image, attachment_count, meta_json, turn_metrics, created_at)
+           VALUES ($1, $2, $3, 'model', $4, NULL, 'text', false, 0, $5::jsonb, $6::jsonb, $7)
            ON CONFLICT (user_id, persona_id, id) DO UPDATE SET
              text = EXCLUDED.text,
              input_mode = 'text',
-             meta_json = EXCLUDED.meta_json`,
+             meta_json = EXCLUDED.meta_json,
+             turn_metrics = COALESCE(EXCLUDED.turn_metrics, messages.turn_metrics)`,
           [
             modelMessageId,
             personaId,
             userId,
             replyText,
             JSON.stringify(modelMetaJson),
+            modelTurnMetrics ? JSON.stringify(modelTurnMetrics) : null,
             modelCreatedAt,
           ]
         );
@@ -3782,6 +3828,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         has_image: false,
         attachment_count: 0,
         meta_json: modelMetaJson,
+        turn_metrics: modelTurnMetrics as Record<string, unknown> | null,
         created_at: modelCreatedAt,
       });
 
@@ -4245,15 +4292,16 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           if (!cleanMsg) continue;
 
           await client.query(
-            `INSERT INTO messages (id, persona_id, user_id, role, text, image_data_url, input_mode, has_image, attachment_count, meta_json, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11)
+            `INSERT INTO messages (id, persona_id, user_id, role, text, image_data_url, input_mode, has_image, attachment_count, meta_json, turn_metrics, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12)
              ON CONFLICT (user_id, persona_id, id) DO UPDATE SET
                text = EXCLUDED.text,
                image_data_url = COALESCE(EXCLUDED.image_data_url, messages.image_data_url),
                input_mode = COALESCE(EXCLUDED.input_mode, messages.input_mode),
                has_image = messages.has_image OR EXCLUDED.has_image,
                attachment_count = GREATEST(messages.attachment_count, EXCLUDED.attachment_count),
-               meta_json = EXCLUDED.meta_json`,
+               meta_json = EXCLUDED.meta_json,
+               turn_metrics = COALESCE(EXCLUDED.turn_metrics, messages.turn_metrics)`,
             [
               cleanMsg.id,
               cleanPersona.id,
@@ -4265,6 +4313,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
               cleanMsg.hasImage,
               cleanMsg.attachmentCount,
               JSON.stringify(cleanMsg.metaJson),
+              cleanMsg.turnMetrics ? JSON.stringify(cleanMsg.turnMetrics) : null,
               cleanMsg.createdAtDate,
             ]
           );

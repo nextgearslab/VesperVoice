@@ -672,6 +672,9 @@ export async function saveDbMessage(personaId: string, entry: CaptionEntry): Pro
       ...(entry.fallback ? { fallback: entry.fallback } : {}),
       ...(entry.cameoSpeaker ? { cameoSpeaker: entry.cameoSpeaker } : {}),
       ...(entry.recalledMoment ? { recalledMoment: entry.recalledMoment } : {}),
+      ...(entry.speaker === 'model' && entry.turnMetrics
+        ? { turnMetrics: entry.turnMetrics }
+        : {}),
     }),
   });
 }

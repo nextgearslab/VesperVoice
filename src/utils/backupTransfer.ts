@@ -5,6 +5,7 @@ import { extractSpokenCaptions } from './captions.ts';
 import type { CaptionEntry } from './captions.ts';
 import { sanitizeCameoSpeaker } from './cameoMentions.ts';
 import { sanitizeCaptionLinkPreview } from './linkPreview.ts';
+import { sanitizeTurnMetrics } from './turnMetrics.ts';
 import { sanitizeAvatarIcon, sanitizeAvatarImageUrl } from './personaAvatar.ts';
 import type { PersonaAvatarIconId } from './personaAvatar.ts';
 import {
@@ -111,6 +112,8 @@ export function serializePersonaForExport(persona: Persona): ExportedPersona {
       const linkPreview = sanitizeCaptionLinkPreview(entry.linkPreview);
       const cameoSpeaker =
         entry.speaker === 'model' ? sanitizeCameoSpeaker(entry.cameoSpeaker) : null;
+      const turnMetrics =
+        entry.speaker === 'model' ? sanitizeTurnMetrics(entry.turnMetrics) : null;
       return {
         id: entry.id,
         speaker: entry.speaker,
@@ -127,6 +130,7 @@ export function serializePersonaForExport(persona: Persona): ExportedPersona {
           : {}),
         ...(linkPreview ? { linkPreview } : {}),
         ...(cameoSpeaker ? { cameoSpeaker } : {}),
+        ...(turnMetrics ? { turnMetrics } : {}),
         kind: entry.kind === 'divider' || entry.speaker === 'system' ? 'divider' : 'message',
       };
     }),
@@ -219,6 +223,8 @@ function sanitizeImportedCaptions(raw: unknown): CaptionEntry[] | null {
     const linkPreview = sanitizeCaptionLinkPreview(candidate.linkPreview);
     const cameoSpeaker =
       candidate.speaker === 'model' ? sanitizeCameoSpeaker(candidate.cameoSpeaker) : null;
+    const turnMetrics =
+      candidate.speaker === 'model' ? sanitizeTurnMetrics(candidate.turnMetrics) : null;
     valid.push({
       id,
       speaker: candidate.speaker,
@@ -235,6 +241,7 @@ function sanitizeImportedCaptions(raw: unknown): CaptionEntry[] | null {
         : {}),
       ...(linkPreview ? { linkPreview } : {}),
       ...(cameoSpeaker ? { cameoSpeaker } : {}),
+      ...(turnMetrics ? { turnMetrics } : {}),
       kind: candidate.kind === 'divider' || candidate.speaker === 'system' ? 'divider' : 'message',
     });
   }

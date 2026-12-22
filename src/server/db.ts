@@ -266,6 +266,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_sessions_persona_started
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS input_mode TEXT NULL;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS has_image BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS attachment_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS turn_metrics JSONB NULL;
 
 UPDATE messages
 SET has_image = true,
