@@ -5,6 +5,8 @@ import {
   playMuteChime,
 } from '../audio/callChimes';
 import { VoiceAudioEngine } from '../audio/voiceAudioEngine';
+import { DEFAULT_VOICE_FX } from '../utils/voiceFx';
+import type { VoiceFxConfig } from '../utils/voiceFx';
 import {
   DUPLEX_MODEL_ID,
   DUPLEX_SCREEN_SHARE_INTERVAL_MS,
@@ -80,6 +82,7 @@ export interface UseDuplexVoiceCallParams {
   pushToTalkEnabled: boolean;
   callChimesEnabled: boolean;
   aiVolume: number;
+  voiceFx?: VoiceFxConfig;
   onUpdatePersonaCaptions: (
     personaId: string,
     updater: (prev: CaptionEntry[]) => CaptionEntry[]
@@ -144,6 +147,7 @@ export interface UseDuplexVoiceCallResult {
   clearError: () => void;
   clearActivityEvents: () => void;
   logActivityEvent: (kind: ActivityEventKind, message: string, detail?: string) => void;
+  setVoiceFxImmediate: (fx: VoiceFxConfig) => void;
 }
 
 const NO_MIC_SIGNAL_DELAY_MS = 5000;
@@ -163,6 +167,7 @@ export function useDuplexVoiceCall({
   pushToTalkEnabled,
   callChimesEnabled,
   aiVolume,
+  voiceFx = DEFAULT_VOICE_FX,
   onUpdatePersonaCaptions,
   onVisionFrameSent,
   onNotice,
@@ -219,6 +224,8 @@ export function useDuplexVoiceCall({
 
   const aiVolumeRef = useRef(aiVolume);
   aiVolumeRef.current = aiVolume;
+  const voiceFxRef = useRef<VoiceFxConfig>(voiceFx);
+  voiceFxRef.current = voiceFx;
 
   const onUpdateCaptionsRef = useRef(onUpdatePersonaCaptions);
   onUpdateCaptionsRef.current = onUpdatePersonaCaptions;
@@ -317,6 +324,16 @@ export function useDuplexVoiceCall({
   useEffect(() => {
     audioEngineRef.current?.setOutputVolume(aiVolume);
   }, [aiVolume]);
+
+  // Apply Voice FX settings smoothly to the live VoiceFxChain
+  useEffect(() => {
+    audioEngineRef.current?.setVoiceFx(voiceFx);
+  }, [voiceFx]);
+
+  const setVoiceFxImmediate = useCallback((fx: VoiceFxConfig) => {
+    voiceFxRef.current = fx;
+    audioEngineRef.current?.setVoiceFx(fx);
+  }, []);
 
   const clearNoMicSignalTimer = useCallback(() => {
     if (noMicSignalTimerRef.current !== null) {
@@ -1041,6 +1058,7 @@ export function useDuplexVoiceCall({
       },
     });
     engine.setOutputVolume(aiVolumeRef.current);
+    engine.setVoiceFx(voiceFxRef.current);
     engine.setMuted(isMutedRef.current);
     audioEngineRef.current = engine;
 
@@ -1706,5 +1724,6 @@ export function useDuplexVoiceCall({
     clearError,
     clearActivityEvents,
     logActivityEvent,
+    setVoiceFxImmediate,
   };
 }

@@ -15,6 +15,8 @@ import { sanitizeCameoSpeaker } from './cameoMentions.ts';
 import { sanitizeCaptionLinkPreview } from './linkPreview.ts';
 import { sanitizeRecalledMoment } from './momentRecall.ts';
 import { sanitizeTurnMetrics } from './turnMetrics.ts';
+import { toNullableVoiceFx } from './voiceFx.ts';
+import type { VoiceFxConfig } from './voiceFx.ts';
 import { sanitizeAvatarIcon, sanitizeAvatarImageUrl } from './personaAvatar.ts';
 import type { PersonaAvatarIconId } from './personaAvatar.ts';
 import { SETTINGS_STORAGE_KEY } from './settingsStorage.ts';
@@ -128,6 +130,7 @@ export interface Persona {
   voiceName: GeminiLiveVoiceName;
   mode: PersonaMode;
   thinkingLevel?: PersonaThinkingLevel | null;
+  voiceFx?: VoiceFxConfig | null;
   systemInstruction: string;
   captions: CaptionEntry[];
   /** True Postgres count of non-divider messages for this persona (falls back to loaded count in local mode). */
@@ -160,6 +163,7 @@ export interface PersonaDraftInput {
   voiceName: GeminiLiveVoiceName;
   mode?: PersonaMode;
   thinkingLevel?: PersonaThinkingLevel | null;
+  voiceFx?: VoiceFxConfig | null;
   systemInstruction: string;
 }
 
@@ -308,6 +312,7 @@ function sanitizePersona(raw: unknown, index: number): Persona | null {
   const vibePrompt = normalizePersonaVibePrompt(candidate.vibePrompt);
   const isLocked = candidate.isLocked === true;
   const thinkingLevel = toNullablePersonaThinkingLevel(candidate.thinkingLevel);
+  const voiceFx = toNullableVoiceFx(candidate.voiceFx);
 
   return {
     id,
@@ -322,6 +327,7 @@ function sanitizePersona(raw: unknown, index: number): Persona | null {
     voiceName,
     mode: normalizePersonaMode(candidate.mode),
     ...(thinkingLevel ? { thinkingLevel } : {}),
+    ...(voiceFx ? { voiceFx } : {}),
     systemInstruction,
     captions,
     resumptionHandle:
@@ -436,6 +442,7 @@ export function createPersonaInStore(
   const sidebarNote = normalizePersonaSidebarNote(input.sidebarNote);
   const vibePrompt = normalizePersonaVibePrompt(input.vibePrompt);
   const thinkingLevel = toNullablePersonaThinkingLevel(input.thinkingLevel);
+  const voiceFx = toNullableVoiceFx(input.voiceFx);
   const nextPersona: Persona = {
     id: generatePersonaId(trimmedName),
     name: trimmedName,
@@ -451,6 +458,7 @@ export function createPersonaInStore(
     voiceName: isValidVoiceName(input.voiceName) ? input.voiceName : 'Aoede',
     mode: normalizePersonaMode(input.mode),
     ...(thinkingLevel ? { thinkingLevel } : {}),
+    ...(voiceFx ? { voiceFx } : {}),
     systemInstruction:
       input.systemInstruction.trim().length > 0
         ? input.systemInstruction
@@ -516,6 +524,12 @@ export function updatePersonaInStore(
             ? toNullablePersonaThinkingLevel(persona.thinkingLevel)
             : toNullablePersonaThinkingLevel(patch.thinkingLevel)
           : toNullablePersonaThinkingLevel(persona.thinkingLevel);
+      const nextVoiceFx =
+        'voiceFx' in patch
+          ? patch.voiceFx === undefined
+            ? toNullableVoiceFx(persona.voiceFx)
+            : toNullableVoiceFx(patch.voiceFx)
+          : toNullableVoiceFx(persona.voiceFx);
       const nextIsLocked =
         typeof patch.isLocked === 'boolean' ? patch.isLocked : Boolean(persona.isLocked);
 
@@ -618,6 +632,11 @@ export function updatePersonaInStore(
       } else {
         delete updated.thinkingLevel;
       }
+      if (nextVoiceFx) {
+        updated.voiceFx = nextVoiceFx;
+      } else {
+        delete updated.voiceFx;
+      }
       return updated;
     }),
   };
@@ -708,6 +727,7 @@ export function buildClonedPersona(
   const sidebarNote = normalizePersonaSidebarNote(source.sidebarNote);
   const vibePrompt = normalizePersonaVibePrompt(source.vibePrompt);
   const thinkingLevel = toNullablePersonaThinkingLevel(source.thinkingLevel);
+  const voiceFx = toNullableVoiceFx(source.voiceFx);
   const voiceName: GeminiLiveVoiceName = isValidVoiceName(source.voiceName)
     ? source.voiceName
     : 'Aoede';
@@ -738,6 +758,7 @@ export function buildClonedPersona(
     voiceName,
     mode,
     ...(thinkingLevel ? { thinkingLevel } : {}),
+    ...(voiceFx ? { voiceFx } : {}),
     systemInstruction,
     captions: [],
     totalMessageCount: 0,
@@ -793,6 +814,7 @@ export function duplicatePersonaInStore(
   const sidebarNote = normalizePersonaSidebarNote(source.sidebarNote);
   const vibePrompt = normalizePersonaVibePrompt(source.vibePrompt);
   const thinkingLevel = toNullablePersonaThinkingLevel(source.thinkingLevel);
+  const voiceFx = toNullableVoiceFx(source.voiceFx);
   const cloned: Persona = {
     id: generatePersonaId(copyName),
     name: copyName,
@@ -806,6 +828,7 @@ export function duplicatePersonaInStore(
     voiceName: source.voiceName,
     mode: source.mode,
     ...(thinkingLevel ? { thinkingLevel } : {}),
+    ...(voiceFx ? { voiceFx } : {}),
     systemInstruction: source.systemInstruction,
     captions: [],
     resumptionHandle: null,

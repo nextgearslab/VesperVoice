@@ -20,6 +20,8 @@ import {
   toNullablePersonaThinkingLevel,
 } from './personaStorage';
 import type { Persona, PersonaMode, PersonaThinkingLevel } from './personaStorage';
+import { toNullableVoiceFx } from './voiceFx';
+import type { VoiceFxConfig } from './voiceFx';
 import type {
   CustomPersonaTemplate,
   CustomPersonaTemplateInput,
@@ -270,6 +272,7 @@ export async function createDbPersona(persona: Persona, sortOrder = 0): Promise<
       vibePrompt: persona.vibePrompt ?? null,
       isLocked: persona.isLocked === true,
       thinkingLevel: toNullablePersonaThinkingLevel(persona.thinkingLevel),
+      voiceFx: toNullableVoiceFx(persona.voiceFx),
       voiceName: persona.voiceName,
       mode: persona.mode,
       systemInstruction: persona.systemInstruction,
@@ -292,6 +295,7 @@ export async function updateDbPersona(
     vibePrompt: string | null;
     isLocked: boolean;
     thinkingLevel: PersonaThinkingLevel | null;
+    voiceFx: VoiceFxConfig | null;
     password: string;
     voiceName: string;
     mode: PersonaMode;
@@ -308,6 +312,7 @@ export async function updateDbPersona(
   vibePrompt?: string | null;
   isLocked?: boolean;
   thinkingLevel?: PersonaThinkingLevel | null;
+  voiceFx?: VoiceFxConfig | null;
   createdAt?: string | null;
   memoryUpdated?: boolean;
   memory?: PersonaMemoryState;
@@ -322,6 +327,7 @@ export async function updateDbPersona(
     vibePrompt?: string | null;
     isLocked?: boolean;
     thinkingLevel?: PersonaThinkingLevel | null;
+    voiceFx?: VoiceFxConfig | null;
     createdAt?: string | null;
     memoryUpdated?: boolean;
     memory?: PersonaMemoryState;

@@ -6,6 +6,9 @@ import {
   TARGET_INPUT_SAMPLE_RATE,
 } from '../utils/audioCodec';
 import { buildMicTrackConstraints, formatMicError } from '../utils/audioDevices';
+import { DEFAULT_VOICE_FX, resolveVoiceFx } from '../utils/voiceFx';
+import type { VoiceFxConfig } from '../utils/voiceFx';
+import { VoiceFxChain } from './voiceFxChain';
 
 const WORKLET_PROCESSOR_NAME = 'vesper-pcm-capture-processor';
 
@@ -79,6 +82,8 @@ export class VoiceAudioEngine {
   private silentSinkGain: GainNode | null = null;
   private workletUrl: string | null = null;
 
+  private fxChain: VoiceFxChain | null = null;
+  private voiceFx: VoiceFxConfig = { ...DEFAULT_VOICE_FX };
   private playbackGain: GainNode | null = null;
   private outputAnalyser: AnalyserNode | null = null;
   private activeSources = new Set<AudioBufferSourceNode>();
@@ -102,6 +107,12 @@ export class VoiceAudioEngine {
       this.playbackGain.gain.cancelScheduledValues(now);
       this.playbackGain.gain.setTargetAtTime(clamped, now, 0.015);
     }
+  }
+
+  setVoiceFx(fx: VoiceFxConfig): void {
+    const next = resolveVoiceFx(fx);
+    this.voiceFx = next;
+    this.fxChain?.update(next);
   }
 
   setMuted(muted: boolean): void {
@@ -179,15 +190,18 @@ export class VoiceAudioEngine {
     }
     this.outputCtx = outputCtx;
 
+    const fxChain = new VoiceFxChain(outputCtx, this.voiceFx);
     const outputAnalyser = outputCtx.createAnalyser();
     outputAnalyser.fftSize = 256;
     outputAnalyser.smoothingTimeConstant = 0.25;
     const playbackGain = outputCtx.createGain();
     playbackGain.gain.value = this.outputVolume;
 
-    // Measure real-time playback RMS before volume gain so bar tracks real audio even at low volume
+    // Route PCM through zero-latency Voice FX chain, then measure real-time post-FX RMS before volume gain
+    fxChain.output.connect(outputAnalyser);
     outputAnalyser.connect(playbackGain);
     playbackGain.connect(outputCtx.destination);
+    this.fxChain = fxChain;
     this.playbackGain = playbackGain;
     this.outputAnalyser = outputAnalyser;
 
@@ -386,7 +400,7 @@ export class VoiceAudioEngine {
 
     const source = ctx.createBufferSource();
     source.buffer = buffer;
-    source.connect(analyser);
+    source.connect(this.fxChain ? this.fxChain.input : analyser);
 
     const now = ctx.currentTime;
     // Schedule seamlessly back-to-back while queued; add 20ms safety lead only when starting from silence
@@ -560,6 +574,10 @@ export class VoiceAudioEngine {
         track.stop();
       }
       this.mediaStream = null;
+    }
+    if (this.fxChain) {
+      this.fxChain.dispose();
+      this.fxChain = null;
     }
     if (this.playbackGain) {
       this.playbackGain.disconnect();

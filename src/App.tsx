@@ -58,6 +58,7 @@ import { StatsModal } from './components/StatsModal';
 import { TelemetryStrip } from './components/TelemetryStrip';
 import { VisionPreviewStage } from './components/VisionPreviewStage';
 import { VisionTimelineDialog } from './components/VisionTimelineDialog';
+import { VoiceFxPopover } from './components/VoiceFxPopover';
 import { VoiceStage } from './components/VoiceStage';
 import { WorkspaceBootShell } from './components/WorkspaceBootShell';
 import { DEFAULT_LIVE_MODEL_ID } from './constants/defaultPrompt';
@@ -218,6 +219,12 @@ import {
 } from './utils/personaStorage';
 import type { Persona, PersonaDraftInput, PersonaMode, PersonaStoreState } from './utils/personaStorage';
 import {
+  formatVoiceFxSummaryBadge,
+  resolveVoiceFx,
+  serializePersonaVoiceFxPatch,
+} from './utils/voiceFx';
+import type { VoiceFxConfig } from './utils/voiceFx';
+import {
   deleteCustomTemplateFromList,
   loadLocalCustomTemplates,
   saveLocalCustomTemplates,
@@ -364,6 +371,17 @@ export default function App() {
   const lastNonZeroVolumeRef = useRef<number>(
     (initialSettings.aiVolume ?? 1) > 0 ? (initialSettings.aiVolume ?? 1) : 0.8
   );
+  const [voiceFxPopoverOpen, setVoiceFxPopoverOpen] = useState(false);
+  const [voiceFxAnchorEl, setVoiceFxAnchorEl] = useState<HTMLElement | null>(null);
+  const [liveVoiceFxPreview, setLiveVoiceFxPreview] = useState<{
+    personaId: string;
+    fx: VoiceFxConfig;
+  } | null>(null);
+  const pendingVoiceFxSaveRef = useRef<{
+    personaId: string;
+    fx: VoiceFxConfig;
+    timerId: number;
+  } | null>(null);
 
   const [personaStore, setPersonaStore] = useState<PersonaStoreState>(() => loadPersonaStore());
   const [authChecked, setAuthChecked] = useState(false);
@@ -605,6 +623,12 @@ export default function App() {
     if (!callPersonaId) return activePersona;
     return personaStore.personas.find((p) => p.id === callPersonaId) ?? activePersona;
   }, [activePersona, callPersonaId, personaStore.personas]);
+  const effectiveCallVoiceFx = useMemo(() => {
+    if (liveVoiceFxPreview && liveVoiceFxPreview.personaId === callPersona.id) {
+      return liveVoiceFxPreview.fx;
+    }
+    return resolveVoiceFx(callPersona.voiceFx);
+  }, [callPersona.id, callPersona.voiceFx, liveVoiceFxPreview]);
 
   const seedSyncedFingerprints = useCallback((personas: Persona[]) => {
     const map = new Map<string, string>();
@@ -1082,6 +1106,7 @@ export default function App() {
     callChimesEnabled,
     muteKeepaliveEnabled,
     aiVolume,
+    voiceFx: effectiveCallVoiceFx,
     onUpdatePersonaCaptions: handleUpdatePersonaCaptions,
     onUpdatePersonaHandle: handleUpdatePersonaHandle,
     onVisionFrameSent: handleVisionFrameSent,
@@ -1097,6 +1122,7 @@ export default function App() {
     pushToTalkEnabled,
     callChimesEnabled,
     aiVolume,
+    voiceFx: effectiveCallVoiceFx,
     onUpdatePersonaCaptions: handleUpdatePersonaCaptions,
     onVisionFrameSent: handleVisionFrameSent,
     onNotice: pushToast,
@@ -1119,13 +1145,72 @@ export default function App() {
   const isViewingCallPersona = ownership.isViewingCallPersona;
   const isBrowsingOtherDuringCall = ownership.isBrowsingOtherDuringCall;
 
-  // Reset callPersonaId only once the voice engine has genuinely returned to idle
+  const cancelPendingVoiceFxSave = useCallback((personaId?: string) => {
+    const pending = pendingVoiceFxSaveRef.current;
+    if (!pending) return;
+    if (personaId && pending.personaId !== personaId) return;
+    window.clearTimeout(pending.timerId);
+    pendingVoiceFxSaveRef.current = null;
+  }, []);
+
+  const commitVoiceFxToPersona = useCallback(
+    (personaId: string, fx: VoiceFxConfig) => {
+      const patch = serializePersonaVoiceFxPatch(fx);
+      setPersonaStore((prev) => updatePersonaInStore(prev, personaId, patch));
+      setLiveVoiceFxPreview((prev) => (prev && prev.personaId === personaId ? null : prev));
+      if (authEnabled && authUser && dbHydrated) {
+        void updateDbPersona(personaId, patch).catch(() => {});
+      }
+    },
+    [authEnabled, authUser, dbHydrated]
+  );
+
+  const flushPendingVoiceFxSave = useCallback(
+    (personaId?: string) => {
+      const pending = pendingVoiceFxSaveRef.current;
+      if (!pending) return;
+      if (personaId && pending.personaId !== personaId) return;
+      window.clearTimeout(pending.timerId);
+      pendingVoiceFxSaveRef.current = null;
+      commitVoiceFxToPersona(pending.personaId, pending.fx);
+    },
+    [commitVoiceFxToPersona]
+  );
+
+  // Flush any pending Voice FX save on unmount
   useEffect(() => {
-    if (!isCallActive && callPersonaId !== null) {
-      callPersonaIdRef.current = null;
-      setCallPersonaId(null);
+    return () => {
+      const pending = pendingVoiceFxSaveRef.current;
+      if (pending) {
+        window.clearTimeout(pending.timerId);
+        pendingVoiceFxSaveRef.current = null;
+        const patch = serializePersonaVoiceFxPatch(pending.fx);
+        if (isDbModeRef.current) {
+          void updateDbPersona(pending.personaId, patch).catch(() => {});
+        }
+      }
+    };
+  }, []);
+
+  // Reset callPersonaId & close/flush dock FX popover when returning to idle (or leaving call view)
+  useEffect(() => {
+    if (!isCallActive) {
+      flushPendingVoiceFxSave();
+      setVoiceFxPopoverOpen(false);
+      setLiveVoiceFxPreview(null);
+      if (callPersonaId !== null) {
+        callPersonaIdRef.current = null;
+        setCallPersonaId(null);
+      }
     }
-  }, [callPersonaId, isCallActive]);
+  }, [callPersonaId, flushPendingVoiceFxSave, isCallActive]);
+
+  useEffect(() => {
+    if (!isViewingCallPersona && voiceFxPopoverOpen) {
+      flushPendingVoiceFxSave();
+      setVoiceFxPopoverOpen(false);
+    }
+  }, [flushPendingVoiceFxSave, isViewingCallPersona, voiceFxPopoverOpen]);
 
   const isDuplexMode = activeCallEngine
     ? activeCallEngine === 'duplex'
@@ -2548,11 +2633,15 @@ export default function App() {
           Boolean(prevPersona) &&
           normalizePersonaThinkingLevel(draft.thinkingLevel) !==
             normalizePersonaThinkingLevel(prevPersona?.thinkingLevel);
+        const voiceFxPatch = serializePersonaVoiceFxPatch(draft.voiceFx);
         const isEditingActiveLiveCall =
           isCallActive &&
           activeCallPersonaId === editingId &&
           !isDuplexMode &&
           !modeChanged;
+        // Cancel any pending debounced dock FX write so it can't overwrite this explicit modal save.
+        cancelPendingVoiceFxSave(editingId);
+        setLiveVoiceFxPreview((prev) => (prev && prev.personaId === editingId ? null : prev));
         if (
           shouldEndCallOnPersonaMutation(isCallActive, activeCallPersonaId, {
             type: 'edit_persona_mode',
@@ -2565,7 +2654,16 @@ export default function App() {
         const normalizedDraft: PersonaDraftInput = {
           ...draft,
           ...serializePersonaThinkingLevelPatch(draft.thinkingLevel),
+          ...voiceFxPatch,
         };
+        if (isCallActive && activeCallPersonaId === editingId && !modeChanged) {
+          const nextFx = resolveVoiceFx(voiceFxPatch.voiceFx);
+          if (isDuplexMode) {
+            duplexCall.setVoiceFxImmediate(nextFx);
+          } else {
+            liveCall.setVoiceFxImmediate(nextFx);
+          }
+        }
         setPersonaStore((prev) =>
           updatePersonaInStore(
             prev,
@@ -2695,10 +2793,13 @@ export default function App() {
       activeCallPersonaId,
       authEnabled,
       authUser,
+      cancelPendingVoiceFxSave,
       dbHydrated,
+      duplexCall,
       endCall,
       isCallActive,
       isDuplexMode,
+      liveCall,
       showToast,
       syncLiveSystemInstruction,
     ]
@@ -3656,6 +3757,81 @@ export default function App() {
       handleChangeAiVolume(lastNonZeroVolumeRef.current || 0.8);
     }
   }, [aiVolume, handleChangeAiVolume]);
+
+  const handleDockVoiceFxChange = useCallback(
+    (nextFx: VoiceFxConfig) => {
+      const targetId = activeCallPersonaId ?? resolvedCallPersona.id;
+      if (!targetId) return;
+      // Apply instantly at 0ms to the active call engine (Live 1 or Duplex 1)
+      if (isDuplexMode) {
+        duplexCall.setVoiceFxImmediate(nextFx);
+      } else {
+        liveCall.setVoiceFxImmediate(nextFx);
+      }
+      setLiveVoiceFxPreview({ personaId: targetId, fx: nextFx });
+
+      // Debounced auto-save pinned strictly to the active call persona
+      const existingPending = pendingVoiceFxSaveRef.current;
+      if (existingPending) {
+        window.clearTimeout(existingPending.timerId);
+        if (existingPending.personaId !== targetId) {
+          commitVoiceFxToPersona(existingPending.personaId, existingPending.fx);
+        }
+      }
+      const timerId = window.setTimeout(() => {
+        if (pendingVoiceFxSaveRef.current?.timerId !== timerId) return;
+        pendingVoiceFxSaveRef.current = null;
+        commitVoiceFxToPersona(targetId, nextFx);
+      }, 350);
+      pendingVoiceFxSaveRef.current = { personaId: targetId, fx: nextFx, timerId };
+    },
+    [
+      activeCallPersonaId,
+      commitVoiceFxToPersona,
+      duplexCall,
+      isDuplexMode,
+      liveCall,
+      resolvedCallPersona.id,
+    ]
+  );
+
+  const handlePreviewVoiceFx = useCallback(
+    (targetPersonaId: string, fx: VoiceFxConfig | null) => {
+      // Strictly isolate preview so editing an idle persona never affects the active call.
+      if (!isCallActive || activeCallPersonaId !== targetPersonaId) return;
+      if (fx === null) {
+        const pending = pendingVoiceFxSaveRef.current;
+        const savedPersona = personaStoreRef.current.personas.find(
+          (p) => p.id === targetPersonaId
+        );
+        const revertedFx =
+          pending && pending.personaId === targetPersonaId
+            ? pending.fx
+            : resolveVoiceFx(savedPersona?.voiceFx);
+        setLiveVoiceFxPreview((prev) =>
+          prev && prev.personaId === targetPersonaId ? null : prev
+        );
+        if (isDuplexMode) {
+          duplexCall.setVoiceFxImmediate(revertedFx);
+        } else {
+          liveCall.setVoiceFxImmediate(revertedFx);
+        }
+        return;
+      }
+      setLiveVoiceFxPreview({ personaId: targetPersonaId, fx });
+      if (isDuplexMode) {
+        duplexCall.setVoiceFxImmediate(fx);
+      } else {
+        liveCall.setVoiceFxImmediate(fx);
+      }
+    },
+    [activeCallPersonaId, duplexCall, isCallActive, isDuplexMode, liveCall]
+  );
+
+  const handleToggleVoiceFxPopover = useCallback((triggerEl: HTMLElement) => {
+    setVoiceFxAnchorEl(triggerEl);
+    setVoiceFxPopoverOpen((prev) => !prev);
+  }, []);
 
   const handleImportBackup = useCallback(
     (result: MergeImportResult) => {
@@ -5357,33 +5533,58 @@ export default function App() {
     modeSwitcherControl
   ) : null;
 
+  const activeVoiceFxSummary = formatVoiceFxSummaryBadge(effectiveCallVoiceFx);
   const compactVolumeControl = (
-    <div
-      className="flex shrink-0 items-center gap-1 rounded-full border border-hairline bg-elevated px-2 py-1"
-      title={`AI Volume: ${Math.round(aiVolume * 100)}%`}
-    >
-      <button
-        type="button"
-        onClick={handleToggleAiVolumeMute}
-        aria-label={aiVolume === 0 ? 'Unmute AI audio' : 'Mute AI audio'}
-        className="flex h-6 w-6 items-center justify-center rounded-full text-[#949BA4] transition-colors hover:text-[#F2F3F5]"
+    <div className="flex shrink-0 items-center gap-1">
+      <div
+        className="flex h-8 shrink-0 items-center gap-1 rounded-full border border-hairline bg-elevated px-2"
+        title={`AI Volume: ${Math.round(aiVolume * 100)}%`}
       >
-        {aiVolume === 0 ? (
-          <VolumeX className="h-3.5 w-3.5 text-[#F2797D]" aria-hidden="true" />
-        ) : (
-          <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
-        )}
-      </button>
-      <input
-        type="range"
-        min={0}
-        max={100}
-        step={5}
-        value={Math.round(aiVolume * 100)}
-        onChange={(e) => handleChangeAiVolume(Number(e.target.value) / 100)}
-        aria-label="AI voice volume"
-        className="h-1 w-14 cursor-pointer accent-[#5865F2]"
-      />
+        <button
+          type="button"
+          onClick={handleToggleAiVolumeMute}
+          aria-label={aiVolume === 0 ? 'Unmute AI audio' : 'Mute AI audio'}
+          className="flex h-6 w-6 items-center justify-center rounded-full text-[#949BA4] transition-colors hover:text-[#F2F3F5]"
+        >
+          {aiVolume === 0 ? (
+            <VolumeX className="h-3.5 w-3.5 text-[#F2797D]" aria-hidden="true" />
+          ) : (
+            <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+          )}
+        </button>
+        <input
+          type="range"
+          min={0}
+          max={100}
+          step={5}
+          value={Math.round(aiVolume * 100)}
+          onChange={(e) => handleChangeAiVolume(Number(e.target.value) / 100)}
+          aria-label="AI voice volume"
+          className="h-1 w-12 cursor-pointer accent-[#5865F2]"
+        />
+      </div>
+
+      {isCallActive && (
+        <button
+          type="button"
+          onClick={(e) => handleToggleVoiceFxPopover(e.currentTarget)}
+          aria-expanded={voiceFxPopoverOpen}
+          aria-haspopup="dialog"
+          aria-label={`Voice FX for ${resolvedCallPersona.name} (${activeVoiceFxSummary})`}
+          title={`Voice FX · ${resolvedCallPersona.name}: ${activeVoiceFxSummary}`}
+          data-voice-fx-trigger="true"
+          data-testid="dock-voice-fx-button"
+          className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
+            effectiveCallVoiceFx.enabled
+              ? 'border-[#5865F2]/55 bg-[#5865F2]/20 text-[#C5CCFF] hover:bg-[#5865F2]/30'
+              : voiceFxPopoverOpen
+                ? 'border-[#4E5058] bg-elevated-2 text-[#F2F3F5]'
+                : 'border-hairline bg-elevated text-[#949BA4] hover:bg-elevated-2 hover:text-[#F2F3F5]'
+          }`}
+        >
+          <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+      )}
     </div>
   );
 
@@ -6379,6 +6580,19 @@ export default function App() {
         )}
       </div>
 
+      {/* Single shared mid-call Voice FX Popover — always scoped to active call persona */}
+      <VoiceFxPopover
+        isOpen={isCallActive && voiceFxPopoverOpen}
+        anchorEl={voiceFxAnchorEl}
+        personaName={resolvedCallPersona.name}
+        value={effectiveCallVoiceFx}
+        onChange={handleDockVoiceFxChange}
+        onClose={() => {
+          flushPendingVoiceFxSave();
+          setVoiceFxPopoverOpen(false);
+        }}
+      />
+
       <SettingsDrawer
         isOpen={settingsOpen}
         initialTab={settingsInitialTab}
@@ -6562,6 +6776,7 @@ export default function App() {
         }}
         onClose={() => setPersonaModalState({ open: false, editing: null })}
         onSave={handleSavePersonaModal}
+        onPreviewVoiceFx={handlePreviewVoiceFx}
         onToggleLockPersona={handleToggleLockPersona}
         onSaveCustomTemplate={handleSaveCustomTemplate}
         onDeleteCustomTemplate={handleDeleteCustomTemplate}

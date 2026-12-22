@@ -16,6 +16,8 @@ import {
   toNullablePersonaThinkingLevel,
 } from './personaStorage.ts';
 import type { Persona, PersonaMode, PersonaStoreState, PersonaThinkingLevel } from './personaStorage.ts';
+import { toNullableVoiceFx } from './voiceFx.ts';
+import type { VoiceFxConfig } from './voiceFx.ts';
 
 export const BACKUP_FORMAT_ID = 'vesper-voice-backup';
 export const BACKUP_SCHEMA_VERSION = 1;
@@ -34,6 +36,7 @@ export interface ExportedPersona {
   voiceName: GeminiLiveVoiceName;
   mode?: PersonaMode;
   thinkingLevel?: PersonaThinkingLevel | null;
+  voiceFx?: VoiceFxConfig | null;
   pinned?: boolean;
   systemInstruction: string;
   captions: CaptionEntry[];
@@ -93,6 +96,7 @@ export function serializePersonaForExport(persona: Persona): ExportedPersona {
   const sidebarNote = normalizePersonaSidebarNote(persona.sidebarNote);
   const vibePrompt = normalizePersonaVibePrompt(persona.vibePrompt);
   const thinkingLevel = toNullablePersonaThinkingLevel(persona.thinkingLevel);
+  const voiceFx = toNullableVoiceFx(persona.voiceFx);
   return {
     id: persona.id,
     name: persona.name,
@@ -106,6 +110,7 @@ export function serializePersonaForExport(persona: Persona): ExportedPersona {
     voiceName: persona.voiceName,
     mode: normalizePersonaMode(persona.mode),
     ...(thinkingLevel ? { thinkingLevel } : {}),
+    ...(voiceFx ? { voiceFx } : {}),
     ...(persona.pinned === true ? { pinned: true } : {}),
     systemInstruction: persona.systemInstruction,
     captions: persona.captions.map((entry) => {
@@ -289,6 +294,7 @@ function sanitizeImportedPersona(raw: unknown, index: number): Persona | null {
   const sidebarNote = normalizePersonaSidebarNote(candidate.sidebarNote);
   const vibePrompt = normalizePersonaVibePrompt(candidate.vibePrompt);
   const thinkingLevel = toNullablePersonaThinkingLevel(candidate.thinkingLevel);
+  const voiceFx = toNullableVoiceFx(candidate.voiceFx);
 
   return {
     id,
@@ -303,6 +309,7 @@ function sanitizeImportedPersona(raw: unknown, index: number): Persona | null {
     voiceName,
     mode: normalizePersonaMode(candidate.mode),
     ...(thinkingLevel ? { thinkingLevel } : {}),
+    ...(voiceFx ? { voiceFx } : {}),
     ...(candidate.pinned === true ? { pinned: true } : {}),
     systemInstruction,
     captions,

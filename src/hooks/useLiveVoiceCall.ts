@@ -5,6 +5,8 @@ import {
   playMuteChime,
 } from '../audio/callChimes';
 import { VoiceAudioEngine } from '../audio/voiceAudioEngine';
+import { DEFAULT_VOICE_FX } from '../utils/voiceFx';
+import type { VoiceFxConfig } from '../utils/voiceFx';
 import { normalizeLiveModelId } from '../constants/defaultPrompt';
 import type { LiveModelId } from '../constants/defaultPrompt';
 import {
@@ -195,6 +197,7 @@ export interface UseLiveVoiceCallParams {
   callChimesEnabled: boolean;
   muteKeepaliveEnabled?: boolean;
   aiVolume: number;
+  voiceFx?: VoiceFxConfig;
   onUpdatePersonaCaptions: (
     personaId: string,
     updater: (prev: CaptionEntry[]) => CaptionEntry[]
@@ -301,6 +304,7 @@ export interface UseLiveVoiceCallResult {
   clearActivityEvents: () => void;
   logActivityEvent: (kind: ActivityEventKind, message: string, detail?: string) => void;
   syncLiveSystemInstruction: (instruction: string) => void;
+  setVoiceFxImmediate: (fx: VoiceFxConfig) => void;
 }
 
 const MANUAL_RECONNECT_WAIT_MS = 1500;
@@ -346,6 +350,7 @@ export function useLiveVoiceCall({
   callChimesEnabled,
   muteKeepaliveEnabled = true,
   aiVolume,
+  voiceFx = DEFAULT_VOICE_FX,
   onUpdatePersonaCaptions,
   onUpdatePersonaHandle,
   onVisionFrameSent,
@@ -439,6 +444,8 @@ export function useLiveVoiceCall({
 
   const aiVolumeRef = useRef(aiVolume);
   aiVolumeRef.current = aiVolume;
+  const voiceFxRef = useRef<VoiceFxConfig>(voiceFx);
+  voiceFxRef.current = voiceFx;
 
   const onUpdateCaptionsRef = useRef(onUpdatePersonaCaptions);
   onUpdateCaptionsRef.current = onUpdatePersonaCaptions;
@@ -610,6 +617,16 @@ export function useLiveVoiceCall({
   useEffect(() => {
     audioEngineRef.current?.setOutputVolume(aiVolume);
   }, [aiVolume]);
+
+  // Apply Voice FX settings smoothly to the live VoiceFxChain
+  useEffect(() => {
+    audioEngineRef.current?.setVoiceFx(voiceFx);
+  }, [voiceFx]);
+
+  const setVoiceFxImmediate = useCallback((fx: VoiceFxConfig) => {
+    voiceFxRef.current = fx;
+    audioEngineRef.current?.setVoiceFx(fx);
+  }, []);
 
   // Anti-AFK Mute Keepalive: send a 200ms pure-zero PCM16 pulse every 20s while connected & muted
   // (without re-sending audioStreamEnd: true), capped at 60m continuously muted.
@@ -2305,6 +2322,7 @@ export function useLiveVoiceCall({
       },
     });
     engine.setOutputVolume(aiVolumeRef.current);
+    engine.setVoiceFx(voiceFxRef.current);
     engine.setMuted(isMutedRef.current);
     audioEngineRef.current = engine;
 
@@ -3310,5 +3328,6 @@ export function useLiveVoiceCall({
     clearActivityEvents,
     logActivityEvent,
     syncLiveSystemInstruction,
+    setVoiceFxImmediate,
   };
 }

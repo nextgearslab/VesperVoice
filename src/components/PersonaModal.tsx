@@ -23,6 +23,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
@@ -82,6 +83,14 @@ import type {
 } from '../utils/personaTemplateStorage';
 import { hexToRgba } from '../utils/visualizerMath';
 import {
+  DEFAULT_VOICE_FX,
+  formatVoiceFxSummaryBadge,
+  resolveVoiceFx,
+  serializePersonaVoiceFxPatch,
+} from '../utils/voiceFx';
+import type { VoiceFxConfig } from '../utils/voiceFx';
+import { VoiceFxControls } from './VoiceFxControls';
+import {
   filterVoicesByGender,
   formatVoiceGenderLabel,
   formatVoiceGenderSymbol,
@@ -121,6 +130,7 @@ interface PersonaModalProps {
   onOpenPersonaStats?: (persona: Persona) => void;
   onClose: () => void;
   onSave: (draft: PersonaDraftInput, editingId: string | null) => void;
+  onPreviewVoiceFx?: (personaId: string, fx: VoiceFxConfig | null) => void;
   onToggleLockPersona?: (persona: Persona, nextLocked: boolean) => void;
   onSaveCustomTemplate?: (
     input: CustomPersonaTemplateInput,
@@ -274,6 +284,7 @@ export function PersonaModal({
   onOpenPersonaStats,
   onClose,
   onSave,
+  onPreviewVoiceFx,
   onToggleLockPersona,
   onSaveCustomTemplate,
   onDeleteCustomTemplate,
@@ -299,6 +310,8 @@ export function PersonaModal({
   const [thinkingLevel, setThinkingLevel] = useState<PersonaThinkingLevel>(
     DEFAULT_PERSONA_THINKING_LEVEL
   );
+  const [voiceFx, setVoiceFx] = useState<VoiceFxConfig>(() => ({ ...DEFAULT_VOICE_FX }));
+  const [voiceFxExpanded, setVoiceFxExpanded] = useState(false);
   const [systemInstruction, setSystemInstruction] = useState(DEFAULT_SYSTEM_INSTRUCTIONS);
 
   const [aiPrompt, setAiPrompt] = useState('');
@@ -502,6 +515,8 @@ export function PersonaModal({
       setVoiceName(editingPersona.voiceName);
       setMode(editingPersona.mode ?? 'live');
       setThinkingLevel(normalizePersonaThinkingLevel(editingPersona.thinkingLevel));
+      setVoiceFx(resolveVoiceFx(editingPersona.voiceFx));
+      setVoiceFxExpanded(false);
       setSystemInstruction(editingPersona.systemInstruction);
     } else {
       setName('');
@@ -514,6 +529,8 @@ export function PersonaModal({
       setVoiceName('Aoede');
       setMode('live');
       setThinkingLevel(DEFAULT_PERSONA_THINKING_LEVEL);
+      setVoiceFx({ ...DEFAULT_VOICE_FX });
+      setVoiceFxExpanded(false);
       setSystemInstruction(DEFAULT_SYSTEM_INSTRUCTIONS);
     }
     window.setTimeout(() => {
@@ -634,12 +651,15 @@ export function PersonaModal({
           setActiveTab('templates');
           return;
         }
+        if (editingPersona && activeCallInfo?.personaId === editingPersona.id) {
+          onPreviewVoiceFx?.(editingPersona.id, null);
+        }
         onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [clonePanelOpen, editingTemplate, isCloning, isOpen, onClose, saveTemplateOpen]);
+  }, [activeCallInfo?.personaId, clonePanelOpen, editingPersona, editingTemplate, isCloning, isOpen, onClose, onPreviewVoiceFx, saveTemplateOpen]);
 
   if (!isOpen) return null;
 
@@ -1239,6 +1259,20 @@ export function PersonaModal({
     }
   };
 
+  const handleCancelAndRevert = () => {
+    if (editingPersona && activeCallInfo?.personaId === editingPersona.id) {
+      onPreviewVoiceFx?.(editingPersona.id, null);
+    }
+    onClose();
+  };
+
+  const handleVoiceFxChange = (nextFx: VoiceFxConfig) => {
+    setVoiceFx(nextFx);
+    if (editingPersona && activeCallInfo?.personaId === editingPersona.id) {
+      onPreviewVoiceFx?.(editingPersona.id, nextFx);
+    }
+  };
+
   const handleSubmit = (event: React.FormEvent) => {
     event.preventDefault();
     if (isEditingCustomTemplate) {
@@ -1263,6 +1297,7 @@ export function PersonaModal({
         voiceName,
         mode,
         ...serializePersonaThinkingLevelPatch(thinkingLevel),
+        ...serializePersonaVoiceFxPatch(voiceFx),
         systemInstruction:
           systemInstruction.trim().length > 0 ? systemInstruction : defaultPrompt,
       },
@@ -1282,7 +1317,7 @@ export function PersonaModal({
         const shouldClose = backdropMouseDownRef.current && e.target === e.currentTarget;
         backdropMouseDownRef.current = false;
         if (shouldClose) {
-          onClose();
+          handleCancelAndRevert();
         }
       }}
     >
@@ -1375,7 +1410,7 @@ export function PersonaModal({
 
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleCancelAndRevert}
               aria-label="Close persona editor"
               className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[#949BA4] transition-colors hover:bg-white/10 hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
             >
@@ -2781,6 +2816,68 @@ export function PersonaModal({
                   )}
               </div>
 
+              {/* Voice Mastering / FX (Live 1 & Duplex 1 — 0ms client-side Web Audio) */}
+              {!isEditingCustomTemplate && (
+                <div
+                  data-testid="persona-voice-fx-section"
+                  className="rounded-xl border border-hairline bg-sidebar"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setVoiceFxExpanded((prev) => !prev)}
+                    aria-expanded={voiceFxExpanded}
+                    data-testid="persona-voice-fx-toggle"
+                    className="flex w-full items-center justify-between gap-2 rounded-xl px-3.5 py-3 text-left transition-colors hover:bg-white/[0.03] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <SlidersHorizontal
+                        className={`h-3.5 w-3.5 shrink-0 ${
+                          voiceFx.enabled ? 'text-[#9BA6FA]' : 'text-[#80848E]'
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-xs font-medium text-[#DBDEE1]">
+                            Voice Mastering / FX
+                          </span>
+                          <span
+                            data-testid="persona-voice-fx-badge"
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap ${
+                              voiceFx.enabled
+                                ? 'border-[#5865F2]/45 bg-[#5865F2]/18 text-[#C5CCFF]'
+                                : 'border-hairline bg-canvas text-[#80848E]'
+                            }`}
+                          >
+                            {formatVoiceFxSummaryBadge(voiceFx)}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#80848E]">
+                          {editingPersona && activeCallInfo?.personaId === editingPersona.id
+                            ? 'Live preview active — changes play instantly and revert on Cancel.'
+                            : 'Warm up raw AI voice output with zero latency on Live 1 & Duplex 1.'}
+                        </p>
+                      </div>
+                    </div>
+                    {voiceFxExpanded ? (
+                      <ChevronUp className="h-4 w-4 shrink-0 text-[#949BA4]" aria-hidden="true" />
+                    ) : (
+                      <ChevronDown className="h-4 w-4 shrink-0 text-[#949BA4]" aria-hidden="true" />
+                    )}
+                  </button>
+
+                  {voiceFxExpanded && (
+                    <div className="border-t border-hairline px-3.5 py-3">
+                      <VoiceFxControls
+                        value={voiceFx}
+                        onChange={handleVoiceFxChange}
+                        testIdPrefix="modal-voice-fx"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* System Instructions */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
@@ -3073,7 +3170,11 @@ export function PersonaModal({
               <div className="flex items-center gap-3">
                 <button
                   type="button"
-                  onClick={isEditingCustomTemplate ? handleCancelEditCustomTemplate : onClose}
+                  onClick={
+                    isEditingCustomTemplate
+                      ? handleCancelEditCustomTemplate
+                      : handleCancelAndRevert
+                  }
                   className="rounded-lg px-4 py-2 text-sm font-medium text-[#B5BAC1] transition-colors hover:bg-elevated-2 hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
                 >
                   {isEditingCustomTemplate ? 'Back to Templates' : 'Cancel'}
