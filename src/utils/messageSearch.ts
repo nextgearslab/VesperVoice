@@ -32,6 +32,7 @@ export interface MessageSearchResultItem {
   role: 'user' | 'model';
   text: string;
   hasImage: boolean;
+  imageUrl?: string;
   createdAt: string;
 }
 
@@ -353,7 +354,8 @@ export function searchLocalPersonasMessages(
       if (entry.speaker !== 'user' && entry.speaker !== 'model') continue;
       if (validated.role !== 'all' && entry.speaker !== validated.role) continue;
 
-      const hasImg = Boolean(entry.imageThumbnail?.trim() || entry.imageFullUrl?.trim());
+      const localImageUrl = entry.imageThumbnail?.trim() || entry.imageFullUrl?.trim() || '';
+      const hasImg = Boolean(localImageUrl);
       if (validated.hasImage && !hasImg) continue;
 
       if (needle.length >= MIN_SEARCH_QUERY_LENGTH) {
@@ -375,6 +377,7 @@ export function searchLocalPersonasMessages(
           role: entry.speaker,
           text: entry.text,
           hasImage: hasImg,
+          ...(localImageUrl ? { imageUrl: localImageUrl } : {}),
           createdAt: entry.createdAt ?? new Date(ts).toISOString(),
         },
       });

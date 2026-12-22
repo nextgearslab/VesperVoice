@@ -1,4 +1,5 @@
 import type pg from 'pg';
+import { buildMessageImageApiUrl } from '../utils/imageDataUrl.ts';
 import { MIN_SEARCH_QUERY_LENGTH } from '../utils/messageSearch.ts';
 import type { MessageSearchRoleFilter } from '../utils/messageSearch.ts';
 import { sanitizeAvatarIcon, sanitizeAvatarImageUrl } from '../utils/personaAvatar.ts';
@@ -78,6 +79,7 @@ interface MatchedMessageDetailRow {
   role: string;
   text: string;
   has_image: boolean;
+  has_image_data: boolean;
   created_at: Date | string;
 }
 
@@ -845,6 +847,7 @@ export function createSemanticIndexer(): SemanticIndexerService {
            m.role,
            m.text,
            (m.has_image OR m.image_data_url IS NOT NULL) AS has_image,
+           (m.image_data_url IS NOT NULL AND m.image_data_url <> '') AS has_image_data,
            m.created_at
          FROM UNNEST($2::text[], $3::text[]) AS target(persona_id, message_id)
          INNER JOIN messages m
@@ -884,6 +887,9 @@ export function createSemanticIndexer(): SemanticIndexerService {
           role: row.role === 'user' ? 'user' : 'model',
           text: row.text,
           hasImage: Boolean(row.has_image),
+          ...(row.has_image_data
+            ? { imageUrl: buildMessageImageApiUrl(row.id, row.persona_id) }
+            : {}),
           createdAt: Number.isFinite(createdAtDate.getTime())
             ? createdAtDate.toISOString()
             : new Date().toISOString(),

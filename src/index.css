@@ -116,6 +116,10 @@ dialog::backdrop {
 /* Top-layer telemetry toggletips use viewport-clamped fixed positioning */
 .telemetry-tooltip-popover {
   margin: 0;
+  width: max-content;
+  white-space: normal;
+  overflow-x: hidden;
+  overflow-wrap: break-word;
 }
 
 /* Optional subtle winter frost accent on dock & primary cards when Snowfall Effect is ON */

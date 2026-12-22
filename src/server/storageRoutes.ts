@@ -83,6 +83,10 @@ import {
   toNullablePersonaThinkingLevel,
 } from '../utils/personaStorage.ts';
 import {
+  buildMessageImageApiUrl,
+  decodeRasterImageDataUrl,
+} from '../utils/imageDataUrl.ts';
+import {
   clampAroundWindowCount,
   escapeSqlLikePattern,
   MIN_SEARCH_QUERY_LENGTH,
@@ -1983,6 +1987,58 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
   // ---- Full-History Indexed Search & Context-Window Jump ----
 
+  router.get('/messages/:id/image', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    const messageId =
+      typeof req.params.id === 'string' ? req.params.id.trim().slice(0, 200) : '';
+    if (!messageId) {
+      res.status(400).json({ error: 'Invalid message ID.' });
+      return;
+    }
+
+    const rawPersonaId =
+      typeof req.query.personaId === 'string' ? req.query.personaId.trim().slice(0, 120) : '';
+    const personaId = rawPersonaId.length > 0 && rawPersonaId !== 'all' ? rawPersonaId : null;
+
+    try {
+      const pool = getPool();
+      const queryRes = await pool.query<{ image_data_url: string | null }>(
+        personaId
+          ? `SELECT m.image_data_url
+             FROM messages m
+             INNER JOIN personas p
+               ON p.user_id = m.user_id AND p.id = m.persona_id
+             WHERE m.user_id = $1 AND m.id = $2 AND m.persona_id = $3
+             LIMIT 1`
+          : `SELECT m.image_data_url
+             FROM messages m
+             INNER JOIN personas p
+               ON p.user_id = m.user_id AND p.id = m.persona_id
+             WHERE m.user_id = $1 AND m.id = $2
+             ORDER BY m.created_at DESC
+             LIMIT 1`,
+        personaId ? [auth.userId, messageId, personaId] : [auth.userId, messageId]
+      );
+
+      const rawDataUrl = queryRes.rows[0]?.image_data_url;
+      const parsed = decodeRasterImageDataUrl(rawDataUrl);
+      if (!parsed) {
+        res.status(404).json({ error: 'Image not found.' });
+        return;
+      }
+
+      res.setHeader('Content-Type', parsed.mimeType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=86400');
+      res.setHeader('Content-Length', String(parsed.bytes.byteLength));
+      res.status(200).send(Buffer.from(parsed.bytes.buffer, parsed.bytes.byteOffset, parsed.bytes.byteLength));
+    } catch {
+      res.status(500).json({ error: 'Failed to load message image.' });
+    }
+  });
+
   router.get('/search/messages', async (req: RequestWithAuth, res: Response) => {
     const auth = requireAuthedDbUser(req, res);
     if (!auth) return;
@@ -2041,6 +2097,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           role: string;
           text: string;
           has_image: boolean;
+          has_image_data: boolean;
           created_at: Date | string;
         }>(
           `SELECT
@@ -2053,6 +2110,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              m.role,
              m.text,
              (m.has_image OR m.image_data_url IS NOT NULL) AS has_image,
+             (m.image_data_url IS NOT NULL AND m.image_data_url <> '') AS has_image_data,
              m.created_at
            FROM messages m
            INNER JOIN personas p
@@ -2076,6 +2134,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         const avatarIcon = sanitizeAvatarIcon(row.avatar_icon);
         const avatarImageUrl = sanitizeAvatarImageUrl(row.avatar_image_url);
         const createdAtDate = new Date(row.created_at);
+        const hasImageData = Boolean(row.has_image_data);
         return {
           id: row.id,
           personaId: row.persona_id,
@@ -2088,6 +2147,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           role: row.role === 'user' ? 'user' : 'model',
           text: row.text,
           hasImage: Boolean(row.has_image),
+          ...(hasImageData
+            ? { imageUrl: buildMessageImageApiUrl(row.id, row.persona_id) }
+            : {}),
           createdAt: Number.isFinite(createdAtDate.getTime())
             ? createdAtDate.toISOString()
             : new Date().toISOString(),

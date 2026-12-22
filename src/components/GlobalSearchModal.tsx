@@ -44,6 +44,8 @@ import {
   startSemanticIndexing,
 } from '../utils/syncClient';
 import { PersonaAvatar } from './PersonaAvatar';
+import { TranscriptImageLightbox } from './TranscriptImageLightbox';
+import type { TranscriptLightboxImage } from './TranscriptImageLightbox';
 
 interface GlobalSearchModalProps {
   isOpen: boolean;
@@ -101,6 +103,8 @@ export function GlobalSearchModal({
   const [startingIndex, setStartingIndex] = useState(false);
   const [indexActionError, setIndexActionError] = useState<string | null>(null);
   const [recallingKey, setRecallingKey] = useState<string | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<TranscriptLightboxImage | null>(null);
+  const [failedImageKeys, setFailedImageKeys] = useState<Record<string, true>>({});
 
   const onSemanticStatusChangeRef = useRef(onSemanticStatusChange);
   onSemanticStatusChangeRef.current = onSemanticStatusChange;
@@ -205,6 +209,7 @@ export function GlobalSearchModal({
     } else {
       activeAbortRef.current?.abort();
       activeAbortRef.current = null;
+      setLightboxImage(null);
       if (dialog.open) {
         try {
           dialog.close();
@@ -570,12 +575,21 @@ export function GlobalSearchModal({
   const dialogExtraProps = { closedby: 'any' } as Record<string, string>;
 
   return (
+    <>
     <dialog
       ref={dialogRef}
       {...dialogExtraProps}
       aria-labelledby={modalTitleId}
       data-testid="global-search-modal"
-      onClose={onClose}
+      onCancel={(event) => {
+        if (lightboxImage !== null) {
+          event.preventDefault();
+        }
+      }}
+      onClose={() => {
+        setLightboxImage(null);
+        onClose();
+      }}
       onPointerDown={handleDialogPointerDown}
       onPointerUp={handleDialogPointerUp}
       className="m-auto max-h-[86dvh] w-[calc(100vw-1.25rem)] max-w-[660px] flex-col overflow-hidden rounded-2xl border border-[#2A2C33] bg-elevated p-0 text-[#F2F3F5] shadow-[0_24px_80px_rgba(0,0,0,0.72)] backdrop:bg-black/70 backdrop:backdrop-blur-[3px] open:flex"
@@ -940,6 +954,11 @@ export function GlobalSearchModal({
                   const itemKey = `${item.personaId}::${item.id}`;
                   const isRecalling = recallingKey === itemKey;
                   const isDuplexLocked = duplexLockedPersonaId === item.personaId;
+                  const showThumbnail = Boolean(item.imageUrl && !failedImageKeys[itemKey]);
+                  const parsedCreatedAtMs = Date.parse(item.createdAt);
+                  const timestampMs = Number.isFinite(parsedCreatedAtMs)
+                    ? parsedCreatedAtMs
+                    : Date.now();
 
                   return (
                     <div
@@ -948,12 +967,13 @@ export function GlobalSearchModal({
                       data-testid={`global-search-result-${item.id}`}
                       className="group flex w-full items-start gap-2.5 rounded-xl border border-hairline bg-sidebar/80 px-2.5 py-2.5 text-left transition-colors hover:border-[#5865F2]/40 hover:bg-elevated-2/85 sm:gap-3 sm:px-3"
                     >
-                      <button
-                        type="button"
-                        onClick={() => handleJump(item)}
-                        className="flex min-w-0 flex-1 items-start gap-2.5 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] sm:gap-3"
-                      >
-                        <div className="mt-0.5 shrink-0">
+                      <div className="flex min-w-0 flex-1 items-start gap-2.5 sm:gap-3">
+                        <button
+                          type="button"
+                          onClick={() => handleJump(item)}
+                          aria-label={`Jump to message from ${item.personaName}`}
+                          className="mt-0.5 shrink-0 rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+                        >
                           <PersonaAvatar
                             name={item.personaName}
                             avatarColor={item.personaAvatar.color}
@@ -962,75 +982,112 @@ export function GlobalSearchModal({
                             size="sm"
                             showRing={false}
                           />
-                        </div>
+                        </button>
 
                         <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
-                            <span className="truncate font-semibold text-[#F2F3F5]">
-                              {item.personaName}
-                            </span>
-                            <span aria-hidden="true" className="text-white/20">
-                              ·
-                            </span>
-                            <span
-                              style={
-                                isModel
-                                  ? { color: getReadablePersonaAccentColor(item.personaAvatar.color) }
-                                  : undefined
-                              }
-                              className={`font-medium ${isModel ? '' : 'text-[#57F287]'}`}
-                            >
-                              {speakerLabel}
-                            </span>
-                            {showMatchBadge && (
+                          <button
+                            type="button"
+                            onClick={() => handleJump(item)}
+                            className="block w-full min-w-0 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+                          >
+                            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
+                              <span className="truncate font-semibold text-[#F2F3F5]">
+                                {item.personaName}
+                              </span>
+                              <span aria-hidden="true" className="text-white/20">
+                                ·
+                              </span>
                               <span
-                                data-testid={`semantic-match-badge-${item.id}`}
-                                className={`inline-flex items-center rounded-full border px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums ${
-                                  (item.matchPercent ?? 0) >= 70
-                                    ? 'border-[#23A55A]/35 bg-[#23A55A]/15 text-[#7EE2A8]'
-                                    : 'border-[#5865F2]/35 bg-[#5865F2]/15 text-[#C5CCFF]'
-                                }`}
+                                style={
+                                  isModel
+                                    ? { color: getReadablePersonaAccentColor(item.personaAvatar.color) }
+                                    : undefined
+                                }
+                                className={`font-medium ${isModel ? '' : 'text-[#57F287]'}`}
                               >
-                                {item.matchPercent}% match
+                                {speakerLabel}
                               </span>
-                            )}
-                            {item.hasImage && (
-                              <span className="inline-flex items-center gap-1 rounded-full border border-[#5865F2]/30 bg-[#5865F2]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#C5CCFF]">
-                                <ImageIcon className="h-2.5 w-2.5" aria-hidden="true" />
-                                <span>Image</span>
-                              </span>
-                            )}
-                            {timeLabel && (
-                              <time
-                                dateTime={item.createdAt}
-                                title={new Date(item.createdAt).toLocaleString()}
-                                className="ml-auto shrink-0 font-mono text-[10px] tabular-nums text-[#6E737E]"
-                              >
-                                {timeLabel}
-                              </time>
-                            )}
-                          </div>
+                              {showMatchBadge && (
+                                <span
+                                  data-testid={`semantic-match-badge-${item.id}`}
+                                  className={`inline-flex items-center rounded-full border px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums ${
+                                    (item.matchPercent ?? 0) >= 70
+                                      ? 'border-[#23A55A]/35 bg-[#23A55A]/15 text-[#7EE2A8]'
+                                      : 'border-[#5865F2]/35 bg-[#5865F2]/15 text-[#C5CCFF]'
+                                  }`}
+                                >
+                                  {item.matchPercent}% match
+                                </span>
+                              )}
+                              {item.hasImage && (
+                                <span className="inline-flex items-center gap-1 rounded-full border border-[#5865F2]/30 bg-[#5865F2]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#C5CCFF]">
+                                  <ImageIcon className="h-2.5 w-2.5" aria-hidden="true" />
+                                  <span>Image</span>
+                                </span>
+                              )}
+                              {timeLabel && (
+                                <time
+                                  dateTime={item.createdAt}
+                                  title={new Date(item.createdAt).toLocaleString()}
+                                  className="ml-auto shrink-0 font-mono text-[10px] tabular-nums text-[#6E737E]"
+                                >
+                                  {timeLabel}
+                                </time>
+                              )}
+                            </div>
 
-                          <p className="mt-1 line-clamp-2 break-words text-[13px] leading-relaxed text-[#DBDEE1]">
-                            {snippet.segments.length > 0 ? (
-                              snippet.segments.map((seg, idx) =>
-                                seg.matched ? (
-                                  <mark
-                                    key={idx}
-                                    className="rounded bg-[#5865F2]/40 px-0.5 text-white"
-                                  >
-                                    {seg.text}
-                                  </mark>
-                                ) : (
-                                  <span key={idx}>{seg.text}</span>
+                            <p className="mt-1 line-clamp-2 break-words text-[13px] leading-relaxed text-[#DBDEE1]">
+                              {snippet.segments.length > 0 ? (
+                                snippet.segments.map((seg, idx) =>
+                                  seg.matched ? (
+                                    <mark
+                                      key={idx}
+                                      className="rounded bg-[#5865F2]/40 px-0.5 text-white"
+                                    >
+                                      {seg.text}
+                                    </mark>
+                                  ) : (
+                                    <span key={idx}>{seg.text}</span>
+                                  )
                                 )
-                              )
-                            ) : (
-                              <span className="italic text-[#80848E]">Shared an image</span>
-                            )}
-                          </p>
+                              ) : (
+                                <span className="italic text-[#80848E]">Shared an image</span>
+                              )}
+                            </p>
+                          </button>
+
+                          {showThumbnail && item.imageUrl && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setLightboxImage({
+                                  src: item.imageUrl!,
+                                  captionLabel: snippet.snippet || 'Shared image',
+                                  speakerLabel: `${item.personaName} · ${speakerLabel}`,
+                                  timestampMs,
+                                })
+                              }
+                              aria-label={`View image from ${item.personaName}`}
+                              title="Click to enlarge image"
+                              data-testid={`global-search-thumb-${item.id}`}
+                              className="mt-2 block h-12 w-20 shrink-0 overflow-hidden rounded-lg border border-hairline bg-canvas transition-all hover:border-[#5865F2]/70 hover:ring-2 hover:ring-[#5865F2]/30 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] sm:h-14 sm:w-24"
+                            >
+                              <img
+                                src={item.imageUrl}
+                                alt={snippet.snippet || 'Shared message image'}
+                                loading="lazy"
+                                decoding="async"
+                                onError={() => {
+                                  setFailedImageKeys((prev) =>
+                                    prev[itemKey] ? prev : { ...prev, [itemKey]: true }
+                                  );
+                                }}
+                                className="h-full w-full object-cover"
+                              />
+                            </button>
+                          )}
                         </div>
-                      </button>
+                      </div>
 
                       <div className="mt-0.5 flex shrink-0 flex-col items-end gap-1.5 sm:mt-1 sm:flex-row sm:items-center">
                         {!isDuplexLocked && (
@@ -1094,5 +1151,11 @@ export function GlobalSearchModal({
         </>
       )}
     </dialog>
+
+    <TranscriptImageLightbox
+      image={lightboxImage}
+      onClose={() => setLightboxImage(null)}
+    />
+    </>
   );
 }

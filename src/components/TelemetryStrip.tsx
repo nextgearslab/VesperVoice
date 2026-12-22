@@ -341,14 +341,14 @@ function TelemetryInfoTip({ label, text, testId }: TelemetryInfoTipProps) {
           left: `${coords.left}px`,
           maxWidth: `${coords.width}px`,
         }}
-        className={`telemetry-tooltip-popover rounded-xl border border-white/[0.12] bg-[#16181F]/98 px-3 py-2 text-left text-[11px] leading-relaxed font-normal text-[#DBDEE1] shadow-2xl backdrop-blur-md ${
+        className={`telemetry-tooltip-popover overflow-x-hidden rounded-xl border border-white/[0.12] bg-[#16181F]/98 px-3 py-2 text-left font-sans text-[11px] leading-relaxed font-normal tracking-normal whitespace-normal break-words not-italic text-[#DBDEE1] shadow-2xl backdrop-blur-md ${
           isOpen ? 'block' : 'hidden'
         }`}
       >
-        <div className="mb-0.5 text-[10px] font-semibold tracking-wide text-[#F2F3F5] uppercase">
+        <div className="mb-0.5 text-[10px] font-semibold tracking-wide whitespace-normal break-words text-[#F2F3F5] uppercase">
           {label}
         </div>
-        <p className="text-[#B5BAC1]">{text}</p>
+        <p className="whitespace-normal break-words text-[#B5BAC1]">{text}</p>
       </div>
     </span>
   );
