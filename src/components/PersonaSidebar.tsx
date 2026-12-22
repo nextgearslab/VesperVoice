@@ -679,12 +679,39 @@ export function PersonaSidebar({
 
   const sidebarContent = (
     <div className="flex h-full w-64 flex-col border-r border-hairline bg-sidebar">
-      {/* Header with clear "+ Persona" split button */}
+      {/* Header with Vesper brand home link and "+ Persona" split button */}
       <div className="flex h-14 shrink-0 items-center justify-between gap-2 px-3.5">
-        <span className="text-sm font-semibold tracking-tight text-[#F2F3F5]">
-          Personas
-        </span>
-        <div className="flex items-center gap-1">
+        <a
+          href="/"
+          onClick={(e) => {
+            if (
+              e.button === 0 &&
+              !e.metaKey &&
+              !e.ctrlKey &&
+              !e.shiftKey &&
+              !e.altKey
+            ) {
+              e.preventDefault();
+              if (searchQuery) {
+                setSearchQuery('');
+              }
+              navRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+            }
+          }}
+          title="Vesper"
+          className="group/brand flex min-w-0 items-center gap-2 rounded-lg py-1 pr-1.5 pl-0.5 text-sm font-semibold tracking-tight whitespace-nowrap text-[#F2F3F5] select-none transition-colors hover:bg-white/[0.05] hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+        >
+          <img
+            src="/icons/icon.svg"
+            alt=""
+            width={22}
+            height={22}
+            draggable={false}
+            className="h-[22px] w-[22px] shrink-0 rounded-[5px] transition-transform duration-150 group-hover/brand:scale-105"
+          />
+          <span className="truncate whitespace-nowrap">Vesper</span>
+        </a>
+        <div className="flex shrink-0 items-center gap-1">
           <div ref={newMenuRef} className="relative flex items-center">
             <div className="inline-flex items-center overflow-hidden rounded-lg border border-hairline bg-elevated">
               <button
