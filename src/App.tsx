@@ -5264,7 +5264,7 @@ export default function App() {
 
   const compactVolumeControl = (
     <div
-      className="flex items-center gap-1.5 rounded-full border border-hairline bg-elevated px-2.5 py-1"
+      className="flex shrink-0 items-center gap-1 rounded-full border border-hairline bg-elevated px-2 py-1"
       title={`AI Volume: ${Math.round(aiVolume * 100)}%`}
     >
       <button
@@ -5287,7 +5287,7 @@ export default function App() {
         value={Math.round(aiVolume * 100)}
         onChange={(e) => handleChangeAiVolume(Number(e.target.value) / 100)}
         aria-label="AI voice volume"
-        className="h-1 w-14 cursor-pointer accent-[#5865F2] sm:w-16"
+        className="h-1 w-14 cursor-pointer accent-[#5865F2]"
       />
     </div>
   );
@@ -5907,19 +5907,15 @@ export default function App() {
         {isViewingCallPersona && (
           <footer
             data-testid="active-call-dock"
-            className="vesper-frost-dock animate-stage-reveal safe-area-bottom relative z-10 shrink-0 border-t border-hairline bg-sidebar/95 px-3 pt-2.5 backdrop-blur-md sm:px-6 sm:pt-3"
+            className="vesper-frost-dock animate-stage-reveal safe-area-bottom relative z-10 shrink-0 border-t border-hairline bg-sidebar/95 px-3 pt-2.5 backdrop-blur-md sm:px-4 sm:pt-3 lg:px-5"
           >
-            <div
-              className={`mx-auto flex w-full flex-col gap-2 md:flex-row md:items-center md:justify-between md:gap-3 ${
-                isVisionSplitActive ? 'max-w-none' : 'max-w-4xl'
-              }`}
-            >
+            <div className="mx-auto flex w-full max-w-none flex-col gap-2 md:flex-row md:items-center md:justify-between md:gap-2 lg:gap-3">
               {/* Mobile Row 1 / Desktop Left: Live Status Chip (+ mobile Volume) */}
-              <div className="flex items-center justify-between gap-2 md:justify-start">
+              <div className="flex items-center justify-between gap-2 md:shrink-0 md:justify-start">
                 <div
                   data-testid="connection-status"
                   aria-live="polite"
-                  className="inline-flex h-8 min-w-0 items-center gap-1.5 rounded-full border border-hairline bg-elevated px-3 text-xs font-medium whitespace-nowrap"
+                  className="inline-flex h-8 min-w-0 items-center gap-1.5 rounded-full border border-hairline bg-elevated px-3 text-xs font-medium tabular-nums whitespace-nowrap"
                 >
                   {callPhase === 'connecting' && (
                     <>
@@ -6008,8 +6004,8 @@ export default function App() {
                 <div className="md:hidden">{compactVolumeControl}</div>
               </div>
 
-              {/* Mobile Row 2 / Desktop Center: Call Action Controls (wraps cleanly at 390px) */}
-              <div className="flex flex-wrap items-center justify-center gap-1.5 sm:gap-2">
+              {/* Mobile Row 2 / Desktop Right: Call Action Controls + Volume + End Call */}
+              <div className="flex min-w-0 flex-wrap items-center justify-center gap-1.5 md:justify-end xl:gap-2">
                 {/* Mute / Push-to-Talk Control */}
                 <button
                   type="button"
@@ -6032,7 +6028,7 @@ export default function App() {
                       ? 'Push-to-Talk: Hold Space (or press & hold button)'
                       : 'Toggle mute (M)'
                   }
-                  className={`inline-flex h-10 items-center justify-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:px-3.5 sm:text-sm ${
+                  className={`inline-flex h-10 items-center justify-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:px-3 sm:text-sm ${
                     pushToTalkEnabled
                       ? isPttHolding
                         ? 'border-[#23A55A]/60 bg-[#182B20] text-[#B8F5CC]'
@@ -6071,7 +6067,7 @@ export default function App() {
                   disabled={status !== 'connected' || isSnappingScreen}
                   aria-label="Snap Screen"
                   title="Send 1 screen snapshot (768px JPEG) and immediately stop screen share"
-                  className="inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-full border border-hairline bg-elevated text-xs font-medium text-[#F2F3F5] transition-colors duration-150 hover:bg-elevated-2 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:w-auto sm:px-3.5 sm:text-sm"
+                  className="inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-full border border-hairline bg-elevated text-xs font-medium text-[#F2F3F5] transition-colors duration-150 hover:bg-elevated-2 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:w-auto sm:px-3 sm:text-sm"
                 >
                   <Camera className="h-4 w-4 text-[#B5BAC1]" aria-hidden="true" />
                   <span className="hidden lg:inline">Snap</span>
@@ -6101,7 +6097,7 @@ export default function App() {
                         ? 'Watching screen (1 frame / 8s) — click to stop'
                         : 'Watch Screen at 0.125 FPS (1 frame every 8s to save tokens)'
                   }
-                  className={`inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-full border text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:w-auto sm:px-3.5 sm:text-sm ${
+                  className={`inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-full border text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:w-auto sm:px-3 sm:text-sm ${
                     isWatchingScreen
                       ? 'border-[#23A55A]/60 bg-[#182B20] text-[#D2F7DE] hover:border-[#DA373C]/60 hover:bg-[#2E1A1C] hover:text-[#F8D0D2]'
                       : 'border-hairline bg-elevated text-[#F2F3F5] hover:bg-elevated-2'
@@ -6135,7 +6131,7 @@ export default function App() {
                         ? 'Share camera at 1 FPS (768px JPEG)'
                         : 'Share camera at 0.125 FPS (1 frame every 8s)'
                   }
-                  className={`inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-full border text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:w-auto sm:px-3.5 sm:text-sm ${
+                  className={`inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-full border text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:w-auto sm:px-3 sm:text-sm ${
                     isWatchingCamera
                       ? 'border-[#23A55A]/60 bg-[#182B20] text-[#D2F7DE] hover:border-[#DA373C]/60 hover:bg-[#2E1A1C] hover:text-[#F8D0D2]'
                       : 'border-hairline bg-elevated text-[#F2F3F5] hover:bg-elevated-2'
@@ -6174,7 +6170,7 @@ export default function App() {
                   disabled={status === 'reconnecting' || status === 'rolling_over'}
                   aria-label="Reconnect voice session"
                   title="Reconnect session cleanly without losing conversation memory"
-                  className="inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-full border border-hairline bg-elevated text-xs font-medium text-[#F2F3F5] transition-colors duration-150 hover:bg-elevated-2 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:w-auto sm:px-3.5 sm:text-sm"
+                  className="inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-full border border-hairline bg-elevated text-xs font-medium text-[#F2F3F5] transition-colors duration-150 hover:bg-elevated-2 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:w-auto sm:px-3 sm:text-sm"
                 >
                   <RefreshCw
                     className={`h-4 w-4 text-[#B5BAC1] ${
@@ -6204,7 +6200,7 @@ export default function App() {
                         : 'Pop out always-on-top mini call strip'
                     }
                     data-testid="dock-popout-button"
-                    className={`inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-full border text-xs font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:w-auto sm:px-3.5 sm:text-sm ${
+                    className={`inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-full border text-xs font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:w-auto sm:px-3 sm:text-sm ${
                       documentPip.isOpen
                         ? 'border-[#5865F2]/60 bg-[#5865F2]/20 text-[#C5CCFF] hover:bg-[#5865F2]/30'
                         : 'border-hairline bg-elevated text-[#F2F3F5] hover:bg-elevated-2'
