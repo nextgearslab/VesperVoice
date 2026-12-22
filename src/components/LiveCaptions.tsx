@@ -98,6 +98,7 @@ import { isPinnableCaption } from '../utils/pinnedMessages';
 import type { PinnedMessageEntry } from '../utils/pinnedMessages';
 import type { VoiceEngineMode } from '../utils/settingsStorage';
 import { searchDbMessages } from '../utils/syncClient';
+import { canSubmitComposerMessage } from '../utils/textChat';
 import type { ComposerChannelMode } from '../utils/textChat';
 import { formatTextChatModelLabel } from '../utils/textChatCascade';
 import { getComposerSlashCommandHints } from '../utils/composerCommands';
@@ -887,10 +888,13 @@ export function LiveCaptions({
     () => (canCompose ? getComposerSlashCommandHints(draftText, personaName) : []),
     [canCompose, draftText, personaName]
   );
-  const canSubmit =
-    canCompose &&
-    (!isTextChatSending || slashHints.length > 0) &&
-    (draftText.trim().length > 0 || (isTextDmMode && Boolean(stagedImage)));
+  const canSubmit = canSubmitComposerMessage({
+    canCompose,
+    isTextChatSending,
+    hasSlashCommandHint: slashHints.length > 0,
+    draftText,
+    hasStagedImage: Boolean(stagedImage),
+  });
   const switchPrompt = resolveCallSwitchPrompt({
     isCallActive: isBrowsingOtherDuringCall,
     callPersonaId: isBrowsingOtherDuringCall ? '__other__' : null,
@@ -1425,15 +1429,15 @@ export function LiveCaptions({
     }
   }, []);
 
-  // Auto-focus composer input when an image is staged for off-call DM so Enter sends immediately
+  // Auto-focus composer input when an image is staged so Enter sends immediately
   const prevStagedUrlRef = useRef<string | null>(null);
   useEffect(() => {
     const nextUrl = stagedImage?.thumbnailDataUrl ?? null;
-    if (nextUrl && nextUrl !== prevStagedUrlRef.current && isTextDmMode) {
+    if (nextUrl && nextUrl !== prevStagedUrlRef.current && canCompose) {
       composerInputRef.current?.focus();
     }
     prevStagedUrlRef.current = nextUrl;
-  }, [isTextDmMode, stagedImage?.thumbnailDataUrl]);
+  }, [canCompose, stagedImage?.thumbnailDataUrl]);
 
   // Auto-focus composer input when a past moment is staged for recall
   const prevStagedRecallAtRef = useRef<number | null>(null);
@@ -1662,6 +1666,7 @@ export function LiveCaptions({
     event.target.value = '';
     if (!file || !canCompose || isTextChatSending) return;
     onUploadImage(file);
+    composerInputRef.current?.focus();
   };
 
   return (
@@ -3668,7 +3673,9 @@ export function LiveCaptions({
                         stagedRecall
                           ? `Reply about ${stagedRecall.whenLabel}, or click Remind ${personaName}...`
                           : effectiveComposerMode === 'live_call'
-                            ? 'Message, @mention a persona, paste a link, or Ctrl+V an image...'
+                            ? stagedImage
+                              ? `Add a note for ${personaName} or press Enter to send...`
+                              : 'Message, @mention a persona, paste a link, or Ctrl+V an image...'
                             : isTextDmMode
                               ? stagedImage
                                 ? `Add a note for ${personaName} or press Enter to send...`

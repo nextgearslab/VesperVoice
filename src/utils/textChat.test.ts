@@ -8,6 +8,7 @@ import {
 import {
   buildTextChatContents,
   buildTextDmSystemInstruction,
+  canSubmitComposerMessage,
   DEFAULT_TEXT_CHAT_CONTEXT_WINDOW,
   DEFAULT_TEXT_CHAT_MODEL,
   MAX_TEXT_CHAT_CONTEXT_WINDOW,
@@ -364,6 +365,88 @@ test('resolveComposerChannel unlocks text_dm whenever viewed persona is not in a
       isCallDuplex: true,
     }),
     'duplex_locked'
+  );
+});
+
+test('canSubmitComposerMessage allows image-only sends in any composable mode and blocks empty or locked sends', () => {
+  // Empty / whitespace-only without image -> disabled
+  assert.equal(
+    canSubmitComposerMessage({
+      canCompose: true,
+      isTextChatSending: false,
+      hasSlashCommandHint: false,
+      draftText: '',
+      hasStagedImage: false,
+    }),
+    false
+  );
+  assert.equal(
+    canSubmitComposerMessage({
+      canCompose: true,
+      isTextChatSending: false,
+      hasSlashCommandHint: false,
+      draftText: '   \n\t  ',
+      hasStagedImage: false,
+    }),
+    false
+  );
+
+  // Image-only attachment with empty text -> enabled whenever composable (both Text DM and Live 1 call)
+  assert.equal(
+    canSubmitComposerMessage({
+      canCompose: true,
+      isTextChatSending: false,
+      hasSlashCommandHint: false,
+      draftText: '',
+      hasStagedImage: true,
+    }),
+    true
+  );
+
+  // Text-only without image -> enabled
+  assert.equal(
+    canSubmitComposerMessage({
+      canCompose: true,
+      isTextChatSending: false,
+      hasSlashCommandHint: false,
+      draftText: 'hello',
+      hasStagedImage: false,
+    }),
+    true
+  );
+
+  // Blocked while sending unless slash command hint overrides
+  assert.equal(
+    canSubmitComposerMessage({
+      canCompose: true,
+      isTextChatSending: true,
+      hasSlashCommandHint: false,
+      draftText: '',
+      hasStagedImage: true,
+    }),
+    false
+  );
+  assert.equal(
+    canSubmitComposerMessage({
+      canCompose: true,
+      isTextChatSending: true,
+      hasSlashCommandHint: true,
+      draftText: '/help',
+      hasStagedImage: false,
+    }),
+    true
+  );
+
+  // Blocked when composer cannot compose (duplex_locked / call_transitioning)
+  assert.equal(
+    canSubmitComposerMessage({
+      canCompose: false,
+      isTextChatSending: false,
+      hasSlashCommandHint: false,
+      draftText: 'hello',
+      hasStagedImage: true,
+    }),
+    false
   );
 });
 

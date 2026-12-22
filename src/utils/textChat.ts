@@ -421,3 +421,25 @@ export function resolveComposerChannel(input: {
   }
   return 'call_transitioning';
 }
+
+/**
+ * Determines whether the composer can submit a message (via Send button or Enter key).
+ * Allows sending whenever the user can compose and has either non-whitespace text or a
+ * staged image attachment (applies identically to file-picker and Ctrl+V attachments across
+ * both Text DM and Live 1 call modes).
+ */
+export function canSubmitComposerMessage(input: {
+  canCompose: boolean;
+  isTextChatSending: boolean;
+  hasSlashCommandHint: boolean;
+  draftText: string;
+  hasStagedImage: boolean;
+}): boolean {
+  if (!input.canCompose) {
+    return false;
+  }
+  if (input.isTextChatSending && !input.hasSlashCommandHint) {
+    return false;
+  }
+  return input.draftText.trim().length > 0 || input.hasStagedImage;
+}

@@ -4579,8 +4579,61 @@ export default function App() {
               liveCallCameoTargets: liveCameoTargets,
             });
           } else {
+            const stagedImage = stagedTextChatImageByPersonaRef.current[activePersona.id] ?? null;
             const stagedRecall = stagedRecallByPersonaRef.current[activePersona.id] ?? null;
-            if (stagedRecall) {
+            const cleanedText = text.trim();
+
+            if (stagedImage) {
+              const parsed = parseImageDataUrl(stagedImage.fullDataUrl);
+              if (!parsed) {
+                pushToast({
+                  title: 'Could not send attached image',
+                  detail: 'Remove the attachment and try attaching the image again.',
+                  severity: 'error',
+                });
+                return false;
+              }
+              const imageSent = sendImageFrame(parsed.data, {
+                thumbnailDataUrl: stagedImage.thumbnailDataUrl,
+                fullDataUrl: stagedImage.fullDataUrl,
+                captionLabel: 'Shared an image',
+                dimensionsLabel: `${stagedImage.width}×${stagedImage.height} JPEG`,
+              });
+              if (!imageSent) {
+                return false;
+              }
+              setStagedTextChatImageByPersona((prev) => ({
+                ...prev,
+                [activePersona.id]: null,
+              }));
+              setCallImagesSentSeq((n) => n + 1);
+
+              if (stagedRecall) {
+                const note = cleanedText || 'Take a look at this image.';
+                const injection = buildLiveRecallInjection({
+                  recall: stagedRecall,
+                  userNote: note,
+                });
+                const recalledMoment = toCaptionRecalledMoment(stagedRecall);
+                const textSent = liveCall.sendTextMessage(note, {
+                  recalledMoment,
+                  recallLiveText: injection.liveText,
+                  recallSeedText: injection.seedText,
+                });
+                if (textSent) {
+                  setStagedRecallByPersona((prev) => ({
+                    ...prev,
+                    [activePersona.id]: null,
+                  }));
+                }
+                sent = textSent;
+              } else if (cleanedText) {
+                sent = liveCall.sendTextMessage(cleanedText);
+              } else {
+                showToast(`Sent image (${stagedImage.width}×${stagedImage.height} JPEG)`);
+                sent = true;
+              }
+            } else if (stagedRecall) {
               const injection = buildLiveRecallInjection({
                 recall: stagedRecall,
                 userNote: text,
@@ -4637,7 +4690,10 @@ export default function App() {
       isCallActive,
       isDuplexMode,
       liveCall,
+      pushToast,
+      sendImageFrame,
       sendOffCallTextChat,
+      showToast,
       status,
     ]
   );
