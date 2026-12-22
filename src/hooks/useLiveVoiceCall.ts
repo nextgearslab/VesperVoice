@@ -243,6 +243,7 @@ export interface UseLiveVoiceCallResult {
   endCall: () => void;
   reconnectCall: () => void;
   reconnectMic: () => Promise<boolean>;
+  setMuted: (muted: boolean, options?: { silent?: boolean }) => void;
   toggleMute: () => void;
   setPttHolding: (holding: boolean) => void;
   sendTextMessage: (
@@ -2318,31 +2319,36 @@ export function useLiveVoiceCall({
     teardownCall(true, true);
   }, [teardownCall]);
 
-  const toggleMute = useCallback(() => {
-    setIsMuted((prev) => {
-      const next = !prev;
+  const setMuted = useCallback(
+    (next: boolean, options?: { silent?: boolean }) => {
+      if (isMutedRef.current === next) return;
       isMutedRef.current = next;
+      setIsMuted(next);
       audioEngineRef.current?.setMuted(next);
 
-      if (callChimesEnabledRef.current) {
+      if (!options?.silent && callChimesEnabledRef.current) {
         playMuteChime(next);
       }
 
       if (next) {
         clearNoMicSignalTimer();
-        // Flush on Mute: send audioStreamEnd: true ONLY when Mute is clicked
+        // Flush on Mute: send audioStreamEnd: true ONLY when Mute is engaged
         if (callActiveRef.current && statusRef.current === 'connected') {
           sendAudioStreamEnd();
           startThinkingTimer();
-          logActivityEvent('info', 'Mic muted — flushed audio turn');
+          logActivityEvent('info', options?.silent ? 'Mic muted during mic test' : 'Mic muted — flushed audio turn');
         }
       } else if (callActiveRef.current && statusRef.current === 'connected') {
         armNoMicSignalCheck();
       }
       micTrackSyncMuteRef.current?.();
-      return next;
-    });
-  }, [armNoMicSignalCheck, clearNoMicSignalTimer, logActivityEvent, sendAudioStreamEnd, startThinkingTimer]);
+    },
+    [armNoMicSignalCheck, clearNoMicSignalTimer, logActivityEvent, sendAudioStreamEnd, startThinkingTimer]
+  );
+
+  const toggleMute = useCallback(() => {
+    setMuted(!isMutedRef.current);
+  }, [setMuted]);
 
   const setPttHolding = useCallback(
     (holding: boolean) => {
@@ -3013,6 +3019,7 @@ export function useLiveVoiceCall({
     endCall,
     reconnectCall,
     reconnectMic,
+    setMuted,
     toggleMute,
     setPttHolding,
     sendTextMessage,

@@ -12,6 +12,7 @@ import {
   KeyRound,
   Loader2,
   Mic,
+  MicOff,
   Pencil,
   Play,
   RefreshCw,
@@ -51,7 +52,14 @@ import {
   parseAndValidateBackupJson,
 } from '../utils/backupTransfer';
 import type { MergeImportResult } from '../utils/backupTransfer';
-import { formatMicTestDuration, MIC_TEST_MAX_DURATION_MS } from '../utils/micTest';
+import {
+  createInitialMicTestMuteState,
+  formatMicTestDuration,
+  formatMidCallMicTestError,
+  MIC_TEST_MAX_DURATION_MS,
+  transitionMicTestMuteState,
+} from '../utils/micTest';
+import type { MicTestMuteEvent, MicTestMuteState } from '../utils/micTest';
 import {
   estimateDataUrlDecodedBytes,
   getReadablePersonaAccentColor,
@@ -132,6 +140,8 @@ interface SettingsDrawerProps {
   personaStore: PersonaStoreState;
   activePersona: Persona;
   isCallActive: boolean;
+  isCallMuted?: boolean;
+  onSetCallMuted?: (muted: boolean, options?: { silent?: boolean }) => void;
   authEnabled?: boolean;
   hasSavedServerApiKey?: boolean;
   savedApiKeyPreview?: string | null;
@@ -178,6 +188,8 @@ export function SettingsDrawer({
   personaStore,
   activePersona,
   isCallActive,
+  isCallMuted = false,
+  onSetCallMuted,
   authEnabled = false,
   hasSavedServerApiKey = false,
   savedApiKeyPreview = null,
@@ -203,10 +215,22 @@ export function SettingsDrawer({
   const recordedUrlRef = useRef<string | null>(null);
   const hearMyselfRef = useRef(false);
   const wasOpenRef = useRef(false);
+  const isOpenRef = useRef(isOpen);
+  const isCallActiveRef = useRef(isCallActive);
+  const isCallMutedRef = useRef(isCallMuted);
+  const onSetCallMutedRef = useRef(onSetCallMuted);
+  const prevCallActiveRef = useRef(isCallActive);
+  const micTestMuteStateRef = useRef<MicTestMuteState>(createInitialMicTestMuteState());
+  const micTestOpSeqRef = useRef(0);
   const activeTabRef = useRef<SettingsTab>(initialTab);
 
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const [isCallMutedByTest, setIsCallMutedByTest] = useState(false);
   activeTabRef.current = activeTab;
+  isOpenRef.current = isOpen;
+  isCallActiveRef.current = isCallActive;
+  isCallMutedRef.current = isCallMuted;
+  onSetCallMutedRef.current = onSetCallMuted;
 
   // Draft settings (committed on "Save Settings")
   const [draftApiKey, setDraftApiKey] = useState(customApiKey);
@@ -267,6 +291,18 @@ export function SettingsDrawer({
     return audioCheckRef.current;
   }, []);
 
+  const applyMicTestMuteEvent = useCallback((event: MicTestMuteEvent) => {
+    const { nextState, callMuteAction } = transitionMicTestMuteState(
+      micTestMuteStateRef.current,
+      event
+    );
+    micTestMuteStateRef.current = nextState;
+    setIsCallMutedByTest(nextState.didAutoMute);
+    if (callMuteAction !== null) {
+      onSetCallMutedRef.current?.(callMuteAction, { silent: true });
+    }
+  }, []);
+
   const stopPlayback = useCallback(() => {
     const audio = playbackAudioRef.current;
     if (audio) {
@@ -285,21 +321,28 @@ export function SettingsDrawer({
     setPlaybackCurrentMs(0);
   }, []);
 
-  const clearRecordedClip = useCallback(() => {
-    stopPlayback();
-    if (recordedUrlRef.current) {
-      try {
-        URL.revokeObjectURL(recordedUrlRef.current);
-      } catch {
-        // Ignore revoke error
+  const clearRecordedClip = useCallback(
+    (releaseMute = true) => {
+      stopPlayback();
+      if (recordedUrlRef.current) {
+        try {
+          URL.revokeObjectURL(recordedUrlRef.current);
+        } catch {
+          // Ignore revoke error
+        }
+        recordedUrlRef.current = null;
       }
-      recordedUrlRef.current = null;
-    }
-    setRecordedClip(null);
-    setRecordingElapsedMs(0);
-  }, [stopPlayback]);
+      setRecordedClip(null);
+      setRecordingElapsedMs(0);
+      if (releaseMute && micTestMuteStateRef.current.phase === 'playback') {
+        applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
+      }
+    },
+    [applyMicTestMuteEvent, stopPlayback]
+  );
 
   const stopMicHardware = useCallback(() => {
+    micTestOpSeqRef.current += 1;
     audioCheckRef.current?.stopAll();
     setIsTestingMic(false);
     setIsRecordingMic(false);
@@ -310,13 +353,24 @@ export function SettingsDrawer({
 
   const cleanupAllMedia = useCallback(() => {
     stopMicHardware();
-    clearRecordedClip();
-  }, [clearRecordedClip, stopMicHardware]);
+    clearRecordedClip(false);
+    applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
+  }, [applyMicTestMuteEvent, clearRecordedClip, stopMicHardware]);
 
   const playRecordedClipUrl = useCallback(
     (url: string) => {
+      // Switching into playback stops any live/recording test without releasing auto-mute
+      stopMicHardware();
       stopPlayback();
       setMicRecordError(null);
+
+      applyMicTestMuteEvent({
+        type: 'start',
+        phase: 'playback',
+        isCallActive: isCallActiveRef.current,
+        isCallMuted: isCallMutedRef.current,
+      });
+
       const audio = new Audio(url);
       playbackAudioRef.current = audio;
 
@@ -329,6 +383,9 @@ export function SettingsDrawer({
         if (playbackAudioRef.current === audio) {
           playbackAudioRef.current = null;
         }
+        if (micTestMuteStateRef.current.phase === 'playback') {
+          applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
+        }
       };
       audio.onerror = () => {
         setIsPlayingRecording(false);
@@ -337,6 +394,9 @@ export function SettingsDrawer({
           playbackAudioRef.current = null;
         }
         setMicRecordError('Could not play back the recorded clip in this browser.');
+        if (micTestMuteStateRef.current.phase === 'playback') {
+          applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
+        }
       };
 
       setIsPlayingRecording(true);
@@ -347,14 +407,17 @@ export function SettingsDrawer({
           playbackAudioRef.current = null;
         }
         setMicRecordError('Playback was blocked. Tap Play to listen to your recording.');
+        if (micTestMuteStateRef.current.phase === 'playback') {
+          applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
+        }
       });
     },
-    [stopPlayback]
+    [applyMicTestMuteEvent, stopMicHardware, stopPlayback]
   );
 
   const attachAndPlayClip = useCallback(
     (clip: RecordedMicClip, autoPlay: boolean) => {
-      clearRecordedClip();
+      clearRecordedClip(false);
       const url = URL.createObjectURL(clip.blob);
       recordedUrlRef.current = url;
       setRecordedClip({
@@ -364,9 +427,11 @@ export function SettingsDrawer({
       });
       if (autoPlay) {
         playRecordedClipUrl(url);
+      } else {
+        applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
       }
     },
-    [clearRecordedClip, playRecordedClipUrl]
+    [applyMicTestMuteEvent, clearRecordedClip, playRecordedClipUrl]
   );
 
   const refreshDevices = useCallback(async () => {
@@ -456,12 +521,14 @@ export function SettingsDrawer({
     }
   }, [isOpen, activeTab, cleanupAllMedia]);
 
-  // Stop all mic test & playback whenever a voice call starts
+  // Handle remote call end while a mic test is running without touching dead call mute state
   useEffect(() => {
-    if (isCallActive) {
-      cleanupAllMedia();
+    const wasActive = prevCallActiveRef.current;
+    prevCallActiveRef.current = isCallActive;
+    if (wasActive && !isCallActive) {
+      applyMicTestMuteEvent({ type: 'call_ended' });
     }
-  }, [isCallActive, cleanupAllMedia]);
+  }, [isCallActive, applyMicTestMuteEvent]);
 
   // Live updates when microphones are plugged/unplugged while modal is open
   useEffect(() => {
@@ -478,6 +545,7 @@ export function SettingsDrawer({
   // Guarantee cleanup on unmount
   useEffect(() => {
     return () => {
+      micTestOpSeqRef.current += 1;
       audioCheckRef.current?.stopAll();
       if (playbackAudioRef.current) {
         try {
@@ -494,6 +562,14 @@ export function SettingsDrawer({
           // Ignore
         }
         recordedUrlRef.current = null;
+      }
+      const { nextState, callMuteAction } = transitionMicTestMuteState(
+        micTestMuteStateRef.current,
+        { type: 'stop', isCallActive: isCallActiveRef.current }
+      );
+      micTestMuteStateRef.current = nextState;
+      if (callMuteAction !== null) {
+        onSetCallMutedRef.current?.(callMuteAction, { silent: true });
       }
     };
   }, []);
@@ -645,7 +721,17 @@ export function SettingsDrawer({
   const startMicTestForDevice = async (targetDeviceId: string, loopback: boolean) => {
     setAudioCheckError(null);
     setMicRecordError(null);
-    clearRecordedClip();
+    clearRecordedClip(false);
+    const opSeq = ++micTestOpSeqRef.current;
+
+    // Auto-mute cleanly before/as the test starts so nothing leaks to the active call
+    applyMicTestMuteEvent({
+      type: 'start',
+      phase: 'live',
+      isCallActive: isCallActiveRef.current,
+      isCallMuted: isCallMutedRef.current,
+    });
+
     try {
       const engine = getAudioCheckEngine();
       engine.cancelMicRecording();
@@ -657,20 +743,40 @@ export function SettingsDrawer({
           setMicLevel(level);
         },
       });
+      // Close/tab-switch/supersede guard while getUserMedia was pending
+      if (
+        opSeq !== micTestOpSeqRef.current ||
+        !isOpenRef.current ||
+        activeTabRef.current !== 'voice'
+      ) {
+        engine.stopMicTest();
+        if (opSeq === micTestOpSeqRef.current) {
+          setIsTestingMic(false);
+          setMicLevel(0);
+          applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
+        }
+        return;
+      }
       setIsTestingMic(true);
       void refreshDevices();
     } catch (err) {
+      if (opSeq !== micTestOpSeqRef.current) return;
+      audioCheckRef.current?.stopMicTest();
       setIsTestingMic(false);
       setMicLevel(0);
-      setAudioCheckError(err instanceof Error ? err.message : 'Could not access microphone.');
+      applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
+      const baseMsg = err instanceof Error ? err.message : 'Could not access microphone.';
+      setAudioCheckError(formatMidCallMicTestError(baseMsg, isCallActiveRef.current, err));
     }
   };
 
   const handleToggleMicTest = () => {
     if (isTestingMic) {
+      micTestOpSeqRef.current += 1;
       audioCheckRef.current?.stopMicTest();
       setIsTestingMic(false);
       setMicLevel(0);
+      applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
       return;
     }
     void startMicTestForDevice(draftMicDeviceId, hearMyselfRef.current);
@@ -687,13 +793,22 @@ export function SettingsDrawer({
   };
 
   const handleStartMicRecording = async () => {
-    if (isCallActive) return;
     setAudioCheckError(null);
     setMicRecordError(null);
-    clearRecordedClip();
+    clearRecordedClip(false);
     setIsTestingMic(false);
     setMicLevel(0);
     setRecordingElapsedMs(0);
+
+    const opSeq = ++micTestOpSeqRef.current;
+
+    // Auto-mute cleanly before/as recording starts so nothing leaks to the active call
+    applyMicTestMuteEvent({
+      type: 'start',
+      phase: 'recording',
+      isCallActive: isCallActiveRef.current,
+      isCallMuted: isCallMutedRef.current,
+    });
 
     try {
       const engine = getAudioCheckEngine();
@@ -711,14 +826,35 @@ export function SettingsDrawer({
           setIsRecordingMic(false);
           setMicLevel(0);
           setMicRecordError(msg);
+          if (micTestMuteStateRef.current.phase === 'recording') {
+            applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
+          }
         },
       });
+      // Close/tab-switch/supersede guard while getUserMedia was pending
+      if (
+        opSeq !== micTestOpSeqRef.current ||
+        !isOpenRef.current ||
+        activeTabRef.current !== 'voice'
+      ) {
+        engine.cancelMicRecording();
+        if (opSeq === micTestOpSeqRef.current) {
+          setIsRecordingMic(false);
+          setMicLevel(0);
+          applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
+        }
+        return;
+      }
       setIsRecordingMic(true);
       void refreshDevices();
     } catch (err) {
+      if (opSeq !== micTestOpSeqRef.current) return;
+      audioCheckRef.current?.cancelMicRecording();
       setIsRecordingMic(false);
       setMicLevel(0);
-      setMicRecordError(err instanceof Error ? err.message : 'Could not start recording.');
+      applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
+      const baseMsg = err instanceof Error ? err.message : 'Could not start recording.';
+      setMicRecordError(formatMidCallMicTestError(baseMsg, isCallActiveRef.current, err));
     }
   };
 
@@ -728,8 +864,14 @@ export function SettingsDrawer({
     setIsRecordingMic(false);
     setMicLevel(0);
     const clip = await engine.stopMicRecording();
+    if (!isOpenRef.current || activeTabRef.current !== 'voice') {
+      applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
+      return;
+    }
     if (clip) {
       attachAndPlayClip(clip, true);
+    } else if (micTestMuteStateRef.current.phase === 'recording') {
+      applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
     }
   };
 
@@ -737,6 +879,9 @@ export function SettingsDrawer({
     if (!recordedClip) return;
     if (isPlayingRecording) {
       stopPlayback();
+      if (micTestMuteStateRef.current.phase === 'playback') {
+        applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
+      }
       return;
     }
     playRecordedClipUrl(recordedClip.url);
@@ -746,10 +891,12 @@ export function SettingsDrawer({
     setDraftMicDeviceId(nextDeviceId);
     onChangeMicDeviceId(nextDeviceId);
     if (isRecordingMic) {
+      micTestOpSeqRef.current += 1;
       audioCheckRef.current?.cancelMicRecording();
       setIsRecordingMic(false);
       setMicLevel(0);
       setRecordingElapsedMs(0);
+      applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
     }
     if (isTestingMic) {
       void startMicTestForDevice(nextDeviceId, hearMyselfRef.current);
@@ -2205,15 +2352,22 @@ export function SettingsDrawer({
                           </option>
                         ))}
                       </select>
+                      {isCallActive && (
+                        <p
+                          data-testid="mic-device-next-call-note"
+                          className="text-[11px] text-[#8B909A]"
+                        >
+                          Microphone device changes apply on your next call.
+                        </p>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                       <button
                         type="button"
                         onClick={handleToggleMicTest}
-                        disabled={isCallActive}
                         aria-pressed={isTestingMic}
-                        className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
+                        className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
                           isTestingMic
                             ? 'border-[#DA373C]/60 bg-[#2E1A1C] text-[#F8D0D2] hover:bg-[#3A2023]'
                             : 'border-hairline bg-elevated text-[#F2F3F5] hover:bg-elevated-2'
@@ -2235,9 +2389,8 @@ export function SettingsDrawer({
                       <button
                         type="button"
                         onClick={handleToggleHearMyself}
-                        disabled={isCallActive}
                         aria-pressed={hearMyself}
-                        className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
+                        className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
                           hearMyself
                             ? 'border-[#5865F2]/70 bg-[#5865F2]/20 text-[#D8DCFF]'
                             : 'border-hairline bg-elevated text-[#B5BAC1] hover:bg-elevated-2 hover:text-white'
@@ -2247,6 +2400,17 @@ export function SettingsDrawer({
                         <span>Hear myself</span>
                       </button>
                     </div>
+
+                    {isCallMutedByTest && (
+                      <p
+                        role="status"
+                        data-testid="mic-test-auto-muted-indicator"
+                        className="inline-flex items-center gap-1.5 rounded-md border border-[#F0B232]/30 bg-[#262014] px-2.5 py-1 text-[11px] font-medium text-[#FCE4B3]"
+                      >
+                        <MicOff className="h-3 w-3 shrink-0 text-[#F0B232]" aria-hidden="true" />
+                        <span>Call muted during mic test</span>
+                      </p>
+                    )}
 
                     {/* Shared RMS Level Meter */}
                     <div className="space-y-1">
@@ -2296,97 +2460,86 @@ export function SettingsDrawer({
                       </span>
                     </div>
 
-                    {isCallActive ? (
-                      <p
-                        data-testid="mic-test-call-active-notice"
-                        className="rounded-lg border border-[#F0B232]/30 bg-[#262014] px-3 py-2 text-xs text-[#FCE4B3]"
-                      >
-                        End call to test mic. Microphone changes apply on your next call.
-                      </p>
-                    ) : (
-                      <>
-                        {/* Recording/Playback Progress Bar */}
-                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-elevated-2">
-                          <div
-                            className={`h-full rounded-full transition-[width] duration-100 ${
-                              isRecordingMic ? 'bg-[#DA373C]' : 'bg-[#5865F2]'
-                            }`}
-                            style={{
-                              width: `${
-                                isRecordingMic
-                                  ? recordProgressPct
-                                  : isPlayingRecording
-                                    ? playbackProgressPct
-                                    : recordedClip
-                                      ? 100
-                                      : 0
-                              }%`,
-                            }}
-                          />
-                        </div>
+                    {/* Recording/Playback Progress Bar */}
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-elevated-2">
+                      <div
+                        className={`h-full rounded-full transition-[width] duration-100 ${
+                          isRecordingMic ? 'bg-[#DA373C]' : 'bg-[#5865F2]'
+                        }`}
+                        style={{
+                          width: `${
+                            isRecordingMic
+                              ? recordProgressPct
+                              : isPlayingRecording
+                                ? playbackProgressPct
+                                : recordedClip
+                                  ? 100
+                                  : 0
+                          }%`,
+                        }}
+                      />
+                    </div>
 
-                        <div className="flex flex-wrap items-center gap-2">
-                          {isRecordingMic ? (
-                            <button
-                              type="button"
-                              onClick={() => void handleStopAndPlayRecording()}
-                              data-testid="mic-record-stop-button"
-                              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[#DA373C]/60 bg-[#2E1A1C] px-3 text-xs font-semibold whitespace-nowrap text-[#F8D0D2] transition-colors hover:bg-[#3A2023] focus-visible:outline-2 focus-visible:outline-[#DA373C]"
-                            >
-                              <Square className="h-3 w-3 fill-current" aria-hidden="true" />
-                              <span>Stop &amp; Play</span>
-                            </button>
-                          ) : recordedClip ? (
-                            <>
-                              <button
-                                type="button"
-                                onClick={handleTogglePlayback}
-                                data-testid="mic-record-play-button"
-                                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[#5865F2] px-3 text-xs font-semibold whitespace-nowrap text-white transition-colors hover:bg-[#4752C4] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                              >
-                                {isPlayingRecording ? (
-                                  <>
-                                    <Square className="h-3 w-3 fill-current" aria-hidden="true" />
-                                    <span>Stop</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
-                                    <span>Play</span>
-                                  </>
-                                )}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void handleStartMicRecording()}
-                                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-hairline bg-elevated px-3 text-xs font-medium whitespace-nowrap text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                              >
-                                <Mic className="h-3.5 w-3.5" aria-hidden="true" />
-                                <span>Record Again</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={clearRecordedClip}
-                                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-hairline bg-elevated px-2.5 text-xs font-medium whitespace-nowrap text-[#949BA4] transition-colors hover:bg-[#2E1A1C] hover:text-[#F2797D] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                                <span>Clear</span>
-                              </button>
-                            </>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => void handleStartMicRecording()}
-                              data-testid="mic-record-start-button"
-                              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[#5865F2]/50 bg-[#5865F2]/15 px-3 text-xs font-semibold whitespace-nowrap text-[#D8DCFF] transition-colors hover:bg-[#5865F2]/25 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                            >
-                              <Mic className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>Record Clip</span>
-                            </button>
-                          )}
-                        </div>
-                      </>
-                    )}
+                    <div className="flex flex-wrap items-center gap-2">
+                      {isRecordingMic ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleStopAndPlayRecording()}
+                          data-testid="mic-record-stop-button"
+                          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[#DA373C]/60 bg-[#2E1A1C] px-3 text-xs font-semibold whitespace-nowrap text-[#F8D0D2] transition-colors hover:bg-[#3A2023] focus-visible:outline-2 focus-visible:outline-[#DA373C]"
+                        >
+                          <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+                          <span>Stop &amp; Play</span>
+                        </button>
+                      ) : recordedClip ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={handleTogglePlayback}
+                            data-testid="mic-record-play-button"
+                            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[#5865F2] px-3 text-xs font-semibold whitespace-nowrap text-white transition-colors hover:bg-[#4752C4] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                          >
+                            {isPlayingRecording ? (
+                              <>
+                                <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+                                <span>Stop</span>
+                              </>
+                            ) : (
+                              <>
+                                <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                                <span>Play</span>
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleStartMicRecording()}
+                            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-hairline bg-elevated px-3 text-xs font-medium whitespace-nowrap text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                          >
+                            <Mic className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Record Again</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => clearRecordedClip()}
+                            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-hairline bg-elevated px-2.5 text-xs font-medium whitespace-nowrap text-[#949BA4] transition-colors hover:bg-[#2E1A1C] hover:text-[#F2797D] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Clear</span>
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void handleStartMicRecording()}
+                          data-testid="mic-record-start-button"
+                          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[#5865F2]/50 bg-[#5865F2]/15 px-3 text-xs font-semibold whitespace-nowrap text-[#D8DCFF] transition-colors hover:bg-[#5865F2]/25 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                        >
+                          <Mic className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Record Clip</span>
+                        </button>
+                      )}
+                    </div>
 
                     {micRecordError && (
                       <p role="alert" className="text-xs text-[#F2797D]">

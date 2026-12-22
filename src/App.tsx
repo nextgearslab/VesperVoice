@@ -1242,6 +1242,7 @@ export default function App() {
   const endCall = isDuplexMode ? duplexCall.endCall : liveCall.endCall;
   const reconnectCall = isDuplexMode ? duplexCall.reconnectCall : liveCall.reconnectCall;
   const reconnectMic = isDuplexMode ? duplexCall.reconnectMic : liveCall.reconnectMic;
+  const setCallMuted = isDuplexMode ? duplexCall.setMuted : liveCall.setMuted;
   const toggleMute = isDuplexMode ? duplexCall.toggleMute : liveCall.toggleMute;
   const setPttHolding = isDuplexMode ? duplexCall.setPttHolding : liveCall.setPttHolding;
   const composerMode = resolveComposerChannel({
@@ -6338,6 +6339,8 @@ export default function App() {
         personaStore={personaStore}
         activePersona={activePersona}
         isCallActive={isCallActive}
+        isCallMuted={isMuted}
+        onSetCallMuted={setCallMuted}
         authEnabled={authEnabled}
         hasSavedServerApiKey={hasSavedServerApiKey}
         savedApiKeyPreview={savedApiKeyPreview}

@@ -34,6 +34,7 @@ export interface RecordedMicClip {
  * - Cleanly releases all MediaStreamTracks & AudioContexts on stop
  */
 export class AudioCheckEngine {
+  private micGeneration = 0;
   private micCtx: AudioContext | null = null;
   private micStream: MediaStream | null = null;
   private micSource: MediaStreamAudioSourceNode | null = null;
@@ -66,6 +67,8 @@ export class AudioCheckEngine {
   async startMicTest(options: MicTestStartOptions): Promise<void> {
     this.stopMicTest();
 
+    const gen = ++this.micGeneration;
+
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       throw new Error('Microphone capture is not supported in this browser context.');
     }
@@ -77,7 +80,15 @@ export class AudioCheckEngine {
         video: false,
       });
     } catch (err) {
-      throw new Error(formatMicError(err));
+      throw new Error(formatMicError(err), { cause: err });
+    }
+
+    // If stopped or superseded while waiting for permission/device, release tracks immediately
+    if (gen !== this.micGeneration) {
+      for (const track of stream.getTracks()) {
+        track.stop();
+      }
+      return;
     }
 
     const AudioCtx =
@@ -86,6 +97,14 @@ export class AudioCheckEngine {
     const ctx = new AudioCtx();
     if (ctx.state === 'suspended') {
       await ctx.resume();
+    }
+
+    if (gen !== this.micGeneration) {
+      for (const track of stream.getTracks()) {
+        track.stop();
+      }
+      void ctx.close().catch(() => {});
+      return;
     }
 
     const source = ctx.createMediaStreamSource(stream);
@@ -109,7 +128,7 @@ export class AudioCheckEngine {
 
     const buffer = new Float32Array(analyser.fftSize);
     const tick = () => {
-      if (!this.micAnalyser || !this.onLevelCb) return;
+      if (gen !== this.micGeneration || !this.micAnalyser || !this.onLevelCb) return;
       this.micAnalyser.getFloatTimeDomainData(buffer);
       this.onLevelCb(computeRmsLevel(buffer));
       this.meterRafId = window.requestAnimationFrame(tick);
@@ -125,6 +144,7 @@ export class AudioCheckEngine {
   }
 
   stopMicTest(): void {
+    this.micGeneration += 1;
     if (this.meterRafId !== null) {
       window.cancelAnimationFrame(this.meterRafId);
       this.meterRafId = null;
@@ -306,7 +326,7 @@ export class AudioCheckEngine {
         video: false,
       });
     } catch (err) {
-      throw new Error(formatMicError(err));
+      throw new Error(formatMicError(err), { cause: err });
     }
 
     // If cancelled or superseded while waiting for permission, stop tracks immediately

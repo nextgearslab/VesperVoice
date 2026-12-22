@@ -119,6 +119,7 @@ export interface UseDuplexVoiceCallResult {
   endCall: () => void;
   reconnectCall: () => void;
   reconnectMic: () => Promise<boolean>;
+  setMuted: (muted: boolean, options?: { silent?: boolean }) => void;
   toggleMute: () => void;
   setPttHolding: (holding: boolean) => void;
   sendImageFrame: (
@@ -1190,27 +1191,32 @@ export function useDuplexVoiceCall({
     openDuplexConnection();
   }, [logActivityEvent, openDuplexConnection]);
 
-  const toggleMute = useCallback(() => {
-    setIsMuted((prev) => {
-      const next = !prev;
+  const setMuted = useCallback(
+    (next: boolean, options?: { silent?: boolean }) => {
+      if (isMutedRef.current === next) return;
       isMutedRef.current = next;
+      setIsMuted(next);
       audioEngineRef.current?.setMuted(next);
-      if (callChimesEnabledRef.current) {
+      if (!options?.silent && callChimesEnabledRef.current) {
         playMuteChime(next);
       }
       if (next) {
         clearNoMicSignalTimer();
         if (callActiveRef.current && statusRef.current === 'connected') {
           duplexClientRef.current?.sendAudioStop();
-          logActivityEvent('info', 'Mic muted (Duplex 1)');
+          logActivityEvent('info', options?.silent ? 'Mic muted during mic test (Duplex 1)' : 'Mic muted (Duplex 1)');
         }
       } else if (callActiveRef.current && statusRef.current === 'connected') {
         armNoMicSignalCheck();
       }
       micTrackSyncMuteRef.current?.();
-      return next;
-    });
-  }, [armNoMicSignalCheck, clearNoMicSignalTimer, logActivityEvent]);
+    },
+    [armNoMicSignalCheck, clearNoMicSignalTimer, logActivityEvent]
+  );
+
+  const toggleMute = useCallback(() => {
+    setMuted(!isMutedRef.current);
+  }, [setMuted]);
 
   const setPttHolding = useCallback(
     (holding: boolean) => {
@@ -1611,6 +1617,7 @@ export function useDuplexVoiceCall({
     endCall,
     reconnectCall,
     reconnectMic,
+    setMuted,
     toggleMute,
     setPttHolding,
     sendImageFrame,
