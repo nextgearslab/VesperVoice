@@ -282,6 +282,11 @@ interface ClientTextMessage {
   seedText?: string;
 }
 
+interface ClientSilentContextMessage {
+  type: 'silent_context';
+  text: string;
+}
+
 interface ClientVideoFrameMessage {
   type: 'video';
   data: string;
@@ -303,6 +308,7 @@ type ClientMessage =
   | ClientAudioMessage
   | ClientAudioStreamEndMessage
   | ClientTextMessage
+  | ClientSilentContextMessage
   | ClientVideoFrameMessage
   | ClientUpdateSystemInstructionMessage
   | ClientStopMessage;
@@ -1136,6 +1142,30 @@ function attachLiveBridge(
         rollingTranscript.appendUserText(seedText);
       } catch {
         // Ignore transient write errors
+      }
+      return;
+    }
+
+    if (parsed.type === 'silent_context') {
+      const text = typeof parsed.text === 'string' ? parsed.text.trim().slice(0, 2500) : '';
+      if (
+        userEnded ||
+        !text ||
+        !activeSession ||
+        isReconnecting ||
+        modelSpeaking ||
+        goAwayPending
+      ) {
+        return;
+      }
+      try {
+        activeSession.sendClientContent({
+          turns: [{ role: 'user', parts: [{ text }] }],
+          turnComplete: false,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn('[Vesper Live] Non-fatal silent_context send failed:', msg);
       }
       return;
     }

@@ -114,6 +114,12 @@ import {
   shouldArmThinkingOnMuteRelease,
   shouldReanchorTurnFromInputTranscript,
 } from '../utils/telemetry';
+import {
+  isLiveCallIdleForSilentContext,
+  TODAY_ARC_SILENT_MAX_CHARS,
+  TODAY_ARC_SILENT_QUEUE_EXPIRE_MS,
+} from '../utils/todayArc';
+import type { TodayArcMidCallRefreshStatus } from '../utils/todayArc';
 
 export type CallStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'rolling_over';
 
@@ -196,6 +202,14 @@ interface WakeLockSentinelLike {
   addEventListener?: (type: 'release', listener: () => void) => void;
 }
 
+export interface LiveContextCompressedEvent {
+  personaId: string;
+  droppedFromTokens: number | null;
+  nextTokens: number;
+  compressionCount: number;
+  timestamp: number;
+}
+
 export interface UseLiveVoiceCallParams {
   activePersona: Persona;
   composedSystemInstruction?: string;
@@ -219,6 +233,7 @@ export interface UseLiveVoiceCallParams {
   ) => void;
   onUpdatePersonaHandle: (personaId: string, handle: string | null) => void;
   onVisionFrameSent?: (personaId: string, frame: VisionFrameCaptureInput) => void;
+  onContextCompressed?: (event: LiveContextCompressedEvent) => void;
   onNotice?: (notice: CallNotice) => void;
 }
 
@@ -258,6 +273,7 @@ export interface UseLiveVoiceCallResult {
   tokenCount: number | null;
   recentlyCompressed: boolean;
   liveContextState: LiveContextTrackingState;
+  lastArcRefresh: TodayArcMidCallRefreshStatus;
   goAwaySecondsLeft: number | null;
   watchNextFrameSeconds: number | null;
   visionCadenceSec: LiveVisionCadenceSec;
@@ -297,6 +313,21 @@ export interface UseLiveVoiceCallResult {
       activityLabel?: string;
     }
   ) => boolean;
+  /**
+   * Queues a silent mid-call context refresh (`clientContent` with `turnComplete: false`)
+   * flushed only once the Live 1 session is genuinely idle for 1.5s.
+   */
+  queueSilentContextRefresh: (
+    text: string,
+    options: {
+      targetPersonaId: string;
+      beatsCount: number;
+      estimatedTokens: number;
+      onSent?: (refreshedAtMs: number) => void;
+      onExpired?: () => void;
+    }
+  ) => boolean;
+  cancelPendingSilentContextRefresh: () => void;
   sendImageFrame: (
     base64Jpeg: string,
     options?: {
@@ -366,6 +397,7 @@ export function useLiveVoiceCall({
   onUpdatePersonaCaptions,
   onUpdatePersonaHandle,
   onVisionFrameSent,
+  onContextCompressed,
   onNotice,
 }: UseLiveVoiceCallParams): UseLiveVoiceCallResult {
   const [status, setStatus] = useState<CallStatus>('idle');
@@ -411,6 +443,12 @@ export function useLiveVoiceCall({
   const [liveContextState, setLiveContextState] = useState<LiveContextTrackingState>(() =>
     createEmptyLiveContextState()
   );
+  const [lastArcRefresh, setLastArcRefresh] = useState<TodayArcMidCallRefreshStatus>({
+    status: 'idle',
+    refreshedAtMs: null,
+    beatsCount: 0,
+    estimatedTokens: 0,
+  });
   const [goAwaySecondsLeft, setGoAwaySecondsLeft] = useState<number | null>(null);
   const [watchNextFrameSeconds, setWatchNextFrameSeconds] = useState<number | null>(null);
   const [visionCadenceSec, setVisionCadenceSecState] = useState<LiveVisionCadenceSec>(() =>
@@ -464,6 +502,9 @@ export function useLiveVoiceCall({
 
   const onVisionFrameSentRef = useRef(onVisionFrameSent);
   onVisionFrameSentRef.current = onVisionFrameSent;
+
+  const onContextCompressedRef = useRef(onContextCompressed);
+  onContextCompressedRef.current = onContextCompressed;
 
   const liveContextStateRef = useRef<LiveContextTrackingState>(liveContextState);
   liveContextStateRef.current = liveContextState;
@@ -568,6 +609,7 @@ export function useLiveVoiceCall({
 
   // Real-time lag / TTFA / server packet tracking refs
   const modelLevelRef = useRef(0);
+  const isModelSpeakingRef = useRef(false);
   const isSearchingWebRef = useRef(false);
   const modelTurnOpenRef = useRef(false);
   const modelTurnOpenedAtRef = useRef<number | null>(null);
@@ -581,6 +623,17 @@ export function useLiveVoiceCall({
   const localSpeechStopTimerRef = useRef<number | null>(null);
   const lastServerPacketAtRef = useRef<number | null>(null);
   const telemetryTickTimerRef = useRef<number | null>(null);
+  const compressionCountRef = useRef(0);
+  const lastTurnActivityEdgeAtMsRef = useRef<number | null>(null);
+  const pendingSilentContextRef = useRef<{
+    targetPersonaId: string;
+    text: string;
+    beatsCount: number;
+    estimatedTokens: number;
+    queuedAtMs: number;
+    onSent?: (refreshedAtMs: number) => void;
+    onExpired?: () => void;
+  } | null>(null);
 
   const logActivityEvent = useCallback(
     (kind: ActivityEventKind, message: string, detail?: string) => {
@@ -1334,7 +1387,11 @@ export function useLiveVoiceCall({
       hasSeenMicSignalRef.current = false;
       lastTokenCountRef.current = null;
       tokenPeakSinceCompressionRef.current = null;
+      compressionCountRef.current = 0;
+      lastTurnActivityEdgeAtMsRef.current = null;
+      pendingSilentContextRef.current = null;
       modelLevelRef.current = 0;
+      isModelSpeakingRef.current = false;
       isSearchingWebRef.current = false;
       modelTurnOpenRef.current = false;
       modelTurnOpenedAtRef.current = null;
@@ -1389,6 +1446,12 @@ export function useLiveVoiceCall({
       resetCallDuration();
       setTokenCount(null);
       setRecentlyCompressed(false);
+      setLastArcRefresh({
+        status: 'idle',
+        refreshedAtMs: null,
+        beatsCount: 0,
+        estimatedTokens: 0,
+      });
       updateLiveContextState(createEmptyLiveContextState());
       setLastResponseLatencyMs(null);
     },
@@ -1611,6 +1674,10 @@ export function useLiveVoiceCall({
               setIsLoadingMemory(false);
               clearModelReasoning();
               resetTurnMetricsRefs();
+              pendingSilentContextRef.current = null;
+              setLastArcRefresh((prev) =>
+                prev.status === 'queued' ? { ...prev, status: prev.refreshedAtMs ? 'sent' : 'idle' } : prev
+              );
               modelTurnOpenRef.current = false;
               modelTurnOpenedAtRef.current = null;
               pendingReplySinceRef.current = null;
@@ -1625,6 +1692,10 @@ export function useLiveVoiceCall({
               setIsLoadingMemory(false);
               clearModelReasoning();
               resetTurnMetricsRefs();
+              pendingSilentContextRef.current = null;
+              setLastArcRefresh((prev) =>
+                prev.status === 'queued' ? { ...prev, status: prev.refreshedAtMs ? 'sent' : 'idle' } : prev
+              );
               modelTurnOpenRef.current = false;
               modelTurnOpenedAtRef.current = null;
               pendingReplySinceRef.current = null;
@@ -1829,6 +1900,8 @@ export function useLiveVoiceCall({
               tokenPeakSinceCompressionRef.current = compressionEval.nextState.peakTokens;
               if (compressionEval.compressed) {
                 const droppedFrom = compressionEval.droppedFromTokens ?? lastTokenCountRef.current;
+                const compressedAtMs = Date.now();
+                compressionCountRef.current += 1;
                 setRecentlyCompressed(true);
                 screenWatchRef.current?.forceNextFrame();
                 if (droppedFrom !== null) {
@@ -1838,7 +1911,7 @@ export function useLiveVoiceCall({
                       activePersonaRef.current.captions,
                       droppedFrom,
                       next,
-                      Date.now()
+                      compressedAtMs
                     )
                   );
                 }
@@ -1847,6 +1920,13 @@ export function useLiveVoiceCall({
                   `Context compressed: ${formatCompactTokenCount(droppedFrom ?? 0)} → ${formatCompactTokenCount(next)} tokens`,
                   'Sliding window compression (14k trigger → 8k target)'
                 );
+                onContextCompressedRef.current?.({
+                  personaId: targetPersonaId,
+                  droppedFromTokens: droppedFrom,
+                  nextTokens: next,
+                  compressionCount: compressionCountRef.current,
+                  timestamp: compressedAtMs,
+                });
                 if (compressedTimerRef.current !== null) {
                   window.clearTimeout(compressedTimerRef.current);
                 }
@@ -1923,6 +2003,7 @@ export function useLiveVoiceCall({
             break;
           }
           case 'interrupted': {
+            lastTurnActivityEdgeAtMsRef.current = Date.now();
             pendingGroundedRef.current = false;
             isSearchingWebRef.current = false;
             setIsSearchingWeb(false);
@@ -1982,6 +2063,7 @@ export function useLiveVoiceCall({
             break;
           }
           case 'turn_complete': {
+            lastTurnActivityEdgeAtMsRef.current = Date.now();
             const wasGrounded = pendingGroundedRef.current;
             pendingGroundedRef.current = false;
             isSearchingWebRef.current = false;
@@ -2297,8 +2379,18 @@ export function useLiveVoiceCall({
     hasActiveUserTurnTranscriptRef.current = false;
     lastTokenCountRef.current = null;
     tokenPeakSinceCompressionRef.current = null;
+    compressionCountRef.current = 0;
+    lastTurnActivityEdgeAtMsRef.current = null;
+    pendingSilentContextRef.current = null;
+    setLastArcRefresh({
+      status: 'idle',
+      refreshedAtMs: null,
+      beatsCount: 0,
+      estimatedTokens: 0,
+    });
     pendingGroundedRef.current = false;
     modelLevelRef.current = 0;
+    isModelSpeakingRef.current = false;
     isSearchingWebRef.current = false;
     modelTurnOpenRef.current = false;
     modelTurnOpenedAtRef.current = null;
@@ -2354,6 +2446,7 @@ export function useLiveVoiceCall({
             localSpeechStopTimerRef.current = null;
             if (!userWasSpeakingLocallyRef.current || !callActiveRef.current) return;
             userWasSpeakingLocallyRef.current = false;
+            lastTurnActivityEdgeAtMsRef.current = Date.now();
             // Only anchor a new pending reply if model is not currently audibly speaking
             if (statusRef.current === 'connected' && modelLevelRef.current <= MODEL_AUDIBLE_THRESHOLD) {
               const speechEndPerf = lastLocalSpeechAtRef.current ?? performance.now();
@@ -2378,10 +2471,13 @@ export function useLiveVoiceCall({
         }
       },
       onModelSpeakingChange: (speaking) => {
+        isModelSpeakingRef.current = speaking;
         setIsModelSpeaking(speaking);
         if (speaking) {
           isSearchingWebRef.current = false;
           setIsSearchingWeb(false);
+        } else {
+          lastTurnActivityEdgeAtMsRef.current = Date.now();
         }
       },
     });
@@ -2530,6 +2626,71 @@ export function useLiveVoiceCall({
       );
       setLastServerPacketAgoSec(packetState.secondsAgo);
       setLastServerPacketTone(packetState.tone);
+
+      const pendingSilent = pendingSilentContextRef.current;
+      if (pendingSilent) {
+        if (pendingSilent.targetPersonaId !== callPersonaIdRef.current) {
+          pendingSilentContextRef.current = null;
+        } else if (nowMs - pendingSilent.queuedAtMs >= TODAY_ARC_SILENT_QUEUE_EXPIRE_MS) {
+          pendingSilentContextRef.current = null;
+          setLastArcRefresh((prev) => ({
+            ...prev,
+            status: 'deferred',
+          }));
+          logActivityEvent(
+            'info',
+            "Mid-call Today's Arc refresh deferred (call stayed busy)"
+          );
+          pendingSilent.onExpired?.();
+        } else if (
+          isLiveCallIdleForSilentContext({
+            isConnected,
+            wsOpen: wsRef.current?.readyState === WebSocket.OPEN,
+            modelTurnOpen: modelTurnOpenRef.current,
+            isModelSpeaking: isModelSpeakingRef.current,
+            isModelAudible,
+            isModelReasoning: isModelReasoningRef.current,
+            hasActiveUserTranscript: hasActiveUserTurnTranscriptRef.current,
+            userWasSpeakingLocally: userWasSpeakingLocallyRef.current,
+            hasPendingReply: pendingReplySinceRef.current !== null,
+            hasExplicitPendingTurn: hasExplicitPendingTurnRef.current,
+            isSearchingWeb: isSearchingWebRef.current,
+            lastActivityEdgeAtMs: lastTurnActivityEdgeAtMsRef.current,
+            nowMs,
+          })
+        ) {
+          const liveWs = wsRef.current;
+          pendingSilentContextRef.current = null;
+          if (liveWs && liveWs.readyState === WebSocket.OPEN) {
+            try {
+              liveWs.send(
+                JSON.stringify({
+                  type: 'silent_context',
+                  text: pendingSilent.text,
+                })
+              );
+              setLastArcRefresh({
+                status: 'sent',
+                refreshedAtMs: nowMs,
+                beatsCount: pendingSilent.beatsCount,
+                estimatedTokens: pendingSilent.estimatedTokens,
+              });
+              logActivityEvent(
+                'memory',
+                `Mid-call Today's Arc refreshed (${pendingSilent.beatsCount} ${pendingSilent.beatsCount === 1 ? 'beat' : 'beats'} · ~${pendingSilent.estimatedTokens} tok)`,
+                'Silent clientContent (turnComplete: false) after compression'
+              );
+              pendingSilent.onSent?.(nowMs);
+            } catch {
+              setLastArcRefresh((prev) => ({
+                ...prev,
+                status: 'deferred',
+              }));
+              pendingSilent.onExpired?.();
+            }
+          }
+        }
+      }
     }, 250);
 
     // Resume Memory on Start Call: if this persona already has saved captions,
@@ -2985,6 +3146,56 @@ export function useLiveVoiceCall({
     [logActivityEvent, startThinkingTimer]
   );
 
+  const queueSilentContextRefresh = useCallback(
+    (
+      rawText: string,
+      options: {
+        targetPersonaId: string;
+        beatsCount: number;
+        estimatedTokens: number;
+        onSent?: (refreshedAtMs: number) => void;
+        onExpired?: () => void;
+      }
+    ): boolean => {
+      const text = rawText.trim().slice(0, TODAY_ARC_SILENT_MAX_CHARS);
+      if (
+        !text ||
+        !callActiveRef.current ||
+        userEndedRef.current ||
+        statusRef.current !== 'connected' ||
+        callPersonaIdRef.current !== options.targetPersonaId
+      ) {
+        return false;
+      }
+      pendingSilentContextRef.current = {
+        targetPersonaId: options.targetPersonaId,
+        text,
+        beatsCount: Math.max(0, Math.floor(options.beatsCount)),
+        estimatedTokens: Math.max(0, Math.floor(options.estimatedTokens)),
+        queuedAtMs: Date.now(),
+        onSent: options.onSent,
+        onExpired: options.onExpired,
+      };
+      setLastArcRefresh((prev) => ({
+        ...prev,
+        status: 'queued',
+        beatsCount: Math.max(0, Math.floor(options.beatsCount)),
+        estimatedTokens: Math.max(0, Math.floor(options.estimatedTokens)),
+      }));
+      return true;
+    },
+    []
+  );
+
+  const cancelPendingSilentContextRefresh = useCallback(() => {
+    if (!pendingSilentContextRef.current) return;
+    pendingSilentContextRef.current = null;
+    setLastArcRefresh((prev) => ({
+      ...prev,
+      status: prev.refreshedAtMs ? 'sent' : 'idle',
+    }));
+  }, []);
+
   const sendImageFrame = useCallback(
     (
       base64Jpeg: string,
@@ -3403,6 +3614,7 @@ export function useLiveVoiceCall({
     tokenCount,
     recentlyCompressed,
     liveContextState,
+    lastArcRefresh,
     goAwaySecondsLeft,
     watchNextFrameSeconds,
     visionCadenceSec,
@@ -3421,6 +3633,8 @@ export function useLiveVoiceCall({
     setPttHolding,
     sendTextMessage,
     injectContextTurn,
+    queueSilentContextRefresh,
+    cancelPendingSilentContextRefresh,
     sendImageFrame,
     snapScreen,
     toggleWatchScreen,

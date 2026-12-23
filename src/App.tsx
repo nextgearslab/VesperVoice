@@ -87,7 +87,7 @@ import { hexToRgba } from './utils/visualizerMath';
 import { useDocumentPip } from './hooks/useDocumentPip';
 import { useDuplexVoiceCall } from './hooks/useDuplexVoiceCall';
 import { useLiveVoiceCall } from './hooks/useLiveVoiceCall';
-import type { CallNotice } from './hooks/useLiveVoiceCall';
+import type { CallNotice, CallStatus, LiveContextCompressedEvent } from './hooks/useLiveVoiceCall';
 import { useUsageSessionTracker } from './hooks/useUsageSessionTracker';
 import { formatImportToastMessage } from './utils/backupTransfer';
 import type { MergeImportResult } from './utils/backupTransfer';
@@ -346,12 +346,15 @@ import type { SemanticSearchStatusResponse } from './utils/semanticSearch';
 import type { AuthUser, LegacyLocalDataSummary } from './utils/syncClient';
 import { buildTurnMetricsFingerprint } from './utils/turnMetrics';
 import {
+  buildSilentMidCallArcRefreshText,
+  computeTodayArcVersionKey,
   countUnsummarizedTodayArcTurns,
   createEmptyTodayArcState,
   resolveActiveTodayArc,
+  shouldTriggerMidCallArcRefresh,
   shouldTriggerTodayArcCheckpoint,
 } from './utils/todayArc';
-import type { TodayArcCheckpointTrigger } from './utils/todayArc';
+import type { PersonaTodayArcState, TodayArcCheckpointTrigger } from './utils/todayArc';
 import {
   DEFAULT_USER_PROFILE,
   sanitizeUserProfileAppearance,
@@ -405,6 +408,11 @@ export default function App() {
   );
   const todayArcEnabledRef = useRef<boolean>(todayArcEnabled);
   todayArcEnabledRef.current = todayArcEnabled;
+  const [todayArcMidCallRefreshEnabled, setTodayArcMidCallRefreshEnabled] = useState<boolean>(
+    initialSettings.todayArcMidCallRefreshEnabled ?? false
+  );
+  const todayArcMidCallRefreshEnabledRef = useRef<boolean>(todayArcMidCallRefreshEnabled);
+  todayArcMidCallRefreshEnabledRef.current = todayArcMidCallRefreshEnabled;
   const [snowfallEnabled, setSnowfallEnabled] = useState<boolean>(
     initialSettings.snowfallEnabled ?? true
   );
@@ -599,6 +607,25 @@ export default function App() {
   const todayArcInFlightIdsRef = useRef<Set<string>>(new Set());
   const lastActiveCallDurationSecRef = useRef<number>(0);
   const isCallActiveRef = useRef<boolean>(false);
+  const isDuplexModeRef = useRef<boolean>(false);
+  const callStatusRef = useRef<CallStatus>('idle');
+  const midCallArcRefreshTrackerRef = useRef<{
+    personaId: string | null;
+    lastRefreshedCompressionId: number;
+    lastRefreshedVersionKey: string;
+    lastRefreshedAtMs: number | null;
+  }>({
+    personaId: null,
+    lastRefreshedCompressionId: 0,
+    lastRefreshedVersionKey: '',
+    lastRefreshedAtMs: null,
+  });
+  const onLiveContextCompressedRef = useRef<((event: LiveContextCompressedEvent) => void) | null>(
+    null
+  );
+  const handleLiveContextCompressedStable = useCallback((event: LiveContextCompressedEvent) => {
+    onLiveContextCompressedRef.current?.(event);
+  }, []);
   const callStartSnapshotRef = useRef<{
     personaId: string;
     mode: PersonaMode;
@@ -821,6 +848,7 @@ export default function App() {
         setCallChimesEnabled(s.callChimesEnabled);
         setAlwaysShowTelemetry(Boolean(s.alwaysShowTelemetry));
         setTodayArcEnabled(s.todayArcEnabled !== false);
+        setTodayArcMidCallRefreshEnabled(Boolean(s.todayArcMidCallRefreshEnabled));
         setAiVolume(s.aiVolume);
         if (Array.isArray(s.voiceFxPresets)) {
           const syncedPresets = saveCustomVoiceFxPresets(s.voiceFxPresets);
@@ -1216,6 +1244,7 @@ export default function App() {
     onUpdatePersonaCaptions: handleUpdatePersonaCaptions,
     onUpdatePersonaHandle: handleUpdatePersonaHandle,
     onVisionFrameSent: handleVisionFrameSent,
+    onContextCompressed: handleLiveContextCompressedStable,
     onNotice: pushToast,
   });
 
@@ -1422,6 +1451,19 @@ export default function App() {
       }
 
       lastActiveCallDurationSecRef.current = 0;
+      const startArcForSeed = resolveActiveTodayArc(bundle.todayArc, {
+        now: new Date(),
+        isInActiveCall: false,
+      });
+      midCallArcRefreshTrackerRef.current = {
+        personaId: targetPersona.id,
+        lastRefreshedCompressionId: 0,
+        lastRefreshedVersionKey:
+          !targetIsDuplex && bundle.memory.memoryEnabled && todayArcEnabledRef.current
+            ? computeTodayArcVersionKey(startArcForSeed.beats)
+            : '',
+        lastRefreshedAtMs: null,
+      };
       callPersonaIdRef.current = targetPersona.id;
       setCallPersonaId(targetPersona.id);
       return targetEngine.startCall(targetPersona);
@@ -1692,6 +1734,18 @@ export default function App() {
   // Track latest active call duration without triggering re-renders so post-call recaps
   // never fall back to 1s after teardownCall() resets callDurationStore synchronously.
   isCallActiveRef.current = isCallActive;
+  isDuplexModeRef.current = isDuplexMode;
+  callStatusRef.current = status;
+  useEffect(() => {
+    if (!isCallActive) {
+      midCallArcRefreshTrackerRef.current = {
+        personaId: null,
+        lastRefreshedCompressionId: 0,
+        lastRefreshedVersionKey: '',
+        lastRefreshedAtMs: null,
+      };
+    }
+  }, [isCallActive]);
   useEffect(() => {
     return subscribeCallDuration(() => {
       if (!isCallActiveRef.current) return;
@@ -1710,13 +1764,13 @@ export default function App() {
         callStartedAtMs?: number | null;
         isMidCall?: boolean;
       }
-    ): Promise<void> => {
+    ): Promise<PersonaTodayArcState | null> => {
       if (todayArcInFlightIdsRef.current.has(personaId)) {
-        return;
+        return null;
       }
 
       const persona = personaStoreRef.current.personas.find((p) => p.id === personaId);
-      if (!persona) return;
+      if (!persona) return null;
 
       const currentBundle = getPersonaMemoryBundle(memoryStoreRef.current, personaId);
       const currentArc = currentBundle.todayArc ?? createEmptyTodayArcState(personaId);
@@ -1735,7 +1789,7 @@ export default function App() {
           isInFlight: false,
         })
       ) {
-        return;
+        return null;
       }
 
       const startResetGen = resetGenerationByPersonaRef.current.get(personaId) ?? 0;
@@ -1767,7 +1821,10 @@ export default function App() {
         const result = await checkpointPersonaTodayArc(personaId, {
           personaName: persona.name,
           trigger: options.trigger,
-          isMidCall: options.isMidCall === true || options.trigger === 'mid_call',
+          isMidCall:
+            options.isMidCall === true ||
+            options.trigger === 'mid_call' ||
+            options.trigger === 'compression',
           callStartedAt:
             typeof options.callStartedAtMs === 'number' && Number.isFinite(options.callStartedAtMs)
               ? new Date(options.callStartedAtMs).toISOString()
@@ -1785,7 +1842,7 @@ export default function App() {
         });
 
         if ((resetGenerationByPersonaRef.current.get(personaId) ?? 0) !== startResetGen) {
-          return;
+          return null;
         }
 
         if (!result.skipped && result.todayArc) {
@@ -1810,16 +1867,129 @@ export default function App() {
               `${result.newBeat.turnCount} turns · ${result.newBeat.timeLabel}`
             );
           }
+          return updatedArc;
         }
+        return null;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         console.warn(`[Vesper TodayArc] Background checkpoint skipped for ${persona.name}:`, msg);
+        return null;
       } finally {
         todayArcInFlightIdsRef.current.delete(personaId);
       }
     },
     [authEnabled, authUser, customApiKey, dbHydrated, logActiveActivityEvent]
   );
+
+  // Live 1 ONLY: after 14k->8k compression, optionally checkpoint >=15 new turns and queue
+  // an idle-gated silent Today's Arc refresh when genuinely new mid-call beats exist.
+  const handleLiveContextCompressed = useCallback(
+    async (event: LiveContextCompressedEvent) => {
+      const personaId = event.personaId;
+      if (
+        !isCallActiveRef.current ||
+        isDuplexModeRef.current ||
+        callPersonaIdRef.current !== personaId ||
+        !todayArcEnabledRef.current ||
+        !todayArcMidCallRefreshEnabledRef.current
+      ) {
+        return;
+      }
+
+      const initialBundle = getPersonaMemoryBundle(memoryStoreRef.current, personaId);
+      if (!initialBundle.memory.memoryEnabled) {
+        return;
+      }
+
+      // 1. Try an incremental compression checkpoint first if >= 15 unsummarized turns exist
+      let latestArc = initialBundle.todayArc ?? createEmptyTodayArcState(personaId);
+      const checkpointedArc = await runTodayArcCheckpoint(personaId, {
+        trigger: 'compression',
+        callStartedAtMs: callStartSnapshotRef.current?.startedAtMs ?? null,
+        isMidCall: true,
+      });
+      if (checkpointedArc) {
+        latestArc = checkpointedArc;
+      } else {
+        latestArc =
+          getPersonaMemoryBundle(memoryStoreRef.current, personaId).todayArc ?? latestArc;
+      }
+
+      // 2. Re-verify live call, Live 1 engine, persona match, and toggles AFTER async checkpoint
+      if (
+        !isCallActiveRef.current ||
+        isDuplexModeRef.current ||
+        callStatusRef.current !== 'connected' ||
+        callPersonaIdRef.current !== personaId ||
+        !todayArcEnabledRef.current ||
+        !todayArcMidCallRefreshEnabledRef.current
+      ) {
+        return;
+      }
+
+      const freshBundle = getPersonaMemoryBundle(memoryStoreRef.current, personaId);
+      if (!freshBundle.memory.memoryEnabled) {
+        return;
+      }
+
+      const activeArc = resolveActiveTodayArc(latestArc, {
+        now: new Date(),
+        isInActiveCall: true,
+      });
+      const tracker =
+        midCallArcRefreshTrackerRef.current.personaId === personaId
+          ? midCallArcRefreshTrackerRef.current
+          : {
+              personaId,
+              lastRefreshedCompressionId: 0,
+              lastRefreshedVersionKey: '',
+              lastRefreshedAtMs: null,
+            };
+
+      const decision = shouldTriggerMidCallArcRefresh({
+        isLive1: !isDuplexModeRef.current,
+        isConnected: callStatusRef.current === 'connected',
+        memoryEnabled: freshBundle.memory.memoryEnabled,
+        todayArcEnabled: todayArcEnabledRef.current,
+        midCallRefreshEnabled: todayArcMidCallRefreshEnabledRef.current,
+        beats: activeArc.beats,
+        compressionEventId: event.compressionCount,
+        lastRefreshedCompressionId: tracker.lastRefreshedCompressionId,
+        lastRefreshedVersionKey: tracker.lastRefreshedVersionKey,
+        lastRefreshedAtMs: tracker.lastRefreshedAtMs,
+        nowMs: Date.now(),
+      });
+
+      if (!decision.shouldRefresh) {
+        return;
+      }
+
+      const refreshText = buildSilentMidCallArcRefreshText(activeArc.beats);
+      if (!refreshText) {
+        return;
+      }
+
+      liveCall.queueSilentContextRefresh(refreshText, {
+        targetPersonaId: personaId,
+        beatsCount: activeArc.beats.length,
+        estimatedTokens: decision.estimatedTokens,
+        onSent: (sentAtMs) => {
+          if (midCallArcRefreshTrackerRef.current.personaId === personaId) {
+            midCallArcRefreshTrackerRef.current = {
+              personaId,
+              lastRefreshedCompressionId: event.compressionCount,
+              lastRefreshedVersionKey: decision.versionKey,
+              lastRefreshedAtMs: sentAtMs,
+            };
+          }
+        },
+      });
+    },
+    [liveCall, runTodayArcCheckpoint]
+  );
+  onLiveContextCompressedRef.current = (event) => {
+    void handleLiveContextCompressed(event);
+  };
 
   const schedulePostCallConsolidation = useCallback(
     (
@@ -2572,6 +2742,7 @@ export default function App() {
       callChimesEnabled?: boolean;
       alwaysShowTelemetry?: boolean;
       todayArcEnabled?: boolean;
+      todayArcMidCallRefreshEnabled?: boolean;
       snowfallEnabled?: boolean;
       muteKeepaliveEnabled?: boolean;
       aiVolume?: number;
@@ -2589,6 +2760,8 @@ export default function App() {
         callChimesEnabled: patch.callChimesEnabled ?? callChimesEnabled,
         alwaysShowTelemetry: patch.alwaysShowTelemetry ?? alwaysShowTelemetry,
         todayArcEnabled: patch.todayArcEnabled ?? todayArcEnabled,
+        todayArcMidCallRefreshEnabled:
+          patch.todayArcMidCallRefreshEnabled ?? todayArcMidCallRefreshEnabled,
         snowfallEnabled: patch.snowfallEnabled ?? snowfallEnabled,
         muteKeepaliveEnabled: patch.muteKeepaliveEnabled ?? muteKeepaliveEnabled,
         aiVolume: patch.aiVolume ?? aiVolume,
@@ -2611,6 +2784,7 @@ export default function App() {
           patch.callChimesEnabled !== undefined ||
           patch.alwaysShowTelemetry !== undefined ||
           patch.todayArcEnabled !== undefined ||
+          patch.todayArcMidCallRefreshEnabled !== undefined ||
           patch.aiVolume !== undefined ||
           hasProfilePatch ||
           (patch.customApiKey !== undefined && patch.customApiKey.trim().length > 0);
@@ -2623,6 +2797,7 @@ export default function App() {
               callChimesEnabled: saved.callChimesEnabled,
               alwaysShowTelemetry: saved.alwaysShowTelemetry,
               todayArcEnabled: saved.todayArcEnabled,
+              todayArcMidCallRefreshEnabled: saved.todayArcMidCallRefreshEnabled,
               aiVolume: saved.aiVolume,
               ...(hasProfilePatch
                 ? {
@@ -2671,6 +2846,7 @@ export default function App() {
       aiVolume,
       alwaysShowTelemetry,
       todayArcEnabled,
+      todayArcMidCallRefreshEnabled,
       authEnabled,
       authUser,
       callChimesEnabled,
@@ -2691,9 +2867,24 @@ export default function App() {
     (enabled: boolean) => {
       setTodayArcEnabled(enabled);
       todayArcEnabledRef.current = enabled;
+      if (!enabled) {
+        liveCall.cancelPendingSilentContextRefresh();
+      }
       persistPrefs({ todayArcEnabled: enabled });
     },
-    [persistPrefs]
+    [liveCall, persistPrefs]
+  );
+
+  const handleToggleTodayArcMidCallRefresh = useCallback(
+    (enabled: boolean) => {
+      setTodayArcMidCallRefreshEnabled(enabled);
+      todayArcMidCallRefreshEnabledRef.current = enabled;
+      if (!enabled) {
+        liveCall.cancelPendingSilentContextRefresh();
+      }
+      persistPrefs({ todayArcMidCallRefreshEnabled: enabled });
+    },
+    [liveCall, persistPrefs]
   );
 
   const exitHistoricalJumpView = useCallback(() => {
@@ -4238,6 +4429,7 @@ export default function App() {
       callChimesEnabled?: boolean;
       alwaysShowTelemetry?: boolean;
       todayArcEnabled?: boolean;
+      todayArcMidCallRefreshEnabled?: boolean;
       snowfallEnabled?: boolean;
       muteKeepaliveEnabled?: boolean;
     }) => {
@@ -7664,6 +7856,15 @@ export default function App() {
             summaries={activeMemoryBundle.summaries}
             todayArc={activeMemoryBundle.todayArc}
             todayArcEnabled={todayArcEnabled}
+            todayArcMidCallRefreshEnabled={todayArcMidCallRefreshEnabled}
+            liveArcRefreshStatus={
+              isCallActive && !isDuplexMode && activeCallPersonaId === activePersona.id
+                ? liveCall.lastArcRefresh
+                : null
+            }
+            isActivePersonaDuplex={
+              Boolean(isCallActive && activeCallPersonaId === activePersona.id && isDuplexMode)
+            }
             snapshots={
               isSyncedDbMode
                 ? (memoryHistoryByPersona[activePersona.id] ?? [])
@@ -7681,6 +7882,7 @@ export default function App() {
             onSaveGlobalMemory={handleSaveGlobalMemory}
             onDeleteSummary={handleDeleteCallSummary}
             onToggleTodayArcEnabled={handleToggleTodayArcEnabled}
+            onToggleTodayArcMidCallRefresh={handleToggleTodayArcMidCallRefresh}
             onDeleteTodayArcBeat={handleDeleteTodayArcBeat}
             onClearTodayArc={handleClearTodayArc}
             onConsolidateNow={handleConsolidateNow}

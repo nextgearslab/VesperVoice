@@ -77,7 +77,10 @@ import {
   createEmptyTodayArcState,
   resolveActiveTodayArc,
 } from '../utils/todayArc';
-import type { PersonaTodayArcState } from '../utils/todayArc';
+import type {
+  PersonaTodayArcState,
+  TodayArcMidCallRefreshStatus,
+} from '../utils/todayArc';
 import type { Persona } from '../utils/personaStorage';
 
 type MemoryTab = 'persona' | 'global' | 'summaries';
@@ -108,6 +111,9 @@ interface MemoryDrawerProps {
   summaries: CallSummaryEntry[];
   todayArc?: PersonaTodayArcState;
   todayArcEnabled?: boolean;
+  todayArcMidCallRefreshEnabled?: boolean;
+  liveArcRefreshStatus?: TodayArcMidCallRefreshStatus | null;
+  isActivePersonaDuplex?: boolean;
   snapshots?: PersonaMemorySnapshot[];
   isLoadingHistory?: boolean;
   isActivePersonaInCall?: boolean;
@@ -131,6 +137,7 @@ interface MemoryDrawerProps {
   }) => Promise<void>;
   onDeleteSummary: (summaryId: string) => Promise<void>;
   onToggleTodayArcEnabled?: (enabled: boolean) => Promise<void> | void;
+  onToggleTodayArcMidCallRefresh?: (enabled: boolean) => Promise<void> | void;
   onDeleteTodayArcBeat?: (beatId: string) => Promise<void>;
   onClearTodayArc?: () => Promise<void>;
   onConsolidateNow: () => Promise<void>;
@@ -174,6 +181,9 @@ export function MemoryDrawer({
   summaries,
   todayArc,
   todayArcEnabled = true,
+  todayArcMidCallRefreshEnabled = false,
+  liveArcRefreshStatus = null,
+  isActivePersonaDuplex = false,
   snapshots = [],
   isLoadingHistory = false,
   isActivePersonaInCall = false,
@@ -187,6 +197,7 @@ export function MemoryDrawer({
   onSaveGlobalMemory,
   onDeleteSummary,
   onToggleTodayArcEnabled,
+  onToggleTodayArcMidCallRefresh,
   onDeleteTodayArcBeat,
   onClearTodayArc,
   onConsolidateNow,
@@ -832,6 +843,18 @@ export function MemoryDrawer({
       await onToggleTodayArcEnabled(!todayArcEnabled);
     } catch (err) {
       setInlineError(err instanceof Error ? err.message : "Failed to update Today's Arc preference.");
+    }
+  };
+
+  const handleToggleTodayArcMidCallRefreshClick = async () => {
+    if (!memoryEnabled || !todayArcEnabled || !onToggleTodayArcMidCallRefresh) return;
+    setInlineError(null);
+    try {
+      await onToggleTodayArcMidCallRefresh(!todayArcMidCallRefreshEnabled);
+    } catch (err) {
+      setInlineError(
+        err instanceof Error ? err.message : 'Failed to update Mid-call refresh preference.'
+      );
     }
   };
 
@@ -2795,6 +2818,92 @@ export function MemoryDrawer({
                     />
                   </button>
                 </div>
+
+                {/* Mid-call compression re-anchor toggle (Live 1 only, opt-in) */}
+                {onToggleTodayArcMidCallRefresh && (
+                  <div
+                    className={`flex flex-wrap items-center justify-between gap-2 border-t border-hairline/70 pt-2 transition-opacity ${
+                      !memoryEnabled || !todayArcEnabled ? 'opacity-45' : ''
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] font-medium text-[#DBDEE1]">
+                          Mid-call refresh
+                        </span>
+                        <span className="rounded bg-elevated-2 px-1.5 py-0.5 font-mono text-[9px] leading-none text-[#9BA6FA]">
+                          Live 1 only
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-[10px] leading-snug text-[#80848E]">
+                        {persona.mode === 'duplex' || isActivePersonaDuplex
+                          ? 'Silently re-anchors Live 1 calls after 14k→8k compression (not used on Duplex 1).'
+                          : 'Silently re-anchors after 14k→8k compression when idle so hour-1 context stays fresh.'}
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      role="switch"
+                      disabled={!memoryEnabled || !todayArcEnabled}
+                      aria-checked={memoryEnabled && todayArcEnabled && todayArcMidCallRefreshEnabled}
+                      aria-label="Mid-call refresh after Live 1 compression"
+                      data-testid="toggle-today-arc-mid-call-refresh"
+                      onClick={() => void handleToggleTodayArcMidCallRefreshClick()}
+                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
+                        memoryEnabled && todayArcEnabled && todayArcMidCallRefreshEnabled
+                          ? 'bg-[#5865F2]'
+                          : 'bg-white/[0.12]'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                          memoryEnabled && todayArcEnabled && todayArcMidCallRefreshEnabled
+                            ? 'translate-x-4.5'
+                            : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                )}
+
+                {isActivePersonaInCall &&
+                  !isActivePersonaDuplex &&
+                  liveArcRefreshStatus &&
+                  liveArcRefreshStatus.status !== 'idle' && (
+                    <div
+                      data-testid="today-arc-mid-call-status"
+                      className="flex flex-wrap items-center gap-1.5 rounded-lg border border-[#5865F2]/30 bg-[#1A1D30] px-2.5 py-1.5 font-mono text-[10px] leading-snug text-[#C5CCFF]"
+                    >
+                      {liveArcRefreshStatus.status === 'queued' ? (
+                        <span>
+                          Mid-call refresh queued (waiting for pause · {liveArcRefreshStatus.beatsCount}{' '}
+                          {liveArcRefreshStatus.beatsCount === 1 ? 'beat' : 'beats'})
+                        </span>
+                      ) : liveArcRefreshStatus.status === 'sent' &&
+                        liveArcRefreshStatus.refreshedAtMs ? (
+                        <span>
+                          Last mid-call refresh:{' '}
+                          {new Date(liveArcRefreshStatus.refreshedAtMs).toLocaleTimeString([], {
+                            hour: 'numeric',
+                            minute: '2-digit',
+                          })}{' '}
+                          ({liveArcRefreshStatus.beatsCount}{' '}
+                          {liveArcRefreshStatus.beatsCount === 1 ? 'beat' : 'beats'} · ~
+                          {liveArcRefreshStatus.estimatedTokens} tok)
+                        </span>
+                      ) : (
+                        <span>
+                          Mid-call refresh deferred (call stayed busy)
+                          {liveArcRefreshStatus.refreshedAtMs
+                            ? ` · Last sent ${new Date(
+                                liveArcRefreshStatus.refreshedAtMs
+                              ).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
+                            : ''}
+                        </span>
+                      )}
+                    </div>
+                  )}
 
                 {activeTodayArc.beats.length > 0 && (
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline/70 pt-2">

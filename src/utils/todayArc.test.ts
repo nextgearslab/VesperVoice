@@ -8,18 +8,26 @@ import {
 } from './memoryHelpers.ts';
 import {
   applyTodayArcCheckpointBeats,
+  buildSilentMidCallArcRefreshText,
+  computeTodayArcVersionKey,
   countUnsummarizedTodayArcTurns,
   formatTodayArcPromptLines,
   formatTodayArcTimeRange,
+  isLiveCallIdleForSilentContext,
   parseTodayArcCheckpointPayload,
   resolveActiveTodayArc,
   shouldResetTodayArcForSleepGap,
+  shouldTriggerMidCallArcRefresh,
   shouldTriggerTodayArcCheckpoint,
   sliceLatestWakingDayMessages,
   TODAY_ARC_CALL_END_MIN_TURNS,
+  TODAY_ARC_COMPRESSION_MIN_TURNS,
   TODAY_ARC_MAX_BEATS,
   TODAY_ARC_MAX_BLOCK_CHARS,
+  TODAY_ARC_MID_CALL_COOLDOWN_MS,
   TODAY_ARC_MID_CALL_TURN_THRESHOLD,
+  TODAY_ARC_SILENT_IDLE_SETTLE_MS,
+  TODAY_ARC_SILENT_MAX_CHARS,
   TODAY_ARC_SLEEP_GAP_MS,
 } from './todayArc.ts';
 import type { PersonaTodayArcState, TodayArcBeat, TodayArcMessageRow } from './todayArc.ts';
@@ -383,4 +391,173 @@ test('shouldTriggerTodayArcCheckpoint & parseTodayArcCheckpointPayload enforce t
   });
   assert.equal(midCallResolved.beats.length, 1);
   assert.equal(midCallResolved.expiredBySleepGap, false);
+
+  // Compression trigger threshold (>= 15 unsummarized turns)
+  assert.equal(
+    shouldTriggerTodayArcCheckpoint({
+      trigger: 'compression',
+      unsummarizedTurnCount: TODAY_ARC_COMPRESSION_MIN_TURNS - 1,
+      memoryEnabled: true,
+      todayArcEnabled: true,
+      isInFlight: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldTriggerTodayArcCheckpoint({
+      trigger: 'compression',
+      unsummarizedTurnCount: TODAY_ARC_COMPRESSION_MIN_TURNS,
+      memoryEnabled: true,
+      todayArcEnabled: true,
+      isInFlight: false,
+    }),
+    true
+  );
+});
+
+test('Commit 2: buildSilentMidCallArcRefreshText formats silent frame and clamps length', () => {
+  assert.equal(buildSilentMidCallArcRefreshText([]), '');
+
+  const beat1 = makeBeat(
+    1,
+    '2026-12-23T14:00:00.000Z',
+    '2026-12-23T14:45:00.000Z',
+    'Built Today Arc database migration and verified sleep-gap reset tests.'
+  );
+  const text = buildSilentMidCallArcRefreshText([beat1]);
+  assert.ok(text.includes("[TODAY'S ARC — SILENT CONTEXT REFRESH]"));
+  assert.ok(text.includes('Do NOT reply'));
+  assert.ok(text.includes('Built Today Arc database migration'));
+  assert.ok(text.length <= TODAY_ARC_SILENT_MAX_CHARS);
+});
+
+test('Commit 2: shouldTriggerMidCallArcRefresh enforces Live 1 only, Start-Call version dedup, compression dedup, and 90s cooldown', () => {
+  const beat1 = makeBeat(1, '2026-12-23T14:00:00.000Z', '2026-12-23T14:45:00.000Z');
+  const beat2 = makeBeat(2, '2026-12-23T15:00:00.000Z', '2026-12-23T15:45:00.000Z');
+  const startVersionKey = computeTodayArcVersionKey([beat1]);
+  const nowMs = Date.parse('2026-12-23T16:00:00.000Z');
+
+  const baseInput = {
+    isLive1: true,
+    isConnected: true,
+    memoryEnabled: true,
+    todayArcEnabled: true,
+    midCallRefreshEnabled: true,
+    beats: [beat1, beat2],
+    compressionEventId: 1,
+    lastRefreshedCompressionId: 0,
+    lastRefreshedVersionKey: startVersionKey,
+    lastRefreshedAtMs: null as number | null,
+    nowMs,
+  };
+
+  // Duplex 1 is strictly rejected
+  assert.equal(
+    shouldTriggerMidCallArcRefresh({ ...baseInput, isLive1: false }).reason,
+    'not_live1'
+  );
+
+  // Disabled opt-in toggle is rejected
+  assert.equal(
+    shouldTriggerMidCallArcRefresh({ ...baseInput, midCallRefreshEnabled: false }).reason,
+    'disabled'
+  );
+
+  // Empty beats rejected
+  assert.equal(
+    shouldTriggerMidCallArcRefresh({ ...baseInput, beats: [] }).reason,
+    'empty_beats'
+  );
+
+  // Start-Call seeded version key blocks wasteful re-injection when no new mid-call beat exists
+  assert.equal(
+    shouldTriggerMidCallArcRefresh({ ...baseInput, beats: [beat1] }).reason,
+    'no_new_beats'
+  );
+
+  // Once beat2 exists beyond Start Call, refresh is approved
+  const approved = shouldTriggerMidCallArcRefresh(baseInput);
+  assert.equal(approved.shouldRefresh, true);
+  assert.equal(approved.reason, 'ok');
+  assert.equal(approved.versionKey, computeTodayArcVersionKey([beat1, beat2]));
+  assert.ok(approved.estimatedTokens > 0);
+
+  // Same compression event cannot trigger twice
+  assert.equal(
+    shouldTriggerMidCallArcRefresh({
+      ...baseInput,
+      lastRefreshedCompressionId: 1,
+    }).reason,
+    'duplicate_compression'
+  );
+
+  // 90s cooldown blocks rapid subsequent compression drops even with a third beat
+  const beat3 = makeBeat(3, '2026-12-23T15:50:00.000Z', '2026-12-23T15:59:00.000Z');
+  assert.equal(
+    shouldTriggerMidCallArcRefresh({
+      ...baseInput,
+      beats: [beat1, beat2, beat3],
+      compressionEventId: 2,
+      lastRefreshedCompressionId: 1,
+      lastRefreshedVersionKey: approved.versionKey,
+      lastRefreshedAtMs: nowMs - (TODAY_ARC_MID_CALL_COOLDOWN_MS - 1000),
+    }).reason,
+    'cooldown'
+  );
+
+  // After 90s cooldown passes with new beat3 -> allowed
+  assert.equal(
+    shouldTriggerMidCallArcRefresh({
+      ...baseInput,
+      beats: [beat1, beat2, beat3],
+      compressionEventId: 2,
+      lastRefreshedCompressionId: 1,
+      lastRefreshedVersionKey: approved.versionKey,
+      lastRefreshedAtMs: nowMs - TODAY_ARC_MID_CALL_COOLDOWN_MS,
+    }).shouldRefresh,
+    true
+  );
+});
+
+test('Commit 2: isLiveCallIdleForSilentContext enforces strict idle state and 1.5s settle window', () => {
+  const nowMs = 100_000;
+  const idleBase = {
+    isConnected: true,
+    wsOpen: true,
+    modelTurnOpen: false,
+    isModelSpeaking: false,
+    isModelAudible: false,
+    isModelReasoning: false,
+    hasActiveUserTranscript: false,
+    userWasSpeakingLocally: false,
+    hasPendingReply: false,
+    hasExplicitPendingTurn: false,
+    isSearchingWeb: false,
+    lastActivityEdgeAtMs: nowMs - TODAY_ARC_SILENT_IDLE_SETTLE_MS,
+    nowMs,
+  };
+
+  assert.equal(isLiveCallIdleForSilentContext(idleBase), true);
+
+  // 1ms before 1.5s settle window expires -> still busy
+  assert.equal(
+    isLiveCallIdleForSilentContext({
+      ...idleBase,
+      lastActivityEdgeAtMs: nowMs - (TODAY_ARC_SILENT_IDLE_SETTLE_MS - 1),
+    }),
+    false
+  );
+
+  // Any active turn / audio / socket condition blocks flush
+  assert.equal(isLiveCallIdleForSilentContext({ ...idleBase, isConnected: false }), false);
+  assert.equal(isLiveCallIdleForSilentContext({ ...idleBase, wsOpen: false }), false);
+  assert.equal(isLiveCallIdleForSilentContext({ ...idleBase, modelTurnOpen: true }), false);
+  assert.equal(isLiveCallIdleForSilentContext({ ...idleBase, isModelSpeaking: true }), false);
+  assert.equal(isLiveCallIdleForSilentContext({ ...idleBase, isModelAudible: true }), false);
+  assert.equal(isLiveCallIdleForSilentContext({ ...idleBase, isModelReasoning: true }), false);
+  assert.equal(isLiveCallIdleForSilentContext({ ...idleBase, hasActiveUserTranscript: true }), false);
+  assert.equal(isLiveCallIdleForSilentContext({ ...idleBase, userWasSpeakingLocally: true }), false);
+  assert.equal(isLiveCallIdleForSilentContext({ ...idleBase, hasPendingReply: true }), false);
+  assert.equal(isLiveCallIdleForSilentContext({ ...idleBase, hasExplicitPendingTurn: true }), false);
+  assert.equal(isLiveCallIdleForSilentContext({ ...idleBase, isSearchingWeb: true }), false);
 });

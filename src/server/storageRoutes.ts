@@ -751,6 +751,9 @@ function sanitizeSyncedSettingsPatch(raw: unknown): Record<string, unknown> {
   if (typeof obj.todayArcEnabled === 'boolean') {
     patch.todayArcEnabled = obj.todayArcEnabled;
   }
+  if (typeof obj.todayArcMidCallRefreshEnabled === 'boolean') {
+    patch.todayArcMidCallRefreshEnabled = obj.todayArcMidCallRefreshEnabled;
+  }
   if (typeof obj.aiVolume === 'number' && Number.isFinite(obj.aiVolume)) {
     patch.aiVolume = clampAiVolume(obj.aiVolume, AI_VOLUME_DEFAULT);
   }
@@ -4365,6 +4368,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             typeof rawSettings.todayArcEnabled === 'boolean'
               ? rawSettings.todayArcEnabled
               : true,
+          todayArcMidCallRefreshEnabled:
+            typeof rawSettings.todayArcMidCallRefreshEnabled === 'boolean'
+              ? rawSettings.todayArcMidCallRefreshEnabled
+              : false,
           aiVolume: clampAiVolume(rawSettings.aiVolume, AI_VOLUME_DEFAULT),
           activePersonaId:
             typeof rawSettings.activePersonaId === 'string' ? rawSettings.activePersonaId : null,
@@ -4520,6 +4527,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             typeof mergedSettings.todayArcEnabled === 'boolean'
               ? mergedSettings.todayArcEnabled
               : true,
+          todayArcMidCallRefreshEnabled:
+            typeof mergedSettings.todayArcMidCallRefreshEnabled === 'boolean'
+              ? mergedSettings.todayArcMidCallRefreshEnabled
+              : false,
           aiVolume: clampAiVolume(mergedSettings.aiVolume, AI_VOLUME_DEFAULT),
           activePersonaId:
             typeof mergedSettings.activePersonaId === 'string'
@@ -5403,8 +5414,13 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const body =
         req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
       const trigger: TodayArcCheckpointTrigger =
-        body.trigger === 'mid_call' ? 'mid_call' : 'call_end';
-      const isMidCall = body.isMidCall === true || trigger === 'mid_call';
+        body.trigger === 'mid_call'
+          ? 'mid_call'
+          : body.trigger === 'compression'
+            ? 'compression'
+            : 'call_end';
+      const isMidCall =
+        body.isMidCall === true || trigger === 'mid_call' || trigger === 'compression';
       const callStartedAtIso = sanitizeCreatedAtInput(body.callStartedAt);
       const clientCustomApiKey =
         typeof body.customApiKey === 'string' ? body.customApiKey.trim().slice(0, 256) : '';

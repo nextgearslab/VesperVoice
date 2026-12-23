@@ -3,14 +3,26 @@ import type { CaptionEntry } from './captions.ts';
 
 export const TODAY_ARC_SLEEP_GAP_MS = 5 * 60 * 60 * 1000;
 export const TODAY_ARC_MID_CALL_TURN_THRESHOLD = 55;
+export const TODAY_ARC_COMPRESSION_MIN_TURNS = 15;
 export const TODAY_ARC_CALL_END_MIN_TURNS = 8;
 export const TODAY_ARC_MAX_BEATS = 8;
 export const TODAY_ARC_COMPACT_OLDEST_COUNT = 3;
 export const TODAY_ARC_MAX_BEAT_CHARS = 220;
 export const TODAY_ARC_MAX_BLOCK_CHARS = 1600;
 export const TODAY_ARC_MAX_CHECKPOINT_FETCH_ROWS = 120;
+export const TODAY_ARC_SILENT_IDLE_SETTLE_MS = 1500;
+export const TODAY_ARC_MID_CALL_COOLDOWN_MS = 90_000;
+export const TODAY_ARC_SILENT_QUEUE_EXPIRE_MS = 45_000;
+export const TODAY_ARC_SILENT_MAX_CHARS = 2500;
 
-export type TodayArcCheckpointTrigger = 'mid_call' | 'call_end';
+export type TodayArcCheckpointTrigger = 'mid_call' | 'compression' | 'call_end';
+
+export interface TodayArcMidCallRefreshStatus {
+  status: 'idle' | 'queued' | 'sent' | 'deferred';
+  refreshedAtMs: number | null;
+  beatsCount: number;
+  estimatedTokens: number;
+}
 
 export interface TodayArcBeat {
   id: string;
@@ -500,9 +512,9 @@ export function countUnsummarizedTodayArcTurns(
 }
 
 export function getTodayArcMinTurnsForTrigger(trigger: TodayArcCheckpointTrigger): number {
-  return trigger === 'mid_call'
-    ? TODAY_ARC_MID_CALL_TURN_THRESHOLD
-    : TODAY_ARC_CALL_END_MIN_TURNS;
+  if (trigger === 'mid_call') return TODAY_ARC_MID_CALL_TURN_THRESHOLD;
+  if (trigger === 'compression') return TODAY_ARC_COMPRESSION_MIN_TURNS;
+  return TODAY_ARC_CALL_END_MIN_TURNS;
 }
 
 export function shouldTriggerTodayArcCheckpoint(input: {
@@ -664,4 +676,188 @@ export function parseTodayArcCheckpointPayload(rawText: string): ParsedTodayArcC
     beatSummary,
     compactedEarlySummary,
   };
+}
+
+/**
+ * Produces a stable version fingerprint for a list of active Today's Arc beats so Live 1
+ * mid-call refreshes fire ONLY when genuinely new beats exist beyond what Start Call (or the
+ * previous refresh) already loaded.
+ */
+export function computeTodayArcVersionKey(beats: ReadonlyArray<TodayArcBeat> | null | undefined): string {
+  if (!Array.isArray(beats) || beats.length === 0) return '';
+  return beats.map((b) => b.id).join('|');
+}
+
+/**
+ * Wraps active Today's Arc beats into a compact, silent-background `clientContent` note
+ * for Live 1 post-compression re-anchoring (`turnComplete: false`).
+ * Returns `""` when no beats exist.
+ */
+export function buildSilentMidCallArcRefreshText(
+  beats: ReadonlyArray<TodayArcBeat> | null | undefined,
+  maxChars = TODAY_ARC_SILENT_MAX_CHARS
+): string {
+  if (!Array.isArray(beats) || beats.length === 0) return '';
+  const header = `[TODAY'S ARC — SILENT CONTEXT REFRESH]\nEarlier parts of our conversation today were trimmed from the live sliding window. Absorb this timeline silently as quiet background context only. Do NOT reply, greet, announce, or acknowledge this note — stay completely silent until the user speaks.`;
+  const safeMax = Math.max(header.length + 120, Math.min(TODAY_ARC_SILENT_MAX_CHARS, Math.floor(maxChars)));
+  const remainingBudget = Math.max(100, safeMax - header.length - 1);
+  const lines = formatTodayArcPromptLines(beats, Math.min(TODAY_ARC_MAX_BLOCK_CHARS, remainingBudget));
+  if (lines.length === 0) return '';
+  return `${header}\n${lines.join('\n')}`.slice(0, safeMax);
+}
+
+export interface ShouldTriggerMidCallArcRefreshInput {
+  isLive1: boolean;
+  isConnected: boolean;
+  memoryEnabled: boolean;
+  todayArcEnabled: boolean;
+  midCallRefreshEnabled: boolean;
+  beats: ReadonlyArray<TodayArcBeat> | null | undefined;
+  compressionEventId: number;
+  lastRefreshedCompressionId: number;
+  lastRefreshedVersionKey: string;
+  lastRefreshedAtMs: number | null;
+  nowMs: number;
+  cooldownMs?: number;
+}
+
+export interface ShouldTriggerMidCallArcRefreshResult {
+  shouldRefresh: boolean;
+  reason:
+    | 'ok'
+    | 'not_live1'
+    | 'not_connected'
+    | 'disabled'
+    | 'empty_beats'
+    | 'duplicate_compression'
+    | 'no_new_beats'
+    | 'cooldown';
+  versionKey: string;
+  estimatedTokens: number;
+}
+
+/**
+ * Pure throttle & staleness guard for Live 1 mid-call compression re-anchor:
+ * - Strictly Live 1 only (never Duplex 1).
+ * - At most once per compression drop (`compressionEventId > lastRefreshedCompressionId`).
+ * - Only when genuinely new beats exist (`versionKey !== lastRefreshedVersionKey`), avoiding
+ *   wasteful re-injection when `systemInstruction` already holds the exact Start Call beats.
+ * - Enforces a minimum 90s cooldown between refreshes.
+ */
+export function shouldTriggerMidCallArcRefresh(
+  input: ShouldTriggerMidCallArcRefreshInput
+): ShouldTriggerMidCallArcRefreshResult {
+  if (!input.isLive1) {
+    return { shouldRefresh: false, reason: 'not_live1', versionKey: '', estimatedTokens: 0 };
+  }
+  if (!input.isConnected) {
+    return { shouldRefresh: false, reason: 'not_connected', versionKey: '', estimatedTokens: 0 };
+  }
+  if (!input.memoryEnabled || !input.todayArcEnabled || !input.midCallRefreshEnabled) {
+    return { shouldRefresh: false, reason: 'disabled', versionKey: '', estimatedTokens: 0 };
+  }
+  const beats = Array.isArray(input.beats) ? input.beats : [];
+  if (beats.length === 0) {
+    return { shouldRefresh: false, reason: 'empty_beats', versionKey: '', estimatedTokens: 0 };
+  }
+  if (
+    !Number.isFinite(input.compressionEventId) ||
+    input.compressionEventId <= input.lastRefreshedCompressionId
+  ) {
+    return {
+      shouldRefresh: false,
+      reason: 'duplicate_compression',
+      versionKey: computeTodayArcVersionKey(beats),
+      estimatedTokens: 0,
+    };
+  }
+
+  const versionKey = computeTodayArcVersionKey(beats);
+  if (!versionKey || versionKey === input.lastRefreshedVersionKey) {
+    return {
+      shouldRefresh: false,
+      reason: 'no_new_beats',
+      versionKey,
+      estimatedTokens: 0,
+    };
+  }
+
+  const cooldownMs =
+    typeof input.cooldownMs === 'number' && Number.isFinite(input.cooldownMs) && input.cooldownMs >= 0
+      ? input.cooldownMs
+      : TODAY_ARC_MID_CALL_COOLDOWN_MS;
+  if (
+    input.lastRefreshedAtMs !== null &&
+    Number.isFinite(input.lastRefreshedAtMs) &&
+    input.nowMs - input.lastRefreshedAtMs < cooldownMs
+  ) {
+    return {
+      shouldRefresh: false,
+      reason: 'cooldown',
+      versionKey,
+      estimatedTokens: 0,
+    };
+  }
+
+  const text = buildSilentMidCallArcRefreshText(beats);
+  const estimatedTokens = text ? Math.ceil(text.length / 4) : 0;
+  return {
+    shouldRefresh: text.length > 0,
+    reason: text.length > 0 ? 'ok' : 'empty_beats',
+    versionKey,
+    estimatedTokens,
+  };
+}
+
+export interface LiveCallIdleForSilentContextInput {
+  isConnected: boolean;
+  wsOpen: boolean;
+  modelTurnOpen: boolean;
+  isModelSpeaking: boolean;
+  isModelAudible: boolean;
+  isModelReasoning: boolean;
+  hasActiveUserTranscript: boolean;
+  userWasSpeakingLocally: boolean;
+  hasPendingReply: boolean;
+  hasExplicitPendingTurn: boolean;
+  isSearchingWeb: boolean;
+  lastActivityEdgeAtMs: number | null;
+  nowMs: number;
+  settleMs?: number;
+}
+
+/**
+ * Pure idle-safety gate for flushing a queued `silent_context` (`turnComplete: false`) frame
+ * on Live 1: requires an open connected socket, zero active speech/reasoning/reply/search
+ * activity, and a quiet 1.5s settle window after the last turn or speech edge.
+ */
+export function isLiveCallIdleForSilentContext(input: LiveCallIdleForSilentContextInput): boolean {
+  if (!input.isConnected || !input.wsOpen) return false;
+  if (
+    input.modelTurnOpen ||
+    input.isModelSpeaking ||
+    input.isModelAudible ||
+    input.isModelReasoning ||
+    input.hasActiveUserTranscript ||
+    input.userWasSpeakingLocally ||
+    input.hasPendingReply ||
+    input.hasExplicitPendingTurn ||
+    input.isSearchingWeb
+  ) {
+    return false;
+  }
+
+  const settleMs =
+    typeof input.settleMs === 'number' && Number.isFinite(input.settleMs) && input.settleMs >= 0
+      ? input.settleMs
+      : TODAY_ARC_SILENT_IDLE_SETTLE_MS;
+  if (
+    input.lastActivityEdgeAtMs !== null &&
+    Number.isFinite(input.lastActivityEdgeAtMs) &&
+    input.nowMs - input.lastActivityEdgeAtMs < settleMs
+  ) {
+    return false;
+  }
+
+  return true;
 }

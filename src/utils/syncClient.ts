@@ -94,6 +94,7 @@ export interface SyncedUserSettings {
   callChimesEnabled: boolean;
   alwaysShowTelemetry?: boolean;
   todayArcEnabled?: boolean;
+  todayArcMidCallRefreshEnabled?: boolean;
   aiVolume: number;
   activePersonaId: string | null;
   userAvatarType?: UserAvatarType;

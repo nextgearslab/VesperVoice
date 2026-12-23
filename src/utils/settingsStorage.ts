@@ -31,6 +31,7 @@ export interface VoiceSettings {
   callChimesEnabled?: boolean;
   alwaysShowTelemetry?: boolean;
   todayArcEnabled?: boolean;
+  todayArcMidCallRefreshEnabled?: boolean;
   snowfallEnabled?: boolean;
   muteKeepaliveEnabled?: boolean;
   aiVolume?: number;
@@ -67,6 +68,7 @@ export function getDefaultVoiceSettings(): VoiceSettings {
     callChimesEnabled: true,
     alwaysShowTelemetry: false,
     todayArcEnabled: true,
+    todayArcMidCallRefreshEnabled: false,
     snowfallEnabled: true,
     muteKeepaliveEnabled: true,
     aiVolume: 1,
@@ -118,6 +120,10 @@ export function loadVoiceSettings(storage?: StorageLike | null): VoiceSettings {
         typeof parsed.alwaysShowTelemetry === 'boolean' ? parsed.alwaysShowTelemetry : false,
       todayArcEnabled:
         typeof parsed.todayArcEnabled === 'boolean' ? parsed.todayArcEnabled : true,
+      todayArcMidCallRefreshEnabled:
+        typeof parsed.todayArcMidCallRefreshEnabled === 'boolean'
+          ? parsed.todayArcMidCallRefreshEnabled
+          : false,
       snowfallEnabled:
         typeof parsed.snowfallEnabled === 'boolean' ? parsed.snowfallEnabled : true,
       muteKeepaliveEnabled:
@@ -184,6 +190,10 @@ export function saveVoiceSettings(
       settings.todayArcEnabled !== undefined
         ? Boolean(settings.todayArcEnabled)
         : (existing.todayArcEnabled ?? true),
+    todayArcMidCallRefreshEnabled:
+      settings.todayArcMidCallRefreshEnabled !== undefined
+        ? Boolean(settings.todayArcMidCallRefreshEnabled)
+        : (existing.todayArcMidCallRefreshEnabled ?? false),
     snowfallEnabled:
       settings.snowfallEnabled !== undefined
         ? Boolean(settings.snowfallEnabled)
