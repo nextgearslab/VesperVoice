@@ -49,7 +49,7 @@ test('default, starter, and library persona prompts use positive identity, clean
     assert.match(prompt, /Spoken English:/i);
     assert.match(prompt, /Interruptions:/i);
     assert.match(prompt, /How can I help/i);
-    assert.match(prompt, /PG-13/i);
+    assert.doesNotMatch(prompt, /PG-13/i);
   }
 
   for (const starter of STARTER_PERSONA_TEMPLATES) {
@@ -85,7 +85,8 @@ test('PERSONA_LIBRARY_TEMPLATES provides all 6 distinct voice-optimized template
     assert.match(tpl.systemInstruction, /Direct answers:/i);
     assert.match(tpl.systemInstruction, /Interruptions:/i);
     assert.match(tpl.systemInstruction, /How can I help/i);
-    assert.match(tpl.systemInstruction, /PG-13/i);
+    assert.doesNotMatch(tpl.tagline, /PG-13/i);
+    assert.doesNotMatch(tpl.systemInstruction, /PG-13/i);
   }
 
   // Tech & PC Co-Pilot demonstrates role-aware step-by-step guidance
@@ -114,7 +115,7 @@ test('persona generator defaults to gemini-3.8-flash with role-aware, positive-i
   assert.match(prompt, /natural pushback/i);
   assert.match(prompt, /Interruptions:/i);
   assert.match(prompt, /How can I help/i);
-  assert.match(prompt, /PG-13/i);
+  assert.doesNotMatch(prompt, /PG-13/i);
 
   for (const voice of GEMINI_LIVE_VOICES) {
     assert.equal(prompt.includes(voice.id), true, `Missing voice ${voice.id}`);
@@ -142,7 +143,7 @@ test('buildOllamaPersonaGeneratorMessages includes role-aware rules, clean JSON 
   assert.match(sys, /70%/);
   assert.match(sys, /Example natural spoken-style JSON output/i);
   assert.match(sys, /How can I help/i);
-  assert.match(sys, /PG-13/i);
+  assert.doesNotMatch(sys, /PG-13/i);
 
   // Embedded example JSON must parse cleanly with real section line breaks and zero negative priming
   const exampleMarker = 'Example natural spoken-style JSON output:\n';
