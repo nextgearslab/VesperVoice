@@ -61,6 +61,7 @@ import {
   shouldPauseAutoScrollOnScroll,
   shouldResumeAutoScrollOnScroll,
   shouldToggleCaptionActionsOnBubbleTap,
+  splitCaptionBlocks,
   splitTextByHighlightQuery,
   stripInlineFormatting,
   toggleCaptionActionReveal,
@@ -108,6 +109,13 @@ import { canSubmitComposerMessage } from '../utils/textChat';
 import type { ComposerChannelMode } from '../utils/textChat';
 import { formatTextChatModelLabel } from '../utils/textChatCascade';
 import { getComposerSlashCommandHints } from '../utils/composerCommands';
+import {
+  deleteComposerDraft,
+  loadComposerDrafts,
+  saveComposerDrafts,
+  setComposerDraft,
+} from '../utils/composerDrafts';
+import type { ComposerDraftMap } from '../utils/composerDrafts';
 import { hexToRgba } from '../utils/visualizerMath';
 import { PersonaAvatar } from './PersonaAvatar';
 import { TranscriptImageLightbox } from './TranscriptImageLightbox';
@@ -173,9 +181,22 @@ function isInteractiveCaptionTarget(target: EventTarget | null): boolean {
   if (!el) return false;
   return Boolean(
     el.closest(
-      'a, button, input, textarea, select, [role="button"], [data-caption-action-controls="true"]'
+      'a, button, input, textarea, select, pre, [role="button"], [data-caption-action-controls="true"]'
     )
   );
+}
+
+function resizeComposerTextarea(el: HTMLTextAreaElement | null): void {
+  if (!el) return;
+  el.style.height = 'auto';
+  const isDesktop =
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(min-width: 640px)').matches
+      : true;
+  const maxPx = isDesktop ? 160 : 120;
+  const nextHeight = Math.min(el.scrollHeight, maxPx);
+  el.style.height = `${Math.max(24, nextHeight)}px`;
+  el.style.overflowY = el.scrollHeight > maxPx ? 'auto' : 'hidden';
 }
 
 function hasActiveWindowTextSelection(): boolean {
@@ -549,6 +570,7 @@ interface LiveCaptionsProps {
   onClearStagedRecall?: () => void;
   showComposerSwitchCall?: boolean;
   failedDraftRestore?: { personaId: string; text: string; seq: number } | null;
+  draftClearSignal?: { personaId: string; seq: number } | null;
   otherCallPersonaName?: string | null;
   onStartCall?: () => void;
   onConfirmSwitchCall?: () => void;
@@ -705,6 +727,7 @@ export const LiveCaptions = memo(function LiveCaptions({
   onClearStagedRecall,
   showComposerSwitchCall = true,
   failedDraftRestore = null,
+  draftClearSignal = null,
   otherCallPersonaName = null,
   onStartCall,
   onConfirmSwitchCall,
@@ -735,10 +758,11 @@ export const LiveCaptions = memo(function LiveCaptions({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const contentWrapperRef = useRef<HTMLDivElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
-  const composerInputRef = useRef<HTMLInputElement | null>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const resetMenuContainerRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const codeCopyTimerRef = useRef<number | null>(null);
   const scrollRafRef = useRef<number | null>(null);
   const lastScrollTopRef = useRef<number>(0);
   const programmaticScrollUntilRef = useRef<number>(0);
@@ -764,10 +788,34 @@ export const LiveCaptions = memo(function LiveCaptions({
   const [resetMenuOpen, setResetMenuOpen] = useState(false);
   const [confirmingReset, setConfirmingReset] = useState<'clear_chat' | 'full_reset' | null>(null);
   const [confirmingSwitchCall, setConfirmingSwitchCall] = useState(false);
-  const [draftText, setDraftText] = useState('');
-  const [draftCaretIndex, setDraftCaretIndex] = useState(0);
+  const [draftByPersona, setDraftByPersona] = useState<ComposerDraftMap>(() => loadComposerDrafts());
+  const draftByPersonaRef = useRef<ComposerDraftMap>(draftByPersona);
+  draftByPersonaRef.current = draftByPersona;
+  const didMountDraftSyncRef = useRef(false);
+  const draftText = draftByPersona[persona.id] ?? '';
+  const updateDraftForPersona = useCallback(
+    (targetPersonaId: string, updater: string | ((curr: string) => string)) => {
+      setDraftByPersona((prev) => {
+        const curr = prev[targetPersonaId] ?? '';
+        const nextVal = typeof updater === 'function' ? updater(curr) : updater;
+        return setComposerDraft(prev, targetPersonaId, nextVal);
+      });
+    },
+    []
+  );
+  const clearDraftForPersona = useCallback((targetPersonaId: string) => {
+    setDraftByPersona((prev) => deleteComposerDraft(prev, targetPersonaId));
+  }, []);
+  const setDraftText = useCallback(
+    (updater: string | ((curr: string) => string)) => {
+      updateDraftForPersona(persona.id, updater);
+    },
+    [persona.id, updateDraftForPersona]
+  );
+  const [draftCaretIndex, setDraftCaretIndex] = useState(() => (draftByPersona[persona.id] ?? '').length);
   const [mentionSelectedIndex, setMentionSelectedIndex] = useState(0);
   const [dismissedMentionKey, setDismissedMentionKey] = useState<string | null>(null);
+  const [copiedCodeKey, setCopiedCodeKey] = useState<string | null>(null);
   const [expandedRecallIds, setExpandedRecallIds] = useState<Set<string>>(() => new Set());
   const [isStagedRecallExpanded, setIsStagedRecallExpanded] = useState(false);
   const toggleExpandedRecall = useCallback((entryId: string) => {
@@ -1144,6 +1192,9 @@ export const LiveCaptions = memo(function LiveCaptions({
     setLightboxImage(null);
     setOpenTurnInfoCaptionId(null);
     setCaptionActionState(dismissCaptionActions());
+    setDraftCaretIndex((draftByPersonaRef.current[persona.id] ?? '').length);
+    setMentionSelectedIndex(0);
+    setDismissedMentionKey(null);
     bubblePointerDownRef.current = null;
     pendingPrependAnchorRef.current = null;
     // When switching personas (without an active jump target), snap cleanly to latest captions
@@ -1390,6 +1441,9 @@ export const LiveCaptions = memo(function LiveCaptions({
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
+      if (codeCopyTimerRef.current !== null) {
+        window.clearTimeout(codeCopyTimerRef.current);
+      }
       if (scrollRafRef.current !== null) {
         window.cancelAnimationFrame(scrollRafRef.current);
       }
@@ -1398,6 +1452,34 @@ export const LiveCaptions = memo(function LiveCaptions({
       }
       remoteSearchAbortRef.current?.abort();
     };
+  }, []);
+
+  const handleCopyCodeBlock = useCallback(async (blockKey: string, codeText: string) => {
+    if (!codeText) return;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(codeText);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = codeText;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedCodeKey(blockKey);
+      if (codeCopyTimerRef.current !== null) {
+        window.clearTimeout(codeCopyTimerRef.current);
+      }
+      codeCopyTimerRef.current = window.setTimeout(() => {
+        setCopiedCodeKey((prev) => (prev === blockKey ? null : prev));
+        codeCopyTimerRef.current = null;
+      }, 1500);
+    } catch {
+      // Ignore clipboard permission errors cleanly
+    }
   }, []);
 
   const handleCopyCaption = async (entry: CaptionEntry) => {
@@ -1578,11 +1660,46 @@ export const LiveCaptions = memo(function LiveCaptions({
     prevStagedRecallAtRef.current = nextStagedAt;
   }, [canCompose, stagedRecall?.stagedAt]);
 
+  // Persist sanitized drafts to localStorage (omitting whitespace-only entries without mutating React state)
+  useEffect(() => {
+    if (!didMountDraftSyncRef.current) {
+      didMountDraftSyncRef.current = true;
+      return;
+    }
+    saveComposerDrafts(draftByPersona);
+  }, [draftByPersona]);
+
+  // Clear in-memory draft when App resets/clears/deletes a persona (including non-active or locked personas)
+  useEffect(() => {
+    if (!draftClearSignal) return;
+    clearDraftForPersona(draftClearSignal.personaId);
+    if (draftClearSignal.personaId === persona.id) {
+      setDraftCaretIndex(0);
+      setMentionSelectedIndex(0);
+      setDismissedMentionKey(null);
+    }
+  }, [clearDraftForPersona, draftClearSignal, persona.id]);
+
+  // Auto-resize multi-line composer textarea cleanly up to mobile/desktop caps
+  useLayoutEffect(() => {
+    if (!canCompose || isDuplexLocked) return;
+    resizeComposerTextarea(composerInputRef.current);
+  }, [canCompose, draftText, isDuplexLocked, persona.id]);
+
+  useEffect(() => {
+    if (!canCompose || isDuplexLocked) return;
+    const onResize = () => resizeComposerTextarea(composerInputRef.current);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [canCompose, isDuplexLocked]);
+
   // Restore failed off-call DM text draft if the user hasn't typed a replacement yet
   useEffect(() => {
     if (!failedDraftRestore || failedDraftRestore.personaId !== persona.id) return;
-    setDraftText((curr) => (curr.trim().length > 0 ? curr : failedDraftRestore.text));
-  }, [failedDraftRestore, persona.id]);
+    updateDraftForPersona(failedDraftRestore.personaId, (curr) =>
+      curr.trim().length > 0 ? curr : failedDraftRestore.text
+    );
+  }, [failedDraftRestore, persona.id, updateDraftForPersona]);
 
   // Restore exact viewport scroll position synchronously before paint when older messages prepend
   useLayoutEffect(() => {
@@ -1779,13 +1896,16 @@ export const LiveCaptions = memo(function LiveCaptions({
     [activeMentionTrigger, draftText]
   );
 
-  const handleSubmitText = (event: React.FormEvent) => {
-    event.preventDefault();
+  const handleSubmitText = (event?: React.FormEvent) => {
+    event?.preventDefault();
     if (!canSubmit) return;
     if (onSendText(draftText)) {
-      setDraftText('');
+      clearDraftForPersona(persona.id);
       setDraftCaretIndex(0);
       setDismissedMentionKey(null);
+      window.requestAnimationFrame(() => {
+        resizeComposerTextarea(composerInputRef.current);
+      });
     }
   };
 
@@ -3200,18 +3320,122 @@ export const LiveCaptions = memo(function LiveCaptions({
                           <span className="text-xs text-[#6D717A]">— cut off</span>
                         )}
                       </div>
-                      <p className="mt-1 break-words [overflow-wrap:anywhere] text-[15px] leading-relaxed text-[#DBDEE1]">
-                        {tokenizeInlineFormattingWithHighlight(
-                          entry.text,
-                          isFiltering ? trimmedSearch : ''
-                        ).map((token, tokenIdx) => renderHighlightedSegments(token, tokenIdx))}
-                        {!entry.isFinal && (
-                          <span
-                            aria-hidden="true"
-                            className="ml-1 inline-block h-3.5 w-1.5 align-middle bg-[#5865F2]/80"
-                          />
-                        )}
-                      </p>
+                      <div className="mt-1 space-y-1.5 text-[15px] leading-relaxed text-[#DBDEE1]">
+                        {(() => {
+                          const blocks = splitCaptionBlocks(entry.text);
+                          const highlightQuery = isFiltering ? trimmedSearch : '';
+                          if (blocks.length === 0) {
+                            return !entry.isFinal ? (
+                              <span
+                                aria-hidden="true"
+                                className="inline-block h-3.5 w-1.5 align-middle bg-[#5865F2]/80"
+                              />
+                            ) : null;
+                          }
+                          return blocks.map((block, blockIdx) => {
+                            const isLastBlock = blockIdx === blocks.length - 1;
+                            if (block.type === 'code') {
+                              const blockKey = `${entry.id}:${blockIdx}`;
+                              const isBlockCopied = copiedCodeKey === blockKey;
+                              return (
+                                <div
+                                  key={blockKey}
+                                  data-testid={`caption-code-block-${entry.id}-${blockIdx}`}
+                                  className="my-2 max-w-full overflow-hidden rounded-xl border border-white/[0.08] bg-[#0B0C0F]"
+                                >
+                                  <div className="flex items-center justify-between gap-2 border-b border-white/[0.06] bg-white/[0.03] px-3 py-1.5 text-[11px]">
+                                    <div className="flex min-w-0 items-center gap-2">
+                                      <span className="truncate font-mono font-medium text-[#9EA6C8]">
+                                        {block.language || 'code'}
+                                      </span>
+                                      {!block.isClosed && (
+                                        <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10px] text-[#8B909A]">
+                                          <span
+                                            aria-hidden="true"
+                                            className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#5865F2]"
+                                          />
+                                          <span>streaming</span>
+                                        </span>
+                                      )}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={(event) => {
+                                        event.stopPropagation();
+                                        void handleCopyCodeBlock(blockKey, block.code);
+                                      }}
+                                      data-testid={`copy-code-block-${entry.id}-${blockIdx}`}
+                                      aria-label={
+                                        isBlockCopied ? 'Copied code block' : 'Copy code block'
+                                      }
+                                      className={`inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 font-sans text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
+                                        isBlockCopied
+                                          ? 'bg-[#182B20] text-[#57F287]'
+                                          : 'text-[#8B909A] hover:bg-white/[0.08] hover:text-[#F2F3F5]'
+                                      }`}
+                                    >
+                                      {isBlockCopied ? (
+                                        <>
+                                          <Check className="h-3 w-3" aria-hidden="true" />
+                                          <span>Copied</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Copy className="h-3 w-3" aria-hidden="true" />
+                                          <span>Copy</span>
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                  <pre className="max-w-full overflow-x-auto px-3 py-2.5 font-mono text-[12.5px] leading-relaxed text-[#E3E7F0]">
+                                    <code>
+                                      {highlightQuery
+                                        ? splitTextByHighlightQuery(block.code, highlightQuery).map(
+                                            (seg, segIdx) =>
+                                              seg.matched ? (
+                                                <mark
+                                                  key={segIdx}
+                                                  className="rounded bg-[#5865F2]/40 px-0.5 text-white"
+                                                >
+                                                  {seg.text}
+                                                </mark>
+                                              ) : (
+                                                <span key={segIdx}>{seg.text}</span>
+                                              )
+                                          )
+                                        : block.code}
+                                      {isLastBlock && !entry.isFinal && (
+                                        <span
+                                          aria-hidden="true"
+                                          className="ml-1 inline-block h-3.5 w-1.5 align-middle bg-[#5865F2]/80"
+                                        />
+                                      )}
+                                    </code>
+                                  </pre>
+                                </div>
+                              );
+                            }
+
+                            return (
+                              <div
+                                key={`${entry.id}-text-${blockIdx}`}
+                                className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
+                              >
+                                {tokenizeInlineFormattingWithHighlight(
+                                  block.text,
+                                  highlightQuery
+                                ).map((token, tokenIdx) => renderHighlightedSegments(token, tokenIdx))}
+                                {isLastBlock && !entry.isFinal && (
+                                  <span
+                                    aria-hidden="true"
+                                    className="ml-1 inline-block h-3.5 w-1.5 align-middle bg-[#5865F2]/80"
+                                  />
+                                )}
+                              </div>
+                            );
+                          });
+                        })()}
+                      </div>
                       {safeLinkPreview && (
                         <a
                           href={safeLinkPreview.finalUrl}
@@ -3922,7 +4146,7 @@ export const LiveCaptions = memo(function LiveCaptions({
                 ) : (
                   <form
                     onSubmit={handleSubmitText}
-                    className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2"
+                    className="flex min-w-0 flex-1 items-end gap-1.5 sm:gap-2"
                   >
                     <input
                       ref={imageInputRef}
@@ -3949,10 +4173,15 @@ export const LiveCaptions = memo(function LiveCaptions({
                       <ImagePlus className="h-4 w-4" aria-hidden="true" />
                     </button>
 
-                    <input
+                    <textarea
                       ref={composerInputRef}
-                      type="text"
+                      rows={1}
                       value={draftText}
+                      autoComplete="off"
+                      data-lpignore="true"
+                      data-1p-ignore="true"
+                      data-bwignore="true"
+                      data-form-type="other"
                       role={allowMentionAutocomplete ? 'combobox' : undefined}
                       aria-autocomplete={allowMentionAutocomplete ? 'list' : undefined}
                       aria-expanded={allowMentionAutocomplete ? isMentionPopupOpen : undefined}
@@ -3978,6 +4207,8 @@ export const LiveCaptions = memo(function LiveCaptions({
                         if (
                           e.key === 'ArrowLeft' ||
                           e.key === 'ArrowRight' ||
+                          e.key === 'ArrowUp' ||
+                          e.key === 'ArrowDown' ||
                           e.key === 'Home' ||
                           e.key === 'End'
                         ) {
@@ -3986,7 +4217,10 @@ export const LiveCaptions = memo(function LiveCaptions({
                         }
                       }}
                       onKeyDown={(e) => {
-                        if (isMentionPopupOpen) {
+                        const isImeComposing =
+                          e.nativeEvent.isComposing || e.keyCode === 229;
+
+                        if (isMentionPopupOpen && !isImeComposing) {
                           if (e.key === 'ArrowDown') {
                             e.preventDefault();
                             setMentionSelectedIndex(
@@ -4020,6 +4254,7 @@ export const LiveCaptions = memo(function LiveCaptions({
                         }
 
                         if (
+                          !isImeComposing &&
                           e.key === 'Tab' &&
                           slashHints.length > 0 &&
                           !draftText.trimStart().includes(' ')
@@ -4028,6 +4263,16 @@ export const LiveCaptions = memo(function LiveCaptions({
                           const next = slashHints[0].insertText;
                           setDraftText(next);
                           setDraftCaretIndex(next.length);
+                          return;
+                        }
+
+                        if (
+                          e.key === 'Enter' &&
+                          !e.shiftKey &&
+                          !isImeComposing
+                        ) {
+                          e.preventDefault();
+                          handleSubmitText();
                         }
                       }}
                       disabled={!canCompose}
@@ -4049,7 +4294,8 @@ export const LiveCaptions = memo(function LiveCaptions({
                           ? `Send text message to ${personaName}`
                           : 'Send text message to voice call'
                       }
-                      className="min-w-0 flex-1 bg-transparent text-sm text-[#F2F3F5] placeholder-[#6E737E] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+                      data-testid="composer-textarea"
+                      className="min-h-[32px] max-h-[120px] min-w-0 flex-1 resize-none overflow-y-hidden bg-transparent py-1.5 text-sm leading-5 text-[#F2F3F5] placeholder-[#6E737E] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60 sm:max-h-[160px]"
                     />
 
                     {canCompose && (

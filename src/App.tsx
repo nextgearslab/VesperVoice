@@ -210,6 +210,7 @@ import {
 import { formatTextChatModelLabel } from './utils/textChatCascade';
 import { buildLocalInboundBlock, buildLocalOutboundBlock } from './utils/cameoContinuity';
 import { parseComposerSlashCommand } from './utils/composerCommands';
+import { removeComposerDraft } from './utils/composerDrafts';
 import {
   formatPersonaMarkdownExport,
   sanitizeMarkdownExportFilename,
@@ -561,6 +562,16 @@ export default function App() {
     text: string;
     seq: number;
   } | null>(null);
+  const [draftClearSignal, setDraftClearSignal] = useState<{
+    personaId: string;
+    seq: number;
+  } | null>(null);
+  const draftClearSeqRef = useRef(0);
+  const notifyClearComposerDraft = useCallback((personaId: string) => {
+    removeComposerDraft(personaId);
+    draftClearSeqRef.current += 1;
+    setDraftClearSignal({ personaId, seq: draftClearSeqRef.current });
+  }, []);
   const resetGenerationByPersonaRef = useRef<Map<string, number>>(new Map());
   const postCallConsolidationTimersRef = useRef<Map<string, number>>(new Map());
   const callStartSnapshotRef = useRef<{
@@ -2985,6 +2996,7 @@ export default function App() {
           setJumpHighlight(null);
         }
         textDmTurnsSinceConsolidationRef.current.delete(id);
+        notifyClearComposerDraft(id);
         setVisionHistoryByPersona((prev) => clearVisionHistoryForPersona(prev, id));
         setStagedTextChatImageByPersona((prev) => {
           if (!(id in prev)) return prev;
@@ -3489,6 +3501,7 @@ export default function App() {
       }
       suppressConsolidationAndEndCallForReset(personaId);
       textDmTurnsSinceConsolidationRef.current.delete(personaId);
+      notifyClearComposerDraft(personaId);
       setStagedTextChatImageByPersona((prev) =>
         prev[personaId] ? { ...prev, [personaId]: null } : prev
       );
@@ -3540,6 +3553,7 @@ export default function App() {
       }
       const resetGen = suppressConsolidationAndEndCallForReset(personaId);
       textDmTurnsSinceConsolidationRef.current.delete(personaId);
+      notifyClearComposerDraft(personaId);
       setStagedTextChatImageByPersona((prev) =>
         prev[personaId] ? { ...prev, [personaId]: null } : prev
       );
@@ -6630,6 +6644,7 @@ export default function App() {
                 onClearStagedRecall={handleClearActiveStagedRecall}
                 showComposerSwitchCall={!isEmptyChat}
                 failedDraftRestore={failedDraftRestore}
+                draftClearSignal={draftClearSignal}
                 otherCallPersonaName={isBrowsingOtherDuringCall ? resolvedCallPersona.name : null}
                 onStartCall={handleStartActiveCall}
                 onConfirmSwitchCall={handleConfirmActiveSwitchCall}

@@ -15,6 +15,8 @@ import {
   isDividerEntry,
   requestCaptionDeleteConfirm,
   shouldToggleCaptionActionsOnBubbleTap,
+  splitCaptionBlocks,
+  splitTextByHighlightQuery,
   toggleCaptionActionReveal,
 } from './captions.ts';
 import type { CaptionEntry } from './captions.ts';
@@ -294,4 +296,52 @@ test('appendCallEndedDivider is excluded from extractSpokenCaptions and extractM
   assert.ok(recall);
   assert.equal(recall.excerptLines.length, 2);
   assert.equal(recall.excerptText.includes('Call ended'), false);
+});
+
+test('splitCaptionBlocks handles plain fast path, fenced code blocks, CRLF, nested backticks, and unclosed streaming fences', () => {
+  // Empty and plain prose fast path
+  assert.deepEqual(splitCaptionBlocks(''), []);
+  assert.deepEqual(splitCaptionBlocks('line 1\nline 2'), [{ type: 'text', text: 'line 1\nline 2' }]);
+
+  // Inline triple-backtick mid-sentence stays prose (never swallowed as a block fence)
+  assert.deepEqual(splitCaptionBlocks('Use ```foo``` inline here'), [
+    { type: 'text', text: 'Use ```foo``` inline here' },
+  ]);
+
+  // Single fenced code block with language tag, prose before/after, and CRLF line endings
+  const parsed = splitCaptionBlocks(
+    'Before line\r\n```TypeScript\r\nconst a = 1;\r\n  const b = `ok`;\r\n```\r\nAfter line'
+  );
+  assert.deepEqual(parsed, [
+    { type: 'text', text: 'Before line' },
+    { type: 'code', language: 'typescript', code: 'const a = 1;\n  const b = `ok`;', isClosed: true },
+    { type: 'text', text: 'After line' },
+  ]);
+
+  // Search highlighting continues working cleanly inside parsed code blocks
+  assert.deepEqual(splitTextByHighlightQuery(parsed[1].type === 'code' ? parsed[1].code : '', 'const b'), [
+    { text: 'const a = 1;\n  ', matched: false },
+    { text: 'const b', matched: true },
+    { text: ' = `ok`;', matched: false },
+  ]);
+
+  // Multiple blocks + no-language fence + 4-backtick outer fence containing ``` inside
+  const multi = splitCaptionBlocks('````md\n```js\nconsole.log(1)\n```\n````\n```\nplain\n```');
+  assert.deepEqual(multi, [
+    { type: 'code', language: 'md', code: '```js\nconsole.log(1)\n```', isClosed: true },
+    { type: 'code', language: null, code: 'plain', isClosed: true },
+  ]);
+
+  // Unclosed fence during live streaming renders safely with isClosed: false
+  const streaming = splitCaptionBlocks('Here is a snippet:\n```py\ndef hi():\n    return 42');
+  assert.deepEqual(streaming, [
+    { type: 'text', text: 'Here is a snippet:' },
+    { type: 'code', language: 'py', code: 'def hi():\n    return 42', isClosed: false },
+  ]);
+
+  // Bare unclosed opening fence with no lines yet never throws or drops prose
+  assert.deepEqual(splitCaptionBlocks('Wait:\n```js'), [
+    { type: 'text', text: 'Wait:' },
+    { type: 'code', language: 'js', code: '', isClosed: false },
+  ]);
 });

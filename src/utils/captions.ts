@@ -800,6 +800,96 @@ export function splitTextByHighlightQuery(text: string, query: string): Highligh
 
 export type InlineTextTokenType = 'text' | 'italic' | 'bold' | 'code';
 
+export type CaptionBlock =
+  | {
+      type: 'text';
+      text: string;
+    }
+  | {
+      type: 'code';
+      language: string | null;
+      code: string;
+      isClosed: boolean;
+    };
+
+const CODE_FENCE_OPEN_PATTERN = /^ {0,3}(`{3,})([^\s`]{0,24})[ \t]*$/;
+const CODE_FENCE_CLOSE_PATTERN = /^ {0,3}(`{3,})[ \t]*$/;
+
+/**
+ * Splits a caption message into safe alternating prose and fenced code blocks (```` ```lang ... ``` ````).
+ * - Fast path returns immediately when no triple-backtick fence exists.
+ * - Zero HTML emission and zero regex backtracking risk (strict line-by-line scan).
+ * - Handles unclosed fences during live streaming gracefully (`isClosed: false`).
+ * - Trims only a single fence-adjacent separator newline between prose and code blocks.
+ */
+export function splitCaptionBlocks(text: string): CaptionBlock[] {
+  if (!text) return [];
+  if (!text.includes('```')) {
+    return [{ type: 'text', text }];
+  }
+
+  const normalized = text.replace(/\r\n?/g, '\n');
+  const lines = normalized.split('\n');
+  const blocks: CaptionBlock[] = [];
+  let proseLines: string[] = [];
+  let codeLines: string[] = [];
+  let openFenceLen = 0;
+  let openLanguage: string | null = null;
+
+  const flushProse = () => {
+    if (proseLines.length === 0) return;
+    const joined = proseLines.join('\n');
+    if (joined.length > 0) {
+      blocks.push({ type: 'text', text: joined });
+    }
+    proseLines = [];
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (openFenceLen === 0) {
+      const openMatch = CODE_FENCE_OPEN_PATTERN.exec(line);
+      if (openMatch) {
+        flushProse();
+        openFenceLen = openMatch[1].length;
+        const lang = openMatch[2].trim().toLowerCase();
+        openLanguage = lang.length > 0 ? lang : null;
+        codeLines = [];
+        continue;
+      }
+      proseLines.push(line);
+    } else {
+      const closeMatch = CODE_FENCE_CLOSE_PATTERN.exec(line);
+      if (closeMatch && closeMatch[1].length >= openFenceLen) {
+        blocks.push({
+          type: 'code',
+          language: openLanguage,
+          code: codeLines.join('\n'),
+          isClosed: true,
+        });
+        openFenceLen = 0;
+        openLanguage = null;
+        codeLines = [];
+        continue;
+      }
+      codeLines.push(line);
+    }
+  }
+
+  if (openFenceLen > 0) {
+    blocks.push({
+      type: 'code',
+      language: openLanguage,
+      code: codeLines.join('\n'),
+      isClosed: false,
+    });
+  } else {
+    flushProse();
+  }
+
+  return blocks.length > 0 ? blocks : [{ type: 'text', text }];
+}
+
 export interface InlineTextToken {
   type: InlineTextTokenType;
   text: string;
