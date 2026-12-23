@@ -453,9 +453,10 @@ export function MemoryDrawer({
     [effectiveTodayArc, isActivePersonaInCall]
   );
   const filteredTodayArcBeats = useMemo(() => {
+    const newestFirst = activeTodayArc.beats.slice().reverse();
     const needle = searchQuery.trim().toLowerCase();
-    if (!needle) return activeTodayArc.beats;
-    return activeTodayArc.beats.filter(
+    if (!needle) return newestFirst;
+    return newestFirst.filter(
       (beat) =>
         beat.summary.toLowerCase().includes(needle) ||
         beat.timeLabel.toLowerCase().includes(needle)

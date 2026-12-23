@@ -121,7 +121,7 @@ export function ContextPreviewPopover({
   );
 
   const parsedArcLines = useMemo(
-    () => primaryPreview.todayArcLines.map(parseTodayArcDisplayLine),
+    () => primaryPreview.todayArcLines.slice().reverse().map(parseTodayArcDisplayLine),
     [primaryPreview.todayArcLines]
   );
 
@@ -139,7 +139,7 @@ export function ContextPreviewPopover({
   );
 
   const liveParsedArcLines = useMemo(
-    () => preview.todayArcLines.map(parseTodayArcDisplayLine),
+    () => preview.todayArcLines.slice().reverse().map(parseTodayArcDisplayLine),
     [preview.todayArcLines]
   );
 
@@ -167,7 +167,7 @@ export function ContextPreviewPopover({
   );
 
   const parsedLastRefreshLines = useMemo(
-    () => (liveArcRefreshStatus?.refreshedLines ?? []).map(parseTodayArcDisplayLine),
+    () => (liveArcRefreshStatus?.refreshedLines ?? []).slice().reverse().map(parseTodayArcDisplayLine),
     [liveArcRefreshStatus?.refreshedLines]
   );
 
