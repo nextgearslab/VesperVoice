@@ -5889,42 +5889,6 @@ export default function App() {
     ]
   );
 
-  if (!authChecked) {
-    return (
-      <div className="flex h-dvh items-center justify-center bg-canvas text-[#949BA4]">
-        <div className="flex items-center gap-2.5 text-sm">
-          <Loader2 className="h-4 w-4 animate-spin text-[#5865F2]" aria-hidden="true" />
-          <span>Loading Vesper Voice...</span>
-        </div>
-      </div>
-    );
-  }
-
-  if (authEnabled && !authUser) {
-    return (
-      <AuthScreen
-        allowRegistration={allowRegistration}
-        hasUsers={hasUsers}
-        onAuthenticated={handleAuthenticated}
-      />
-    );
-  }
-
-  if (workspaceBootView !== 'ready') {
-    return (
-      <WorkspaceBootShell
-        mode={workspaceBootView}
-        authUser={authEnabled ? authUser : null}
-        snowfallEnabled={snowfallEnabled}
-        errorMessage={dbHydrationError}
-        onRetry={handleRetryDbHydration}
-        onLogout={authEnabled ? () => void handleLogout() : undefined}
-      />
-    );
-  }
-
-  const isEmptyChat = activePersona.captions.length === 0;
-
   const modeSwitcherControl = useMemo(
     () => (
       <div
@@ -6106,6 +6070,42 @@ export default function App() {
     },
     [handleImageBlobSend]
   );
+
+  if (!authChecked) {
+    return (
+      <div className="flex h-dvh items-center justify-center bg-canvas text-[#949BA4]">
+        <div className="flex items-center gap-2.5 text-sm">
+          <Loader2 className="h-4 w-4 animate-spin text-[#5865F2]" aria-hidden="true" />
+          <span>Loading Vesper Voice...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (authEnabled && !authUser) {
+    return (
+      <AuthScreen
+        allowRegistration={allowRegistration}
+        hasUsers={hasUsers}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
+
+  if (workspaceBootView !== 'ready') {
+    return (
+      <WorkspaceBootShell
+        mode={workspaceBootView}
+        authUser={authEnabled ? authUser : null}
+        snowfallEnabled={snowfallEnabled}
+        errorMessage={dbHydrationError}
+        onRetry={handleRetryDbHydration}
+        onLogout={authEnabled ? () => void handleLogout() : undefined}
+      />
+    );
+  }
+
+  const isEmptyChat = activePersona.captions.length === 0;
 
   const activeVoiceFxSummary = formatVoiceFxSummaryBadge(effectiveCallVoiceFx);
   const isAiVolumeBoosted = aiVolume > 1;
