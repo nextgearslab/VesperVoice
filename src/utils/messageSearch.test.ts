@@ -6,11 +6,15 @@ import {
   clampAroundWindowCount,
   enterHistoricalJumpView,
   escapeSqlLikePattern,
+  findLocalDateAnchorMessageId,
   formatJumpBannerDate,
+  formatLocalDateInputValue,
   formatSearchResultTimestamp,
+  getPresetAnchorDateValue,
   normalizeMessageSearchQuery,
   normalizeSearchRoleFilter,
   parseSearchBooleanParam,
+  parseStrictCalendarDate,
   resolveJumpTargetMode,
   searchLocalPersonasMessages,
   shouldExitHistoricalJumpViewOnEvent,
@@ -313,4 +317,62 @@ test('enterHistoricalJumpView and shouldExitHistoricalJumpViewOnEvent manage rea
     shouldExitHistoricalJumpViewOnEvent(null, { type: 'manual_return' }),
     false
   );
+});
+
+// ---------------------------------------------------------------------------
+// 5. Batch E — Jump to Date & First Message Anchor Helpers
+// ---------------------------------------------------------------------------
+
+test('parseStrictCalendarDate validates real calendar dates and rejects impossible ones', () => {
+  assert.equal(parseStrictCalendarDate('2026-12-23'), '2026-12-23');
+  assert.equal(parseStrictCalendarDate(' 2024-02-29 '), '2024-02-29'); // leap year
+  assert.equal(parseStrictCalendarDate('2026-02-30'), null);
+  assert.equal(parseStrictCalendarDate('2025-02-29'), null); // non-leap year
+  assert.equal(parseStrictCalendarDate('2026-13-01'), null);
+  assert.equal(parseStrictCalendarDate('2026-00-10'), null);
+  assert.equal(parseStrictCalendarDate('2026-2-5'), null);
+  assert.equal(parseStrictCalendarDate('2026-12-23T00:00:00Z'), null);
+  assert.equal(parseStrictCalendarDate(''), null);
+  assert.equal(parseStrictCalendarDate(null), null);
+});
+
+test('formatLocalDateInputValue and getPresetAnchorDateValue handle timezone and month/year rollovers', () => {
+  // 2026-01-01T02:00:00Z is still 2025-12-31 in America/New_York
+  const newYearsUtc = new Date('2026-01-01T02:00:00.000Z');
+  assert.equal(formatLocalDateInputValue(newYearsUtc, 'UTC'), '2026-01-01');
+  assert.equal(formatLocalDateInputValue(newYearsUtc, 'America/New_York'), '2025-12-31');
+
+  assert.equal(getPresetAnchorDateValue('yesterday', newYearsUtc, 'UTC'), '2025-12-31');
+  assert.equal(getPresetAnchorDateValue('7d', newYearsUtc, 'America/New_York'), '2025-12-24');
+  assert.equal(getPresetAnchorDateValue('30d', new Date('2026-03-15T12:00:00.000Z'), 'UTC'), '2026-02-13');
+});
+
+test('findLocalDateAnchorMessageId skips dividers, honors edge=oldest, and returns null when no message is on/after date', () => {
+  const day1 = new Date(2026, 11, 10, 9, 0, 0).getTime();
+  const day2 = new Date(2026, 11, 15, 18, 30, 0).getTime();
+  const day3 = new Date(2026, 11, 20, 12, 0, 0).getTime();
+
+  const captions: CaptionEntry[] = [
+    makeCaption('sys-0', day1 - 10_000, 'system', 'Session started'),
+    makeCaption('m-1', day1, 'user', 'First real message'),
+    makeCaption('m-2', day2, 'model', 'Mid message'),
+    makeCaption('m-3', day3, 'user', 'Latest message'),
+  ];
+
+  // edge=oldest skips system divider
+  assert.equal(findLocalDateAnchorMessageId(captions, { edge: 'oldest' }), 'm-1');
+  assert.equal(findLocalDateAnchorMessageId([], { edge: 'oldest' }), null);
+  assert.equal(
+    findLocalDateAnchorMessageId([makeCaption('sys-only', day1, 'system', 'Divider')], { edge: 'oldest' }),
+    null
+  );
+
+  // Date anchor returns first message on or after local start of day
+  assert.equal(findLocalDateAnchorMessageId(captions, { date: '2026-12-10' }), 'm-1');
+  assert.equal(findLocalDateAnchorMessageId(captions, { date: '2026-12-12' }), 'm-2');
+  assert.equal(findLocalDateAnchorMessageId(captions, { date: '2026-12-20' }), 'm-3');
+
+  // Future date after latest message returns null (never silently jumps to today/latest)
+  assert.equal(findLocalDateAnchorMessageId(captions, { date: '2026-12-25' }), null);
+  assert.equal(findLocalDateAnchorMessageId(captions, { date: '2026-02-30' }), null);
 });

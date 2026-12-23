@@ -242,6 +242,29 @@ export function removePinnedMessage(
 }
 
 /**
+ * Filters pinned messages by case-insensitive substring match against message text,
+ * speaker label (`you` or `personaName`), and `"image"` when the pin has an image.
+ */
+export function filterPinnedMessages(
+  pins: readonly PinnedMessageEntry[],
+  rawQuery: string,
+  personaName?: string
+): PinnedMessageEntry[] {
+  const needle = rawQuery.trim().toLowerCase();
+  if (!needle) {
+    return pins as PinnedMessageEntry[];
+  }
+  const loweredPersona = personaName?.trim().toLowerCase() ?? '';
+  return pins.filter((pin) => {
+    if (pin.text.toLowerCase().includes(needle)) return true;
+    const speaker = pin.role === 'model' ? loweredPersona : 'you';
+    if (speaker && speaker.includes(needle)) return true;
+    if (pin.hasImage && 'image'.includes(needle)) return true;
+    return false;
+  });
+}
+
+/**
  * Pure toggle helper: unpins `entry.id` if already pinned; otherwise pins it at `pinnedAt`.
  */
 export function togglePinnedMessageInList(

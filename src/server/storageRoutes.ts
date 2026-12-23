@@ -98,6 +98,7 @@ import {
   normalizeMessageSearchQuery,
   normalizeSearchRoleFilter,
   parseSearchBooleanParam,
+  parseStrictCalendarDate,
   validateMessageSearchFilters,
 } from '../utils/messageSearch.ts';
 import type { MessageSearchResultItem } from '../utils/messageSearch.ts';
@@ -2399,6 +2400,98 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         });
       } catch {
         res.status(500).json({ error: 'Failed to load surrounding messages.' });
+      }
+    }
+  );
+
+  // Read-only anchor lookup for Jump to Date / First Message (works on is_locked personas).
+  // Both seeks leverage backward scans of idx_messages_user_persona_created_id (created_at TIMESTAMPTZ).
+  router.get(
+    '/personas/:id/messages/date-anchor',
+    async (req: RequestWithAuth, res: Response) => {
+      const auth = requireAuthedDbUser(req, res);
+      if (!auth) return;
+
+      const personaId = String(req.params.id ?? '').trim().slice(0, 120);
+      if (!personaId) {
+        res.status(400).json({ error: 'Invalid persona ID.' });
+        return;
+      }
+
+      const rawEdge =
+        typeof req.query.edge === 'string' ? req.query.edge.trim().toLowerCase() : '';
+      const rawDate =
+        typeof req.query.date === 'string' ? req.query.date.trim() : '';
+
+      if (rawEdge && rawDate) {
+        res.status(400).json({
+          error: 'Specify either edge=oldest or date=YYYY-MM-DD, not both.',
+        });
+        return;
+      }
+      if (!rawEdge && !rawDate) {
+        res.status(400).json({
+          error: 'Specify edge=oldest or date=YYYY-MM-DD.',
+        });
+        return;
+      }
+
+      try {
+        const pool = getPool();
+
+        if (rawEdge) {
+          if (rawEdge !== 'oldest') {
+            res.status(400).json({
+              error: 'Unsupported edge parameter. Use edge=oldest.',
+            });
+            return;
+          }
+
+          const oldestRes = await pool.query<{ id: string }>(
+            `SELECT m.id
+             FROM messages m
+             INNER JOIN personas p
+               ON p.user_id = m.user_id AND p.id = m.persona_id
+             WHERE m.user_id = $1
+               AND m.persona_id = $2
+               AND m.role IN ('user', 'model')
+               AND COALESCE(m.meta_json->>'kind', 'message') <> 'divider'
+             ORDER BY m.created_at ASC, m.id ASC
+             LIMIT 1`,
+            [auth.userId, personaId]
+          );
+
+          res.json({ messageId: oldestRes.rows[0]?.id ?? null });
+          return;
+        }
+
+        const validDate = parseStrictCalendarDate(rawDate);
+        if (!validDate) {
+          res.status(400).json({
+            error: 'Invalid date. Use a valid YYYY-MM-DD calendar date.',
+          });
+          return;
+        }
+
+        const safeTz = await resolveSafePostgresTimeZone(pool, req.query.tz);
+        const anchorRes = await pool.query<{ id: string }>(
+          `SELECT m.id
+           FROM messages m
+           INNER JOIN personas p
+             ON p.user_id = m.user_id AND p.id = m.persona_id
+           WHERE m.user_id = $1
+             AND m.persona_id = $2
+             AND m.role IN ('user', 'model')
+             AND COALESCE(m.meta_json->>'kind', 'message') <> 'divider'
+             AND m.created_at >= ($3::date::timestamp AT TIME ZONE $4)
+           ORDER BY m.created_at ASC, m.id ASC
+           LIMIT 1`,
+          [auth.userId, personaId, validDate, safeTz]
+        );
+
+        res.json({ messageId: anchorRes.rows[0]?.id ?? null });
+      } catch {
+        res.status(500).json({ error: 'Failed to resolve date anchor.' });
       }
     }
   );

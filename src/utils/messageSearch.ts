@@ -50,6 +50,12 @@ export interface MessagesAroundResponse {
   totalCount: number;
 }
 
+export interface MessageDateAnchorResponse {
+  messageId: string | null;
+}
+
+export type DateAnchorPreset = 'yesterday' | '7d' | '30d';
+
 export interface HistoricalJumpViewState {
   personaId: string;
   anchorMessageId: string;
@@ -497,4 +503,123 @@ export function shouldExitHistoricalJumpViewOnEvent(
     default:
       return false;
   }
+}
+
+const STRICT_CALENDAR_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/**
+ * Strictly validates a `YYYY-MM-DD` calendar date, rejecting impossible dates
+ * such as `2026-02-30`, `2025-02-29`, or `2026-13-01` while allowing valid leap days.
+ */
+export function parseStrictCalendarDate(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const match = STRICT_CALENDAR_DATE_REGEX.exec(trimmed);
+  if (!match) return null;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (year < 1970 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return null;
+  }
+
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return null;
+  }
+
+  return trimmed;
+}
+
+/**
+ * Formats a `Date` into `YYYY-MM-DD` in the given IANA timezone (or browser local time)
+ * without `toISOString()` UTC day-shift bugs.
+ */
+export function formatLocalDateInputValue(date: Date = new Date(), timeZone?: string): string {
+  const safeDate = Number.isFinite(date.getTime()) ? date : new Date();
+  if (timeZone && timeZone.trim()) {
+    try {
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: timeZone.trim(),
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).formatToParts(safeDate);
+      const y = parts.find((p) => p.type === 'year')?.value;
+      const m = parts.find((p) => p.type === 'month')?.value;
+      const d = parts.find((p) => p.type === 'day')?.value;
+      if (y && m && d) {
+        return `${y}-${m}-${d}`;
+      }
+    } catch {
+      // Fall back to local date parts below
+    }
+  }
+  const y = String(safeDate.getFullYear()).padStart(4, '0');
+  const m = String(safeDate.getMonth() + 1).padStart(2, '0');
+  const d = String(safeDate.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+/**
+ * Returns the `YYYY-MM-DD` calendar date for Jump-to-Date presets (`yesterday`, `7d`, `30d`)
+ * using timezone-safe calendar day arithmetic.
+ */
+export function getPresetAnchorDateValue(
+  preset: DateAnchorPreset,
+  now: Date = new Date(),
+  timeZone?: string
+): string {
+  const todayStr = formatLocalDateInputValue(now, timeZone);
+  const match = STRICT_CALENDAR_DATE_REGEX.exec(todayStr);
+  if (!match) return todayStr;
+  const deltaDays = preset === 'yesterday' ? 1 : preset === '7d' ? 7 : 30;
+  const shifted = new Date(
+    Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]) - deltaDays)
+  );
+  const y = String(shifted.getUTCFullYear()).padStart(4, '0');
+  const m = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(shifted.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+/**
+ * Local-only fallback mirroring `GET /api/personas/:id/messages/date-anchor`:
+ * returns the earliest non-divider user/model message ID overall (`edge: 'oldest'`)
+ * or on/after local start-of-day for `date`, or `null` when none exists.
+ */
+export function findLocalDateAnchorMessageId(
+  captions: readonly CaptionEntry[],
+  params: { edge?: 'oldest'; date?: string }
+): string | null {
+  const candidates = captions
+    .filter(
+      (entry) =>
+        Boolean(entry?.id) &&
+        !isDividerEntry(entry) &&
+        (entry.speaker === 'user' || entry.speaker === 'model')
+    )
+    .map((entry) => ({ id: entry.id, ts: resolveCaptionTimestamp(entry) }))
+    .sort((a, b) => {
+      if (a.ts !== b.ts) return a.ts - b.ts;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
+
+  if (candidates.length === 0) return null;
+  if (params.edge === 'oldest') {
+    return candidates[0].id;
+  }
+
+  const validDate = parseStrictCalendarDate(params.date);
+  if (!validDate) return null;
+  const [y, m, d] = validDate.split('-').map(Number);
+  const localStartMs = new Date(y, m - 1, d, 0, 0, 0, 0).getTime();
+
+  const match = candidates.find((item) => item.ts >= localStartMs);
+  return match ? match.id : null;
 }

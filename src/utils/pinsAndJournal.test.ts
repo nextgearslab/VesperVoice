@@ -16,6 +16,7 @@ import {
 import {
   createPinnedMessageFromCaption,
   dedupeAndSortPinnedMessages,
+  filterPinnedMessages,
   findLatestPinnableModelCaption,
   formatPinToastPreview,
   isPinnableCaption,
@@ -441,4 +442,56 @@ test('formatPinToastPreview collapses whitespace, truncates cleanly, and labels 
     ),
     'Image attachment'
   );
+});
+
+test('filterPinnedMessages filters by text, speaker label, and image flag cleanly', () => {
+  const pins: PinnedMessageEntry[] = [
+    {
+      id: 'p1',
+      messageId: 'p1',
+      role: 'model',
+      text: 'Remember the rainy cafe in Kyoto',
+      hasImage: false,
+      createdAt: '2026-12-17T10:00:00.000Z',
+      pinnedAt: '2026-12-18T10:00:00.000Z',
+    },
+    {
+      id: 'p2',
+      messageId: 'p2',
+      role: 'user',
+      text: 'Check out this desk setup',
+      hasImage: true,
+      createdAt: '2026-12-17T11:00:00.000Z',
+      pinnedAt: '2026-12-18T11:00:00.000Z',
+    },
+    {
+      id: 'p3',
+      messageId: 'p3',
+      role: 'model',
+      text: 'Best synthwave playlist ever',
+      hasImage: false,
+      createdAt: '2026-12-17T12:00:00.000Z',
+      pinnedAt: '2026-12-18T12:00:00.000Z',
+    },
+  ];
+
+  assert.equal(filterPinnedMessages(pins, '', 'Maya').length, 3);
+  assert.equal(filterPinnedMessages(pins, '   ', 'Maya').length, 3);
+  assert.deepEqual(
+    filterPinnedMessages(pins, 'KYOTO', 'Maya').map((p) => p.messageId),
+    ['p1']
+  );
+  assert.deepEqual(
+    filterPinnedMessages(pins, 'you', 'Maya').map((p) => p.messageId),
+    ['p2']
+  );
+  assert.deepEqual(
+    filterPinnedMessages(pins, 'maya', 'Maya').map((p) => p.messageId),
+    ['p1', 'p3']
+  );
+  assert.deepEqual(
+    filterPinnedMessages(pins, 'image', 'Maya').map((p) => p.messageId),
+    ['p2']
+  );
+  assert.deepEqual(filterPinnedMessages(pins, 'nonexistent', 'Maya'), []);
 });

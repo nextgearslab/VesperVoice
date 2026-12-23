@@ -171,6 +171,7 @@ import {
 import type { LocalMemoryStoreState } from './utils/memoryStorage';
 import {
   enterHistoricalJumpView,
+  findLocalDateAnchorMessageId,
   resolveJumpTargetMode,
   shouldExitHistoricalJumpViewOnEvent,
 } from './utils/messageSearch';
@@ -271,7 +272,7 @@ import {
   saveLocalPinnedMessages,
   upsertPinnedMessage,
 } from './utils/pinnedMessages';
-import type { PinnedMessagesByPersona } from './utils/pinnedMessages';
+import type { PinnedMessageEntry, PinnedMessagesByPersona } from './utils/pinnedMessages';
 import {
   loadVoiceSettings,
   saveVoiceSettings,
@@ -299,6 +300,7 @@ import {
   fetchAuthMe,
   fetchDbCustomTemplates,
   fetchDbGlobalMemory,
+  fetchDbMessageDateAnchor,
   fetchDbMessagesAround,
   fetchDbPersonaMemory,
   fetchDbPersonaMemoryHistory,
@@ -2399,7 +2401,7 @@ export default function App() {
     async (
       targetPersonaId: string,
       targetMessageId: string,
-      options?: { source?: 'search' | 'pin' | 'call_journal' }
+      options?: { source?: 'search' | 'pin' | 'call_journal' | 'date_anchor' }
     ) => {
       setGlobalSearchOpen(false);
       setPinsDialogOpen(false);
@@ -2535,6 +2537,49 @@ export default function App() {
       }
     },
     [authEnabled, authUser, dbHydrated, exitHistoricalJumpView, pushToast, switchViewedPersonaOnly]
+  );
+
+  const handleJumpToDateAnchor = useCallback(
+    async (
+      targetPersonaId: string,
+      anchor: { edge: 'oldest' } | { date: string }
+    ): Promise<{ found: boolean; message?: string }> => {
+      const timeZone = resolveBrowserTimeZone();
+      let messageId: string | null = null;
+
+      try {
+        if (authEnabled && authUser && dbHydrated) {
+          const res =
+            'edge' in anchor
+              ? await fetchDbMessageDateAnchor(targetPersonaId, { edge: 'oldest' })
+              : await fetchDbMessageDateAnchor(targetPersonaId, {
+                  date: anchor.date,
+                  timeZone,
+                });
+          messageId = res.messageId;
+        } else {
+          const target = personaStoreRef.current.personas.find((p) => p.id === targetPersonaId);
+          messageId = target ? findLocalDateAnchorMessageId(target.captions, anchor) : null;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Could not resolve that date anchor.';
+        pushToast({ title: msg, severity: 'error' });
+        return { found: false, message: msg };
+      }
+
+      if (!messageId) {
+        const msg =
+          'edge' in anchor
+            ? 'No messages in this room yet.'
+            : `No messages on or after ${anchor.date}.`;
+        pushToast({ title: msg, severity: 'warning' });
+        return { found: false, message: msg };
+      }
+
+      await handleJumpToMessage(targetPersonaId, messageId, { source: 'date_anchor' });
+      return { found: true };
+    },
+    [authEnabled, authUser, dbHydrated, handleJumpToMessage, pushToast]
   );
 
   const handleTogglePinMessage = useCallback(
@@ -4806,6 +4851,7 @@ export default function App() {
       }
 
       setGlobalSearchOpen(false);
+      setPinsDialogOpen(false);
       exitHistoricalJumpView();
       switchViewedPersonaOnly(item.personaId);
       setStagedRecallByPersona((prev) => ({
@@ -6568,6 +6614,8 @@ export default function App() {
                 isLoadingJumpView={isLoadingJumpView}
                 jumpHighlight={jumpHighlight}
                 onJumpToMessage={handleJumpToMessage}
+                onJumpToDateAnchor={handleJumpToDateAnchor}
+                onRecallSearchMessage={handleRecallFromSearch}
                 onExitHistoricalJumpView={exitHistoricalJumpView}
                 status={isViewingCallPersona ? status : 'idle'}
                 voiceMode={isViewingCallPersona ? voiceMode : viewedVoiceMode}
@@ -7118,6 +7166,10 @@ export default function App() {
 
       <PinnedMessagesDialog
         isOpen={pinsDialogOpen}
+        isSyncedMode={isSyncedDbMode}
+        isDuplexLocked={Boolean(
+          isCallActive && activeCallPersonaId === activePersona.id && isDuplexMode
+        )}
         persona={activePersona}
         pins={activePersonaPinnedMessages}
         isLoading={loadingPinsPersonaId === activePersona.id}
@@ -7125,6 +7177,18 @@ export default function App() {
         onJumpToMessage={(personaId, messageId) => {
           void handleJumpToMessage(personaId, messageId, { source: 'pin' });
         }}
+        onRecallMessage={(pin: PinnedMessageEntry) =>
+          handleRecallFromSearch({
+            id: pin.messageId,
+            personaId: activePersona.id,
+            personaName: activePersona.name,
+            personaAvatar: { color: activePersona.avatarColor },
+            role: pin.role,
+            text: pin.text,
+            hasImage: pin.hasImage,
+            createdAt: pin.createdAt,
+          })
+        }
         onUnpinMessage={(messageId) => {
           void handleUnpinMessage(activePersona.id, messageId);
         }}

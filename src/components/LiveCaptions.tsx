@@ -2,6 +2,7 @@ import {
   ArrowDown,
   ArrowDownToLine,
   ArrowUpRight,
+  Calendar,
   Check,
   ChevronDown,
   Copy,
@@ -83,13 +84,18 @@ import {
   buildSearchSnippet,
   DEFAULT_SEARCH_LIMIT,
   formatJumpBannerDate,
+  formatLocalDateInputValue,
   formatSearchResultTimestamp,
+  getPresetAnchorDateValue,
   MIN_SEARCH_QUERY_LENGTH,
+  parseStrictCalendarDate,
 } from '../utils/messageSearch';
 import type {
+  DateAnchorPreset,
   HistoricalJumpViewState,
   MessageSearchResultItem,
 } from '../utils/messageSearch';
+import { resolveClientTimeZone } from '../utils/memoryHelpers';
 import type { StagedMomentRecall } from '../utils/momentRecall';
 import { resolveCallSwitchPrompt } from '../utils/persistentCall';
 import { getReadablePersonaAccentColor } from '../utils/personaAvatar';
@@ -524,6 +530,11 @@ interface LiveCaptionsProps {
   isLoadingJumpView?: boolean;
   jumpHighlight?: JumpHighlightTarget | null;
   onJumpToMessage?: (personaId: string, messageId: string) => Promise<void> | void;
+  onJumpToDateAnchor?: (
+    personaId: string,
+    anchor: { edge: 'oldest' } | { date: string }
+  ) => Promise<{ found: boolean; message?: string }> | void;
+  onRecallSearchMessage?: (item: MessageSearchResultItem) => Promise<void> | void;
   onExitHistoricalJumpView?: () => void;
   status: CallStatus;
   voiceMode?: VoiceEngineMode;
@@ -678,6 +689,8 @@ export const LiveCaptions = memo(function LiveCaptions({
   isLoadingJumpView = false,
   jumpHighlight = null,
   onJumpToMessage,
+  onJumpToDateAnchor,
+  onRecallSearchMessage,
   onExitHistoricalJumpView,
   status,
   voiceMode = 'live1',
@@ -793,6 +806,14 @@ export const LiveCaptions = memo(function LiveCaptions({
   const [remoteSearchLoadingMore, setRemoteSearchLoadingMore] = useState(false);
   const [remoteSearchError, setRemoteSearchError] = useState<string | null>(null);
   const remoteSearchAbortRef = useRef<AbortController | null>(null);
+  const [recallingSearchId, setRecallingSearchId] = useState<string | null>(null);
+  const [failedSearchImageIds, setFailedSearchImageIds] = useState<Record<string, true>>({});
+  const [datePopoverOpen, setDatePopoverOpen] = useState(false);
+  const [customJumpDate, setCustomJumpDate] = useState('');
+  const [dateJumpBusy, setDateJumpBusy] = useState(false);
+  const [dateJumpStatus, setDateJumpStatus] = useState<string | null>(null);
+  const datePopoverContainerRef = useRef<HTMLDivElement | null>(null);
+  const dateTriggerButtonRef = useRef<HTMLButtonElement | null>(null);
   const [pulsingCaptionId, setPulsingCaptionId] = useState<string | null>(null);
   const pulseTimerRef = useRef<number | null>(null);
   const handledJumpSeqRef = useRef<number>(0);
@@ -936,6 +957,8 @@ export const LiveCaptions = memo(function LiveCaptions({
     setRemoteSearchLoading(false);
     setRemoteSearchLoadingMore(false);
     setRemoteSearchError(null);
+    setRecallingSearchId(null);
+    setFailedSearchImageIds({});
   }, []);
 
   const runRemotePersonaSearch = useCallback(
@@ -1000,8 +1023,76 @@ export const LiveCaptions = memo(function LiveCaptions({
   const closeSearch = useCallback(() => {
     setSearchQuery('');
     setSearchOpen(false);
+    setDatePopoverOpen(false);
+    setDateJumpStatus(null);
     clearRemoteSearch();
   }, [clearRemoteSearch]);
+
+  const handleDateAnchorSelect = useCallback(
+    async (
+      anchor: { edge: 'oldest' } | { date: string },
+      options?: { closeSearchOnFound?: boolean }
+    ) => {
+      if (!onJumpToDateAnchor || dateJumpBusy) return;
+      if ('date' in anchor && !parseStrictCalendarDate(anchor.date)) {
+        setDateJumpStatus('Enter a valid date (YYYY-MM-DD).');
+        return;
+      }
+      setDateJumpBusy(true);
+      setDateJumpStatus(null);
+      try {
+        const result = await onJumpToDateAnchor(persona.id, anchor);
+        if (result && result.found === false) {
+          setDateJumpStatus(
+            result.message ??
+              ('edge' in anchor
+                ? 'No messages in this room yet.'
+                : `No messages on or after ${anchor.date}.`)
+          );
+          return;
+        }
+        setDatePopoverOpen(false);
+        setDateJumpStatus(null);
+        if (options?.closeSearchOnFound) {
+          closeSearch();
+        }
+      } catch (err) {
+        setDateJumpStatus(
+          err instanceof Error ? err.message : 'Could not jump to that date.'
+        );
+      } finally {
+        setDateJumpBusy(false);
+      }
+    },
+    [closeSearch, dateJumpBusy, onJumpToDateAnchor, persona.id]
+  );
+
+  const handlePresetDateJump = useCallback(
+    (preset: DateAnchorPreset) => {
+      const targetDate = getPresetAnchorDateValue(
+        preset,
+        new Date(),
+        resolveClientTimeZone()
+      );
+      setCustomJumpDate(targetDate);
+      void handleDateAnchorSelect({ date: targetDate }, { closeSearchOnFound: true });
+    },
+    [handleDateAnchorSelect]
+  );
+
+  const handleRecallFromInChatSearch = useCallback(
+    async (item: MessageSearchResultItem) => {
+      if (!onRecallSearchMessage || recallingSearchId) return;
+      setRecallingSearchId(item.id);
+      try {
+        await onRecallSearchMessage(item);
+        closeSearch();
+      } finally {
+        setRecallingSearchId((curr) => (curr === item.id ? null : curr));
+      }
+    },
+    [closeSearch, onRecallSearchMessage, recallingSearchId]
+  );
 
   const pinnedMessageIdSet = useMemo(
     () => new Set(pinnedMessages.map((item) => item.messageId)),
@@ -1112,8 +1203,43 @@ export const LiveCaptions = memo(function LiveCaptions({
   useEffect(() => {
     setSearchOpen(false);
     setSearchQuery('');
+    setDatePopoverOpen(false);
+    setDateJumpStatus(null);
+    setCustomJumpDate('');
     clearRemoteSearch();
   }, [clearRemoteSearch, persona.id, personaName]);
+
+  // Intercept Escape in capture phase while the Jump-to-Date popover is open so
+  // pressing Escape (including while focused on <input type="date">) closes ONLY the popover.
+  useEffect(() => {
+    if (!datePopoverOpen) return;
+    const handleOutsidePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (
+        datePopoverContainerRef.current &&
+        target &&
+        !datePopoverContainerRef.current.contains(target)
+      ) {
+        setDatePopoverOpen(false);
+        setDateJumpStatus(null);
+      }
+    };
+    const handleEscapeCapture = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setDatePopoverOpen(false);
+        setDateJumpStatus(null);
+        dateTriggerButtonRef.current?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', handleOutsidePointerDown);
+    window.addEventListener('keydown', handleEscapeCapture, true);
+    return () => {
+      document.removeEventListener('pointerdown', handleOutsidePointerDown);
+      window.removeEventListener('keydown', handleEscapeCapture, true);
+    };
+  }, [datePopoverOpen]);
 
   useEffect(() => {
     if (remoteSearchActive && trimmedSearch !== remoteSearchQuery) {
@@ -1199,6 +1325,8 @@ export const LiveCaptions = memo(function LiveCaptions({
     // Ensure any active in-chat search filter is cleared so the target caption is in the DOM
     setSearchOpen(false);
     setSearchQuery('');
+    setDatePopoverOpen(false);
+    setDateJumpStatus(null);
     clearRemoteSearch();
 
     // Pause Follow so live auto-scroll doesn't immediately yank the viewport back to the bottom
@@ -1810,6 +1938,7 @@ export const LiveCaptions = memo(function LiveCaptions({
                     onChange={(e) => setSearchQuery(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.key === 'Escape') {
+                        if (datePopoverOpen) return;
                         closeSearch();
                       } else if (e.key === 'Enter' && canRunFullHistorySearch) {
                         e.preventDefault();
@@ -1839,6 +1968,145 @@ export const LiveCaptions = memo(function LiveCaptions({
                     <X className="h-3 w-3" aria-hidden="true" />
                   </button>
                 </div>
+
+                {onJumpToDateAnchor && (
+                  <div ref={datePopoverContainerRef} className="relative shrink-0">
+                    <button
+                      ref={dateTriggerButtonRef}
+                      type="button"
+                      onClick={() => {
+                        setDatePopoverOpen((prev) => {
+                          const next = !prev;
+                          if (next) setDateJumpStatus(null);
+                          return next;
+                        });
+                      }}
+                      aria-expanded={datePopoverOpen}
+                      aria-haspopup="dialog"
+                      data-testid="jump-to-date-trigger"
+                      title="Jump to first message or specific date"
+                      className={`inline-flex h-7 items-center gap-1 rounded-full border px-2 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
+                        datePopoverOpen
+                          ? 'border-[#5865F2]/55 bg-[#5865F2]/25 text-[#E5E8FF]'
+                          : 'border-hairline bg-elevated text-[#B5BAC1] hover:border-[#5865F2]/40 hover:bg-[#5865F2]/15 hover:text-white'
+                      }`}
+                    >
+                      {dateJumpBusy ? (
+                        <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Calendar className="h-3 w-3 text-[#9BA6FA]" aria-hidden="true" />
+                      )}
+                      <span>Jump</span>
+                    </button>
+
+                    {datePopoverOpen && (
+                      <div
+                        role="dialog"
+                        aria-label="Jump to date"
+                        data-testid="jump-to-date-popover"
+                        className="absolute right-0 top-full z-40 mt-1.5 w-60 max-w-[calc(100vw-2rem)] rounded-xl border border-hairline bg-sidebar p-2 shadow-[0_16px_40px_rgba(0,0,0,0.65)]"
+                      >
+                        <div className="grid grid-cols-2 gap-1">
+                          <button
+                            type="button"
+                            disabled={dateJumpBusy}
+                            onClick={() =>
+                              void handleDateAnchorSelect(
+                                { edge: 'oldest' },
+                                { closeSearchOnFound: true }
+                              )
+                            }
+                            data-testid="jump-preset-oldest"
+                            className="col-span-2 flex h-7 items-center justify-center gap-1.5 rounded-lg border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:border-[#5865F2]/45 hover:bg-[#5865F2]/20 hover:text-white disabled:opacity-50 whitespace-nowrap"
+                          >
+                            <History className="h-3 w-3 text-[#9BA6FA]" aria-hidden="true" />
+                            <span>First message</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={dateJumpBusy}
+                            onClick={() => handlePresetDateJump('yesterday')}
+                            data-testid="jump-preset-yesterday"
+                            className="h-7 rounded-lg border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#B5BAC1] transition-colors hover:border-[#5865F2]/40 hover:bg-elevated-2 hover:text-white disabled:opacity-50 whitespace-nowrap"
+                          >
+                            Yesterday
+                          </button>
+                          <button
+                            type="button"
+                            disabled={dateJumpBusy}
+                            onClick={() => handlePresetDateJump('7d')}
+                            data-testid="jump-preset-7d"
+                            className="h-7 rounded-lg border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#B5BAC1] transition-colors hover:border-[#5865F2]/40 hover:bg-elevated-2 hover:text-white disabled:opacity-50 whitespace-nowrap"
+                          >
+                            7d ago
+                          </button>
+                          <button
+                            type="button"
+                            disabled={dateJumpBusy}
+                            onClick={() => handlePresetDateJump('30d')}
+                            data-testid="jump-preset-30d"
+                            className="col-span-2 h-7 rounded-lg border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#B5BAC1] transition-colors hover:border-[#5865F2]/40 hover:bg-elevated-2 hover:text-white disabled:opacity-50 whitespace-nowrap"
+                          >
+                            30d ago
+                          </button>
+                        </div>
+
+                        <div className="my-2 h-px bg-hairline" aria-hidden="true" />
+
+                        <label className="block text-[10px] font-medium uppercase tracking-wide text-[#80848E]">
+                          Go to date
+                        </label>
+                        <div className="mt-1 flex items-center gap-1.5">
+                          <input
+                            type="date"
+                            value={customJumpDate}
+                            max={formatLocalDateInputValue(new Date(), resolveClientTimeZone())}
+                            onChange={(e) => {
+                              setCustomJumpDate(e.target.value);
+                              if (dateJumpStatus) setDateJumpStatus(null);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && parseStrictCalendarDate(customJumpDate)) {
+                                e.preventDefault();
+                                void handleDateAnchorSelect(
+                                  { date: customJumpDate },
+                                  { closeSearchOnFound: true }
+                                );
+                              }
+                            }}
+                            data-testid="jump-to-date-input"
+                            aria-label="Select date to jump to"
+                            className="h-7 min-w-0 flex-1 rounded-lg border border-hairline bg-canvas px-2 text-[11px] text-[#F2F3F5] [color-scheme:dark] focus:border-[#5865F2]/60 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={dateJumpBusy || !parseStrictCalendarDate(customJumpDate)}
+                            onClick={() =>
+                              void handleDateAnchorSelect(
+                                { date: customJumpDate },
+                                { closeSearchOnFound: true }
+                              )
+                            }
+                            data-testid="jump-to-date-go"
+                            className="inline-flex h-7 shrink-0 items-center justify-center rounded-lg bg-[#5865F2] px-2.5 text-[11px] font-semibold text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:opacity-45"
+                          >
+                            Go
+                          </button>
+                        </div>
+
+                        {dateJumpStatus && (
+                          <p
+                            role="status"
+                            data-testid="jump-to-date-status"
+                            className="mt-1.5 text-[11px] leading-snug text-[#F2A679]"
+                          >
+                            {dateJumpStatus}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {canRunFullHistorySearch && (
                   <button
@@ -2120,67 +2388,144 @@ export const LiveCaptions = memo(function LiveCaptions({
                   const isModel = item.role === 'model';
                   const speakerLabel = isModel ? personaName : 'You';
                   const timeLabel = formatSearchResultTimestamp(item.createdAt);
+                  const showThumbnail = Boolean(
+                    item.imageUrl && !failedSearchImageIds[item.id]
+                  );
+                  const isRecalling = recallingSearchId === item.id;
+                  const parsedCreatedAtMs = Date.parse(item.createdAt);
+                  const timestampMs = Number.isFinite(parsedCreatedAtMs)
+                    ? parsedCreatedAtMs
+                    : Date.now();
 
                   return (
-                    <button
+                    <div
                       key={item.id}
-                      type="button"
-                      onClick={() => {
-                        closeSearch();
-                        void onJumpToMessage?.(persona.id, item.id);
-                      }}
+                      role="group"
                       data-testid={`inchat-history-result-${item.id}`}
-                      className="group flex w-full items-start justify-between gap-3 rounded-xl border border-hairline bg-elevated/70 px-3 py-2.5 text-left transition-colors hover:border-[#5865F2]/40 hover:bg-elevated focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
+                      className="group flex w-full items-start justify-between gap-2.5 rounded-xl border border-hairline bg-elevated/70 px-3 py-2.5 text-left transition-colors hover:border-[#5865F2]/40 hover:bg-elevated sm:gap-3"
                     >
                       <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                          <span
-                            style={
-                              isModel
-                                ? { color: getReadablePersonaAccentColor(persona.avatarColor) }
-                                : undefined
-                            }
-                            className={`font-semibold ${isModel ? '' : 'text-[#F2F3F5]'}`}
-                          >
-                            {speakerLabel}
-                          </span>
-                          {item.hasImage && (
-                            <span className="inline-flex items-center gap-1 rounded-full border border-[#5865F2]/30 bg-[#5865F2]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#C5CCFF]">
-                              <ImageIcon className="h-2.5 w-2.5" aria-hidden="true" />
-                              <span>Image</span>
-                            </span>
-                          )}
-                          {timeLabel && (
-                            <time
-                              dateTime={item.createdAt}
-                              title={new Date(item.createdAt).toLocaleString()}
-                              className="font-mono text-[11px] tabular-nums text-[#6D717A]"
+                        <button
+                          type="button"
+                          onClick={() => {
+                            closeSearch();
+                            void onJumpToMessage?.(persona.id, item.id);
+                          }}
+                          className="block w-full min-w-0 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+                        >
+                          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                            <span
+                              style={
+                                isModel
+                                  ? { color: getReadablePersonaAccentColor(persona.avatarColor) }
+                                  : undefined
+                              }
+                              className={`font-semibold ${isModel ? '' : 'text-[#F2F3F5]'}`}
                             >
-                              {timeLabel}
-                            </time>
-                          )}
-                        </div>
-                        <p className="mt-1 line-clamp-2 break-words text-[13px] leading-relaxed text-[#DBDEE1]">
-                          {snippet.segments.map((seg, idx) =>
-                            seg.matched ? (
-                              <mark
-                                key={idx}
-                                className="rounded bg-[#5865F2]/40 px-0.5 text-white"
+                              {speakerLabel}
+                            </span>
+                            {item.hasImage && (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-[#5865F2]/30 bg-[#5865F2]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#C5CCFF]">
+                                <ImageIcon className="h-2.5 w-2.5" aria-hidden="true" />
+                                <span>Image</span>
+                              </span>
+                            )}
+                            {timeLabel && (
+                              <time
+                                dateTime={item.createdAt}
+                                title={new Date(item.createdAt).toLocaleString()}
+                                className="font-mono text-[11px] tabular-nums text-[#6D717A]"
                               >
-                                {seg.text}
-                              </mark>
+                                {timeLabel}
+                              </time>
+                            )}
+                          </div>
+                          <p className="mt-1 line-clamp-2 break-words text-[13px] leading-relaxed text-[#DBDEE1]">
+                            {snippet.segments.length > 0 ? (
+                              snippet.segments.map((seg, idx) =>
+                                seg.matched ? (
+                                  <mark
+                                    key={idx}
+                                    className="rounded bg-[#5865F2]/40 px-0.5 text-white"
+                                  >
+                                    {seg.text}
+                                  </mark>
+                                ) : (
+                                  <span key={idx}>{seg.text}</span>
+                                )
+                              )
                             ) : (
-                              <span key={idx}>{seg.text}</span>
-                            )
-                          )}
-                        </p>
+                              <span className="italic text-[#80848E]">Shared an image</span>
+                            )}
+                          </p>
+                        </button>
+
+                        {showThumbnail && item.imageUrl && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setLightboxImage({
+                                src: item.imageUrl!,
+                                captionLabel: snippet.snippet || 'Shared image',
+                                speakerLabel: `${personaName} · ${speakerLabel}`,
+                                timestampMs,
+                              })
+                            }
+                            aria-label={`View image from ${speakerLabel}`}
+                            title="Click to enlarge image"
+                            data-testid={`inchat-history-thumb-${item.id}`}
+                            className="mt-2 block h-12 w-20 shrink-0 overflow-hidden rounded-lg border border-hairline bg-canvas transition-all hover:border-[#5865F2]/70 hover:ring-2 hover:ring-[#5865F2]/30 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] sm:h-14 sm:w-24"
+                          >
+                            <img
+                              src={item.imageUrl}
+                              alt={snippet.snippet || 'Shared message image'}
+                              loading="lazy"
+                              decoding="async"
+                              onError={() => {
+                                setFailedSearchImageIds((prev) =>
+                                  prev[item.id] ? prev : { ...prev, [item.id]: true }
+                                );
+                              }}
+                              className="h-full w-full object-cover"
+                            />
+                          </button>
+                        )}
                       </div>
 
-                      <span className="mt-0.5 inline-flex shrink-0 items-center gap-1 rounded-lg border border-hairline bg-sidebar px-2 py-1 text-[11px] font-medium text-[#B5BAC1] transition-colors group-hover:border-[#5865F2]/50 group-hover:bg-[#5865F2]/20 group-hover:text-white whitespace-nowrap">
-                        <CornerDownRight className="h-3 w-3" aria-hidden="true" />
-                        <span>Jump</span>
-                      </span>
-                    </button>
+                      <div className="mt-0.5 flex shrink-0 flex-col items-end gap-1.5 sm:flex-row sm:items-center">
+                        {!isDuplexLocked && onRecallSearchMessage && (
+                          <button
+                            type="button"
+                            onClick={() => void handleRecallFromInChatSearch(item)}
+                            disabled={Boolean(recallingSearchId)}
+                            aria-label={`Recall message from ${speakerLabel}`}
+                            title="Stage this moment as recall context"
+                            data-testid={`inchat-history-recall-${item.id}`}
+                            className="inline-flex items-center gap-1 rounded-lg border border-hairline bg-sidebar px-2 py-1 text-[11px] font-medium text-[#C5CCFF] transition-colors hover:border-[#5865F2]/55 hover:bg-[#5865F2]/25 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] disabled:cursor-wait disabled:opacity-60 whitespace-nowrap"
+                          >
+                            {isRecalling ? (
+                              <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <CornerUpLeft className="h-3 w-3" aria-hidden="true" />
+                            )}
+                            <span>Recall</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            closeSearch();
+                            void onJumpToMessage?.(persona.id, item.id);
+                          }}
+                          aria-label={`Jump to message in ${personaName}`}
+                          data-testid={`inchat-history-jump-${item.id}`}
+                          className="inline-flex items-center gap-1 rounded-lg border border-hairline bg-sidebar px-2 py-1 text-[11px] font-medium text-[#B5BAC1] transition-colors hover:border-[#5865F2]/50 hover:bg-[#5865F2]/20 hover:text-white group-hover:border-[#5865F2]/40 group-hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
+                        >
+                          <CornerDownRight className="h-3 w-3" aria-hidden="true" />
+                          <span>Jump</span>
+                        </button>
+                      </div>
+                    </div>
                   );
                 })}
 
@@ -2385,7 +2730,7 @@ export const LiveCaptions = memo(function LiveCaptions({
               </div>
             )}
             {!isViewingHistoricalJump && hasOlderToLoad && onLoadOlderMessages && !isFiltering && (
-              <div className="flex justify-center pt-0.5 pb-1">
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5 pb-1">
                 <button
                   type="button"
                   onClick={() => void handleLoadOlderClick()}
@@ -2407,6 +2752,17 @@ export const LiveCaptions = memo(function LiveCaptions({
                     </>
                   )}
                 </button>
+                {onJumpToDateAnchor && (
+                  <button
+                    type="button"
+                    onClick={() => void handleDateAnchorSelect({ edge: 'oldest' })}
+                    disabled={dateJumpBusy || isLoadingOlderMessages}
+                    data-testid="first-message-link-button"
+                    className="inline-flex h-7 items-center rounded-full px-2.5 text-xs font-medium text-[#8B909A] transition-colors hover:bg-white/[0.06] hover:text-[#D8DCFF] disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
+                  >
+                    First message
+                  </button>
+                )}
               </div>
             )}
             {timelineItems.map((item) => {

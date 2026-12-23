@@ -31,6 +31,7 @@ import type { UserAvatarType } from './userProfile';
 import type { FlashLiteUsageStats, PaidApiCostBreakdown } from './costEstimator';
 import type { CaptionLinkPreview, LinkPreviewData } from './linkPreview';
 import type {
+  MessageDateAnchorResponse,
   MessageSearchResponse,
   MessageSearchRoleFilter,
   MessagesAroundResponse,
@@ -576,6 +577,31 @@ export async function fetchDbMessagesAround(
     method: 'GET',
     ...(options.signal ? { signal: options.signal } : {}),
   });
+}
+
+export async function fetchDbMessageDateAnchor(
+  personaId: string,
+  options: (
+    | { edge: 'oldest'; date?: never; timeZone?: never }
+    | { date: string; timeZone?: string; edge?: never }
+  ) & { signal?: AbortSignal }
+): Promise<MessageDateAnchorResponse> {
+  const params = new URLSearchParams();
+  if ('edge' in options && options.edge === 'oldest') {
+    params.set('edge', 'oldest');
+  } else if ('date' in options && options.date) {
+    params.set('date', options.date.trim());
+    if (options.timeZone?.trim()) {
+      params.set('tz', options.timeZone.trim());
+    }
+  }
+  return apiJson<MessageDateAnchorResponse>(
+    `/api/personas/${encodeURIComponent(personaId)}/messages/date-anchor?${params.toString()}`,
+    {
+      method: 'GET',
+      ...(options.signal ? { signal: options.signal } : {}),
+    }
+  );
 }
 
 // ---- Discord-Style Pinned Messages API ----
