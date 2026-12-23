@@ -5858,11 +5858,6 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
       const sessionRangeSql = buildTimeframePredicateSql('started_at', timeframe, '$2');
       const messageRangeSql = buildTimeframePredicateSql('created_at', timeframe, '$2');
-      const summaryRangeSql = buildTimeframePredicateSql(
-        'COALESCE(started_at, created_at)',
-        timeframe,
-        '$2'
-      );
       const tokenRangeSql = buildTimeframePredicateSql('created_at', timeframe, '$2');
       const sessionInRangeExpr = sessionRangeSql
         ? `(${sessionRangeSql.replace(/^AND\s+/, '')})`
@@ -5870,12 +5865,22 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const messageInRangeExpr = messageRangeSql
         ? `(${messageRangeSql.replace(/^AND\s+/, '')})`
         : 'TRUE';
-      const recentSessionRangeSql = buildTimeframePredicateSql('us.started_at', timeframe, '$2');
-      const recentSessionParams: unknown[] = [auth.userId, timeZone];
+      const metaParams: unknown[] = [auth.userId];
+      let metaTzParam = '';
+      if (timeframe !== 'all') {
+        metaParams.push(timeZone);
+        metaTzParam = `$${metaParams.length}`;
+      }
+      const summaryRangeSql = metaTzParam
+        ? buildTimeframePredicateSql('COALESCE(started_at, created_at)', timeframe, metaTzParam)
+        : '';
+      const recentSessionRangeSql = metaTzParam
+        ? buildTimeframePredicateSql('us.started_at', timeframe, metaTzParam)
+        : '';
       let recentPersonaSql = '';
       if (recentPersonaId) {
-        recentSessionParams.push(recentPersonaId);
-        recentPersonaSql = `AND us.persona_id = $${recentSessionParams.length}`;
+        metaParams.push(recentPersonaId);
+        recentPersonaSql = `AND us.persona_id = $${metaParams.length}`;
       }
 
       type UsageTotalsRow = {
@@ -6401,7 +6406,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              COALESCE((SELECT json_agg(p_rows) FROM p_rows), '[]'::json) AS personas,
              COALESCE((SELECT json_agg(s_rows) FROM s_rows), '[]'::json) AS summaries_fallback,
              COALESCE((SELECT json_agg(r_rows) FROM r_rows), '[]'::json) AS recent_sessions`,
-          recentSessionParams
+          metaParams
         ),
       ]);
 

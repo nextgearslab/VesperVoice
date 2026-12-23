@@ -704,7 +704,7 @@ export const PersonaSidebar = memo(function PersonaSidebar({
   const sidebarContent = (
     <div className="flex h-full w-64 flex-col border-r border-hairline bg-sidebar">
       {/* Header with Vesper brand home link and "+ Persona" split button */}
-      <div className="flex h-[calc(3.5rem+env(safe-area-inset-top,0px))] shrink-0 items-center justify-between gap-2 px-3.5 pt-[env(safe-area-inset-top,0px)] lg:h-14 lg:pt-0">
+      <div className="flex h-[calc(3.5rem+env(safe-area-inset-top,0px))] shrink-0 items-center justify-between gap-1.5 px-2.5 pt-[env(safe-area-inset-top,0px)] lg:h-14 lg:gap-2 lg:px-3.5 lg:pt-0">
         <a
           href="/"
           onClick={(e) => {
@@ -723,7 +723,7 @@ export const PersonaSidebar = memo(function PersonaSidebar({
             }
           }}
           title="Vesper"
-          className="group/brand flex min-w-0 items-center gap-2 rounded-lg py-1 pr-1.5 pl-0.5 text-sm font-semibold tracking-tight whitespace-nowrap text-[#F2F3F5] select-none transition-colors hover:bg-white/[0.05] hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+          className="group/brand flex shrink-0 items-center gap-1.5 rounded-lg py-1 pr-1 pl-0.5 text-sm font-semibold tracking-tight whitespace-nowrap text-[#F2F3F5] select-none transition-colors hover:bg-white/[0.05] hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2] lg:gap-2 lg:pr-1.5"
         >
           <img
             src="/icons/icon.svg"
@@ -733,9 +733,9 @@ export const PersonaSidebar = memo(function PersonaSidebar({
             draggable={false}
             className="h-[22px] w-[22px] shrink-0 rounded-[5px] transition-transform duration-150 group-hover/brand:scale-105"
           />
-          <span className="truncate whitespace-nowrap">Vesper</span>
+          <span className="whitespace-nowrap">Vesper</span>
         </a>
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-0.5 lg:gap-1">
           <div ref={newMenuRef} className="relative flex items-center">
             <div className="inline-flex items-center overflow-hidden rounded-lg border border-hairline bg-elevated">
               <button
@@ -745,7 +745,7 @@ export const PersonaSidebar = memo(function PersonaSidebar({
                   onCreatePersona();
                 }}
                 aria-label="Create new persona"
-                className="inline-flex h-7 items-center gap-1 px-2 text-xs font-medium text-[#E3E5E8] transition-colors hover:bg-white/[0.07] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2] whitespace-nowrap"
+                className="inline-flex h-7 items-center gap-0.5 px-1.5 text-xs font-medium text-[#E3E5E8] transition-colors hover:bg-white/[0.07] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2] whitespace-nowrap lg:gap-1 lg:px-2"
               >
                 <Plus className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
                 <span>Persona</span>
@@ -756,7 +756,7 @@ export const PersonaSidebar = memo(function PersonaSidebar({
                 aria-label="More persona creation options"
                 aria-expanded={newMenuOpen}
                 aria-haspopup="menu"
-                className="inline-flex h-7 w-6 items-center justify-center border-l border-hairline text-[#8B909A] transition-colors hover:bg-white/[0.07] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
+                className="inline-flex h-7 w-5 items-center justify-center border-l border-hairline text-[#8B909A] transition-colors hover:bg-white/[0.07] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2] lg:w-6"
               >
                 <ChevronDown
                   className={`h-3 w-3 transition-transform duration-150 ${
