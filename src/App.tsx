@@ -28,7 +28,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   KeyboardEvent as ReactKeyboardEvent,
   PointerEvent as ReactPointerEvent,
@@ -36,31 +36,50 @@ import type {
 import { createPortal } from 'react-dom';
 import { ActiveCallMiniPanel } from './components/ActiveCallMiniPanel';
 import { ActivityLogDrawer } from './components/ActivityLogDrawer';
-import { AdminModal } from './components/AdminModal';
 import { AuthScreen } from './components/AuthScreen';
+import { CallDurationLabel } from './components/CallDurationLabel';
 import { CallPopoutPanel } from './components/CallPopoutPanel';
-import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { GroupOrganizerModal } from './components/GroupOrganizerModal';
 import type { MessageSearchResultItem } from './utils/messageSearch';
 import { LiveCaptions } from './components/LiveCaptions';
 import type { JumpHighlightTarget, StagedTextChatImage } from './components/LiveCaptions';
-import { MemoryDrawer } from './components/MemoryDrawer';
 import { PersonaAvatar } from './components/PersonaAvatar';
 import { PasswordConfirmModal } from './components/PasswordConfirmModal';
-import { PersonaModal } from './components/PersonaModal';
 import { PersonaSidebar } from './components/PersonaSidebar';
 import { PersonaStatsModal } from './components/PersonaStatsModal';
 import { PinnedMessagesDialog } from './components/PinnedMessagesDialog';
-import { SettingsDrawer } from './components/SettingsDrawer';
 import type { SettingsTab } from './components/SettingsDrawer';
+import { ShortcutsLegendDialog } from './components/ShortcutsLegendDialog';
 import { SnowfallOverlay } from './components/SnowfallOverlay';
-import { StatsModal } from './components/StatsModal';
 import { TelemetryStrip } from './components/TelemetryStrip';
 import { VisionPreviewStage } from './components/VisionPreviewStage';
-import { VisionTimelineDialog } from './components/VisionTimelineDialog';
 import { VoiceFxPopover } from './components/VoiceFxPopover';
 import { VoiceStage } from './components/VoiceStage';
 import { WorkspaceBootShell } from './components/WorkspaceBootShell';
+import { getCallDurationSeconds } from './utils/callDurationStore';
+import { selectDirtyPersonasForCaptionSync } from './utils/captionSyncCache';
+
+const AdminModal = lazy(() =>
+  import('./components/AdminModal').then((m) => ({ default: m.AdminModal }))
+);
+const GlobalSearchModal = lazy(() =>
+  import('./components/GlobalSearchModal').then((m) => ({ default: m.GlobalSearchModal }))
+);
+const MemoryDrawer = lazy(() =>
+  import('./components/MemoryDrawer').then((m) => ({ default: m.MemoryDrawer }))
+);
+const PersonaModal = lazy(() =>
+  import('./components/PersonaModal').then((m) => ({ default: m.PersonaModal }))
+);
+const SettingsDrawer = lazy(() =>
+  import('./components/SettingsDrawer').then((m) => ({ default: m.SettingsDrawer }))
+);
+const StatsModal = lazy(() =>
+  import('./components/StatsModal').then((m) => ({ default: m.StatsModal }))
+);
+const VisionTimelineDialog = lazy(() =>
+  import('./components/VisionTimelineDialog').then((m) => ({ default: m.VisionTimelineDialog }))
+);
 import { DEFAULT_LIVE_MODEL_ID } from './constants/defaultPrompt';
 import type { LiveModelId } from './constants/defaultPrompt';
 import { DUPLEX_MODEL_ID } from './duplex/duplexClient';
@@ -222,6 +241,7 @@ import {
   formatVoiceFxSummaryBadge,
   resolveVoiceFx,
   serializePersonaVoiceFxPatch,
+  updateVoiceFxParams,
 } from './utils/voiceFx';
 import type { VoiceFxConfig } from './utils/voiceFx';
 import {
@@ -420,6 +440,7 @@ export default function App() {
     dbConnected: false,
   });
   const syncedMessageFingerprintsRef = useRef<Map<string, string>>(new Map());
+  const prevSyncedCaptionRefsRef = useRef<Map<string, readonly CaptionEntry[]>>(new Map());
   const personaStoreRef = useRef<PersonaStoreState>(personaStore);
   personaStoreRef.current = personaStore;
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -432,6 +453,16 @@ export default function App() {
   const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
   const [statsOpen, setStatsOpen] = useState(false);
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
+  const [shortcutsLegendOpen, setShortcutsLegendOpen] = useState(false);
+  const [openedLazyModals, setOpenedLazyModals] = useState({
+    persona: false,
+    memory: false,
+    settings: false,
+    stats: false,
+    globalSearch: false,
+    admin: false,
+    visionTimeline: false,
+  });
   const [semanticStatus, setSemanticStatus] = useState<SemanticSearchStatusResponse | null>(null);
   const [historicalJumpView, setHistoricalJumpView] = useState<HistoricalJumpViewState | null>(null);
   const historicalJumpViewRef = useRef<HistoricalJumpViewState | null>(null);
@@ -619,6 +650,8 @@ export default function App() {
   }, []);
 
   const activePersona = getActivePersona(personaStore);
+  const activePersonaRef = useRef(activePersona);
+  activePersonaRef.current = activePersona;
   const callPersona = useMemo(() => {
     if (!callPersonaId) return activePersona;
     return personaStore.personas.find((p) => p.id === callPersonaId) ?? activePersona;
@@ -905,12 +938,19 @@ export default function App() {
     };
   }, [activePersona.id, authEnabled, authUser, dbHydrated, memoryDrawerOpen]);
 
-  // Sync newly finalized captions to Postgres automatically
+  // Sync newly finalized captions to Postgres automatically (O(1) skip for unchanged caption arrays)
   useEffect(() => {
     if (!authEnabled || !authUser || !dbHydrated) return;
+    const { dirtyPersonas, nextCaptionRefs } = selectDirtyPersonasForCaptionSync(
+      personaStore.personas,
+      prevSyncedCaptionRefsRef.current
+    );
+    prevSyncedCaptionRefsRef.current = nextCaptionRefs;
+    if (dirtyPersonas.length === 0) return;
+
     const syncedMap = syncedMessageFingerprintsRef.current;
     const pendingTextChatKeys = pendingTextChatMsgKeysRef.current;
-    for (const persona of personaStore.personas) {
+    for (const persona of dirtyPersonas) {
       for (const entry of persona.captions) {
         if (!entry.isFinal) continue;
         if (!entry.text.trim() && !entry.imageThumbnail) continue;
@@ -1238,16 +1278,10 @@ export default function App() {
   const outputAnalyser = isDuplexMode ? duplexCall.outputAnalyser : liveCall.outputAnalyser;
   const isWakeLockActive = isDuplexMode ? duplexCall.isWakeLockActive : liveCall.isWakeLockActive;
   const hasResumptionHandle = isDuplexMode ? false : liveCall.hasResumptionHandle;
-  const userLevel = isDuplexMode ? duplexCall.userLevel : liveCall.userLevel;
-  const userClipping = isDuplexMode ? duplexCall.userClipping : liveCall.userClipping;
-  const modelLevel = isDuplexMode ? duplexCall.modelLevel : liveCall.modelLevel;
   const activeMicName = isDuplexMode ? duplexCall.activeMicName : liveCall.activeMicName;
   const noMicSignalWarning = isDuplexMode ? duplexCall.noMicSignalWarning : liveCall.noMicSignalWarning;
   const micHealth = isDuplexMode ? duplexCall.micHealth : liveCall.micHealth;
   const isReconnectingMic = isDuplexMode ? duplexCall.isReconnectingMic : liveCall.isReconnectingMic;
-  const durationSeconds = isDuplexMode ? duplexCall.durationSeconds : liveCall.durationSeconds;
-  const durationSecondsRef = useRef(durationSeconds);
-  durationSecondsRef.current = durationSeconds;
   const loadingMemoryLines = isDuplexMode ? 0 : liveCall.loadingMemoryLines;
   const thinkingElapsedSec = isDuplexMode ? 0 : liveCall.thinkingElapsedSec;
   const waitingOnGoogleSec = isDuplexMode ? null : liveCall.waitingOnGoogleSec;
@@ -1598,7 +1632,7 @@ export default function App() {
         return;
       }
 
-      const elapsedSec = Math.max(1, Math.round(durationSecondsRef.current));
+      const elapsedSec = Math.max(1, Math.round(getCallDurationSeconds()));
       const existingTimer = postCallConsolidationTimersRef.current.get(snapshot.personaId);
       if (existingTimer !== undefined) {
         window.clearTimeout(existingTimer);
@@ -1705,7 +1739,7 @@ export default function App() {
               MID_CALL_CHECKPOINT_TURNS
           ) {
             snapshot.lastCheckpointTurnCount = finalizedNewTurns.length;
-            const elapsedSec = Math.max(1, Math.round(durationSecondsRef.current));
+            const elapsedSec = Math.max(1, Math.round(getCallDurationSeconds()));
             void runMemoryConsolidation(snapshot.personaId, {
               trigger: 'checkpoint',
               transcriptOverride: finalizedNewTurns.slice(-MAX_CONSOLIDATION_TRANSCRIPT_LINES),
@@ -2066,6 +2100,7 @@ export default function App() {
     setMemoryDrawerOpen(false);
     setStatsOpen(false);
     setGlobalSearchOpen(false);
+    setShortcutsLegendOpen(false);
     jumpRequestIdRef.current += 1;
     jumpAbortRef.current?.abort();
     jumpAbortRef.current = null;
@@ -4978,6 +5013,47 @@ export default function App() {
     }
   }, [isSnappingScreen, showToast, snapScreen, status]);
 
+  // Latch lazy modals once opened so chunks never load until first open, while preserving state on reopen
+  useEffect(() => {
+    setOpenedLazyModals((prev) => {
+      const nextPersona = prev.persona || personaModalState.open;
+      const nextMemory = prev.memory || memoryDrawerOpen;
+      const nextSettings = prev.settings || settingsOpen;
+      const nextStats = prev.stats || statsOpen;
+      const nextGlobalSearch = prev.globalSearch || globalSearchOpen;
+      const nextAdmin = prev.admin || adminOpen;
+      const nextVisionTimeline = prev.visionTimeline || visionTimelineOpen;
+      if (
+        nextPersona === prev.persona &&
+        nextMemory === prev.memory &&
+        nextSettings === prev.settings &&
+        nextStats === prev.stats &&
+        nextGlobalSearch === prev.globalSearch &&
+        nextAdmin === prev.admin &&
+        nextVisionTimeline === prev.visionTimeline
+      ) {
+        return prev;
+      }
+      return {
+        persona: nextPersona,
+        memory: nextMemory,
+        settings: nextSettings,
+        stats: nextStats,
+        globalSearch: nextGlobalSearch,
+        admin: nextAdmin,
+        visionTimeline: nextVisionTimeline,
+      };
+    });
+  }, [
+    adminOpen,
+    globalSearchOpen,
+    memoryDrawerOpen,
+    personaModalState.open,
+    settingsOpen,
+    statsOpen,
+    visionTimelineOpen,
+  ]);
+
   // Global Ctrl+V image paste: sends immediately on connected Live 1 call, or stages compressed JPEG for off-call Text DM
   useEffect(() => {
     const handlePaste = (event: ClipboardEvent) => {
@@ -4989,6 +5065,7 @@ export default function App() {
         memoryDrawerOpen ||
         statsOpen ||
         globalSearchOpen ||
+        shortcutsLegendOpen ||
         personaStatsOpen ||
         visionTimelineOpen ||
         pinsDialogOpen ||
@@ -5023,6 +5100,7 @@ export default function App() {
     personaStatsOpen,
     pinsDialogOpen,
     settingsOpen,
+    shortcutsLegendOpen,
     statsOpen,
     visionTimelineOpen,
     workspaceBootView,
@@ -5048,6 +5126,7 @@ export default function App() {
         activityLogOpen ||
         memoryDrawerOpen ||
         statsOpen ||
+        shortcutsLegendOpen ||
         personaStatsOpen ||
         visionTimelineOpen ||
         pinsDialogOpen ||
@@ -5084,30 +5163,63 @@ export default function App() {
     personaStatsOpen,
     pinsDialogOpen,
     settingsOpen,
+    shortcutsLegendOpen,
     statsOpen,
     visionTimelineOpen,
     workspaceBootView,
   ]);
 
-  // Global keyboard shortcuts: M to toggle mute, Space for Push-to-Talk
+  // Global keyboard shortcuts: M mute, Space PTT, F Voice FX bypass, Alt+M Living Memory, Shift+? Legend
+  // (Explicitly NO bare V or S to avoid accidental screen-share picker popups.)
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (
-        workspaceBootView !== 'ready' ||
+      if (workspaceBootView !== 'ready') {
+        return;
+      }
+      if (isTypingTarget(event.target)) return;
+
+      const anyOtherModalOpen =
         settingsOpen ||
         activityLogOpen ||
-        memoryDrawerOpen ||
         statsOpen ||
         globalSearchOpen ||
         personaStatsOpen ||
         visionTimelineOpen ||
         pinsDialogOpen ||
         adminOpen ||
-        personaModalState.open
+        personaModalState.open;
+
+      // Alt+M: Toggle Living Memory drawer (allowed to close itself when already open)
+      if (
+        event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        event.key.toLowerCase() === 'm'
       ) {
+        if (anyOtherModalOpen || shortcutsLegendOpen) return;
+        if (event.repeat) return;
+        event.preventDefault();
+        setMemoryDrawerOpen((open) => !open);
         return;
       }
-      if (isTypingTarget(event.target)) return;
+
+      // Shift+?: Toggle keyboard shortcuts legend (allowed to close itself when already open)
+      if (
+        event.key === '?' &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey
+      ) {
+        if (anyOtherModalOpen || memoryDrawerOpen) return;
+        if (event.repeat) return;
+        event.preventDefault();
+        setShortcutsLegendOpen((open) => !open);
+        return;
+      }
+
+      if (anyOtherModalOpen || memoryDrawerOpen || shortcutsLegendOpen) {
+        return;
+      }
 
       // Push-to-Talk: Hold Space to talk (ignore button focus so Space doesn't double-click)
       if (pushToTalkEnabled && isCallActive && event.code === 'Space') {
@@ -5120,6 +5232,24 @@ export default function App() {
         return;
       }
 
+      // F: Toggle active call Voice FX On/Bypass (active call only)
+      if (
+        isCallActive &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        event.key.toLowerCase() === 'f'
+      ) {
+        if (event.repeat) return;
+        event.preventDefault();
+        handleDockVoiceFxChange(
+          updateVoiceFxParams(effectiveCallVoiceFx, {
+            enabled: !effectiveCallVoiceFx.enabled,
+          })
+        );
+        return;
+      }
+
       if (
         !pushToTalkEnabled &&
         event.key.toLowerCase() === 'm' &&
@@ -5127,6 +5257,7 @@ export default function App() {
         !event.ctrlKey &&
         !event.altKey
       ) {
+        if (event.repeat) return;
         event.preventDefault();
         toggleMute();
       }
@@ -5155,7 +5286,9 @@ export default function App() {
   }, [
     activityLogOpen,
     adminOpen,
+    effectiveCallVoiceFx,
     globalSearchOpen,
+    handleDockVoiceFxChange,
     isCallActive,
     memoryDrawerOpen,
     personaModalState.open,
@@ -5164,19 +5297,20 @@ export default function App() {
     pushToTalkEnabled,
     setPttHolding,
     settingsOpen,
+    shortcutsLegendOpen,
     statsOpen,
     toggleMute,
     visionTimelineOpen,
     workspaceBootView,
   ]);
 
-  const handleCallToggle = () => {
+  const handleCallToggle = useCallback(() => {
     if (isCallActive) {
       endCall();
     } else {
       void startCall();
     }
-  };
+  }, [endCall, isCallActive, startCall]);
 
   const hasCustomApiKey = customApiKey.trim().length > 0 || hasSavedServerApiKey;
   const isActivePersonaConsolidating = consolidatingPersonaIds.includes(activePersona.id);
@@ -5422,13 +5556,13 @@ export default function App() {
     }
   }, [isVisionSplitActive]);
 
-  const activePersonaVisionFrames = getVisionHistoryForPersona(
-    visionHistoryByPersona,
-    activePersona.id
+  const activePersonaVisionFrames = useMemo(
+    () => getVisionHistoryForPersona(visionHistoryByPersona, activePersona.id),
+    [activePersona.id, visionHistoryByPersona]
   );
-  const callPersonaVisionFrames = getVisionHistoryForPersona(
-    visionHistoryByPersona,
-    resolvedCallPersona.id
+  const callPersonaVisionFrames = useMemo(
+    () => getVisionHistoryForPersona(visionHistoryByPersona, resolvedCallPersona.id),
+    [resolvedCallPersona.id, visionHistoryByPersona]
   );
   const activeContextBoundary = useMemo(
     () =>
@@ -5486,62 +5620,160 @@ export default function App() {
 
   const isEmptyChat = activePersona.captions.length === 0;
 
-  const modeSwitcherControl = (
-    <div
-      role="group"
-      aria-label="Voice engine mode"
-      data-testid="mode-quick-switcher"
-      className="inline-flex h-8 shrink-0 items-center rounded-full border border-hairline bg-canvas/80 p-0.5 text-xs font-medium"
-    >
-      <button
-        type="button"
-        onClick={() => handleQuickSwitchMode('live')}
-        aria-pressed={!viewedIsDuplexMode}
-        title="Live 1: voice, hybrid text, memory & web search"
-        className={`inline-flex h-7 items-center rounded-full px-2.5 transition-colors whitespace-nowrap ${
-          !viewedIsDuplexMode
-            ? 'bg-elevated-2 text-white shadow-xs'
-            : 'text-[#8B909A] hover:text-[#DBDEE1]'
-        }`}
+  const modeSwitcherControl = useMemo(
+    () => (
+      <div
+        role="group"
+        aria-label="Voice engine mode"
+        data-testid="mode-quick-switcher"
+        className="inline-flex h-8 shrink-0 items-center rounded-full border border-hairline bg-canvas/80 p-0.5 text-xs font-medium"
       >
-        Live 1
-      </button>
-      <button
-        type="button"
-        onClick={() => handleQuickSwitchMode('duplex')}
-        aria-pressed={viewedIsDuplexMode}
-        title="Duplex 1: full-duplex voice + 1 FPS live screen share"
-        className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 transition-colors whitespace-nowrap ${
-          viewedIsDuplexMode
-            ? 'bg-[#5865F2]/25 text-[#D8DCFF] shadow-xs'
-            : 'text-[#8B909A] hover:text-[#DBDEE1]'
-        }`}
-      >
-        <Zap
-          className={`h-3 w-3 shrink-0 ${viewedIsDuplexMode ? 'text-[#9BA6FA]' : 'text-[#6E737E]'}`}
-          aria-hidden="true"
-        />
-        <span>Duplex 1</span>
-      </button>
-    </div>
+        <button
+          type="button"
+          onClick={() => handleQuickSwitchMode('live')}
+          aria-pressed={!viewedIsDuplexMode}
+          title="Live 1: voice, hybrid text, memory & web search"
+          className={`inline-flex h-7 items-center rounded-full px-2.5 transition-colors whitespace-nowrap ${
+            !viewedIsDuplexMode
+              ? 'bg-elevated-2 text-white shadow-xs'
+              : 'text-[#8B909A] hover:text-[#DBDEE1]'
+          }`}
+        >
+          Live 1
+        </button>
+        <button
+          type="button"
+          onClick={() => handleQuickSwitchMode('duplex')}
+          aria-pressed={viewedIsDuplexMode}
+          title="Duplex 1: full-duplex voice + 1 FPS live screen share"
+          className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 transition-colors whitespace-nowrap ${
+            viewedIsDuplexMode
+              ? 'bg-[#5865F2]/25 text-[#D8DCFF] shadow-xs'
+              : 'text-[#8B909A] hover:text-[#DBDEE1]'
+          }`}
+        >
+          <Zap
+            className={`h-3 w-3 shrink-0 ${viewedIsDuplexMode ? 'text-[#9BA6FA]' : 'text-[#6E737E]'}`}
+            aria-hidden="true"
+          />
+          <span>Duplex 1</span>
+        </button>
+      </div>
+    ),
+    [handleQuickSwitchMode, viewedIsDuplexMode]
   );
 
-  const idleComposerAccessory = !isCallActive ? (
-    <>
-      {modeSwitcherControl}
-      <button
-        type="button"
-        onClick={handleCallToggle}
-        data-testid="idle-start-call-button"
-        className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-full bg-[#23A55A] px-4 text-sm font-semibold text-white shadow-[0_4px_16px_rgba(35,165,90,0.28)] transition-all hover:bg-[#1E8E4C] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap"
-      >
-        <Phone className="h-3.5 w-3.5" aria-hidden="true" />
-        <span>Start Call</span>
-      </button>
-    </>
-  ) : isBrowsingOtherDuringCall ? (
-    modeSwitcherControl
-  ) : null;
+  const idleComposerAccessory = useMemo(
+    () =>
+      !isCallActive ? (
+        <>
+          {modeSwitcherControl}
+          <button
+            type="button"
+            onClick={handleCallToggle}
+            data-testid="idle-start-call-button"
+            className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-full bg-[#23A55A] px-4 text-sm font-semibold text-white shadow-[0_4px_16px_rgba(35,165,90,0.28)] transition-all hover:bg-[#1E8E4C] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap"
+          >
+            <Phone className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Start Call</span>
+          </button>
+        </>
+      ) : isBrowsingOtherDuringCall ? (
+        modeSwitcherControl
+      ) : null,
+    [handleCallToggle, isBrowsingOtherDuringCall, isCallActive, modeSwitcherControl]
+  );
+
+  const handleOpenGlobalSearch = useCallback(() => setGlobalSearchOpen(true), []);
+  const handleOpenStats = useCallback(() => setStatsOpen(true), []);
+  const handleOpenAdmin = useCallback(() => setAdminOpen(true), []);
+  const handleCloseMobileSidebar = useCallback(() => setMobilePersonasOpen(false), []);
+  const handleCreatePersona = useCallback(
+    () => setPersonaModalState({ open: true, editing: null, initialTab: 'custom' }),
+    []
+  );
+  const handleCreatePersonaFromTemplate = useCallback(
+    () => setPersonaModalState({ open: true, editing: null, initialTab: 'templates' }),
+    []
+  );
+  const handleEditPersona = useCallback(
+    (persona: Persona) =>
+      setPersonaModalState({ open: true, editing: persona, initialTab: 'custom' }),
+    []
+  );
+  const handleOpenGroupOrganizer = useCallback(
+    (options?: { initialGroupName?: string | null; mode?: 'assign' | 'sync_members' }) =>
+      setGroupOrganizerState({
+        open: true,
+        initialGroupName: options?.initialGroupName ?? null,
+        mode: options?.mode ?? 'assign',
+      }),
+    []
+  );
+  const handleSidebarLogout = useCallback(() => {
+    void handleLogout();
+  }, [handleLogout]);
+  const handleReconnectMicClick = useCallback(() => {
+    void reconnectMic();
+  }, [reconnectMic]);
+  const handleSwitchWatchScreenClick = useCallback(() => {
+    void switchWatchScreen();
+  }, [switchWatchScreen]);
+  const handleFlipWatchCameraClick = useCallback(() => {
+    void flipWatchCamera();
+  }, [flipWatchCamera]);
+  const handleClearCallVisionHistory = useCallback(() => {
+    handleClearVisionHistory(resolvedCallPersona.id, resolvedCallPersona.name);
+  }, [handleClearVisionHistory, resolvedCallPersona.id, resolvedCallPersona.name]);
+  const handleLoadActiveOlderMessages = useCallback(
+    () => handleLoadOlderMessages(activePersonaRef.current.id),
+    [handleLoadOlderMessages]
+  );
+  const handleClearActiveStagedImage = useCallback(() => {
+    const id = activePersonaRef.current.id;
+    setStagedTextChatImageByPersona((prev) => ({ ...prev, [id]: null }));
+  }, []);
+  const handleRecallActiveMoment = useCallback(
+    (messageId: string, sourceCaptions: readonly CaptionEntry[]) =>
+      handleStageMomentRecall(activePersonaRef.current.id, messageId, sourceCaptions),
+    [handleStageMomentRecall]
+  );
+  const handleRemindActiveStagedRecall = useCallback(
+    () => handleRemindStagedRecall(activePersonaRef.current.id),
+    [handleRemindStagedRecall]
+  );
+  const handleClearActiveStagedRecall = useCallback(() => {
+    const id = activePersonaRef.current.id;
+    setStagedRecallByPersona((prev) => ({ ...prev, [id]: null }));
+  }, []);
+  const handleStartActiveCall = useCallback(() => {
+    void startCall();
+  }, [startCall]);
+  const handleConfirmActiveSwitchCall = useCallback(() => {
+    void handleConfirmSwitchCall(activePersonaRef.current);
+  }, [handleConfirmSwitchCall]);
+  const handleOpenVisionTimeline = useCallback(() => setVisionTimelineOpen(true), []);
+  const handleToggleActivePinMessage = useCallback(
+    (entry: CaptionEntry) => {
+      void handleTogglePinMessage(activePersonaRef.current.id, entry);
+    },
+    [handleTogglePinMessage]
+  );
+  const handleOpenPinsDialog = useCallback(() => setPinsDialogOpen(true), []);
+  const handleRequestActiveLockedClearChat = useCallback(
+    () => openPasswordConfirmForPersona('clear_chat', activePersonaRef.current),
+    [openPasswordConfirmForPersona]
+  );
+  const handleRequestActiveLockedFullReset = useCallback(
+    () => openPasswordConfirmForPersona('full_reset', activePersonaRef.current),
+    [openPasswordConfirmForPersona]
+  );
+  const handleUploadActiveImage = useCallback(
+    (file: File) => {
+      void handleImageBlobSend(file, 'Shared an image');
+    },
+    [handleImageBlobSend]
+  );
 
   const activeVoiceFxSummary = formatVoiceFxSummaryBadge(effectiveCallVoiceFx);
   const compactVolumeControl = (
@@ -5615,37 +5847,23 @@ export default function App() {
         authUser={authEnabled ? authUser : null}
         userProfile={userProfile}
         semanticStatus={isSyncedDbMode ? semanticStatus : null}
-        onLogout={authEnabled ? () => void handleLogout() : undefined}
+        onLogout={authEnabled ? handleSidebarLogout : undefined}
         onOpenSettings={openSettings}
-        onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
-        onOpenStats={() => setStatsOpen(true)}
-        onOpenAdmin={
-          authEnabled && authUser?.role === 'admin' ? () => setAdminOpen(true) : undefined
-        }
-        onCloseMobile={() => setMobilePersonasOpen(false)}
+        onOpenGlobalSearch={handleOpenGlobalSearch}
+        onOpenStats={handleOpenStats}
+        onOpenAdmin={authEnabled && authUser?.role === 'admin' ? handleOpenAdmin : undefined}
+        onCloseMobile={handleCloseMobileSidebar}
         onSelectPersona={handleSelectPersona}
-        onCreatePersona={() =>
-          setPersonaModalState({ open: true, editing: null, initialTab: 'custom' })
-        }
-        onCreateFromTemplate={() =>
-          setPersonaModalState({ open: true, editing: null, initialTab: 'templates' })
-        }
-        onEditPersona={(persona) =>
-          setPersonaModalState({ open: true, editing: persona, initialTab: 'custom' })
-        }
+        onCreatePersona={handleCreatePersona}
+        onCreateFromTemplate={handleCreatePersonaFromTemplate}
+        onEditPersona={handleEditPersona}
         onDuplicatePersona={handleDuplicatePersona}
         onDeletePersona={handleDeletePersona}
         onTogglePinPersona={handleTogglePinPersona}
         onToggleLockPersona={handleToggleLockPersona}
         onSetPersonaGroup={handleSetPersonaGroup}
         onBatchUpdatePersonaGroups={handleBatchUpdatePersonaGroups}
-        onOpenGroupOrganizer={(options) =>
-          setGroupOrganizerState({
-            open: true,
-            initialGroupName: options?.initialGroupName ?? null,
-            mode: options?.mode ?? 'assign',
-          })
-        }
+        onOpenGroupOrganizer={handleOpenGroupOrganizer}
       />
 
       <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
@@ -5783,13 +6001,13 @@ export default function App() {
                   ? `${activePersona.name}: ${headerPersonaStatsLabel} talk time (${activePersonaHeaderStats.callCount} ${activePersonaHeaderStats.callCount === 1 ? 'call' : 'calls'}) — click for details`
                   : `View detailed stats for ${activePersona.name}`
               }
-              className="hidden h-8 shrink-0 items-center gap-1.5 rounded-full border border-hairline bg-white/[0.03] px-2.5 text-xs font-medium text-[#B5BAC1] transition-colors hover:bg-white/[0.08] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap sm:inline-flex"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center gap-1.5 rounded-full border border-hairline bg-white/[0.03] px-0 text-xs font-medium text-[#B5BAC1] transition-colors hover:bg-white/[0.08] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap sm:w-auto sm:px-2.5"
             >
               <BarChart3 className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
               <span
                 className={
                   activePersonaHeaderStats.totalDurationSeconds > 0
-                    ? 'font-mono tabular-nums text-[#DBDEE1]'
+                    ? 'hidden font-mono tabular-nums text-[#DBDEE1] sm:inline'
                     : 'hidden sm:inline'
                 }
               >
@@ -6002,16 +6220,13 @@ export default function App() {
                   isMuted={isMuted}
                   pushToTalkEnabled={pushToTalkEnabled}
                   isModelSpeaking={isModelSpeaking}
-                  userLevel={userLevel}
-                  userClipping={userClipping}
-                  modelLevel={modelLevel}
                   inputAnalyser={inputAnalyser}
                   outputAnalyser={outputAnalyser}
                   activeMicName={activeMicName}
                   noMicSignalWarning={noMicSignalWarning}
                   micHealth={micHealth}
                   isReconnectingMic={isReconnectingMic}
-                  onReconnectMic={() => void reconnectMic()}
+                  onReconnectMic={handleReconnectMicClick}
                   loadingMemoryLines={loadingMemoryLines}
                   thinkingElapsedSec={thinkingElapsedSec}
                   waitingOnGoogleSec={waitingOnGoogleSec}
@@ -6090,12 +6305,10 @@ export default function App() {
                   onChangeVisionCropRect={isDuplexMode ? undefined : liveCall.setVisionCropRect}
                   isDockedRight={isVisionSplitActive}
                   onToggleDockRight={handleToggleVisionDock}
-                  onSwitchScreen={() => void switchWatchScreen()}
-                  onFlipCamera={() => void flipWatchCamera()}
+                  onSwitchScreen={handleSwitchWatchScreenClick}
+                  onFlipCamera={handleFlipWatchCameraClick}
                   onStopSharing={stopScreenWatch}
-                  onClearVisionHistory={() =>
-                    handleClearVisionHistory(resolvedCallPersona.id, resolvedCallPersona.name)
-                  }
+                  onClearVisionHistory={handleClearCallVisionHistory}
                 />
               </div>
             )}
@@ -6157,7 +6370,7 @@ export default function App() {
                 hasOlderMessages={activePersona.hasOlderMessages}
                 isLoadingOlderMessages={loadingOlderPersonaIds.includes(activePersona.id)}
                 onLoadOlderMessages={
-                  isSyncedDbMode ? () => handleLoadOlderMessages(activePersona.id) : undefined
+                  isSyncedDbMode ? handleLoadActiveOlderMessages : undefined
                 }
                 isSyncedMode={isSyncedDbMode}
                 historicalJumpView={historicalJumpView}
@@ -6171,28 +6384,16 @@ export default function App() {
                 isTextChatSending={sendingTextChatPersonaIds.includes(activePersona.id)}
                 typingTarget={textChatTypingTargetByRoom[activePersona.id] ?? null}
                 stagedImage={stagedTextChatImageByPersona[activePersona.id] ?? null}
-                onClearStagedImage={() =>
-                  setStagedTextChatImageByPersona((prev) => ({
-                    ...prev,
-                    [activePersona.id]: null,
-                  }))
-                }
+                onClearStagedImage={handleClearActiveStagedImage}
                 stagedRecall={stagedRecallByPersona[activePersona.id] ?? null}
-                onRecallMoment={(messageId, sourceCaptions) =>
-                  handleStageMomentRecall(activePersona.id, messageId, sourceCaptions)
-                }
-                onRemindStagedRecall={() => handleRemindStagedRecall(activePersona.id)}
-                onClearStagedRecall={() =>
-                  setStagedRecallByPersona((prev) => ({
-                    ...prev,
-                    [activePersona.id]: null,
-                  }))
-                }
+                onRecallMoment={handleRecallActiveMoment}
+                onRemindStagedRecall={handleRemindActiveStagedRecall}
+                onClearStagedRecall={handleClearActiveStagedRecall}
                 showComposerSwitchCall={!isEmptyChat}
                 failedDraftRestore={failedDraftRestore}
                 otherCallPersonaName={isBrowsingOtherDuringCall ? resolvedCallPersona.name : null}
-                onStartCall={() => void startCall()}
-                onConfirmSwitchCall={() => void handleConfirmSwitchCall(activePersona)}
+                onStartCall={handleStartActiveCall}
+                onConfirmSwitchCall={handleConfirmActiveSwitchCall}
                 onCustomize={openCustomizeActivePersona}
                 modeSwitcher={!isViewingCallPersona ? modeSwitcherControl : undefined}
                 composerAccessory={isEmptyChat ? null : idleComposerAccessory}
@@ -6202,11 +6403,11 @@ export default function App() {
                   activeMemoryBundle.summaries.length > 0
                 }
                 visionFrameCount={activePersonaVisionFrames.length}
-                onOpenVisionTimeline={() => setVisionTimelineOpen(true)}
+                onOpenVisionTimeline={handleOpenVisionTimeline}
                 pinnedMessages={activePersonaPinnedMessages}
                 pinningMessageIds={pinningMessageIdSet}
-                onTogglePinMessage={(entry) => void handleTogglePinMessage(activePersona.id, entry)}
-                onOpenPinsDialog={() => setPinsDialogOpen(true)}
+                onTogglePinMessage={handleToggleActivePinMessage}
+                onOpenPinsDialog={handleOpenPinsDialog}
                 contextBoundary={activeContextBoundary}
                 layoutPinKey={
                   isVisionSplitActive
@@ -6216,15 +6417,11 @@ export default function App() {
                 onClearChat={handleClearChat}
                 onFullReset={handleFullReset}
                 isPersonaLocked={Boolean(activePersona.isLocked)}
-                onRequestLockedClearChat={() =>
-                  openPasswordConfirmForPersona('clear_chat', activePersona)
-                }
-                onRequestLockedFullReset={() =>
-                  openPasswordConfirmForPersona('full_reset', activePersona)
-                }
+                onRequestLockedClearChat={handleRequestActiveLockedClearChat}
+                onRequestLockedFullReset={handleRequestActiveLockedFullReset}
                 onDeleteCaption={handleDeleteCaption}
                 onSendText={sendTextMessage}
-                onUploadImage={(file) => void handleImageBlobSend(file, 'Shared an image')}
+                onUploadImage={handleUploadActiveImage}
               />
             </div>
           </div>
@@ -6239,9 +6436,6 @@ export default function App() {
             isMuted={isMuted}
             pushToTalkEnabled={pushToTalkEnabled}
             isPttHolding={isPttHolding}
-            userLevel={userLevel}
-            modelLevel={modelLevel}
-            durationSeconds={durationSeconds}
             watchSource={watchSource}
             lastSentFrame={lastSentFrame}
             skippedVisionFrames={skippedVisionFrames}
@@ -6299,9 +6493,10 @@ export default function App() {
                       <span aria-hidden="true" className="text-white/20">
                         ·
                       </span>
-                      <span className="font-mono tabular-nums text-[#8B909A]">
-                        {formatCallDuration(durationSeconds)}
-                      </span>
+                      <CallDurationLabel
+                        format={formatCallDuration}
+                        className="font-mono tabular-nums text-[#8B909A]"
+                      />
                     </>
                   )}
 
@@ -6312,9 +6507,10 @@ export default function App() {
                       <span aria-hidden="true" className="text-white/20">
                         ·
                       </span>
-                      <span className="font-mono tabular-nums text-[#8B909A]">
-                        {formatCallDuration(durationSeconds)}
-                      </span>
+                      <CallDurationLabel
+                        format={formatCallDuration}
+                        className="font-mono tabular-nums text-[#8B909A]"
+                      />
                     </>
                   )}
 
@@ -6350,9 +6546,10 @@ export default function App() {
                       <span aria-hidden="true" className="text-white/20">
                         ·
                       </span>
-                      <span className="font-mono tabular-nums text-[#8B909A]">
-                        {formatCallDuration(durationSeconds)}
-                      </span>
+                      <CallDurationLabel
+                        format={formatCallDuration}
+                        className="font-mono tabular-nums text-[#8B909A]"
+                      />
                     </>
                   )}
                 </div>
@@ -6604,67 +6801,84 @@ export default function App() {
         }}
       />
 
-      <SettingsDrawer
-        isOpen={settingsOpen}
-        initialTab={settingsInitialTab}
-        customApiKey={customApiKey}
-        liveModel={liveModel}
-        micDeviceId={micDeviceId}
-        googleSearchEnabled={googleSearchEnabled}
-        pushToTalkEnabled={pushToTalkEnabled}
-        callChimesEnabled={callChimesEnabled}
-        alwaysShowTelemetry={alwaysShowTelemetry}
-        snowfallEnabled={snowfallEnabled}
-        muteKeepaliveEnabled={muteKeepaliveEnabled}
-        userProfile={userProfile}
-        authUser={authEnabled ? authUser : null}
-        personaStore={personaStore}
-        activePersona={activePersona}
-        isCallActive={isCallActive}
-        isCallMuted={isMuted}
-        onSetCallMuted={setCallMuted}
-        isSwitchingMic={isReconnectingMic}
-        onSwitchMicNow={handleSwitchMicNow}
-        authEnabled={authEnabled}
-        hasSavedServerApiKey={hasSavedServerApiKey}
-        savedApiKeyPreview={savedApiKeyPreview}
-        buildStamp={buildStamp}
-        onClearSavedServerApiKey={
-          authEnabled && authUser ? () => void handleClearSavedServerApiKey() : undefined
-        }
-        onEditActivePersona={() =>
-          setPersonaModalState({ open: true, editing: activePersona })
-        }
-        onClose={() => setSettingsOpen(false)}
-        onChangeLiveModel={handleChangeLiveModel}
-        onChangeMicDeviceId={handleChangeMicDeviceId}
-        onChangeCallPreferences={handleChangeCallPreferences}
-        onImportBackup={handleImportBackup}
-        onNotifyToast={showToast}
-        onSave={handleSaveSettings}
-      />
+      {(openedLazyModals.settings || settingsOpen) && (
+        <Suspense fallback={null}>
+          <SettingsDrawer
+            isOpen={settingsOpen}
+            initialTab={settingsInitialTab}
+            customApiKey={customApiKey}
+            liveModel={liveModel}
+            micDeviceId={micDeviceId}
+            googleSearchEnabled={googleSearchEnabled}
+            pushToTalkEnabled={pushToTalkEnabled}
+            callChimesEnabled={callChimesEnabled}
+            alwaysShowTelemetry={alwaysShowTelemetry}
+            snowfallEnabled={snowfallEnabled}
+            muteKeepaliveEnabled={muteKeepaliveEnabled}
+            userProfile={userProfile}
+            authUser={authEnabled ? authUser : null}
+            personaStore={personaStore}
+            activePersona={activePersona}
+            isCallActive={isCallActive}
+            isCallMuted={isMuted}
+            onSetCallMuted={setCallMuted}
+            isSwitchingMic={isReconnectingMic}
+            onSwitchMicNow={handleSwitchMicNow}
+            authEnabled={authEnabled}
+            hasSavedServerApiKey={hasSavedServerApiKey}
+            savedApiKeyPreview={savedApiKeyPreview}
+            buildStamp={buildStamp}
+            onClearSavedServerApiKey={
+              authEnabled && authUser ? () => void handleClearSavedServerApiKey() : undefined
+            }
+            onEditActivePersona={() =>
+              setPersonaModalState({ open: true, editing: activePersona })
+            }
+            onClose={() => setSettingsOpen(false)}
+            onChangeLiveModel={handleChangeLiveModel}
+            onChangeMicDeviceId={handleChangeMicDeviceId}
+            onChangeCallPreferences={handleChangeCallPreferences}
+            onImportBackup={handleImportBackup}
+            onNotifyToast={showToast}
+            onSave={handleSaveSettings}
+          />
+        </Suspense>
+      )}
 
-      <StatsModal
-        isOpen={statsOpen}
-        isSyncedMode={isSyncedDbMode}
-        personas={personaStore.personas}
-        memoryStore={memoryStore}
-        onStatsLoaded={handleStatsSnapshotLoaded}
-        onClose={() => setStatsOpen(false)}
-      />
+      {(openedLazyModals.stats || statsOpen) && (
+        <Suspense fallback={null}>
+          <StatsModal
+            isOpen={statsOpen}
+            isSyncedMode={isSyncedDbMode}
+            personas={personaStore.personas}
+            memoryStore={memoryStore}
+            onStatsLoaded={handleStatsSnapshotLoaded}
+            onClose={() => setStatsOpen(false)}
+          />
+        </Suspense>
+      )}
 
-      <GlobalSearchModal
-        isOpen={globalSearchOpen}
-        isSyncedMode={isSyncedDbMode}
-        personas={personaStore.personas}
-        duplexLockedPersonaId={isCallActive && isDuplexMode ? activeCallPersonaId : null}
-        initialSemanticStatus={isSyncedDbMode ? semanticStatus : null}
-        onSemanticStatusChange={setSemanticStatus}
-        onJumpToMessage={(personaId, messageId) => {
-          void handleJumpToMessage(personaId, messageId);
-        }}
-        onRecallMessage={handleRecallFromSearch}
-        onClose={() => setGlobalSearchOpen(false)}
+      {(openedLazyModals.globalSearch || globalSearchOpen) && (
+        <Suspense fallback={null}>
+          <GlobalSearchModal
+            isOpen={globalSearchOpen}
+            isSyncedMode={isSyncedDbMode}
+            personas={personaStore.personas}
+            duplexLockedPersonaId={isCallActive && isDuplexMode ? activeCallPersonaId : null}
+            initialSemanticStatus={isSyncedDbMode ? semanticStatus : null}
+            onSemanticStatusChange={setSemanticStatus}
+            onJumpToMessage={(personaId, messageId) => {
+              void handleJumpToMessage(personaId, messageId);
+            }}
+            onRecallMessage={handleRecallFromSearch}
+            onClose={() => setGlobalSearchOpen(false)}
+          />
+        </Suspense>
+      )}
+
+      <ShortcutsLegendDialog
+        isOpen={shortcutsLegendOpen}
+        onClose={() => setShortcutsLegendOpen(false)}
       />
 
       <PersonaStatsModal
@@ -6679,28 +6893,32 @@ export default function App() {
         onClose={() => setPersonaStatsOpen(false)}
       />
 
-      <VisionTimelineDialog
-        isOpen={visionTimelineOpen}
-        personaName={activePersona.name}
-        frames={activePersonaVisionFrames}
-        isCallActive={Boolean(isCallActive && activeCallPersonaId === activePersona.id)}
-        sessionStartedAtMs={
-          isCallActive &&
-          activeCallPersonaId === activePersona.id &&
-          liveCall.liveContextState.personaId === activePersona.id
-            ? liveCall.liveContextState.sessionStartedAtMs
-            : null
-        }
-        lastCompressionAtMs={
-          isCallActive &&
-          activeCallPersonaId === activePersona.id &&
-          liveCall.liveContextState.personaId === activePersona.id
-            ? (liveCall.liveContextState.lastCompression?.atMs ?? null)
-            : null
-        }
-        onClearHistory={() => handleClearVisionHistory(activePersona.id, activePersona.name)}
-        onClose={() => setVisionTimelineOpen(false)}
-      />
+      {(openedLazyModals.visionTimeline || visionTimelineOpen) && (
+        <Suspense fallback={null}>
+          <VisionTimelineDialog
+            isOpen={visionTimelineOpen}
+            personaName={activePersona.name}
+            frames={activePersonaVisionFrames}
+            isCallActive={Boolean(isCallActive && activeCallPersonaId === activePersona.id)}
+            sessionStartedAtMs={
+              isCallActive &&
+              activeCallPersonaId === activePersona.id &&
+              liveCall.liveContextState.personaId === activePersona.id
+                ? liveCall.liveContextState.sessionStartedAtMs
+                : null
+            }
+            lastCompressionAtMs={
+              isCallActive &&
+              activeCallPersonaId === activePersona.id &&
+              liveCall.liveContextState.personaId === activePersona.id
+                ? (liveCall.liveContextState.lastCompression?.atMs ?? null)
+                : null
+            }
+            onClearHistory={() => handleClearVisionHistory(activePersona.id, activePersona.name)}
+            onClose={() => setVisionTimelineOpen(false)}
+          />
+        </Suspense>
+      )}
 
       <PinnedMessagesDialog
         isOpen={pinsDialogOpen}
@@ -6717,13 +6935,15 @@ export default function App() {
         onClose={() => setPinsDialogOpen(false)}
       />
 
-      {authEnabled && authUser?.role === 'admin' && (
-        <AdminModal
-          isOpen={adminOpen}
-          onClose={() => setAdminOpen(false)}
-          onConfigChanged={(nextAllowed) => setAllowRegistration(nextAllowed)}
-          onNotifyToast={showToast}
-        />
+      {authEnabled && authUser?.role === 'admin' && (openedLazyModals.admin || adminOpen) && (
+        <Suspense fallback={null}>
+          <AdminModal
+            isOpen={adminOpen}
+            onClose={() => setAdminOpen(false)}
+            onConfigChanged={(nextAllowed) => setAllowRegistration(nextAllowed)}
+            onNotifyToast={showToast}
+          />
+        </Suspense>
       )}
 
       <ActivityLogDrawer
@@ -6733,70 +6953,78 @@ export default function App() {
         onClear={clearActivityEvents}
       />
 
-      <MemoryDrawer
-        isOpen={memoryDrawerOpen}
-        persona={activePersona}
-        globalMemory={memoryStore.global}
-        personaMemory={activeMemoryBundle.memory}
-        summaries={activeMemoryBundle.summaries}
-        snapshots={
-          isSyncedDbMode
-            ? (memoryHistoryByPersona[activePersona.id] ?? [])
-            : (activeMemoryBundle.snapshots ?? [])
-        }
-        isLoadingHistory={loadingMemoryHistoryPersonaId === activePersona.id}
-        isActivePersonaInCall={Boolean(isCallActive && activeCallPersonaId === activePersona.id)}
-        isConsolidating={isActivePersonaConsolidating}
-        canConsolidate={canConsolidateActivePersona}
-        isLoading={loadingMemoryPersonaId === activePersona.id}
-        isSyncedMode={Boolean(authEnabled && authUser && dbHydrated)}
-        loadedCaptionIds={activePersonaLoadedCaptionIds}
-        onClose={() => setMemoryDrawerOpen(false)}
-        onSavePersonaMemory={handleSavePersonaMemory}
-        onSaveGlobalMemory={handleSaveGlobalMemory}
-        onDeleteSummary={handleDeleteCallSummary}
-        onConsolidateNow={handleConsolidateNow}
-        onRestoreSnapshot={handleRestorePersonaMemorySnapshot}
-        onJumpToCallStart={(personaId, startMessageId) => {
-          void handleJumpToMessage(personaId, startMessageId, { source: 'call_journal' });
-        }}
-      />
+      {(openedLazyModals.memory || memoryDrawerOpen) && (
+        <Suspense fallback={null}>
+          <MemoryDrawer
+            isOpen={memoryDrawerOpen}
+            persona={activePersona}
+            globalMemory={memoryStore.global}
+            personaMemory={activeMemoryBundle.memory}
+            summaries={activeMemoryBundle.summaries}
+            snapshots={
+              isSyncedDbMode
+                ? (memoryHistoryByPersona[activePersona.id] ?? [])
+                : (activeMemoryBundle.snapshots ?? [])
+            }
+            isLoadingHistory={loadingMemoryHistoryPersonaId === activePersona.id}
+            isActivePersonaInCall={Boolean(isCallActive && activeCallPersonaId === activePersona.id)}
+            isConsolidating={isActivePersonaConsolidating}
+            canConsolidate={canConsolidateActivePersona}
+            isLoading={loadingMemoryPersonaId === activePersona.id}
+            isSyncedMode={Boolean(authEnabled && authUser && dbHydrated)}
+            loadedCaptionIds={activePersonaLoadedCaptionIds}
+            onClose={() => setMemoryDrawerOpen(false)}
+            onSavePersonaMemory={handleSavePersonaMemory}
+            onSaveGlobalMemory={handleSaveGlobalMemory}
+            onDeleteSummary={handleDeleteCallSummary}
+            onConsolidateNow={handleConsolidateNow}
+            onRestoreSnapshot={handleRestorePersonaMemorySnapshot}
+            onJumpToCallStart={(personaId, startMessageId) => {
+              void handleJumpToMessage(personaId, startMessageId, { source: 'call_journal' });
+            }}
+          />
+        </Suspense>
+      )}
 
-      <PersonaModal
-        isOpen={personaModalState.open}
-        editingPersona={personaModalState.editing}
-        initialTab={personaModalState.initialTab}
-        customTemplates={customTemplates}
-        existingPersonaNames={personaStore.personas.map((p) => p.name)}
-        existingGroupNames={collectUniqueGroupNames(personaStore.personas)}
-        activeCallInfo={
-          isCallActive && activeCallPersonaId
-            ? {
-                personaId: activeCallPersonaId,
-                isDuplex: isDuplexMode,
-                activeThinkingLevel: liveCall.activeThinkingLevel,
-              }
-            : null
-        }
-        customApiKey={customApiKey}
-        ollamaAvailable={localLlm.ollamaAvailable}
-        ollamaModel={localLlm.ollamaModel}
-        personaStatsLabel={modalEditingPersonaStatsLabel}
-        onOpenPersonaStats={(targetPersona) => {
-          setPersonaModalState({ open: false, editing: null });
-          setPersonaStatsTargetId(targetPersona.id);
-          setPersonaStatsOpen(true);
-        }}
-        onClose={() => setPersonaModalState({ open: false, editing: null })}
-        onSave={handleSavePersonaModal}
-        onPreviewVoiceFx={handlePreviewVoiceFx}
-        onToggleLockPersona={handleToggleLockPersona}
-        onSaveCustomTemplate={handleSaveCustomTemplate}
-        onDeleteCustomTemplate={handleDeleteCustomTemplate}
-        onExportMarkdown={handleExportPersonaMarkdown}
-        onClonePersona={handleClonePersona}
-        onNotifyToast={showToast}
-      />
+      {(openedLazyModals.persona || personaModalState.open) && (
+        <Suspense fallback={null}>
+          <PersonaModal
+            isOpen={personaModalState.open}
+            editingPersona={personaModalState.editing}
+            initialTab={personaModalState.initialTab}
+            customTemplates={customTemplates}
+            existingPersonaNames={personaStore.personas.map((p) => p.name)}
+            existingGroupNames={collectUniqueGroupNames(personaStore.personas)}
+            activeCallInfo={
+              isCallActive && activeCallPersonaId
+                ? {
+                    personaId: activeCallPersonaId,
+                    isDuplex: isDuplexMode,
+                    activeThinkingLevel: liveCall.activeThinkingLevel,
+                  }
+                : null
+            }
+            customApiKey={customApiKey}
+            ollamaAvailable={localLlm.ollamaAvailable}
+            ollamaModel={localLlm.ollamaModel}
+            personaStatsLabel={modalEditingPersonaStatsLabel}
+            onOpenPersonaStats={(targetPersona) => {
+              setPersonaModalState({ open: false, editing: null });
+              setPersonaStatsTargetId(targetPersona.id);
+              setPersonaStatsOpen(true);
+            }}
+            onClose={() => setPersonaModalState({ open: false, editing: null })}
+            onSave={handleSavePersonaModal}
+            onPreviewVoiceFx={handlePreviewVoiceFx}
+            onToggleLockPersona={handleToggleLockPersona}
+            onSaveCustomTemplate={handleSaveCustomTemplate}
+            onDeleteCustomTemplate={handleDeleteCustomTemplate}
+            onExportMarkdown={handleExportPersonaMarkdown}
+            onClonePersona={handleClonePersona}
+            onNotifyToast={showToast}
+          />
+        </Suspense>
+      )}
 
       <GroupOrganizerModal
         isOpen={groupOrganizerState.open}
@@ -6886,10 +7114,6 @@ export default function App() {
             lastServerPacketAgoSec={lastServerPacketAgoSec}
             lastServerPacketTone={lastServerPacketTone}
             isSnappingScreen={isSnappingScreen}
-            userLevel={userLevel}
-            userClipping={userClipping}
-            modelLevel={modelLevel}
-            durationSeconds={durationSeconds}
             micHealth={micHealth}
             isReconnectingMic={isReconnectingMic}
             onReconnectMic={() => void reconnectMic()}

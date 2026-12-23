@@ -18,7 +18,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from 'react';
 import {
   clampVisionPan,
@@ -96,7 +96,7 @@ function getPointerDistance(
   return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
-export function VisionPreviewStage({
+export const VisionPreviewStage = memo(function VisionPreviewStage({
   watchSource,
   watchStream,
   watchTrackLabel,
@@ -2225,4 +2225,4 @@ export function VisionPreviewStage({
       </dialog>
     </>
   );
-}
+});

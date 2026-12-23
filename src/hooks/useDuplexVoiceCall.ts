@@ -20,6 +20,16 @@ import { appendActivityEvent } from '../utils/activityLog';
 import type { ActivityEvent, ActivityEventKind } from '../utils/activityLog';
 import { formatShortMicName } from '../utils/audioDevices';
 import {
+  resetAudioLevels,
+  setModelAudioLevel,
+  setUserAudioLevel,
+} from '../utils/audioLevelStore';
+import {
+  incrementCallDurationSeconds,
+  resetCallDuration,
+  setCallDurationSeconds,
+} from '../utils/callDurationStore';
+import {
   CALL_HEARTBEAT_INTERVAL_MS,
   createCallHeartbeatTracker,
 } from '../utils/callHeartbeat';
@@ -109,14 +119,10 @@ export interface UseDuplexVoiceCallResult {
   inputAnalyser: AnalyserNode | null;
   outputAnalyser: AnalyserNode | null;
   isWakeLockActive: boolean;
-  userLevel: number;
-  userClipping: boolean;
-  modelLevel: number;
   activeMicName: string;
   noMicSignalWarning: boolean;
   micHealth: MicHealthWarning | null;
   isReconnectingMic: boolean;
-  durationSeconds: number;
   lastResponseLatencyMs: number | null;
   lastServerPacketAgoSec: number | null;
   lastServerPacketTone: 'dim' | 'normal' | 'amber';
@@ -185,14 +191,11 @@ export function useDuplexVoiceCall({
   const [inputAnalyser, setInputAnalyser] = useState<AnalyserNode | null>(null);
   const [outputAnalyser, setOutputAnalyser] = useState<AnalyserNode | null>(null);
   const [isWakeLockActive, setIsWakeLockActive] = useState(false);
-  const [userLevel, setUserLevel] = useState(0);
-  const [userClipping, setUserClipping] = useState(false);
-  const [modelLevel, setModelLevel] = useState(0);
+  const [isModelAudible, setIsModelAudible] = useState(false);
   const [activeMicName, setActiveMicName] = useState('Default Mic');
   const [noMicSignalWarning, setNoMicSignalWarning] = useState(false);
   const [micHealth, setMicHealth] = useState<MicHealthWarning | null>(null);
   const [isReconnectingMic, setIsReconnectingMic] = useState(false);
-  const [durationSeconds, setDurationSeconds] = useState(0);
   const [lastResponseLatencyMs, setLastResponseLatencyMs] = useState<number | null>(null);
   const [lastServerPacketAgoSec, setLastServerPacketAgoSec] = useState<number | null>(null);
   const [lastServerPacketTone, setLastServerPacketTone] = useState<'dim' | 'normal' | 'amber'>('dim');
@@ -745,9 +748,9 @@ export function useDuplexVoiceCall({
       setIsModelSpeaking(false);
       setLastServerPacketAgoSec(null);
       setLastServerPacketTone('dim');
-      setUserLevel(0);
-      setUserClipping(false);
-      setModelLevel(0);
+      setIsModelAudible(false);
+      resetAudioLevels();
+      resetCallDuration();
       setLastResponseLatencyMs(null);
     },
     [clearMicWatchdog, logActivityEvent, releaseWakeLock, stopScreenWatch, stopTimers]
@@ -986,7 +989,9 @@ export function useDuplexVoiceCall({
     activePersonaRef.current = persona;
     setErrorMessage(null);
     setStatus('connecting');
-    setDurationSeconds(0);
+    setIsModelAudible(false);
+    resetAudioLevels();
+    resetCallDuration();
     setLastResponseLatencyMs(null);
     setLastServerPacketAgoSec(null);
     setLastServerPacketTone('dim');
@@ -1022,8 +1027,7 @@ export function useDuplexVoiceCall({
         }
       },
       onUserLevel: (level, isClipping) => {
-        setUserLevel(level);
-        setUserClipping(isClipping);
+        setUserAudioLevel(level, isClipping);
         if (!isMutedRef.current && level > 0.008) {
           if (!hasSeenMicSignalRef.current) {
             hasSeenMicSignalRef.current = true;
@@ -1051,7 +1055,9 @@ export function useDuplexVoiceCall({
       },
       onModelLevel: (level) => {
         modelLevelRef.current = level;
-        setModelLevel(level);
+        setModelAudioLevel(level);
+        const audible = level > MODEL_AUDIBLE_THRESHOLD;
+        setIsModelAudible((prev) => (prev === audible ? prev : audible));
       },
       onModelSpeakingChange: (speaking) => {
         setIsModelSpeaking(speaking);
@@ -1107,9 +1113,9 @@ export function useDuplexVoiceCall({
       if (tracker) {
         const isHidden =
           typeof document !== 'undefined' && document.visibilityState === 'hidden';
-        setDurationSeconds(tracker.getActiveSeconds(Date.now(), isHidden));
+        setCallDurationSeconds(tracker.getActiveSeconds(Date.now(), isHidden));
       } else {
-        setDurationSeconds((sec) => sec + 1);
+        incrementCallDurationSeconds();
       }
     }, 1000);
 
@@ -1674,7 +1680,7 @@ export function useDuplexVoiceCall({
     if (status === 'connecting') return 'connecting';
     if (status === 'reconnecting') return 'reconnecting';
     if (status === 'rolling_over') return 'rolling_over';
-    if (modelLevel > MODEL_AUDIBLE_THRESHOLD) return 'speaking';
+    if (isModelAudible) return 'speaking';
     return 'listening';
   })();
 
@@ -1696,14 +1702,10 @@ export function useDuplexVoiceCall({
     inputAnalyser,
     outputAnalyser,
     isWakeLockActive,
-    userLevel,
-    userClipping,
-    modelLevel,
     activeMicName,
     noMicSignalWarning,
     micHealth,
     isReconnectingMic,
-    durationSeconds,
     lastResponseLatencyMs,
     lastServerPacketAgoSec,
     lastServerPacketTone,

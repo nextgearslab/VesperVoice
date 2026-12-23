@@ -22,7 +22,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { computeHonestMessageCounts, formatMessageCount } from '../utils/captions';
 import {
@@ -101,7 +101,7 @@ type ContextMenuState =
   | { kind: 'persona'; personaId: string; x: number; y: number }
   | { kind: 'group'; groupKey: string; groupLabel: string; x: number; y: number };
 
-export function PersonaSidebar({
+export const PersonaSidebar = memo(function PersonaSidebar({
   personas,
   activePersonaId,
   callPersonaId = null,
@@ -1571,4 +1571,4 @@ export function PersonaSidebar({
         )}
     </>
   );
-}
+});

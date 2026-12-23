@@ -13,7 +13,7 @@ import {
   Video,
   Zap,
 } from 'lucide-react';
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { FocusEvent as ReactFocusEvent, PointerEvent as ReactPointerEvent } from 'react';
 import type { LiveModelId } from '../constants/defaultPrompt';
 import { DUPLEX_MODEL_ID } from '../duplex/duplexClient';
@@ -356,7 +356,7 @@ function TelemetryInfoTip({ label, text, testId }: TelemetryInfoTipProps) {
   );
 }
 
-export function TelemetryStrip({
+export const TelemetryStrip = memo(function TelemetryStrip({
   voiceMode = 'live1',
   liveModel,
   thinkingLevel = null,
@@ -842,4 +842,4 @@ export function TelemetryStrip({
       )}
     </div>
   );
-}
+});

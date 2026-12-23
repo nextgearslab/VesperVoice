@@ -33,7 +33,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   FocusEvent as ReactFocusEvent,
   MouseEvent as ReactMouseEvent,
@@ -663,7 +663,7 @@ function RecalledExcerptCard({
   );
 }
 
-export function LiveCaptions({
+export const LiveCaptions = memo(function LiveCaptions({
   persona,
   personas = [],
   userProfile,
@@ -1677,18 +1677,20 @@ export function LiveCaptions({
       {(hasTranscript || hasPersonaMemory || visionFrameCount > 0 || pinnedCount > 0) && (
         <div
           data-testid="transcript-toolbar"
-          className="flex min-h-[40px] shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-b border-hairline px-1 pb-2 sm:px-2"
+          className={`flex min-h-[40px] shrink-0 items-center justify-between gap-x-2 gap-y-1.5 border-b border-hairline px-1 pb-2 sm:px-2 ${
+            searchOpen ? 'flex-wrap' : 'flex-nowrap'
+          }`}
         >
-          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-medium text-[#8B909A]">
+          <div className="flex min-w-0 shrink-0 items-center gap-x-2 gap-y-0.5 text-xs font-medium text-[#8B909A]">
             <span className="whitespace-nowrap">Transcript</span>
             {spokenCount > 0 ? (
               <>
-                <span aria-hidden="true" className="text-white/15">
+                <span aria-hidden="true" className="hidden text-white/15 sm:inline">
                   ·
                 </span>
                 <span
                   data-testid="transcript-line-count"
-                  className="font-mono tabular-nums text-[#6E737E] whitespace-nowrap"
+                  className="hidden font-mono tabular-nums text-[#6E737E] whitespace-nowrap sm:inline"
                 >
                   {hasOlderToLoad && totalSpokenCount > spokenCount
                     ? `${formatMessageCount(spokenCount)} of ${formatMessageCount(totalSpokenCount)} lines`
@@ -1697,17 +1699,21 @@ export function LiveCaptions({
               </>
             ) : hasPersonaMemory ? (
               <>
-                <span aria-hidden="true" className="text-white/15">
+                <span aria-hidden="true" className="hidden text-white/15 sm:inline">
                   ·
                 </span>
-                <span className="text-[#6E737E] whitespace-nowrap">Memory saved</span>
+                <span className="hidden text-[#6E737E] whitespace-nowrap sm:inline">
+                  Memory saved
+                </span>
               </>
             ) : null}
           </div>
 
           <div
             data-testid="transcript-toolbar-actions"
-            className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1"
+            className={`ml-auto flex min-w-0 items-center justify-end gap-1 ${
+              searchOpen ? 'max-w-full flex-wrap' : 'flex-nowrap'
+            }`}
           >
             {/* Persistent Auto-scroll / Follow Toggle */}
             {hasTranscript && (
@@ -1892,7 +1898,7 @@ export function LiveCaptions({
                 }`}
               >
                 <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Reset</span>
+                <span className="hidden sm:inline">Reset</span>
                 <ChevronDown
                   className={`h-3 w-3 transition-transform ${resetMenuOpen ? 'rotate-180' : ''}`}
                   aria-hidden="true"
@@ -3732,4 +3738,4 @@ export function LiveCaptions({
       )}
     </section>
   );
-}
+});

@@ -814,6 +814,39 @@ export function MemoryDrawer({
                   ? `Injected automatically at Start Call · ${isSyncedMode ? 'Synced to account' : 'Saved locally'}`
                   : `Memory disabled for ${persona.name} · No injection or learning`}
               </p>
+              <div
+                data-testid="drawer-memory-flags"
+                aria-label="Active memory injection flags"
+                className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[10px] leading-tight text-[#80848E]"
+              >
+                <span className={memoryEnabled ? 'text-[#7BF2A4]' : 'text-[#949BA4]'}>
+                  Persona {memoryEnabled ? 'ON' : 'OFF'}
+                </span>
+                <span aria-hidden="true" className="text-white/20">
+                  ·
+                </span>
+                <span
+                  className={
+                    memoryEnabled && personaMemory.useGlobalMemory
+                      ? 'text-[#7BF2A4]'
+                      : 'text-[#949BA4]'
+                  }
+                >
+                  Global {memoryEnabled && personaMemory.useGlobalMemory ? 'ON' : 'OFF'}
+                </span>
+                <span aria-hidden="true" className="text-white/20">
+                  ·
+                </span>
+                <span
+                  className={
+                    memoryEnabled && personaMemory.injectRecaps
+                      ? 'text-[#7BF2A4]'
+                      : 'text-[#949BA4]'
+                  }
+                >
+                  Recaps {memoryEnabled && personaMemory.injectRecaps ? 'ON' : 'OFF'}
+                </span>
+              </div>
             </div>
           </div>
 

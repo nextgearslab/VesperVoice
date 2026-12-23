@@ -15,6 +15,7 @@ import {
   Video,
 } from 'lucide-react';
 import {
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -26,6 +27,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import type { CallPhase } from '../hooks/useLiveVoiceCall';
+import { useAudioLevels } from '../utils/audioLevelStore';
 import { formatCallDuration } from '../utils/captions';
 import type { TransmittedVisionFrame, VisionWatchSource } from '../utils/imageFrame';
 import type { MicHealthWarning } from '../utils/micWatchdog';
@@ -44,8 +46,91 @@ import type { Persona } from '../utils/personaStorage';
 import type { VoiceEngineMode } from '../utils/settingsStorage';
 import { MIC_SPEECH_THRESHOLD, MODEL_AUDIBLE_THRESHOLD } from '../utils/telemetry';
 import { hexToRgba } from '../utils/visualizerMath';
+import { CallDurationLabel } from './CallDurationLabel';
 import { CompactVisionDebugDrawer } from './CompactVisionDebugDrawer';
 import { PersonaAvatar } from './PersonaAvatar';
+
+const MiniPanelSpeakingRing = memo(function MiniPanelSpeakingRing({
+  size = 'md',
+}: {
+  size?: 'sm' | 'md';
+}) {
+  const { modelLevel } = useAudioLevels();
+  const personaTalking = modelLevel > MODEL_AUDIBLE_THRESHOLD;
+  return (
+    <div
+      aria-hidden="true"
+      className="pointer-events-none absolute -inset-0.5 rounded-full border-2 border-[#23A55A] transition-opacity duration-100"
+      style={{
+        opacity: personaTalking ? 1 : 0,
+        boxShadow:
+          personaTalking
+            ? size === 'sm'
+              ? '0 0 8px rgba(35, 165, 90, 0.55)'
+              : '0 0 10px rgba(35, 165, 90, 0.55)'
+            : 'none',
+      }}
+    />
+  );
+});
+
+const MiniPanelStatusContent = memo(function MiniPanelStatusContent({
+  callPhase,
+  isMuted,
+  compact = false,
+}: {
+  callPhase: CallPhase;
+  isMuted: boolean;
+  compact?: boolean;
+}) {
+  const { userLevel } = useAudioLevels(!isMuted);
+  const userTalking = !isMuted && userLevel >= MIC_SPEECH_THRESHOLD;
+  const statusMeta = formatMiniCallStatus({ callPhase, isMuted, userTalking });
+  const spinnerSize = compact ? 'h-2.5 w-2.5' : 'h-3 w-3';
+  const dotSize = compact ? 'h-1.5 w-1.5' : 'h-1.5 w-1.5';
+  return (
+    <>
+      {statusMeta.showSpinner ? (
+        <Loader2
+          className={`${spinnerSize} shrink-0 animate-spin ${statusMeta.textClass}`}
+          aria-hidden="true"
+        />
+      ) : (
+        <span
+          aria-hidden="true"
+          className={`${dotSize} shrink-0 rounded-full ${statusMeta.dotClass}`}
+        />
+      )}
+      <span className={`truncate font-medium ${statusMeta.textClass}`}>
+        {statusMeta.label}
+      </span>
+    </>
+  );
+});
+
+const MiniPanelStatusDot = memo(function MiniPanelStatusDot({
+  callPhase,
+  isMuted,
+}: {
+  callPhase: CallPhase;
+  isMuted: boolean;
+}) {
+  const { userLevel } = useAudioLevels(!isMuted);
+  const userTalking = !isMuted && userLevel >= MIC_SPEECH_THRESHOLD;
+  const statusMeta = formatMiniCallStatus({ callPhase, isMuted, userTalking });
+  return statusMeta.showSpinner ? (
+    <Loader2
+      className={`h-3 w-3 shrink-0 animate-spin ${statusMeta.textClass}`}
+      aria-hidden="true"
+    />
+  ) : (
+    <span
+      aria-hidden="true"
+      title={statusMeta.label}
+      className={`h-2 w-2 shrink-0 rounded-full ${statusMeta.dotClass}`}
+    />
+  );
+});
 
 interface DragSession {
   pointerId: number;
@@ -66,9 +151,6 @@ export interface ActiveCallMiniPanelProps {
   isMuted: boolean;
   pushToTalkEnabled: boolean;
   isPttHolding: boolean;
-  userLevel: number;
-  modelLevel: number;
-  durationSeconds: number;
   watchSource: VisionWatchSource | null;
   lastSentFrame?: TransmittedVisionFrame | null;
   skippedVisionFrames?: number;
@@ -93,16 +175,13 @@ export interface ActiveCallMiniPanelProps {
  * - Mobile (`< md`, e.g., Galaxy S25 Ultra): compact pinned bar at the bottom
  *   of the workspace so the viewed transcript & Switch Call bar stay unobstructed.
  */
-export function ActiveCallMiniPanel({
+export const ActiveCallMiniPanel = memo(function ActiveCallMiniPanel({
   persona,
   voiceMode = 'live1',
   callPhase,
   isMuted,
   pushToTalkEnabled,
   isPttHolding,
-  userLevel,
-  modelLevel,
-  durationSeconds,
   watchSource,
   lastSentFrame = null,
   skippedVisionFrames = 0,
@@ -297,10 +376,7 @@ export function ActiveCallMiniPanel({
     });
   }, []);
 
-  const personaTalking = modelLevel > MODEL_AUDIBLE_THRESHOLD;
-  const userTalking = !isMuted && userLevel >= MIC_SPEECH_THRESHOLD;
-  const statusMeta = formatMiniCallStatus({ callPhase, isMuted, userTalking });
-  const durationLabel = formatCallDuration(durationSeconds);
+  const personaTalking = callPhase === 'speaking';
   const visionLabel = watchSource === 'camera' ? 'Cam' : watchSource === 'screen' ? 'Watch' : null;
   const isCollapsed = panelState.collapsed;
   const personaAccentText = getReadablePersonaAccentColor(persona.avatarColor);
@@ -378,14 +454,7 @@ export function ActiveCallMiniPanel({
             >
               <GripVertical className="h-3.5 w-3.5 shrink-0 text-[#6D717A]" aria-hidden="true" />
               <div className="relative flex h-6 w-6 shrink-0 items-center justify-center">
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute -inset-0.5 rounded-full border-2 border-[#23A55A] transition-opacity duration-100"
-                  style={{
-                    opacity: personaTalking ? 1 : 0,
-                    boxShadow: personaTalking ? '0 0 8px rgba(35, 165, 90, 0.55)' : 'none',
-                  }}
-                />
+                <MiniPanelSpeakingRing size="sm" />
                 <PersonaAvatar
                   name={persona.name}
                   avatarColor={persona.avatarColor}
@@ -403,18 +472,7 @@ export function ActiveCallMiniPanel({
                 {persona.name}
               </span>
 
-              {statusMeta.showSpinner ? (
-                <Loader2
-                  className={`h-3 w-3 shrink-0 animate-spin ${statusMeta.textClass}`}
-                  aria-hidden="true"
-                />
-              ) : (
-                <span
-                  aria-hidden="true"
-                  title={statusMeta.label}
-                  className={`h-2 w-2 shrink-0 rounded-full ${statusMeta.dotClass}`}
-                />
-              )}
+              <MiniPanelStatusDot callPhase={callPhase} isMuted={isMuted} />
 
               {micHealth !== null && (
                 <AlertTriangle
@@ -423,12 +481,11 @@ export function ActiveCallMiniPanel({
                 />
               )}
 
-              <span
-                data-testid="mini-call-duration"
+              <CallDurationLabel
+                testId="mini-call-duration"
+                format={formatCallDuration}
                 className="shrink-0 font-mono text-[11px] tabular-nums text-[#8B909A]"
-              >
-                {durationLabel}
-              </span>
+              />
             </div>
 
             <div className="flex shrink-0 items-center gap-1" data-no-drag="true">
@@ -471,14 +528,7 @@ export function ActiveCallMiniPanel({
                   aria-hidden="true"
                 />
                 <div className="relative flex h-9 w-9 shrink-0 items-center justify-center">
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute -inset-0.5 rounded-full border-2 border-[#23A55A] transition-opacity duration-100"
-                    style={{
-                      opacity: personaTalking ? 1 : 0,
-                      boxShadow: personaTalking ? '0 0 10px rgba(35, 165, 90, 0.55)' : 'none',
-                    }}
-                  />
+                  <MiniPanelSpeakingRing size="md" />
                   <PersonaAvatar
                     name={persona.name}
                     avatarColor={persona.avatarColor}
@@ -516,29 +566,15 @@ export function ActiveCallMiniPanel({
                   </div>
 
                   <div className="mt-0.5 flex items-center gap-1.5 text-[11px] leading-tight">
-                    {statusMeta.showSpinner ? (
-                      <Loader2
-                        className={`h-3 w-3 shrink-0 animate-spin ${statusMeta.textClass}`}
-                        aria-hidden="true"
-                      />
-                    ) : (
-                      <span
-                        aria-hidden="true"
-                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusMeta.dotClass}`}
-                      />
-                    )}
-                    <span className={`truncate font-medium ${statusMeta.textClass}`}>
-                      {statusMeta.label}
-                    </span>
+                    <MiniPanelStatusContent callPhase={callPhase} isMuted={isMuted} />
                     <span aria-hidden="true" className="text-white/20">
                       ·
                     </span>
-                    <span
-                      data-testid="mini-call-duration"
+                    <CallDurationLabel
+                      testId="mini-call-duration"
+                      format={formatCallDuration}
                       className="shrink-0 font-mono tabular-nums text-[#8B909A]"
-                    >
-                      {durationLabel}
-                    </span>
+                    />
                   </div>
                 </div>
               </div>
@@ -750,11 +786,7 @@ export function ActiveCallMiniPanel({
           className="flex min-w-0 flex-1 items-center gap-2 rounded-xl py-0.5 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
         >
           <div className="relative flex h-8 w-8 shrink-0 items-center justify-center">
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute -inset-0.5 rounded-full border-2 border-[#23A55A] transition-opacity duration-100"
-              style={{ opacity: personaTalking ? 1 : 0 }}
-            />
+            <MiniPanelSpeakingRing size="sm" />
             <PersonaAvatar
               name={persona.name}
               avatarColor={persona.avatarColor}
@@ -788,26 +820,14 @@ export function ActiveCallMiniPanel({
               )}
             </div>
             <div className="mt-0.5 flex items-center gap-1 text-[11px] leading-tight">
-              {statusMeta.showSpinner ? (
-                <Loader2
-                  className={`h-2.5 w-2.5 shrink-0 animate-spin ${statusMeta.textClass}`}
-                  aria-hidden="true"
-                />
-              ) : (
-                <span
-                  aria-hidden="true"
-                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusMeta.dotClass}`}
-                />
-              )}
-              <span className={`truncate font-medium ${statusMeta.textClass}`}>
-                {statusMeta.label}
-              </span>
+              <MiniPanelStatusContent callPhase={callPhase} isMuted={isMuted} compact />
               <span aria-hidden="true" className="text-white/20">
                 ·
               </span>
-              <span className="shrink-0 font-mono tabular-nums text-[#8B909A]">
-                {durationLabel}
-              </span>
+              <CallDurationLabel
+                format={formatCallDuration}
+                className="shrink-0 font-mono tabular-nums text-[#8B909A]"
+              />
             </div>
           </div>
         </button>
@@ -879,4 +899,4 @@ export function ActiveCallMiniPanel({
       </div>
     </>
   );
-}
+});

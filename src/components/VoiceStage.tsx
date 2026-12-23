@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import {
   AlertTriangle,
   Globe,
@@ -10,6 +11,7 @@ import {
 import { AudioVisualizerCanvas } from './AudioVisualizerCanvas';
 import { PersonaAvatar } from './PersonaAvatar';
 import type { CallPhase, CallStatus } from '../hooks/useLiveVoiceCall';
+import { useAudioLevels } from '../utils/audioLevelStore';
 import type { MicHealthWarning } from '../utils/micWatchdog';
 import type { Persona } from '../utils/personaStorage';
 import {
@@ -34,9 +36,6 @@ interface VoiceStageProps {
   isMuted: boolean;
   pushToTalkEnabled?: boolean;
   isModelSpeaking: boolean;
-  userLevel: number;
-  userClipping: boolean;
-  modelLevel: number;
   inputAnalyser?: AnalyserNode | null;
   outputAnalyser?: AnalyserNode | null;
   activeMicName: string;
@@ -50,7 +49,167 @@ interface VoiceStageProps {
   lastResponseLatencyMs: number | null;
 }
 
-export function VoiceStage({
+interface PersonaAudioRingProps {
+  active: boolean;
+}
+
+const PersonaAudioRing = memo(function PersonaAudioRing({ active }: PersonaAudioRingProps) {
+  const { modelLevel } = useAudioLevels(active);
+  const personaTalking = active && modelLevel > MODEL_AUDIBLE_THRESHOLD;
+  const personaRingOpacity = personaTalking ? Math.min(1, 0.55 + modelLevel * 0.45) : 0;
+  return (
+    <div
+      aria-hidden="true"
+      className="pointer-events-none absolute -inset-1 rounded-full border-2 border-[#23A55A] transition-opacity duration-100"
+      style={{
+        opacity: personaRingOpacity,
+        boxShadow: personaTalking
+          ? `0 0 ${10 + Math.round(modelLevel * 12)}px rgba(35, 165, 90, 0.55)`
+          : 'none',
+      }}
+    />
+  );
+});
+
+const PersonaAudioMeter = memo(function PersonaAudioMeter({
+  analyser,
+  active,
+  isModelSpeaking,
+  color,
+}: {
+  analyser: AnalyserNode | null;
+  active: boolean;
+  isModelSpeaking: boolean;
+  color: string;
+}) {
+  const { modelLevel } = useAudioLevels(active);
+  const modelVisualizerAwake =
+    active && (isModelSpeaking || modelLevel > MODEL_AUDIBLE_THRESHOLD);
+  return (
+    <AudioVisualizerCanvas
+      analyser={analyser}
+      active={active}
+      isAwake={modelVisualizerAwake}
+      level={modelLevel}
+      color={color}
+      ariaLabel="AI voice output visualizer"
+      testId="model-audio-meter"
+      className="mt-2 h-7 w-full sm:h-8"
+    />
+  );
+});
+
+const UserAudioRing = memo(function UserAudioRing({
+  active,
+  isMuted,
+}: {
+  active: boolean;
+  isMuted: boolean;
+}) {
+  const { userLevel, userClipping } = useAudioLevels(active && !isMuted);
+  const userTalking = active && !isMuted && userLevel >= MIC_SPEECH_THRESHOLD;
+  const userRingOpacity = userTalking ? Math.min(1, 0.55 + userLevel * 0.45) : 0;
+  return (
+    <div
+      aria-hidden="true"
+      className={`pointer-events-none absolute -inset-1 rounded-full border-2 transition-opacity duration-100 ${
+        userClipping ? 'border-[#DA373C]' : 'border-[#23A55A]'
+      }`}
+      style={{
+        opacity: userRingOpacity,
+        boxShadow: userTalking
+          ? userClipping
+            ? '0 0 14px rgba(218, 55, 60, 0.55)'
+            : `0 0 ${10 + Math.round(userLevel * 12)}px rgba(35, 165, 90, 0.55)`
+          : 'none',
+      }}
+    />
+  );
+});
+
+const UserStateText = memo(function UserStateText({
+  active,
+  isMuted,
+  pushToTalkEnabled,
+}: {
+  active: boolean;
+  isMuted: boolean;
+  pushToTalkEnabled: boolean;
+}) {
+  const { userLevel, userClipping } = useAudioLevels(active && !isMuted);
+  const userTalking = active && !isMuted && userLevel >= MIC_SPEECH_THRESHOLD;
+  const userStateLabel = !active
+    ? pushToTalkEnabled
+      ? 'Push-to-Talk'
+      : isMuted
+        ? 'Muted'
+        : 'Ready'
+    : isMuted
+      ? pushToTalkEnabled
+        ? 'Hold Space to talk'
+        : 'Muted'
+      : userClipping
+        ? 'Clipping'
+        : userTalking
+          ? 'Speaking'
+          : 'Connected';
+
+  return (
+    <p
+      className={`truncate text-sm font-medium transition-colors duration-150 ${
+        isMuted
+          ? 'text-[#F2797D]'
+          : userClipping
+            ? 'text-[#F2797D]'
+            : userTalking
+              ? 'text-[#23A55A]'
+              : 'text-[#949BA4]'
+      }`}
+    >
+      {userStateLabel}
+    </p>
+  );
+});
+
+const UserAudioMeter = memo(function UserAudioMeter({
+  analyser,
+  active,
+  isMuted,
+}: {
+  analyser: AnalyserNode | null;
+  active: boolean;
+  isMuted: boolean;
+}) {
+  const { userLevel, userClipping } = useAudioLevels(active && !isMuted);
+  const micMeterZone = classifyMicMeterZone(
+    active ? userLevel : 0,
+    isMuted || !active,
+    userClipping
+  );
+  const micVisualizerColor =
+    micMeterZone === 'clipping'
+      ? '#DA373C'
+      : micMeterZone === 'loud'
+        ? '#F0B232'
+        : '#23A55A';
+  const userVisualizerAwake = active && !isMuted && userLevel > 0.008;
+
+  return (
+    <AudioVisualizerCanvas
+      analyser={analyser}
+      active={active && !isMuted}
+      isAwake={userVisualizerAwake}
+      level={isMuted ? 0 : userLevel}
+      color={micVisualizerColor}
+      ariaLabel="Microphone input visualizer"
+      testId="user-mic-meter"
+      meterZone={micMeterZone}
+      className="mt-2 h-7 w-full sm:h-8"
+    />
+  );
+});
+
+export const VoiceStage = memo(function VoiceStage({
   persona,
   userProfile,
   userDisplayName = 'You',
@@ -59,9 +218,6 @@ export function VoiceStage({
   isMuted,
   pushToTalkEnabled = false,
   isModelSpeaking,
-  userLevel,
-  userClipping,
-  modelLevel,
   inputAnalyser = null,
   outputAnalyser = null,
   activeMicName,
@@ -75,27 +231,7 @@ export function VoiceStage({
   lastResponseLatencyMs,
 }: VoiceStageProps) {
   const isCallActive = status !== 'idle';
-  // Always-live local mic indicator regardless of AI speaking/stalled state
-  const userTalking = isCallActive && !isMuted && userLevel >= MIC_SPEECH_THRESHOLD;
-  // Strictly real-time audio-driven speaking ring & bar (never freezes solid green when silent)
-  const personaTalking = isCallActive && modelLevel > MODEL_AUDIBLE_THRESHOLD;
-
-  const micMeterZone = classifyMicMeterZone(
-    isCallActive ? userLevel : 0,
-    isMuted || !isCallActive,
-    userClipping
-  );
-
-  const micVisualizerColor =
-    micMeterZone === 'clipping'
-      ? '#DA373C'
-      : micMeterZone === 'loud'
-        ? '#F0B232'
-        : '#23A55A';
-
-  const modelVisualizerAwake =
-    isCallActive && (personaTalking || isModelSpeaking || modelLevel > MODEL_AUDIBLE_THRESHOLD);
-  const userVisualizerAwake = isCallActive && !isMuted && userLevel > 0.008;
+  const personaTalking = isCallActive && (callPhase === 'speaking' || isModelSpeaking);
 
   let personaStateLabel = 'Connecting...';
   let personaStatusTone = 'text-[#949BA4]';
@@ -155,25 +291,7 @@ export function VoiceStage({
       break;
   }
 
-  const userStateLabel = !isCallActive
-    ? pushToTalkEnabled
-      ? 'Push-to-Talk'
-      : isMuted
-        ? 'Muted'
-        : 'Ready'
-    : isMuted
-      ? pushToTalkEnabled
-        ? 'Hold Space to talk'
-        : 'Muted'
-      : userClipping
-        ? 'Clipping'
-        : userTalking
-          ? 'Speaking'
-          : 'Connected';
-
   const formattedLatency = formatLatencyMs(lastResponseLatencyMs);
-  const personaRingOpacity = personaTalking ? Math.min(1, 0.55 + modelLevel * 0.45) : 0;
-  const userRingOpacity = userTalking ? Math.min(1, 0.55 + userLevel * 0.45) : 0;
 
   return (
     <section
@@ -205,16 +323,7 @@ export function VoiceStage({
         }}
       >
         <div className="relative flex h-14 w-14 shrink-0 items-center justify-center">
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute -inset-1 rounded-full border-2 border-[#23A55A] transition-opacity duration-100"
-            style={{
-              opacity: personaRingOpacity,
-              boxShadow: personaTalking
-                ? `0 0 ${10 + Math.round(modelLevel * 12)}px rgba(35, 165, 90, 0.55)`
-                : 'none',
-            }}
-          />
+          <PersonaAudioRing active={isCallActive} />
           <PersonaAvatar
             name={persona.name}
             avatarColor={persona.avatarColor}
@@ -266,15 +375,11 @@ export function VoiceStage({
           </div>
 
           {/* 60fps Canvas mirrored waveform/bar visualizer synced to output AnalyserNode */}
-          <AudioVisualizerCanvas
+          <PersonaAudioMeter
             analyser={outputAnalyser}
             active={isCallActive}
-            isAwake={modelVisualizerAwake}
-            level={modelLevel}
+            isModelSpeaking={isModelSpeaking}
             color={persona.avatarColor}
-            ariaLabel="AI voice output visualizer"
-            testId="model-audio-meter"
-            className="mt-2 h-7 w-full sm:h-8"
           />
         </div>
       </div>
@@ -285,10 +390,7 @@ export function VoiceStage({
         const userAvatarProps = toPersonaAvatarProps(userProfile);
         const userAccent = userProfile?.accentColor ?? null;
         const isNeutralUserCard =
-          !userClipping &&
-          !userTalking &&
-          !(micHealth !== null && isCallActive) &&
-          !noMicSignalWarning;
+          !(micHealth !== null && isCallActive) && !noMicSignalWarning;
         return (
       <div
         data-testid="participant-user"
@@ -301,32 +403,15 @@ export function VoiceStage({
             : undefined
         }
         className={`relative flex items-center gap-3.5 rounded-2xl border bg-elevated/90 px-4 py-3.5 shadow-[0_6px_24px_rgba(0,0,0,0.2)] backdrop-blur-sm transition-[border-color,box-shadow] duration-200 sm:gap-4 sm:px-5 ${
-          userClipping
-            ? 'border-[#DA373C]/70'
-            : userTalking
-              ? 'border-[#23A55A]/65'
-              : micHealth !== null && isCallActive
-                ? 'border-[#F0B232]/60'
-                : noMicSignalWarning
-                  ? 'border-[#F0B232]/45'
-                  : 'border-hairline'
+          micHealth !== null && isCallActive
+            ? 'border-[#F0B232]/60'
+            : noMicSignalWarning
+              ? 'border-[#F0B232]/45'
+              : 'border-hairline'
         }`}
       >
         <div className="relative flex h-14 w-14 shrink-0 items-center justify-center">
-          <div
-            aria-hidden="true"
-            className={`pointer-events-none absolute -inset-1 rounded-full border-2 transition-opacity duration-100 ${
-              userClipping ? 'border-[#DA373C]' : 'border-[#23A55A]'
-            }`}
-            style={{
-              opacity: userRingOpacity,
-              boxShadow: userTalking
-                ? userClipping
-                  ? '0 0 14px rgba(218, 55, 60, 0.55)'
-                  : `0 0 ${10 + Math.round(userLevel * 12)}px rgba(35, 165, 90, 0.55)`
-                : 'none',
-            }}
-          />
+          <UserAudioRing active={isCallActive} isMuted={isMuted} />
           {hasCustomUser ? (
             <PersonaAvatar
               name={userDisplayName}
@@ -364,19 +449,11 @@ export function VoiceStage({
           </div>
 
           <div className="mt-0.5 flex items-center justify-between gap-2">
-            <p
-              className={`truncate text-sm font-medium transition-colors duration-150 ${
-                isMuted
-                  ? 'text-[#F2797D]'
-                  : userClipping
-                    ? 'text-[#F2797D]'
-                    : userTalking
-                      ? 'text-[#23A55A]'
-                      : 'text-[#949BA4]'
-              }`}
-            >
-              {userStateLabel}
-            </p>
+            <UserStateText
+              active={isCallActive}
+              isMuted={isMuted}
+              pushToTalkEnabled={pushToTalkEnabled}
+            />
 
             {noMicSignalWarning && isCallActive && !isMuted && (
               <span
@@ -391,16 +468,10 @@ export function VoiceStage({
           </div>
 
           {/* 60fps Canvas mirrored mic visualizer (green normal / yellow loud / red clipping / paused when idle/muted) */}
-          <AudioVisualizerCanvas
+          <UserAudioMeter
             analyser={inputAnalyser}
-            active={isCallActive && !isMuted}
-            isAwake={userVisualizerAwake}
-            level={isMuted ? 0 : userLevel}
-            color={micVisualizerColor}
-            ariaLabel="Microphone input visualizer"
-            testId="user-mic-meter"
-            meterZone={micMeterZone}
-            className="mt-2 h-7 w-full sm:h-8"
+            active={isCallActive}
+            isMuted={isMuted}
           />
         </div>
       </div>
@@ -438,4 +509,4 @@ export function VoiceStage({
       )}
     </section>
   );
-}
+});

@@ -17,8 +17,9 @@ import {
   VideoOff,
   Zap,
 } from 'lucide-react';
-import { useId, useState } from 'react';
+import { memo, useId, useState } from 'react';
 import type { CallPhase, CallStatus } from '../hooks/useLiveVoiceCall';
+import { useAudioLevels } from '../utils/audioLevelStore';
 import { formatPipCallDuration } from '../utils/documentPip';
 import type { TransmittedVisionFrame, VisionWatchSource } from '../utils/imageFrame';
 import type { MicHealthWarning } from '../utils/micWatchdog';
@@ -31,6 +32,7 @@ import {
   MODEL_AUDIBLE_THRESHOLD,
 } from '../utils/telemetry';
 import { hexToRgba } from '../utils/visualizerMath';
+import { CallDurationLabel } from './CallDurationLabel';
 import { CompactVisionDebugDrawer } from './CompactVisionDebugDrawer';
 import { PersonaAvatar } from './PersonaAvatar';
 
@@ -51,10 +53,6 @@ export interface CallPopoutPanelProps {
   lastServerPacketAgoSec?: number | null;
   lastServerPacketTone?: 'dim' | 'normal' | 'amber';
   isSnappingScreen: boolean;
-  userLevel: number;
-  userClipping: boolean;
-  modelLevel: number;
-  durationSeconds: number;
   micHealth?: MicHealthWarning | null;
   isReconnectingMic?: boolean;
   onReconnectMic?: () => void;
@@ -68,12 +66,128 @@ export interface CallPopoutPanelProps {
   onEndCall: () => void;
 }
 
+const PopoutSpeakingRing = memo(function PopoutSpeakingRing() {
+  const { modelLevel } = useAudioLevels();
+  const personaTalking = modelLevel > MODEL_AUDIBLE_THRESHOLD;
+  return (
+    <div
+      aria-hidden="true"
+      className={`pointer-events-none absolute -inset-0.5 rounded-full border-2 border-[#23A55A] transition-opacity duration-150 ${
+        personaTalking ? 'animate-pulse opacity-100' : 'opacity-0'
+      }`}
+      style={{
+        boxShadow: personaTalking ? '0 0 12px rgba(35, 165, 90, 0.55)' : 'none',
+      }}
+    />
+  );
+});
+
+const PopoutAvatarStatusDot = memo(function PopoutAvatarStatusDot({
+  callPhase,
+  isMuted,
+}: {
+  callPhase: CallPhase;
+  isMuted: boolean;
+}) {
+  const { userLevel } = useAudioLevels(!isMuted);
+  const userTalking = !isMuted && userLevel >= MIC_SPEECH_THRESHOLD;
+  const statusMeta = formatMiniCallStatus({ callPhase, isMuted, userTalking });
+  return (
+    <span
+      aria-hidden="true"
+      className={`absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full border-2 border-[#141517] ${statusMeta.dotClass}`}
+    />
+  );
+});
+
+const PopoutStatusLabel = memo(function PopoutStatusLabel({
+  callPhase,
+  isMuted,
+}: {
+  callPhase: CallPhase;
+  isMuted: boolean;
+}) {
+  const { userLevel } = useAudioLevels(!isMuted);
+  const userTalking = !isMuted && userLevel >= MIC_SPEECH_THRESHOLD;
+  const statusMeta = formatMiniCallStatus({ callPhase, isMuted, userTalking });
+  return (
+    <div className="mt-0.5 flex items-center gap-1.5 text-[11px] leading-tight">
+      {statusMeta.showSpinner ? (
+        <Loader2
+          className={`h-3 w-3 shrink-0 animate-spin ${statusMeta.textClass}`}
+          aria-hidden="true"
+        />
+      ) : (
+        <span
+          aria-hidden="true"
+          className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusMeta.dotClass}`}
+        />
+      )}
+      <span
+        data-testid="popout-status-label"
+        className={`truncate font-medium ${statusMeta.textClass}`}
+      >
+        {statusMeta.label}
+      </span>
+    </div>
+  );
+});
+
+const PopoutAudioLevelStrip = memo(function PopoutAudioLevelStrip({
+  isMuted,
+  personaColor,
+}: {
+  isMuted: boolean;
+  personaColor: string;
+}) {
+  const { userLevel, userClipping, modelLevel } = useAudioLevels();
+  const personaTalking = modelLevel > MODEL_AUDIBLE_THRESHOLD;
+  const modelPercent = Math.min(100, Math.max(0, Math.round(modelLevel * 100)));
+  const userPercent = !isMuted ? Math.min(100, Math.max(0, Math.round(userLevel * 100))) : 0;
+  const micZone = classifyMicMeterZone(userLevel, isMuted, userClipping);
+  const micBarClass =
+    micZone === 'clipping'
+      ? 'bg-[#DA373C]'
+      : micZone === 'loud'
+        ? 'bg-[#F0B232]'
+        : micZone === 'normal'
+          ? 'bg-[#23A55A]'
+          : 'bg-[#353840]';
+
+  return (
+    <div className="grid shrink-0 grid-cols-2 gap-2 rounded-xl border border-white/[0.06] bg-[#1E1F22]/90 px-2.5 py-1.5">
+      <div className="flex items-center gap-1.5">
+        <span className="shrink-0 text-[10px] font-medium text-[#8B909A]">AI</span>
+        <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#2B2D31]">
+          <div
+            className="h-full w-full origin-left rounded-full transition-transform duration-75"
+            style={{
+              backgroundColor: personaTalking ? personaColor : '#43464E',
+              transform: `scaleX(${Math.max(0.03, modelPercent / 100)})`,
+            }}
+          />
+        </div>
+      </div>
+
+      <div className="flex items-center gap-1.5">
+        <span className="shrink-0 text-[10px] font-medium text-[#8B909A]">Mic</span>
+        <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#2B2D31]">
+          <div
+            className={`h-full w-full origin-left rounded-full transition-transform duration-75 ${micBarClass}`}
+            style={{ transform: `scaleX(${Math.max(0.03, userPercent / 100)})` }}
+          />
+        </div>
+      </div>
+    </div>
+  );
+});
+
 /**
  * Lightweight Discord-grade always-on-top mini strip rendered via React `createPortal`
  * into a Chromium Document Picture-in-Picture window while all WebSockets, AudioEngine,
  * and Vision timers remain 100% owned by the opener window.
  */
-export function CallPopoutPanel({
+export const CallPopoutPanel = memo(function CallPopoutPanel({
   persona,
   voiceMode,
   status,
@@ -90,10 +204,6 @@ export function CallPopoutPanel({
   lastServerPacketAgoSec = null,
   lastServerPacketTone = 'dim',
   isSnappingScreen,
-  userLevel,
-  userClipping,
-  modelLevel,
-  durationSeconds,
   micHealth = null,
   isReconnectingMic = false,
   onReconnectMic,
@@ -110,10 +220,7 @@ export function CallPopoutPanel({
   const debugDrawerId = useId();
 
   const isDuplex = voiceMode === 'duplex1';
-  const personaTalking = modelLevel > MODEL_AUDIBLE_THRESHOLD;
-  const userTalking = !isMuted && userLevel >= MIC_SPEECH_THRESHOLD;
-  const statusMeta = formatMiniCallStatus({ callPhase, isMuted, userTalking });
-  const durationLabel = formatPipCallDuration(durationSeconds);
+  const personaTalking = callPhase === 'speaking';
 
   const isWatchingScreen = watchSource === 'screen';
   const isWatchingCamera = watchSource === 'camera';
@@ -126,19 +233,6 @@ export function CallPopoutPanel({
     setIsVisionDebugExpanded(nextExpanded);
     onResizeForVisionDebug?.(nextExpanded, hasVisionPreview);
   };
-
-  const modelPercent = Math.min(100, Math.max(0, Math.round(modelLevel * 100)));
-  const userPercent = !isMuted ? Math.min(100, Math.max(0, Math.round(userLevel * 100))) : 0;
-
-  const micZone = classifyMicMeterZone(userLevel, isMuted, userClipping);
-  const micBarClass =
-    micZone === 'clipping'
-      ? 'bg-[#DA373C]'
-      : micZone === 'loud'
-        ? 'bg-[#F0B232]'
-        : micZone === 'normal'
-          ? 'bg-[#23A55A]'
-          : 'bg-[#353840]';
 
   const handleWatchAction = () => {
     if (isVisionActive) {
@@ -191,15 +285,7 @@ export function CallPopoutPanel({
       <div className="flex shrink-0 items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2.5">
           <div className="relative flex h-9 w-9 shrink-0 items-center justify-center">
-            <div
-              aria-hidden="true"
-              className={`pointer-events-none absolute -inset-0.5 rounded-full border-2 border-[#23A55A] transition-opacity duration-150 ${
-                personaTalking ? 'animate-pulse opacity-100' : 'opacity-0'
-              }`}
-              style={{
-                boxShadow: personaTalking ? '0 0 12px rgba(35, 165, 90, 0.55)' : 'none',
-              }}
-            />
+            <PopoutSpeakingRing />
             <PersonaAvatar
               name={persona.name}
               avatarColor={persona.avatarColor}
@@ -207,10 +293,7 @@ export function CallPopoutPanel({
               avatarImageUrl={persona.avatarImageUrl}
               size="sm"
             />
-            <span
-              aria-hidden="true"
-              className={`absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full border-2 border-[#141517] ${statusMeta.dotClass}`}
-            />
+            <PopoutAvatarStatusDot callPhase={callPhase} isMuted={isMuted} />
           </div>
 
           <div className="min-w-0">
@@ -239,25 +322,7 @@ export function CallPopoutPanel({
               )}
             </div>
 
-            <div className="mt-0.5 flex items-center gap-1.5 text-[11px] leading-tight">
-              {statusMeta.showSpinner ? (
-                <Loader2
-                  className={`h-3 w-3 shrink-0 animate-spin ${statusMeta.textClass}`}
-                  aria-hidden="true"
-                />
-              ) : (
-                <span
-                  aria-hidden="true"
-                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusMeta.dotClass}`}
-                />
-              )}
-              <span
-                data-testid="popout-status-label"
-                className={`truncate font-medium ${statusMeta.textClass}`}
-              >
-                {statusMeta.label}
-              </span>
-            </div>
+            <PopoutStatusLabel callPhase={callPhase} isMuted={isMuted} />
           </div>
         </div>
 
@@ -288,40 +353,16 @@ export function CallPopoutPanel({
             )}
           </button>
 
-          <span
-            data-testid="popout-duration"
+          <CallDurationLabel
+            testId="popout-duration"
+            format={formatPipCallDuration}
             className="shrink-0 rounded-md border border-white/[0.06] bg-[#1E1F22] px-2 py-1 font-mono text-[11px] font-medium tabular-nums text-[#B5BAC1] whitespace-nowrap"
-          >
-            {durationLabel}
-          </span>
+          />
         </div>
       </div>
 
       {/* Subtle Live Audio Level Strip (AI Output + Mic Input) */}
-      <div className="grid shrink-0 grid-cols-2 gap-2 rounded-xl border border-white/[0.06] bg-[#1E1F22]/90 px-2.5 py-1.5">
-        <div className="flex items-center gap-1.5">
-          <span className="shrink-0 text-[10px] font-medium text-[#8B909A]">AI</span>
-          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#2B2D31]">
-            <div
-              className="h-full w-full origin-left rounded-full transition-transform duration-75"
-              style={{
-                backgroundColor: personaTalking ? persona.avatarColor : '#43464E',
-                transform: `scaleX(${Math.max(0.03, modelPercent / 100)})`,
-              }}
-            />
-          </div>
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          <span className="shrink-0 text-[10px] font-medium text-[#8B909A]">Mic</span>
-          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#2B2D31]">
-            <div
-              className={`h-full w-full origin-left rounded-full transition-transform duration-75 ${micBarClass}`}
-              style={{ transform: `scaleX(${Math.max(0.03, userPercent / 100)})` }}
-            />
-          </div>
-        </div>
-      </div>
+      <PopoutAudioLevelStrip isMuted={isMuted} personaColor={persona.avatarColor} />
 
       {/* Conditional Inline Amber Hardware Mic Health Recovery */}
       {micHealth !== null && onReconnectMic && (
@@ -473,4 +514,4 @@ export function CallPopoutPanel({
       </div>
     </div>
   );
-}
+});

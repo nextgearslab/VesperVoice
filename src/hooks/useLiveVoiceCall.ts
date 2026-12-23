@@ -14,7 +14,19 @@ import {
   formatShortHandle,
 } from '../utils/activityLog';
 import type { ActivityEvent, ActivityEventKind } from '../utils/activityLog';
-import { formatShortMicName } from '../utils/audioDevices';
+import {
+  formatShortMicName,
+} from '../utils/audioDevices';
+import {
+  resetAudioLevels,
+  setModelAudioLevel,
+  setUserAudioLevel,
+} from '../utils/audioLevelStore';
+import {
+  incrementCallDurationSeconds,
+  resetCallDuration,
+  setCallDurationSeconds,
+} from '../utils/callDurationStore';
 import {
   CALL_HEARTBEAT_INTERVAL_MS,
   createCallHeartbeatTracker,
@@ -233,14 +245,10 @@ export interface UseLiveVoiceCallResult {
   outputAnalyser: AnalyserNode | null;
   isWakeLockActive: boolean;
   hasResumptionHandle: boolean;
-  userLevel: number;
-  userClipping: boolean;
-  modelLevel: number;
   activeMicName: string;
   noMicSignalWarning: boolean;
   micHealth: MicHealthWarning | null;
   isReconnectingMic: boolean;
-  durationSeconds: number;
   loadingMemoryLines: number;
   thinkingElapsedSec: number;
   waitingOnGoogleSec: number | null;
@@ -392,14 +400,11 @@ export function useLiveVoiceCall({
   const [hasResumptionHandle, setHasResumptionHandle] = useState(
     Boolean(activePersona.resumptionHandle)
   );
-  const [userLevel, setUserLevel] = useState(0);
-  const [userClipping, setUserClipping] = useState(false);
-  const [modelLevel, setModelLevel] = useState(0);
+  const [isModelAudible, setIsModelAudible] = useState(false);
   const [activeMicName, setActiveMicName] = useState('Default Mic');
   const [noMicSignalWarning, setNoMicSignalWarning] = useState(false);
   const [micHealth, setMicHealth] = useState<MicHealthWarning | null>(null);
   const [isReconnectingMic, setIsReconnectingMic] = useState(false);
-  const [durationSeconds, setDurationSeconds] = useState(0);
   const [tokenCount, setTokenCount] = useState<number | null>(null);
   const [recentlyCompressed, setRecentlyCompressed] = useState(false);
   const [liveContextState, setLiveContextState] = useState<LiveContextTrackingState>(() =>
@@ -1376,9 +1381,9 @@ export function useLiveVoiceCall({
       setWaitingOnGoogleSec(null);
       setLastServerPacketAgoSec(null);
       setLastServerPacketTone('dim');
-      setUserLevel(0);
-      setUserClipping(false);
-      setModelLevel(0);
+      setIsModelAudible(false);
+      resetAudioLevels();
+      resetCallDuration();
       setTokenCount(null);
       setRecentlyCompressed(false);
       updateLiveContextState(createEmptyLiveContextState());
@@ -2261,7 +2266,9 @@ export function useLiveVoiceCall({
     setIsLoadingMemory(false);
     setLoadingMemoryLines(0);
     setIsSearchingWeb(false);
-    setDurationSeconds(0);
+    setIsModelAudible(false);
+    resetAudioLevels();
+    resetCallDuration();
     setTokenCount(null);
     setRecentlyCompressed(false);
     setLastResponseLatencyMs(null);
@@ -2310,8 +2317,7 @@ export function useLiveVoiceCall({
         }
       },
       onUserLevel: (level, isClipping) => {
-        setUserLevel(level);
-        setUserClipping(isClipping);
+        setUserAudioLevel(level, isClipping);
         if (!isMutedRef.current && level > 0.008) {
           if (!hasSeenMicSignalRef.current) {
             hasSeenMicSignalRef.current = true;
@@ -2350,8 +2356,10 @@ export function useLiveVoiceCall({
       },
       onModelLevel: (level) => {
         modelLevelRef.current = level;
-        setModelLevel(level);
-        if (level > MODEL_AUDIBLE_THRESHOLD) {
+        setModelAudioLevel(level);
+        const audible = level > MODEL_AUDIBLE_THRESHOLD;
+        setIsModelAudible((prev) => (prev === audible ? prev : audible));
+        if (audible) {
           lastModelAudibleAtRef.current = Date.now();
           setWaitingOnGoogleSec(null);
         }
@@ -2419,9 +2427,9 @@ export function useLiveVoiceCall({
       if (tracker) {
         const isHidden =
           typeof document !== 'undefined' && document.visibilityState === 'hidden';
-        setDurationSeconds(tracker.getActiveSeconds(Date.now(), isHidden));
+        setCallDurationSeconds(tracker.getActiveSeconds(Date.now(), isHidden));
       } else {
-        setDurationSeconds((sec) => sec + 1);
+        incrementCallDurationSeconds();
       }
     }, 1000);
 
@@ -3314,8 +3322,7 @@ export function useLiveVoiceCall({
   }, [teardownCall]);
 
   // Derive unambiguous live CallPhase for Persona Card & Header
-  // Strictly driven by real-time audio RMS and server stall timers so Speaking never freezes
-  const isModelAudible = modelLevel > MODEL_AUDIBLE_THRESHOLD;
+  // Strictly driven by real-time audio RMS threshold crossings and server stall timers so Speaking never freezes
   let callPhase: CallPhase = 'idle';
   if (status === 'connecting') {
     callPhase = isLoadingMemory ? 'loading_memory' : 'connecting';
@@ -3366,14 +3373,10 @@ export function useLiveVoiceCall({
     outputAnalyser,
     isWakeLockActive,
     hasResumptionHandle,
-    userLevel,
-    userClipping,
-    modelLevel,
     activeMicName,
     noMicSignalWarning,
     micHealth,
     isReconnectingMic,
-    durationSeconds,
     loadingMemoryLines,
     thinkingElapsedSec,
     waitingOnGoogleSec,
