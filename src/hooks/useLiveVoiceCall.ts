@@ -270,6 +270,7 @@ export interface UseLiveVoiceCallResult {
   endCall: () => void;
   reconnectCall: () => void;
   reconnectMic: (deviceIdOverride?: string) => Promise<boolean>;
+  getActiveMicTrack: () => MediaStreamTrack | null;
   setMuted: (muted: boolean, options?: { silent?: boolean }) => void;
   toggleMute: () => void;
   setPttHolding: (holding: boolean) => void;
@@ -2673,6 +2674,10 @@ export function useLiveVoiceCall({
     pushNotice,
   ]);
 
+  const getActiveMicTrack = useCallback((): MediaStreamTrack | null => {
+    return audioEngineRef.current?.getActiveMicTrack() ?? null;
+  }, []);
+
   const endCall = useCallback(() => {
     teardownCall(true, true);
   }, [teardownCall]);
@@ -3410,6 +3415,7 @@ export function useLiveVoiceCall({
     endCall,
     reconnectCall,
     reconnectMic,
+    getActiveMicTrack,
     setMuted,
     toggleMute,
     setPttHolding,

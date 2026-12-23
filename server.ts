@@ -1,10 +1,11 @@
 import 'dotenv/config';
 import express from 'express';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { GoogleGenAI } from '@google/genai';
-import type { LiveServerMessage, Session } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import type { GenerateContentResponse, LiveServerMessage, Session } from '@google/genai';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
   buildCaptionSeedTurns,
@@ -59,8 +60,22 @@ import {
 import type { RequestWithAuth } from './src/server/auth.ts';
 import { createAdminRouter } from './src/server/adminRoutes.ts';
 import { getBuildInfo } from './src/server/buildInfo.ts';
-import { initDatabase, isDbConfigured, isDbConnected } from './src/server/db.ts';
+import { getPool, initDatabase, isDbConfigured, isDbConnected } from './src/server/db.ts';
+import { extractGeminiUsageMetadata } from './src/server/memoryEngine.ts';
 import { createStorageRouter } from './src/server/storageRoutes.ts';
+import {
+  AUDIO_TRANSCRIBE_ATTEMPT_TIMEOUT_MS,
+  AUDIO_TRANSCRIBE_MODEL_CHAIN,
+  AUDIO_TRANSCRIBE_PROMPT,
+  cleanTranscribedText,
+  validateTranscribeAudioPayload,
+} from './src/utils/audioTranscribe.ts';
+import { formatHumanReadableAiError } from './src/utils/aiCascadeProfiles.ts';
+import {
+  classifyCascadeError,
+  isThinkingConfigUnsupportedError,
+  resolveThinkingLevelForModel,
+} from './src/utils/textChatCascade.ts';
 import {
   ALREADY_CONNECTED_RETRY_DELAY_MS,
   decideResumptionFailureAction,
@@ -1192,6 +1207,7 @@ async function startServer(): Promise<void> {
   // - POST /api/import supports up to 15mb for bulk backup/localStorage imports
   // - /api/personas routes (including POST /api/personas/:id/messages) allow up to 2mb for base64 JPEG thumbnails
   app.use('/api/import', express.json({ limit: '15mb' }));
+  app.use('/api/transcribe-audio', express.json({ limit: '4mb' }));
   app.use('/api/personas', express.json({ limit: '2mb' }));
   app.use('/api/settings', express.json({ limit: '256kb' }));
   app.use(express.json({ limit: '64kb' }));
@@ -1494,6 +1510,164 @@ async function startServer(): Promise<void> {
         error: rawMessage || 'Could not generate voice preview. Please try again.',
       });
     }
+  });
+
+  // Protected audio transcription for PersonaModal MediaRecorder dictation
+  app.post('/api/transcribe-audio', requireAuth, async (req: RequestWithAuth, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const validated = validateTranscribeAudioPayload(req.body);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const clientCustomApiKey =
+      typeof body.customApiKey === 'string' ? body.customApiKey.trim().slice(0, 256) : '';
+    const rawCustomApiKey =
+      clientCustomApiKey || (await getUserDecryptedApiKey(req.authUser?.id)) || '';
+
+    const { client } = getTextClient(rawCustomApiKey);
+    if (!client) {
+      res.status(400).json({
+        error: 'No Gemini API key configured. Open Settings to paste your Custom API Key.',
+      });
+      return;
+    }
+
+    let sawRateLimit = false;
+    let lastHttpStatus = 502;
+    let lastRetryAfterSec: number | null = null;
+    let lastError: unknown = null;
+
+    const invokeModel = async (
+      model: string,
+      includeThinking: boolean
+    ): Promise<GenerateContentResponse> => {
+      const level = includeThinking ? resolveThinkingLevelForModel(model) : null;
+      const thinkingLevel =
+        level === 'MINIMAL'
+          ? ThinkingLevel.MINIMAL
+          : level === 'LOW'
+            ? ThinkingLevel.LOW
+            : undefined;
+      return client.models.generateContent({
+        model,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              { text: AUDIO_TRANSCRIBE_PROMPT },
+              {
+                inlineData: {
+                  mimeType: validated.mimeType,
+                  data: validated.audioBase64,
+                },
+              },
+            ],
+          },
+        ],
+        config: {
+          httpOptions: {
+            timeout: AUDIO_TRANSCRIBE_ATTEMPT_TIMEOUT_MS,
+          },
+          ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
+        },
+      });
+    };
+
+    for (const candidateModel of AUDIO_TRANSCRIBE_MODEL_CHAIN) {
+      try {
+        let response: GenerateContentResponse;
+        try {
+          response = await invokeModel(candidateModel, true);
+        } catch (firstErr) {
+          if (
+            resolveThinkingLevelForModel(candidateModel) !== null &&
+            isThinkingConfigUnsupportedError(firstErr)
+          ) {
+            response = await invokeModel(candidateModel, false);
+          } else {
+            throw firstErr;
+          }
+        }
+
+        const transcript = cleanTranscribedText(response.text ?? '');
+        const tokenUsage = extractGeminiUsageMetadata(response.usageMetadata);
+        if (
+          isDbConnected() &&
+          req.authUser?.id &&
+          (tokenUsage.inputTokens > 0 ||
+            tokenUsage.outputTokens > 0 ||
+            tokenUsage.totalTokens > 0)
+        ) {
+          try {
+            const pool = getPool();
+            await pool.query(
+              `INSERT INTO ai_token_events (
+                 id, user_id, persona_id, model, operation,
+                 input_tokens, output_tokens, total_tokens, created_at
+               )
+               VALUES ($1, $2, NULL, $3, 'audio_transcribe', $4, $5, $6, NOW())`,
+              [
+                crypto.randomUUID(),
+                req.authUser.id,
+                candidateModel,
+                tokenUsage.inputTokens,
+                tokenUsage.outputTokens,
+                tokenUsage.totalTokens,
+              ]
+            );
+          } catch (tokenLogErr) {
+            const msg = tokenLogErr instanceof Error ? tokenLogErr.message : String(tokenLogErr);
+            console.warn('[Vesper TokenLog] Failed to persist audio_transcribe ai_token_events row:', msg);
+          }
+        }
+
+        res.json({
+          transcript,
+          model: candidateModel,
+        });
+        return;
+      } catch (err) {
+        const classified = classifyCascadeError(err);
+        if (classified.category === 'auth' || classified.category === 'bad_request') {
+          const status = classified.category === 'auth' ? 401 : 400;
+          res.status(status).json({
+            error: formatHumanReadableAiError(err, { classified }),
+          });
+          return;
+        }
+        if (
+          classified.category === 'rate_limit_daily' ||
+          classified.category === 'rate_limit_burst'
+        ) {
+          sawRateLimit = true;
+        }
+        if (classified.retryAfterMs && classified.retryAfterMs > 0) {
+          const secs = Math.max(1, Math.ceil(classified.retryAfterMs / 1000));
+          if (lastRetryAfterSec === null || secs < lastRetryAfterSec) {
+            lastRetryAfterSec = secs;
+          }
+        }
+        lastError = err;
+        lastHttpStatus = classified.httpStatus;
+      }
+    }
+
+    const finalStatus = sawRateLimit
+      ? 429
+      : lastHttpStatus === 503
+        ? 503
+        : lastHttpStatus === 504
+          ? 504
+          : 502;
+    res.status(finalStatus).json({
+      error: formatHumanReadableAiError(lastError, {
+        retryInSec: sawRateLimit ? lastRetryAfterSec : null,
+        classified: lastError ? classifyCascadeError(lastError) : undefined,
+      }),
+    });
   });
 
   // Admin-only control panel routes (requireAuth + requireAdmin -> 403 for non-admins)

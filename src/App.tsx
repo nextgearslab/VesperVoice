@@ -7378,6 +7378,12 @@ export default function App() {
                 : null
             }
             customApiKey={customApiKey}
+            micDeviceId={micDeviceId}
+            isCallMuted={isMuted}
+            onSetCallMuted={setCallMuted}
+            getActiveCallMicTrack={
+              isDuplexMode ? duplexCall.getActiveMicTrack : liveCall.getActiveMicTrack
+            }
             ollamaAvailable={localLlm.ollamaAvailable}
             ollamaModel={localLlm.ollamaModel}
             personaStatsLabel={modalEditingPersonaStatsLabel}

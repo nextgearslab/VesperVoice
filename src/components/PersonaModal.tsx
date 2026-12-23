@@ -16,7 +16,6 @@ import {
   Lock,
   LockOpen,
   Mic,
-  MicOff,
   MoreHorizontal,
   Pencil,
   Play,
@@ -44,6 +43,26 @@ import {
 } from '../constants/personas';
 import type { GeminiLiveVoiceName } from '../constants/personas';
 import { PERSONA_LIBRARY_TEMPLATES } from '../constants/personaTemplates';
+import {
+  buildMicTrackConstraints,
+  formatMicError,
+} from '../utils/audioDevices';
+import {
+  AUDIO_TRANSCRIBE_BITRATE_BPS,
+  AUDIO_TRANSCRIBE_MAX_DURATION_MS,
+  extractBase64FromDataUrl,
+  formatDictationElapsed,
+  isOverconstrainedMicError,
+  normalizeTranscribeAudioMimeType,
+  shouldDiscardShortDictation,
+  validateTranscribeAudioPayload,
+} from '../utils/audioTranscribe';
+import {
+  createInitialMicTestMuteState,
+  pickSupportedRecorderMimeType,
+  transitionMicTestMuteState,
+} from '../utils/micTest';
+import type { MicTestMuteEvent, MicTestMuteState } from '../utils/micTest';
 import {
   estimateDataUrlDecodedBytes,
   PERSONA_AVATAR_ICONS,
@@ -125,6 +144,10 @@ interface PersonaModalProps {
     activeThinkingLevel: PersonaThinkingLevel;
   } | null;
   customApiKey: string;
+  micDeviceId?: string;
+  isCallMuted?: boolean;
+  onSetCallMuted?: (muted: boolean, options?: { silent?: boolean }) => void;
+  getActiveCallMicTrack?: () => MediaStreamTrack | null;
   ollamaAvailable?: boolean;
   ollamaModel?: string | null;
   personaStatsLabel?: string;
@@ -167,53 +190,12 @@ interface GeneratePersonaResponse {
 
 const AI_PROMPT_MAX_LENGTH = MAX_PERSONA_VIBE_PROMPT_CHARS;
 
-interface SpeechRecognitionAlternativeLike {
-  readonly transcript: string;
-}
+type DictationState = 'idle' | 'starting' | 'recording' | 'transcribing';
 
-interface SpeechRecognitionResultLike {
-  readonly isFinal: boolean;
-  readonly length: number;
-  [index: number]: SpeechRecognitionAlternativeLike;
-}
-
-interface SpeechRecognitionResultListLike {
-  readonly length: number;
-  [index: number]: SpeechRecognitionResultLike;
-}
-
-interface SpeechRecognitionEventLike extends Event {
-  readonly resultIndex: number;
-  readonly results: SpeechRecognitionResultListLike;
-}
-
-interface SpeechRecognitionErrorEventLike extends Event {
-  readonly error: string;
-  readonly message?: string;
-}
-
-interface SpeechRecognitionInstanceLike {
-  continuous: boolean;
-  interimResults: boolean;
-  lang: string;
-  onstart: (() => void) | null;
-  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
-  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-  abort: () => void;
-}
-
-type SpeechRecognitionConstructorLike = new () => SpeechRecognitionInstanceLike;
-
-function getSpeechRecognitionConstructor(): SpeechRecognitionConstructorLike | null {
-  if (typeof window === 'undefined') return null;
-  const win = window as Window & {
-    SpeechRecognition?: SpeechRecognitionConstructorLike;
-    webkitSpeechRecognition?: SpeechRecognitionConstructorLike;
-  };
-  return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
+interface TranscribeAudioResponse {
+  transcript?: string;
+  model?: string;
+  error?: string;
 }
 
 function appendDictatedTranscript(
@@ -232,22 +214,21 @@ function appendDictatedTranscript(
   return `${trimmedRightBase} ${cleanedSpoken}`.slice(0, maxLength);
 }
 
-function formatSpeechRecognitionError(errorCode: string): string | null {
-  switch (errorCode) {
-    case 'aborted':
-      return null;
-    case 'not-allowed':
-    case 'service-not-allowed':
-      return 'Microphone permission denied. Allow mic access in your browser to dictate.';
-    case 'audio-capture':
-      return 'Microphone is unavailable or busy right now.';
-    case 'no-speech':
-      return 'No speech detected — tap the mic and try again.';
-    case 'network':
-      return 'Speech recognition network error. Try again or type your prompt.';
-    default:
-      return 'Voice dictation stopped unexpectedly. Try again or type your prompt.';
-  }
+function readBlobAsBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        resolve(extractBase64FromDataUrl(reader.result));
+      } else {
+        reject(new Error('Could not read recorded audio.'));
+      }
+    };
+    reader.onerror = () => {
+      reject(new Error('Could not read recorded audio.'));
+    };
+    reader.readAsDataURL(blob);
+  });
 }
 
 function extractClipboardImageFile(clipboardData: DataTransfer | null): File | null {
@@ -283,6 +264,10 @@ export function PersonaModal({
   existingGroupNames = [],
   activeCallInfo = null,
   customApiKey,
+  micDeviceId = '',
+  isCallMuted = false,
+  onSetCallMuted,
+  getActiveCallMicTrack,
   ollamaAvailable = false,
   ollamaModel = null,
   personaStatsLabel,
@@ -333,7 +318,8 @@ export function PersonaModal({
     modelUsed: string;
     provider: 'gemini' | 'ollama';
   } | null>(null);
-  const [isDictating, setIsDictating] = useState(false);
+  const [dictationState, setDictationState] = useState<DictationState>('idle');
+  const [dictationElapsedMs, setDictationElapsedMs] = useState(0);
   const [dictationError, setDictationError] = useState<string | null>(null);
   const [expandedTemplateId, setExpandedTemplateId] = useState<string | null>(null);
 
@@ -380,44 +366,135 @@ export function PersonaModal({
   const previewRequestIdRef = useRef(0);
   const serverUpdatedAtByVoiceRef = useRef<Record<string, string>>({});
   const modalSessionIdRef = useRef(0);
-  const recognitionRef = useRef<SpeechRecognitionInstanceLike | null>(null);
+  const dictationGenRef = useRef(0);
+  const dictationRecorderRef = useRef<MediaRecorder | null>(null);
+  const dictationStreamRef = useRef<MediaStream | null>(null);
+  const dictationChunksRef = useRef<BlobPart[]>([]);
+  const dictationStartedAtRef = useRef(0);
+  const dictationChosenMimeRef = useRef('');
+  const dictationElapsedTimerRef = useRef<number | null>(null);
+  const dictationAutoStopTimerRef = useRef<number | null>(null);
+  const dictationAbortRef = useRef<AbortController | null>(null);
+  const dictationMuteStateRef = useRef<MicTestMuteState>(createInitialMicTestMuteState());
   const aiPromptRef = useRef(aiPrompt);
   aiPromptRef.current = aiPrompt;
   const dictationBasePromptRef = useRef('');
-  const isSpeechRecognitionSupported = getSpeechRecognitionConstructor() !== null;
+  const isCallActive = Boolean(activeCallInfo);
+  const isCallActiveRef = useRef(isCallActive);
+  isCallActiveRef.current = isCallActive;
+  const isCallMutedRef = useRef(isCallMuted);
+  isCallMutedRef.current = isCallMuted;
+  const onSetCallMutedRef = useRef(onSetCallMuted);
+  onSetCallMutedRef.current = onSetCallMuted;
+  const getActiveCallMicTrackRef = useRef(getActiveCallMicTrack);
+  getActiveCallMicTrackRef.current = getActiveCallMicTrack;
+  const micDeviceIdRef = useRef(micDeviceId);
+  micDeviceIdRef.current = micDeviceId;
+  const customApiKeyRef = useRef(customApiKey);
+  customApiKeyRef.current = customApiKey;
+  const isMediaRecorderSupported = typeof MediaRecorder !== 'undefined';
 
-  const stopDictation = useCallback((options?: { abort?: boolean }) => {
-    const recognition = recognitionRef.current;
-    if (!recognition) {
-      setIsDictating(false);
-      return;
-    }
-    if (options?.abort) {
-      recognition.onstart = null;
-      recognition.onresult = null;
-      recognition.onerror = null;
-      recognition.onend = null;
-      recognitionRef.current = null;
-      setIsDictating(false);
-      try {
-        recognition.abort();
-      } catch {
-        // Ignore abort errors if recognition already stopped
-      }
-      return;
-    }
-
-    setIsDictating(false);
-    try {
-      recognition.stop();
-    } catch {
-      recognition.onstart = null;
-      recognition.onresult = null;
-      recognition.onerror = null;
-      recognition.onend = null;
-      recognitionRef.current = null;
+  const applyDictationMuteEvent = useCallback((event: MicTestMuteEvent) => {
+    const { nextState, callMuteAction } = transitionMicTestMuteState(
+      dictationMuteStateRef.current,
+      event
+    );
+    dictationMuteStateRef.current = nextState;
+    if (callMuteAction !== null) {
+      onSetCallMutedRef.current?.(callMuteAction, { silent: true });
     }
   }, []);
+
+  const clearDictationTimers = useCallback(() => {
+    if (dictationElapsedTimerRef.current !== null) {
+      window.clearInterval(dictationElapsedTimerRef.current);
+      dictationElapsedTimerRef.current = null;
+    }
+    if (dictationAutoStopTimerRef.current !== null) {
+      window.clearTimeout(dictationAutoStopTimerRef.current);
+      dictationAutoStopTimerRef.current = null;
+    }
+  }, []);
+
+  const stopOwnedDictationStream = useCallback(() => {
+    const stream = dictationStreamRef.current;
+    if (!stream) return;
+    dictationStreamRef.current = null;
+    for (const track of stream.getTracks()) {
+      track.onended = null;
+      try {
+        track.stop();
+      } catch {
+        // Ignore track stop errors
+      }
+    }
+  }, []);
+
+  const stopDictation = useCallback(
+    (options?: { abort?: boolean }) => {
+      if (options?.abort) {
+        dictationGenRef.current += 1;
+        clearDictationTimers();
+        dictationAbortRef.current?.abort();
+        dictationAbortRef.current = null;
+
+        const recorder = dictationRecorderRef.current;
+        dictationRecorderRef.current = null;
+        dictationChunksRef.current = [];
+        dictationChosenMimeRef.current = '';
+        if (recorder && recorder.state !== 'inactive') {
+          recorder.ondataavailable = null;
+          recorder.onerror = null;
+          recorder.onstop = null;
+          try {
+            recorder.stop();
+          } catch {
+            // Ignore stop errors on abort
+          }
+        }
+        stopOwnedDictationStream();
+        applyDictationMuteEvent({
+          type: 'stop',
+          isCallActive: isCallActiveRef.current,
+        });
+        setDictationElapsedMs(0);
+        setDictationState('idle');
+        return;
+      }
+
+      clearDictationTimers();
+      const recorder = dictationRecorderRef.current;
+      if (recorder && recorder.state === 'recording') {
+        try {
+          recorder.stop();
+        } catch {
+          stopOwnedDictationStream();
+          applyDictationMuteEvent({
+            type: 'stop',
+            isCallActive: isCallActiveRef.current,
+          });
+          setDictationElapsedMs(0);
+          setDictationState('idle');
+        }
+      } else {
+        stopOwnedDictationStream();
+        applyDictationMuteEvent({
+          type: 'stop',
+          isCallActive: isCallActiveRef.current,
+        });
+        setDictationElapsedMs(0);
+        setDictationState('idle');
+      }
+    },
+    [applyDictationMuteEvent, clearDictationTimers, stopOwnedDictationStream]
+  );
+
+  // Clear auto-mute flag cleanly if the active call ends mid-dictation
+  useEffect(() => {
+    if (!isCallActive && (dictationMuteStateRef.current.didAutoMute || dictationMuteStateRef.current.wasAlreadyMuted)) {
+      applyDictationMuteEvent({ type: 'call_ended' });
+    }
+  }, [applyDictationMuteEvent, isCallActive]);
 
   const processAvatarImageFile = useCallback(async (file: File) => {
     const sessionId = modalSessionIdRef.current;
@@ -751,79 +828,372 @@ export function PersonaModal({
     await processAvatarImageFile(file);
   };
 
-  const handleToggleDictation = () => {
-    if (isGenerating) return;
-    if (isDictating) {
-      stopDictation();
+  const acquireGetUserMediaStream = async (): Promise<MediaStream> => {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error('Microphone recording is not supported in this browser context.');
+    }
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        audio: buildMicTrackConstraints(micDeviceIdRef.current),
+        video: false,
+      });
+    } catch (err) {
+      if (isOverconstrainedMicError(err)) {
+        return await navigator.mediaDevices.getUserMedia({
+          audio: true,
+          video: false,
+        });
+      }
+      throw err;
+    }
+  };
+
+  const acquireDictationStream = async (): Promise<{ stream: MediaStream; isCloned: boolean }> => {
+    if (isCallActiveRef.current) {
+      const liveTrack = getActiveCallMicTrackRef.current?.() ?? null;
+      if (liveTrack && liveTrack.readyState === 'live' && typeof liveTrack.clone === 'function') {
+        try {
+          const clonedTrack = liveTrack.clone();
+          clonedTrack.enabled = true;
+          return { stream: new MediaStream([clonedTrack]), isCloned: true };
+        } catch {
+          // Fall through cleanly to getUserMedia if clone fails
+        }
+      }
+    }
+    const stream = await acquireGetUserMediaStream();
+    return { stream, isCloned: false };
+  };
+
+  const createConfiguredMediaRecorder = (
+    stream: MediaStream,
+    preferredMime: string
+  ): MediaRecorder => {
+    const withBitrate: MediaRecorderOptions = {
+      audioBitsPerSecond: AUDIO_TRANSCRIBE_BITRATE_BPS,
+      ...(preferredMime ? { mimeType: preferredMime } : {}),
+    };
+    try {
+      return new MediaRecorder(stream, withBitrate);
+    } catch {
+      return preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
+    }
+  };
+
+  const transcribeRecordedClip = async (
+    blob: Blob,
+    resolvedMimeRaw: string,
+    durationMs: number,
+    gen: number
+  ) => {
+    if (gen !== dictationGenRef.current) return;
+
+    if (shouldDiscardShortDictation(durationMs, blob.size)) {
+      setDictationState('idle');
+      setDictationElapsedMs(0);
+      setDictationError('Recording too short — speak briefly and try again.');
       return;
     }
 
-    const SpeechRecognitionCtor = getSpeechRecognitionConstructor();
-    if (!SpeechRecognitionCtor) return;
+    const mimeType = normalizeTranscribeAudioMimeType(resolvedMimeRaw);
+    if (!mimeType) {
+      setDictationState('idle');
+      setDictationElapsedMs(0);
+      setDictationError('Unsupported audio format recorded by this browser.');
+      return;
+    }
 
-    stopDictation({ abort: true });
-    setDictationError(null);
-    setGenerateError(null);
-    dictationBasePromptRef.current = aiPromptRef.current;
+    setDictationState('transcribing');
+    setDictationElapsedMs(0);
 
     try {
-      const recognition = new SpeechRecognitionCtor();
-      recognition.continuous = true;
-      recognition.interimResults = true;
-      if (typeof navigator !== 'undefined' && navigator.language) {
-        recognition.lang = navigator.language;
+      const audioBase64 = await readBlobAsBase64(blob);
+      if (gen !== dictationGenRef.current) return;
+
+      const validated = validateTranscribeAudioPayload({ audioBase64, mimeType });
+      if (!validated.ok) {
+        setDictationState('idle');
+        setDictationError(validated.error);
+        return;
       }
 
-      recognition.onstart = () => {
-        if (recognitionRef.current !== recognition) return;
-        setIsDictating(true);
-      };
+      const controller = new AbortController();
+      dictationAbortRef.current = controller;
 
-      recognition.onresult = (event) => {
-        if (recognitionRef.current !== recognition) return;
-        const finalParts: string[] = [];
-        const interimParts: string[] = [];
-        for (let i = 0; i < event.results.length; i += 1) {
-          const result = event.results[i];
-          const transcript = (result?.[0]?.transcript ?? '').trim();
-          if (!transcript) continue;
-          if (result.isFinal) {
-            finalParts.push(transcript);
-          } else {
-            interimParts.push(transcript);
+      const response = await fetch('/api/transcribe-audio', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioBase64: validated.audioBase64,
+          mimeType: validated.mimeType,
+          customApiKey: customApiKeyRef.current.trim() || undefined,
+        }),
+        signal: controller.signal,
+      });
+
+      const payload = (await response.json().catch(() => ({}))) as TranscribeAudioResponse;
+      if (gen !== dictationGenRef.current) return;
+
+      if (!response.ok) {
+        throw new Error(payload.error || `Transcription failed (HTTP ${response.status}).`);
+      }
+
+      const transcript = typeof payload.transcript === 'string' ? payload.transcript.trim() : '';
+      if (!transcript) {
+        setDictationError('No speech detected — tap the mic and try again.');
+      } else {
+        const combined = appendDictatedTranscript(dictationBasePromptRef.current, transcript);
+        setAiPrompt(combined);
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      if (gen !== dictationGenRef.current) return;
+      setDictationError(
+        err instanceof Error ? err.message : 'Could not transcribe audio. Please try again.'
+      );
+    } finally {
+      if (gen === dictationGenRef.current) {
+        dictationAbortRef.current = null;
+        setDictationState('idle');
+        setDictationElapsedMs(0);
+      }
+    }
+  };
+
+  const handleToggleDictation = async () => {
+    if (isGenerating || dictationState === 'starting' || dictationState === 'transcribing') {
+      return;
+    }
+    if (dictationState === 'recording') {
+      stopDictation();
+      return;
+    }
+    if (!isMediaRecorderSupported) {
+      setDictationError('Audio recording (MediaRecorder) is not supported in this browser.');
+      return;
+    }
+
+    stopDictation({ abort: true });
+    const gen = ++dictationGenRef.current;
+    setDictationError(null);
+    setGenerateError(null);
+    setDictationElapsedMs(0);
+    setDictationState('starting');
+    dictationBasePromptRef.current = aiPromptRef.current;
+
+    let stream: MediaStream | null = null;
+    let isCloned = false;
+    try {
+      const acquired = await acquireDictationStream();
+      stream = acquired.stream;
+      isCloned = acquired.isCloned;
+    } catch (err) {
+      if (gen !== dictationGenRef.current) return;
+      setDictationState('idle');
+      setDictationError(formatMicError(err));
+      return;
+    }
+
+    // If modal closed or cancelled while getUserMedia was pending, release tracks immediately
+    if (gen !== dictationGenRef.current) {
+      for (const track of stream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // Ignore
+        }
+      }
+      return;
+    }
+
+    const preferredMime = pickSupportedRecorderMimeType();
+    let recorder: MediaRecorder;
+    try {
+      recorder = createConfiguredMediaRecorder(stream, preferredMime);
+    } catch {
+      if (isCloned) {
+        for (const track of stream.getTracks()) {
+          try {
+            track.stop();
+          } catch {
+            // Ignore
           }
         }
-        const combined = appendDictatedTranscript(
-          dictationBasePromptRef.current,
-          [...finalParts, ...interimParts].join(' ')
+        try {
+          stream = await acquireGetUserMediaStream();
+          isCloned = false;
+          if (gen !== dictationGenRef.current) {
+            for (const track of stream.getTracks()) {
+              try {
+                track.stop();
+              } catch {
+                // Ignore
+              }
+            }
+            return;
+          }
+          recorder = createConfiguredMediaRecorder(stream, preferredMime);
+        } catch (fallbackErr) {
+          if (gen !== dictationGenRef.current) return;
+          setDictationState('idle');
+          setDictationError(formatMicError(fallbackErr));
+          return;
+        }
+      } else {
+        for (const track of stream.getTracks()) {
+          try {
+            track.stop();
+          } catch {
+            // Ignore
+          }
+        }
+        setDictationState('idle');
+        setDictationError('Could not initialize audio recorder in this browser.');
+        return;
+      }
+    }
+
+    const startRecorder = (activeStream: MediaStream, activeRecorder: MediaRecorder) => {
+      dictationStreamRef.current = activeStream;
+      dictationRecorderRef.current = activeRecorder;
+      dictationChunksRef.current = [];
+      dictationChosenMimeRef.current = preferredMime;
+      dictationStartedAtRef.current = Date.now();
+
+      for (const track of activeStream.getTracks()) {
+        track.onended = () => {
+          if (gen !== dictationGenRef.current) return;
+          if (dictationRecorderRef.current?.state === 'recording') {
+            stopDictation();
+          }
+        };
+      }
+
+      activeRecorder.ondataavailable = (event) => {
+        if (gen !== dictationGenRef.current) return;
+        if (event.data && event.data.size > 0) {
+          dictationChunksRef.current.push(event.data);
+        }
+      };
+
+      activeRecorder.onerror = () => {
+        if (gen !== dictationGenRef.current) return;
+        clearDictationTimers();
+        dictationRecorderRef.current = null;
+        dictationChunksRef.current = [];
+        stopOwnedDictationStream();
+        applyDictationMuteEvent({
+          type: 'stop',
+          isCallActive: isCallActiveRef.current,
+        });
+        setDictationElapsedMs(0);
+        setDictationState('idle');
+        setDictationError('Audio recording encountered an unexpected error. Try again.');
+      };
+
+      activeRecorder.onstop = () => {
+        const durationMs = Math.min(
+          AUDIO_TRANSCRIBE_MAX_DURATION_MS,
+          Math.max(0, Date.now() - dictationStartedAtRef.current)
         );
-        setAiPrompt(combined);
+        const chunks = dictationChunksRef.current;
+        const chosenMime = dictationChosenMimeRef.current;
+        const recorderMime = activeRecorder.mimeType;
+
+        clearDictationTimers();
+        dictationRecorderRef.current = null;
+        dictationChunksRef.current = [];
+        dictationChosenMimeRef.current = '';
+        stopOwnedDictationStream();
+        applyDictationMuteEvent({
+          type: 'stop',
+          isCallActive: isCallActiveRef.current,
+        });
+
+        if (gen !== dictationGenRef.current) return;
+
+        const blobTypeHint = chosenMime || recorderMime || 'audio/webm';
+        const blob = new Blob(chunks, { type: blobTypeHint });
+        const resolvedMimeRaw =
+          blob.type || recorderMime || chosenMime || 'audio/webm';
+        void transcribeRecordedClip(blob, resolvedMimeRaw, durationMs, gen);
       };
 
-      recognition.onerror = (event) => {
-        if (recognitionRef.current !== recognition) return;
-        const message = formatSpeechRecognitionError(event.error);
-        if (message) {
-          setDictationError(message);
+      // Engage silent call auto-mute strictly AFTER stream acquisition succeeds
+      applyDictationMuteEvent({
+        type: 'start',
+        phase: 'recording',
+        isCallActive: isCallActiveRef.current,
+        isCallMuted: isCallMutedRef.current,
+      });
+
+      activeRecorder.start();
+      setDictationState('recording');
+      setDictationElapsedMs(0);
+
+      dictationElapsedTimerRef.current = window.setInterval(() => {
+        if (gen !== dictationGenRef.current) return;
+        const elapsed = Math.min(
+          AUDIO_TRANSCRIBE_MAX_DURATION_MS,
+          Date.now() - dictationStartedAtRef.current
+        );
+        setDictationElapsedMs(elapsed);
+      }, 100);
+
+      dictationAutoStopTimerRef.current = window.setTimeout(() => {
+        if (gen !== dictationGenRef.current) return;
+        if (dictationRecorderRef.current?.state === 'recording') {
+          setDictationElapsedMs(AUDIO_TRANSCRIBE_MAX_DURATION_MS);
+          stopDictation();
         }
-        recognitionRef.current = null;
-        setIsDictating(false);
-      };
+      }, AUDIO_TRANSCRIBE_MAX_DURATION_MS);
+    };
 
-      recognition.onend = () => {
-        if (recognitionRef.current === recognition) {
-          recognitionRef.current = null;
-        }
-        setIsDictating(false);
-      };
-
-      recognitionRef.current = recognition;
-      setIsDictating(true);
-      recognition.start();
+    try {
+      startRecorder(stream, recorder);
     } catch {
-      recognitionRef.current = null;
-      setIsDictating(false);
-      setDictationError('Could not start voice dictation. Check microphone permissions or availability.');
+      clearDictationTimers();
+      dictationRecorderRef.current = null;
+      applyDictationMuteEvent({
+        type: 'stop',
+        isCallActive: isCallActiveRef.current,
+      });
+      for (const track of stream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // Ignore
+        }
+      }
+      if (isCloned) {
+        try {
+          const fallbackStream = await acquireGetUserMediaStream();
+          if (gen !== dictationGenRef.current) {
+            for (const track of fallbackStream.getTracks()) {
+              try {
+                track.stop();
+              } catch {
+                // Ignore
+              }
+            }
+            return;
+          }
+          const fallbackRecorder = createConfiguredMediaRecorder(fallbackStream, preferredMime);
+          startRecorder(fallbackStream, fallbackRecorder);
+          return;
+        } catch (fallbackErr) {
+          if (gen !== dictationGenRef.current) return;
+          setDictationState('idle');
+          setDictationError(formatMicError(fallbackErr));
+          return;
+        }
+      }
+      setDictationState('idle');
+      setDictationError('Could not start audio recording. Check microphone permissions.');
     }
   };
 
@@ -1963,7 +2333,7 @@ export function PersonaModal({
                         type="text"
                         value={aiPrompt}
                         onChange={(e) => {
-                          if (isDictating) {
+                          if (dictationState !== 'idle') {
                             stopDictation({ abort: true });
                           }
                           if (dictationError) {
@@ -1977,23 +2347,26 @@ export function PersonaModal({
                             void handleGenerateWithAi();
                           }
                         }}
-                        disabled={isGenerating}
+                        disabled={isGenerating || dictationState !== 'idle'}
                         maxLength={AI_PROMPT_MAX_LENGTH}
                         placeholder={
-                          isDictating
-                            ? 'Listening... describe your persona...'
-                            : 'Describe any vibe, character, or dynamic...'
+                          dictationState === 'starting'
+                            ? 'Starting microphone...'
+                            : dictationState === 'recording'
+                              ? isCallActive
+                                ? 'Recording... (call mic muted)'
+                                : 'Recording... click stop when done'
+                              : dictationState === 'transcribing'
+                                ? 'Transcribing audio...'
+                                : 'Describe any vibe, character, or dynamic...'
                         }
                         aria-label="Describe persona to generate with AI"
                         className="min-w-0 flex-1 bg-transparent text-sm text-[#F2F3F5] placeholder-[#6D717A] focus:outline-none disabled:opacity-60"
                       />
-                      {aiPrompt && !isGenerating && (
+                      {aiPrompt && !isGenerating && dictationState === 'idle' && (
                         <button
                           type="button"
                           onClick={() => {
-                            if (isDictating) {
-                              stopDictation({ abort: true });
-                            }
                             if (dictationError) {
                               setDictationError(null);
                             }
@@ -2052,35 +2425,59 @@ export function PersonaModal({
                           </button>
                         </div>
                       )}
-                      {isSpeechRecognitionSupported && (
+                      {isMediaRecorderSupported && (
                         <button
                           type="button"
-                          onClick={handleToggleDictation}
-                          disabled={isGenerating}
-                          aria-pressed={isDictating}
+                          onClick={() => void handleToggleDictation()}
+                          disabled={
+                            isGenerating ||
+                            dictationState === 'starting' ||
+                            dictationState === 'transcribing'
+                          }
+                          aria-pressed={dictationState === 'recording'}
                           aria-label={
-                            isDictating ? 'Stop voice dictation' : 'Dictate persona prompt with voice'
+                            dictationState === 'recording'
+                              ? 'Stop recording'
+                              : dictationState === 'transcribing'
+                                ? 'Transcribing audio'
+                                : 'Dictate persona prompt with voice'
                           }
                           title={
-                            isDictating
-                              ? 'Listening... click to stop dictation'
-                              : 'Dictate prompt with voice'
+                            dictationState === 'recording'
+                              ? isCallActive
+                                ? 'Recording (call mic muted) — click to stop'
+                                : 'Recording... click to stop (max 90s)'
+                              : dictationState === 'transcribing'
+                                ? 'Transcribing audio...'
+                                : 'Dictate prompt with voice (max 90s)'
                           }
                           data-testid="ai-dictate-button"
-                          className={`relative inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] disabled:cursor-not-allowed disabled:opacity-50 ${
-                            isDictating
+                          className={`relative inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] disabled:cursor-not-allowed disabled:opacity-60 ${
+                            dictationState === 'recording'
                               ? 'border-[#DA373C]/70 bg-[#2E1A1C] text-[#F8D0D2] hover:bg-[#3A2023]'
-                              : 'border-hairline bg-elevated text-[#B5BAC1] hover:border-[#5865F2]/50 hover:bg-elevated-2 hover:text-white'
+                              : dictationState === 'transcribing'
+                                ? 'border-[#5865F2]/50 bg-[#1F2335] text-[#C9D0FF]'
+                                : 'w-8 border-hairline bg-elevated px-0 text-[#B5BAC1] hover:border-[#5865F2]/50 hover:bg-elevated-2 hover:text-white'
                           }`}
                         >
-                          {isDictating && (
-                            <span
-                              aria-hidden="true"
-                              className="absolute top-1 right-1 h-1.5 w-1.5 animate-pulse rounded-full bg-[#F2797D]"
-                            />
-                          )}
-                          {isDictating ? (
-                            <MicOff className="h-3.5 w-3.5" aria-hidden="true" />
+                          {dictationState === 'recording' ? (
+                            <>
+                              <span
+                                aria-hidden="true"
+                                className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[#F2797D]"
+                              />
+                              <Square className="h-3 w-3 shrink-0 fill-current" aria-hidden="true" />
+                              <span className="font-mono text-[11px] tabular-nums">
+                                {formatDictationElapsed(dictationElapsedMs)}
+                              </span>
+                            </>
+                          ) : dictationState === 'transcribing' ? (
+                            <>
+                              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                              <span className="hidden text-[11px] sm:inline">Transcribing...</span>
+                            </>
+                          ) : dictationState === 'starting' ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                           ) : (
                             <Mic className="h-3.5 w-3.5" aria-hidden="true" />
                           )}
@@ -2089,7 +2486,11 @@ export function PersonaModal({
                       <button
                         type="button"
                         onClick={() => void handleGenerateWithAi()}
-                        disabled={isGenerating || aiPrompt.trim().length === 0}
+                        disabled={
+                          isGenerating ||
+                          dictationState !== 'idle' ||
+                          aiPrompt.trim().length === 0
+                        }
                         data-testid="ai-generate-button"
                         className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[#5865F2] px-2.5 text-xs font-medium text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-[#262834] disabled:text-[#6D717A] whitespace-nowrap sm:px-3"
                       >

@@ -337,7 +337,7 @@ export function aggregateFlashLiteTokenEvents(
         textChatTokens += totTok;
         textChatInputTokens += inTok;
         textChatOutputTokens += outTok;
-      } else {
+      } else if (op !== 'audio_transcribe') {
         memoryRuns += 1;
         memoryTokens += totTok;
       }

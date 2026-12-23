@@ -891,7 +891,12 @@ export function StatsModal({
                         className="mt-2.5 space-y-1 border-t border-hairline/70 pt-2"
                       >
                         {tokenModelRows.map((row) => {
-                          const opLabel = row.operation === 'text_chat' ? 'DM' : 'mem';
+                          const opLabel =
+                            row.operation === 'text_chat'
+                              ? 'DM'
+                              : row.operation === 'audio_transcribe'
+                                ? 'mic'
+                                : 'mem';
                           return (
                             <div
                               key={`${row.model}:${row.operation}`}

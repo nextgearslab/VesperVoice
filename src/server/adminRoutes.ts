@@ -234,9 +234,9 @@ export function createAdminRouter(): express.Router {
                COALESCE(SUM(GREATEST(input_tokens, 0)), 0)::bigint AS input_tokens,
                COALESCE(SUM(GREATEST(output_tokens, 0)), 0)::bigint AS output_tokens,
                COALESCE(SUM(GREATEST(total_tokens, 0)), 0)::bigint AS total_tokens,
-               COUNT(*) FILTER (WHERE operation <> 'text_chat')::int AS memory_runs,
+               COUNT(*) FILTER (WHERE operation NOT IN ('text_chat', 'audio_transcribe'))::int AS memory_runs,
                COUNT(*) FILTER (WHERE operation = 'text_chat')::int AS text_chat_runs,
-               COALESCE(SUM(GREATEST(total_tokens, 0)) FILTER (WHERE operation <> 'text_chat'), 0)::bigint AS memory_tokens,
+               COALESCE(SUM(GREATEST(total_tokens, 0)) FILTER (WHERE operation NOT IN ('text_chat', 'audio_transcribe')), 0)::bigint AS memory_tokens,
                COALESCE(SUM(GREATEST(total_tokens, 0)) FILTER (WHERE operation = 'text_chat'), 0)::bigint AS text_chat_tokens,
                MIN(created_at) AS first_event_at
              FROM ai_token_events`
