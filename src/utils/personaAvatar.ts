@@ -87,6 +87,18 @@ export function getReadablePersonaAccentColor(
   return `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`;
 }
 
+/**
+ * Returns a readable `#RRGGBB` accent color for the user's `You` speaker label on
+ * dark surfaces without applying the 26% white-mix wash, so crisp hues like true Red
+ * (`#EF4444`) stay unmistakably red while darker swatches still lift to >= 4.5:1 contrast.
+ */
+export function getReadableUserAccentColor(hexColor: string | null | undefined): string {
+  return getReadablePersonaAccentColor(hexColor, {
+    baseWhiteMix: 0,
+    minLuminance: 0.232,
+  });
+}
+
 export const PERSONA_AVATAR_ICONS = [
   { id: 'sparkles', label: 'Sparkles' },
   { id: 'flame', label: 'Flame' },

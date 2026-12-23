@@ -100,7 +100,10 @@ import type {
 import { resolveClientTimeZone } from '../utils/memoryHelpers';
 import type { StagedMomentRecall } from '../utils/momentRecall';
 import { resolveCallSwitchPrompt } from '../utils/persistentCall';
-import { getReadablePersonaAccentColor } from '../utils/personaAvatar';
+import {
+  getReadablePersonaAccentColor,
+  getReadableUserAccentColor,
+} from '../utils/personaAvatar';
 import type { Persona } from '../utils/personaStorage';
 import { isPinnableCaption } from '../utils/pinnedMessages';
 import type { PinnedMessageEntry } from '../utils/pinnedMessages';
@@ -3270,7 +3273,7 @@ export const LiveCaptions = memo(function LiveCaptions({
                             isModel
                               ? { color: getReadablePersonaAccentColor(displayAvatarColor) }
                               : userProfile?.accentColor
-                                ? { color: getReadablePersonaAccentColor(userProfile.accentColor) }
+                                ? { color: getReadableUserAccentColor(userProfile.accentColor) }
                                 : undefined
                           }
                           className={`text-sm font-semibold ${

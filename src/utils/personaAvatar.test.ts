@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AVATAR_COLOR_OPTIONS } from '../constants/personas.ts';
-import { getReadablePersonaAccentColor } from './personaAvatar.ts';
+import {
+  getReadablePersonaAccentColor,
+  getReadableUserAccentColor,
+} from './personaAvatar.ts';
 
 function parseHexRgb(hex: string): [number, number, number] {
   assert.match(hex, /^#[0-9A-F]{6}$/);
@@ -28,8 +31,8 @@ function contrastRatio(fgHex: string, bgHex: string): number {
   return (lighter + 0.05) / (darker + 0.05);
 }
 
-test('getReadablePersonaAccentColor produces high-contrast #RRGGBB for all 12 preset swatches', () => {
-  assert.equal(AVATAR_COLOR_OPTIONS.length, 12);
+test('getReadablePersonaAccentColor produces high-contrast #RRGGBB for all 13 preset swatches', () => {
+  assert.equal(AVATAR_COLOR_OPTIONS.length, 13);
 
   for (const option of AVATAR_COLOR_OPTIONS) {
     const readable = getReadablePersonaAccentColor(option.hex);
@@ -87,4 +90,19 @@ test('getReadablePersonaAccentColor handles 3-digit hex and safely falls back on
     getReadablePersonaAccentColor('  #ec4899  '),
     getReadablePersonaAccentColor('#EC4899')
   );
+});
+
+test('getReadableUserAccentColor keeps true Red (#EF4444) crisp without white-washing and meets contrast for all swatches', () => {
+  const readableRed = getReadableUserAccentColor('#EF4444');
+  assert.equal(readableRed, getReadableUserAccentColor('  #ef4444  '));
+  const [redR, redG, redB] = parseHexRgb(readableRed);
+  assert.ok(redR >= 235 && redG <= 80 && redB <= 80, `Expected crisp red, got ${readableRed}`);
+
+  for (const option of AVATAR_COLOR_OPTIONS) {
+    const readable = getReadableUserAccentColor(option.hex);
+    assert.match(readable, /^#[0-9A-F]{6}$/);
+    assert.ok(contrastRatio(readable, '#0C0D10') >= 4.5, `${option.label} on canvas`);
+    assert.ok(contrastRatio(readable, '#13151A') >= 4.5, `${option.label} on sidebar`);
+    assert.ok(contrastRatio(readable, '#1A1D24') >= 4.5, `${option.label} on elevated`);
+  }
 });

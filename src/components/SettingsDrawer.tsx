@@ -62,7 +62,7 @@ import {
 import type { MicTestMuteEvent, MicTestMuteState } from '../utils/micTest';
 import {
   estimateDataUrlDecodedBytes,
-  getReadablePersonaAccentColor,
+  getReadableUserAccentColor,
   PERSONA_AVATAR_ICONS,
   resizeAvatarImageFile,
   sanitizeAvatarIcon,
@@ -1040,7 +1040,7 @@ export function SettingsDrawer({
   const previewAvatarProps = toPersonaAvatarProps(previewProfile);
   const effectivePreviewColor = draftAccentColor ?? DEFAULT_PREVIEW_ACCENT;
   const readablePreviewAccent = draftAccentColor
-    ? getReadablePersonaAccentColor(draftAccentColor)
+    ? getReadableUserAccentColor(draftAccentColor)
     : '#F2F3F5';
   const uploadedAvatarKb = draftAvatarImageUrl
     ? Math.max(1, Math.round(estimateDataUrlDecodedBytes(draftAvatarImageUrl) / 1024))

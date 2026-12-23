@@ -47,6 +47,7 @@ export const AVATAR_COLOR_OPTIONS = [
   { hex: '#8B5CF6', label: 'Violet' },
   { hex: '#EC4899', label: 'Rose' },
   { hex: '#E11D48', label: 'Crimson' },
+  { hex: '#EF4444', label: 'Red' },
   { hex: '#F97316', label: 'Coral' },
   { hex: '#D97706', label: 'Amber' },
   { hex: '#23A55A', label: 'Emerald' },
