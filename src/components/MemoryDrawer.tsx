@@ -481,6 +481,10 @@ export function MemoryDrawer({
       summaries,
     ]
   );
+  const injectedSummaryIdSet = useMemo(
+    () => new Set(injectionPreview.injectedSummaryIds),
+    [injectionPreview.injectedSummaryIds]
+  );
   const filteredGlobalItems = useMemo(
     () => filterGlobalMemoryItems(globalItems, searchQuery),
     [globalItems, searchQuery]
@@ -3203,10 +3207,19 @@ export function MemoryDrawer({
                       call history only.
                     </>
                   ) : personaMemory.injectRecaps ? (
-                    <>
-                      Up to <strong className="text-[#DBDEE1]">{DEFAULT_MAX_INJECTED_SUMMARIES}</strong>{' '}
-                      latest recaps are injected at Start Call.
-                    </>
+                    injectionPreview.todayArcBeatCount > 0 ? (
+                      <>
+                        Same-day calls are covered by Today&apos;s Arc · up to{' '}
+                        <strong className="text-[#DBDEE1]">2</strong> prior recaps are injected at
+                        Start Call.
+                      </>
+                    ) : (
+                      <>
+                        Up to{' '}
+                        <strong className="text-[#DBDEE1]">{DEFAULT_MAX_INJECTED_SUMMARIES}</strong>{' '}
+                        latest recaps are injected at Start Call.
+                      </>
+                    )
                   ) : (
                     <>
                       Saved as call history only. Toggle on to inject recaps into calls alongside
@@ -3266,7 +3279,7 @@ export function MemoryDrawer({
                 </div>
               ) : (
                 <ul className="space-y-2.5" data-testid="call-summaries-list">
-                  {filteredSummaries.map(({ summary: item, originalIndex, dateLabel, modeLabel }) => {
+                  {filteredSummaries.map(({ summary: item, dateLabel, modeLabel }) => {
                     const durationBadge = formatCallJournalDuration(item.durationSeconds);
                     const jumpState = resolveCallSummaryJumpState(item, {
                       isSyncedMode,
@@ -3276,6 +3289,7 @@ export function MemoryDrawer({
                     const canJumpToStart = Boolean(
                       jumpState.canJump && item.startMessageId && onJumpToCallStart
                     );
+                    const isSummaryInjected = injectedSummaryIdSet.has(item.id);
 
                     return (
                       <li
@@ -3317,16 +3331,15 @@ export function MemoryDrawer({
                                 <span>{item.messageCount} turns</span>
                               </>
                             )}
-                            {memoryEnabled &&
-                              personaMemory.injectRecaps &&
-                              originalIndex < DEFAULT_MAX_INJECTED_SUMMARIES && (
-                                <span
-                                  title="Included in next Start Call memory"
-                                  className="rounded bg-[#23A55A]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#57F287]"
-                                >
-                                  Injected
-                                </span>
-                              )}
+                            {isSummaryInjected && (
+                              <span
+                                data-testid={`call-summary-injected-${item.id}`}
+                                title="Included in next Start Call memory"
+                                className="rounded bg-[#23A55A]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#57F287]"
+                              >
+                                Injected
+                              </span>
+                            )}
                           </div>
 
                           <button

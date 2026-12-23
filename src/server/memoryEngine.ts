@@ -119,7 +119,7 @@ export const MEMORY_CONSOLIDATION_RESPONSE_SCHEMA: Schema = {
     callSummary: {
       type: Type.STRING,
       description:
-        'Crisp 1-sentence chronological recap of what happened, was discussed, or was decided during this specific call. Distinct from personaMemoryItems. Never output or invent any AI/persona name (or legacy names like "N2"); write neutrally or use "you".',
+        'Crisp 1-sentence strictly neutral chronological topic/activity recap of what was discussed, worked on, or decided during this specific call (no conflict framing, accusations, insults, relationship verdicts, or meta-talk about AI prompts/tuning). Distinct from personaMemoryItems. Never output or invent any AI/persona name (or legacy names like "N2"); write neutrally or use "you".',
     },
   },
   required: ['personaMemoryItems', 'callSummary'],
@@ -139,13 +139,17 @@ Given the user's existing Global Memory, existing Persona Memory items (with id,
    - SMART ~${MAX_PERSONA_MEMORY_WORDS}-WORD COMPACTION: Keep the combined list compact and strictly under ${MAX_PERSONA_MEMORY_WORDS} words. When approaching the ${MAX_PERSONA_MEMORY_WORDS}-word budget, prioritize keeping PINNED items, higher-mentions items, and recent items while pruning or merging stale mentions:1 one-off items.
    - NEVER write a chronological narrative recap of what happened during this call, and NEVER copy or duplicate the "callSummary" sentence into "personaMemoryItems".
    - Avoid transient mood play-by-plays (e.g. "User felt tired last night and AI told them to sleep") unless it reflects a durable ongoing habit or preference.
+   - NO TRANSIENT FRICTION OR BOT META-TALK: NEVER record new items or reinforce/increment "mentions" ("reinforced": true) for transient arguments, temporary bad moods, friction/standoffs, or meta-talk about editing/fixing prompts, tuning the AI, or bot behavior.
    - NEVER hardcode the persona's own name ("${safeName}") and NEVER invent, preserve, or output any unrelated or legacy AI names (such as "N2") anywhere in "personaMemoryItems". Refer to the AI neutrally ("you" / "your") or omit self-name completely; if existing unpinned memory mentions a legacy AI name, replace it neutrally or drop it.
    - Actively REPLACE or UPDATE outdated unpinned facts instead of appending contradicting lines.
    - Never include raw timestamps, transcript formatting, or meta-commentary.
 
 2. "globalMemory": ONLY if the transcript revealed a truly durable, cross-persona fact about the user (e.g., their name, birthday/age, gender, location/timezone, profession, key family/pets, hardware/devices, primary tools, or long-term preferences), return the complete updated Global Memory (concise "- " bullet list, merging with existing Global Memory without dropping valid existing facts). If nothing global changed, return null.
 
-3. "callSummary": Strictly a crisp 1-sentence chronological recap of what happened, was discussed, built, or decided in this call (e.g. "Brainstormed UI layout changes and picked a color palette for the sidebar."). Keep it distinct from the durable bullet facts in "personaMemoryItems". NEVER hardcode "${safeName}" in "callSummary" and never invent or output unrelated/legacy AI names (like "N2")—refer to the AI neutrally or omit self-name.
+3. "callSummary": Strictly a crisp 1-sentence chronological recap written as a neutral topic/activity log of what was discussed, built, watched, or decided in this call (e.g. "Brainstormed UI layout changes and picked a color palette for the sidebar.").
+   - NEUTRAL TOPIC/ACTIVITY LOG ONLY: NEVER use conflict framing, dramatic escalation, accusations, insults, or relationship verdicts (e.g. "devolved into a repetitive conflict", "standoff", "refusing to coddle", "traded insults"), and NEVER include meta-references to AI prompts, fixing/tuning the bot, or psychoanalyzing the AI.
+   - If the call was tense or mostly a reset/back-and-forth about vibe or tone, summarize it neutrally (e.g. "Talked through wanting lighter vibes and resetting the conversation.").
+   - Keep it distinct from the durable bullet facts in "personaMemoryItems". NEVER hardcode "${safeName}" in "callSummary" and never invent or output unrelated/legacy AI names (like "N2")—refer to the AI neutrally or omit self-name.
 
 Stay strictly faithful to what was actually said; never invent facts or names.`;
 }
@@ -207,13 +211,13 @@ export const TODAY_ARC_CHECKPOINT_RESPONSE_SCHEMA: Schema = {
     beatSummary: {
       type: Type.STRING,
       description:
-        'Crisp 1-sentence factual chronological beat (15-35 words, <= 220 chars) summarizing what was discussed, worked on, decided, or shifted during this specific slice of today. Never hardcode any AI/persona name or legacy names like "N2"; write neutrally or use "you".',
+        'Crisp 1-sentence strictly neutral topic/activity log (15-35 words, <= 220 chars) summarizing what was talked about, worked on, watched, or decided during this specific slice of today—never emotional/adversarial scene direction, conflict framing, accusations, insults, relationship verdicts, or meta-talk about AI prompts/bot tuning. Never hardcode any AI/persona name or legacy names like "N2"; write neutrally or use "you".',
     },
     compactedEarlySummary: {
       type: Type.STRING,
       nullable: true,
       description:
-        'ONLY when explicitly requested to compact the oldest beats from earlier today: a single crisp 1-sentence summary (<= 220 chars) combining those oldest beats into one earlier-today milestone. Otherwise return null.',
+        'ONLY when explicitly requested to compact the oldest beats from earlier today: a single crisp 1-sentence strictly neutral topic/activity summary (<= 220 chars) combining those oldest beats into one earlier-today milestone without conflict framing or AI meta-talk. Otherwise return null.',
     },
   },
   required: ['beatSummary'],
@@ -225,14 +229,17 @@ export function buildTodayArcSystemInstruction(
 ): string {
   const safeName = (personaName || 'this persona').trim().slice(0, 60);
   const compactRule = options.shouldCompactOldest
-    ? `2. "compactedEarlySummary": You are also given the oldest ${TODAY_ARC_COMPACT_OLDEST_COUNT} beats from earlier today. Merge their key concrete topics/decisions into ONE crisp factual sentence (<= 220 chars) without inventing details.`
+    ? `2. "compactedEarlySummary": You are also given the oldest ${TODAY_ARC_COMPACT_OLDEST_COUNT} beats from earlier today. Merge their key concrete topics/activities/decisions into ONE crisp, strictly neutral sentence (<= 220 chars) without inventing details, conflict framing, or AI meta-talk.`
     : `2. "compactedEarlySummary": Return null (no compaction needed right now).`;
 
   return `You maintain a compact waking-day chronological timeline ("Today's Arc") for a live voice companion.
 Given any existing beats from earlier today and a NEW incremental slice of conversation turns, return STRICT JSON matching the schema:
 
-1. "beatSummary": Write ONE crisp, specific chronological sentence (15-35 words, strictly <= 220 characters) capturing what actually happened, was discussed, debugged, watched, or decided in this NEW slice only.
-   - Focus on concrete topics, projects, plans, or shifts in direction — skip small-talk filler and do NOT repeat earlier beats.
+1. "beatSummary": Write ONE crisp, strictly neutral topic/activity log sentence (15-35 words, strictly <= 220 characters) capturing what you talked about, worked on, debugged, watched, or decided in this NEW slice only.
+   - NEUTRAL TOPIC/ACTIVITY LOG ONLY (NOT emotional or adversarial scene direction): Log concrete topics, projects, plans, media, or activities—skip small-talk filler and do NOT repeat earlier beats.
+   - STRICTLY FORBID conflict framing, dramatic escalation, accusations, insults, or relationship verdicts (e.g. "devolved into a repetitive conflict", "standoff", "refusing to coddle", "traded insults").
+   - STRICTLY FORBID meta-talk about AI prompts, fixing/tuning/debugging the bot, or psychoanalyzing the AI.
+   - If a slice was tense or mostly a reset/back-and-forth about vibe or tone, summarize it neutrally (e.g. "Talked through wanting lighter vibes and resetting the conversation.").
    - Stay strictly faithful to the transcript; never invent facts or outcomes.
    - NEVER hardcode the persona's own name ("${safeName}") and NEVER invent or output unrelated/legacy AI names (like "N2") — refer to the AI neutrally ("you") or omit self-name.
    - No leading bullet characters, timestamps, or meta-commentary.

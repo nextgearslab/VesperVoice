@@ -1136,7 +1136,7 @@ export function SettingsDrawer({
       onClose={handleDialogClose}
       onPointerDown={handleDialogPointerDown}
       onPointerUp={handleDialogPointerUp}
-      className="m-auto h-[min(88dvh,740px)] max-h-[90dvh] w-[calc(100vw-0.75rem)] max-w-[840px] flex-col overflow-hidden rounded-2xl border border-[#2A2C33] bg-elevated p-0 text-[#F2F3F5] shadow-[0_24px_80px_rgba(0,0,0,0.74)] backdrop:bg-black/70 backdrop:backdrop-blur-[3px] open:flex sm:w-[calc(100vw-1.5rem)]"
+      className="m-auto h-[min(92dvh,820px)] max-h-[92dvh] w-[calc(100vw-0.75rem)] max-w-[840px] flex-col overflow-hidden rounded-2xl border border-[#2A2C33] bg-elevated p-0 text-[#F2F3F5] shadow-[0_24px_80px_rgba(0,0,0,0.74)] backdrop:bg-black/70 backdrop:backdrop-blur-[3px] open:flex sm:h-[min(88dvh,820px)] sm:max-h-[min(88dvh,820px)] sm:w-[calc(100vw-1.5rem)]"
     >
       {isOpen && (
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">
@@ -1268,7 +1268,7 @@ export function SettingsDrawer({
           {/* Right Pane (Header + Mobile Tab Strip + Scrollable Tab Content + Sticky Footer) */}
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
             {/* Header */}
-            <header className="flex shrink-0 items-center justify-between gap-2 border-b border-hairline px-4 py-3 md:px-6 md:py-4">
+            <header className="flex shrink-0 items-center justify-between gap-2 border-b border-hairline px-4 py-3 md:px-6 md:py-3.5">
               <div className="min-w-0">
                 <h2
                   id={modalTitleId}
@@ -1330,7 +1330,7 @@ export function SettingsDrawer({
             </div>
 
             {/* Active Tab Content */}
-            <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 md:px-6 md:py-5">
+            <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 md:px-6 md:py-4">
               {/* TAB 1: PROFILE */}
               {activeTab === 'profile' && (
                 <div
@@ -1892,7 +1892,7 @@ export function SettingsDrawer({
                   id="settings-panel-call"
                   aria-labelledby="settings-tab-call"
                   data-testid="settings-panel-call"
-                  className="space-y-5"
+                  className="space-y-4"
                 >
                   {/* Custom API Key */}
                   <div className="space-y-2">
@@ -2029,9 +2029,9 @@ export function SettingsDrawer({
                   {/* Call Preferences Toggles */}
                   <section
                     aria-label="Call Preferences"
-                    className="divide-y divide-white/[0.06] rounded-xl border border-hairline bg-sidebar px-4 py-1"
+                    className="divide-y divide-white/[0.06] rounded-xl border border-hairline bg-sidebar px-4 py-0.5"
                   >
-                    <div className="flex items-center justify-between gap-3 py-3">
+                    <div className="flex items-center justify-between gap-3 py-2.5">
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="text-sm font-medium text-[#F2F3F5]">
@@ -2069,7 +2069,7 @@ export function SettingsDrawer({
                       </button>
                     </div>
 
-                    <div className="flex items-center justify-between gap-3 py-3">
+                    <div className="flex items-center justify-between gap-3 py-2.5">
                       <div className="min-w-0">
                         <div className="text-sm font-medium text-[#F2F3F5]">
                           Push-to-Talk (Hold Space)
@@ -2098,7 +2098,7 @@ export function SettingsDrawer({
                       </button>
                     </div>
 
-                    <div className="flex items-center justify-between gap-3 py-3">
+                    <div className="flex items-center justify-between gap-3 py-2.5">
                       <div className="min-w-0">
                         <div className="text-sm font-medium text-[#F2F3F5]">Subtle Call Chimes</div>
                         <p className="text-xs text-[#80848E]">
@@ -2125,7 +2125,7 @@ export function SettingsDrawer({
                       </button>
                     </div>
 
-                    <div className="flex items-center justify-between gap-3 py-3">
+                    <div className="flex items-center justify-between gap-3 py-2.5">
                       <div className="min-w-0">
                         <div className="text-sm font-medium text-[#F2F3F5]">
                           Always show Pro Telemetry
@@ -2156,7 +2156,7 @@ export function SettingsDrawer({
                       </button>
                     </div>
 
-                    <div className="flex items-center justify-between gap-3 py-3">
+                    <div className="flex items-center justify-between gap-3 py-2.5">
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5 text-sm font-medium text-[#F2F3F5]">
                           <Snowflake
@@ -2191,7 +2191,7 @@ export function SettingsDrawer({
                       </button>
                     </div>
 
-                    <div className="flex items-center justify-between gap-3 py-3">
+                    <div className="flex items-center justify-between gap-3 py-2.5">
                       <div className="min-w-0">
                         <div className="text-sm font-medium text-[#F2F3F5]">
                           Keep call alive while muted
@@ -2264,7 +2264,7 @@ export function SettingsDrawer({
                   {/* Build Stamp */}
                   <div
                     data-testid="build-stamp-badge"
-                    className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-4 text-[11px] text-[#6D717A]"
+                    className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-3 text-[11px] text-[#6D717A]"
                   >
                     <span className="font-mono tabular-nums">
                       v · {effectiveBuildSha} · {formattedBuildTime}

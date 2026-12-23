@@ -40,6 +40,7 @@ import { AuthScreen } from './components/AuthScreen';
 import { CallDurationLabel } from './components/CallDurationLabel';
 import { CallPopoutPanel } from './components/CallPopoutPanel';
 import { ClonePersonaModal } from './components/ClonePersonaModal';
+import { ContextPreviewPopover } from './components/ContextPreviewPopover';
 import { GroupOrganizerModal } from './components/GroupOrganizerModal';
 import type { MessageSearchResultItem } from './utils/messageSearch';
 import { LiveCaptions } from './components/LiveCaptions';
@@ -143,6 +144,7 @@ import type { VisionLayoutState } from './utils/visionLayout';
 import {
   addMemoryBulletItem,
   addMemoryItem,
+  buildMemoryInjectionPreview,
   composeSystemInstructionWithMemory,
   createDefaultPersonaMemory,
   createEmptyAboutYouProfile,
@@ -445,6 +447,8 @@ export default function App() {
   );
   const [voiceFxPopoverOpen, setVoiceFxPopoverOpen] = useState(false);
   const [voiceFxAnchorEl, setVoiceFxAnchorEl] = useState<HTMLElement | null>(null);
+  const [contextPreviewOpen, setContextPreviewOpen] = useState(false);
+  const [contextPreviewAnchorEl, setContextPreviewAnchorEl] = useState<HTMLElement | null>(null);
   const [liveVoiceFxPreview, setLiveVoiceFxPreview] = useState<{
     personaId: string;
     fx: VoiceFxConfig;
@@ -6612,25 +6616,106 @@ export default function App() {
     [handleQuickSwitchMode, viewedIsDuplexMode]
   );
 
+  const activeContextInjectionPreview = useMemo(() => {
+    void contextPreviewOpen;
+    return buildMemoryInjectionPreview({
+      now: new Date(),
+      timeZone: resolveClientTimeZone(),
+      memoryEnabled: activeMemoryBundle.memory.memoryEnabled !== false,
+      globalMemory: memoryStore.global.content,
+      aboutYouProfile: memoryStore.global.profile,
+      personaMemory: activeMemoryBundle.memory.content,
+      useGlobalMemory: activeMemoryBundle.memory.useGlobalMemory,
+      injectRecaps: activeMemoryBundle.memory.injectRecaps,
+      todayArcEnabled,
+      todayArc: activeMemoryBundle.todayArc,
+      isInActiveCall: Boolean(isCallActive && activeCallPersonaId === activePersona.id),
+      recentSummaries: activeMemoryBundle.summaries,
+    });
+  }, [
+    activeCallPersonaId,
+    activeMemoryBundle.memory.content,
+    activeMemoryBundle.memory.injectRecaps,
+    activeMemoryBundle.memory.memoryEnabled,
+    activeMemoryBundle.memory.useGlobalMemory,
+    activeMemoryBundle.summaries,
+    activeMemoryBundle.todayArc,
+    activePersona.id,
+    contextPreviewOpen,
+    isCallActive,
+    memoryStore.global.content,
+    memoryStore.global.profile,
+    todayArcEnabled,
+  ]);
+
+  useEffect(() => {
+    setContextPreviewOpen(false);
+  }, [activePersona.id, isViewingCallPersona]);
+
+  const handleToggleContextPreview = useCallback((triggerEl: HTMLElement) => {
+    setContextPreviewAnchorEl(triggerEl);
+    setContextPreviewOpen((prev) => !prev);
+  }, []);
+
+  const contextPeekTrigger = useMemo(() => {
+    const hasArcBeats = activeContextInjectionPreview.todayArcBeatCount > 0;
+    const isMemOff = !activeContextInjectionPreview.memoryEnabled;
+    const tokCount = activeContextInjectionPreview.estimatedTokens;
+    const compactTokLabel = isMemOff ? 'Off' : tokCount > 0 ? `~${tokCount}t` : '0t';
+
+    return (
+      <button
+        type="button"
+        onClick={(e) => handleToggleContextPreview(e.currentTarget)}
+        aria-expanded={contextPreviewOpen}
+        aria-haspopup="true"
+        data-context-preview-trigger="true"
+        data-testid="precall-context-peek-trigger"
+        title="Preview exact Living Memory injected at Start Call"
+        className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-2 font-mono text-[11px] font-medium tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap sm:px-2.5 ${
+          contextPreviewOpen
+            ? 'border-[#5865F2]/60 bg-[#5865F2]/20 text-[#E0E4FF]'
+            : hasArcBeats
+              ? 'border-[#F0B232]/40 bg-[#262014]/85 text-[#FCE4B3] hover:border-[#F0B232]/60 hover:bg-[#312817]'
+              : isMemOff
+                ? 'border-hairline bg-canvas/70 text-[#80848E] hover:bg-white/[0.06] hover:text-[#DBDEE1]'
+                : 'border-hairline bg-canvas/80 text-[#B5BAC1] hover:border-[#5865F2]/40 hover:bg-white/[0.06] hover:text-[#F2F3F5]'
+        }`}
+      >
+        {hasArcBeats && (
+          <span
+            aria-hidden="true"
+            className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#F0B232]"
+          />
+        )}
+        <span>Ctx · {compactTokLabel}</span>
+      </button>
+    );
+  }, [activeContextInjectionPreview, contextPreviewOpen, handleToggleContextPreview]);
+
   const idleComposerAccessory = useMemo(
     () =>
       !isCallActive ? (
         <>
+          {contextPeekTrigger}
           {modeSwitcherControl}
           <button
             type="button"
             onClick={handleCallToggle}
             data-testid="idle-start-call-button"
-            className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-full bg-[#23A55A] px-4 text-sm font-semibold text-white shadow-[0_4px_16px_rgba(35,165,90,0.28)] transition-all hover:bg-[#1E8E4C] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap"
+            className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-full bg-[#23A55A] px-3.5 text-sm font-semibold text-white shadow-[0_4px_16px_rgba(35,165,90,0.28)] transition-all hover:bg-[#1E8E4C] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap sm:px-4"
           >
             <Phone className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Start Call</span>
           </button>
         </>
       ) : isBrowsingOtherDuringCall ? (
-        modeSwitcherControl
+        <>
+          {contextPeekTrigger}
+          {modeSwitcherControl}
+        </>
       ) : null,
-    [handleCallToggle, isBrowsingOtherDuringCall, isCallActive, modeSwitcherControl]
+    [contextPeekTrigger, handleCallToggle, isBrowsingOtherDuringCall, isCallActive, modeSwitcherControl]
   );
 
   const handleOpenGlobalSearch = useCallback(() => setGlobalSearchOpen(true), []);
@@ -7437,7 +7522,13 @@ export default function App() {
                 onConfirmSwitchCall={handleConfirmActiveSwitchCall}
                 onCustomize={openCustomizeActivePersona}
                 modeSwitcher={!isViewingCallPersona ? modeSwitcherControl : undefined}
-                composerAccessory={isEmptyChat ? null : idleComposerAccessory}
+                composerAccessory={
+                  isEmptyChat
+                    ? !isViewingCallPersona
+                      ? contextPeekTrigger
+                      : null
+                    : idleComposerAccessory
+                }
                 hideComposer={false}
                 hasPersonaMemory={
                   activeMemoryBundle.memory.content.trim().length > 0 ||
@@ -7845,6 +7936,19 @@ export default function App() {
           flushPendingVoiceFxSave();
           setVoiceFxPopoverOpen(false);
         }}
+      />
+
+      {/* Lightweight pre-call Living Memory quick-peek popover (no backdrop, no <dialog>) */}
+      <ContextPreviewPopover
+        isOpen={!isViewingCallPersona && contextPreviewOpen}
+        anchorEl={contextPreviewAnchorEl}
+        personaId={activePersona.id}
+        personaName={activePersona.name}
+        personaColor={activePersona.avatarColor}
+        preview={activeContextInjectionPreview}
+        onClearTodayArc={handleClearTodayArc}
+        onOpenLivingMemory={() => setMemoryDrawerOpen(true)}
+        onClose={() => setContextPreviewOpen(false)}
       />
 
       {(openedLazyModals.settings || settingsOpen) && (

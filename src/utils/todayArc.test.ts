@@ -561,3 +561,132 @@ test('Commit 2: isLiveCallIdleForSilentContext enforces strict idle state and 1.
   assert.equal(isLiveCallIdleForSilentContext({ ...idleBase, hasExplicitPendingTurn: true }), false);
   assert.equal(isLiveCallIdleForSilentContext({ ...idleBase, isSearchingWeb: true }), false);
 });
+
+test('injectedSummaryIds matches exact recaps in composed prompt when Today Arc is active vs empty', () => {
+  // Reproduces Dec 23 scenario: Today's Arc covers 1:44–2:38 PM (3 beats),
+  // while the 1:44 PM call recap (ended 2:54 PM) must be excluded and only
+  // the 2 most recent prior recaps (10:00 AM & 8:39 AM) stay injected.
+  const todayArc: PersonaTodayArcState = {
+    personaId: 'maya',
+    beats: [
+      makeBeat(
+        1,
+        '2026-12-23T18:44:00.000Z',
+        '2026-12-23T18:59:00.000Z',
+        'Reviewed sidebar spacing and checked Postgres logs.'
+      ),
+      makeBeat(
+        2,
+        '2026-12-23T18:59:00.000Z',
+        '2026-12-23T19:21:00.000Z',
+        'Walked through screen-share preview layout tweaks.'
+      ),
+      makeBeat(
+        3,
+        '2026-12-23T19:21:00.000Z',
+        '2026-12-23T19:38:00.000Z',
+        'Planned the context quick-peek popover and wrapped up testing.'
+      ),
+    ],
+    wakingDayStartedAt: '2026-12-23T18:44:00.000Z',
+    lastActivityAt: '2026-12-23T19:38:00.000Z',
+    lastSummarizedMessageId: 'msg-128',
+    lastSummarizedCreatedAt: '2026-12-23T19:38:00.000Z',
+    updatedAt: '2026-12-23T19:38:00.000Z',
+  };
+
+  const summaries = [
+    {
+      id: 'sum_144pm',
+      summary: 'Afternoon call: reviewed sidebar spacing and context popover ideas.',
+      startedAt: '2026-12-23T18:44:00.000Z',
+      createdAt: '2026-12-23T19:54:00.000Z',
+    },
+    {
+      id: 'sum_1000am',
+      summary: 'Mid-morning call: compared coffee grinders and weekend recipes.',
+      startedAt: '2026-12-23T15:00:00.000Z',
+      createdAt: '2026-12-23T15:25:00.000Z',
+    },
+    {
+      id: 'sum_839am',
+      summary: 'Early morning call: mapped out priorities for the week.',
+      startedAt: '2026-12-23T13:39:00.000Z',
+      createdAt: '2026-12-23T14:05:00.000Z',
+    },
+    {
+      id: 'sum_yesterday',
+      summary: 'Yesterday call: talked about sci-fi movies and soundtrack picks.',
+      startedAt: '2026-12-22T21:00:00.000Z',
+      createdAt: '2026-12-22T21:40:00.000Z',
+    },
+  ];
+
+  const baseInput = {
+    now: '2026-12-23T20:10:00.000Z',
+    timeZone: 'America/New_York',
+    memoryEnabled: true,
+    useGlobalMemory: false,
+    personaMemory: '- Enjoys sci-fi soundtracks.',
+    injectRecaps: true,
+    todayArcEnabled: true,
+    recentSummaries: summaries,
+  };
+
+  // 1) Today's Arc active -> sum_144pm deduplicated, prior recaps capped to 2 (oldest -> newest)
+  const withArc = buildMemoryInjectionPreview({
+    ...baseInput,
+    todayArc,
+  });
+  assert.deepEqual(withArc.injectedSummaryIds, ['sum_839am', 'sum_1000am']);
+  assert.equal(withArc.recapCount, 2);
+  assert.equal(withArc.recapLines.length, withArc.injectedSummaryIds.length);
+  assert.ok(!withArc.memoryBlock.includes('Afternoon call: reviewed sidebar spacing'));
+  assert.ok(withArc.memoryBlock.includes('Mid-morning call: compared coffee grinders'));
+  assert.ok(withArc.memoryBlock.includes('Early morning call: mapped out priorities'));
+  assert.ok(!withArc.memoryBlock.includes('Yesterday call: talked about sci-fi movies'));
+
+  const composedWithArc = composeSystemInstructionWithMemory({
+    baseInstruction: 'You are Maya.',
+    personaName: 'Maya',
+    ...baseInput,
+    todayArc,
+  });
+  assert.ok(composedWithArc.endsWith(withArc.memoryBlock));
+
+  // 2) Today's Arc empty -> top 3 recaps (including sum_144pm) are injected, 4th excluded
+  const withoutArc = buildMemoryInjectionPreview({
+    ...baseInput,
+    todayArc: {
+      personaId: 'maya',
+      beats: [],
+      wakingDayStartedAt: null,
+      lastActivityAt: null,
+      lastSummarizedMessageId: null,
+      lastSummarizedCreatedAt: null,
+      updatedAt: null,
+    },
+  });
+  assert.deepEqual(withoutArc.injectedSummaryIds, ['sum_839am', 'sum_1000am', 'sum_144pm']);
+  assert.equal(withoutArc.recapCount, 3);
+  assert.equal(withoutArc.recapLines.length, withoutArc.injectedSummaryIds.length);
+  assert.ok(withoutArc.memoryBlock.includes('Afternoon call: reviewed sidebar spacing'));
+  assert.ok(withoutArc.memoryBlock.includes('Mid-morning call: compared coffee grinders'));
+  assert.ok(withoutArc.memoryBlock.includes('Early morning call: mapped out priorities'));
+  assert.ok(!withoutArc.memoryBlock.includes('Yesterday call: talked about sci-fi movies'));
+
+  // 3) Recaps off or Memory off -> empty injectedSummaryIds
+  const recapsOff = buildMemoryInjectionPreview({
+    ...baseInput,
+    todayArc,
+    injectRecaps: false,
+  });
+  assert.deepEqual(recapsOff.injectedSummaryIds, []);
+
+  const memoryOff = buildMemoryInjectionPreview({
+    ...baseInput,
+    todayArc,
+    memoryEnabled: false,
+  });
+  assert.deepEqual(memoryOff.injectedSummaryIds, []);
+});

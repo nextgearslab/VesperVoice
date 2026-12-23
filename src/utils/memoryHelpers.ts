@@ -106,6 +106,7 @@ export interface ComposeMemoryInstructionInput {
   todayArc?: PersonaTodayArcState | null;
   isInActiveCall?: boolean;
   recentSummaries?: Array<{
+    id?: string;
     summary: string;
     createdAt?: string | null;
     startedAt?: string | null;
@@ -2470,6 +2471,7 @@ export interface MemoryInjectionPreviewResult {
   todayArcBeatCount: number;
   recapLines: string[];
   recapCount: number;
+  injectedSummaryIds: string[];
   memoryBlock: string;
   personaWords: number;
   globalWords: number;
@@ -2500,6 +2502,7 @@ export function buildMemoryInjectionPreview(
       todayArcBeatCount: 0,
       recapLines: [],
       recapCount: 0,
+      injectedSummaryIds: [],
       memoryBlock: '',
       personaWords: 0,
       globalWords: 0,
@@ -2561,6 +2564,7 @@ export function buildMemoryInjectionPreview(
             const createdTs = item?.createdAt ? Date.parse(item.createdAt) : NaN;
             const startedTs = item?.startedAt ? Date.parse(item.startedAt) : NaN;
             return {
+              id: typeof item?.id === 'string' && item.id.trim() ? item.id.trim() : null,
               summary: sanitizeMemoryText(item?.summary, MAX_CALL_SUMMARY_CHARS).replace(/\n+/g, ' '),
               createdAt: item?.createdAt ?? null,
               ts: Number.isFinite(createdTs) ? createdTs : startedTs,
@@ -2590,6 +2594,9 @@ export function buildMemoryInjectionPreview(
   ).slice(0, effectiveMaxSummaries);
 
   const summariesForPrompt = hasTimestamps ? [...cappedNewest].reverse() : cappedNewest;
+  const injectedSummaryIds = summariesForPrompt
+    .map((item) => item.id)
+    .filter((id): id is string => typeof id === 'string' && id.length > 0);
 
   const recapLines =
     summariesForPrompt.length > 0
@@ -2613,6 +2620,7 @@ export function buildMemoryInjectionPreview(
       todayArcBeatCount: 0,
       recapLines: [],
       recapCount: 0,
+      injectedSummaryIds: [],
       memoryBlock: '',
       personaWords: 0,
       globalWords: 0,
@@ -2665,6 +2673,7 @@ export function buildMemoryInjectionPreview(
     todayArcBeatCount: todayArcLines.length,
     recapLines,
     recapCount: recapLines.length,
+    injectedSummaryIds,
     memoryBlock,
     personaWords,
     globalWords,

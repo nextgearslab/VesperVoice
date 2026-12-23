@@ -4359,7 +4359,7 @@ export const LiveCaptions = memo(function LiveCaptions({
                 )}
 
                 {(composerAccessory || (isBrowsingOtherDuringCall && showComposerSwitchCall)) && (
-                  <div className="flex shrink-0 items-center justify-between gap-2 border-t border-hairline pt-2 sm:justify-end sm:border-t-0 sm:border-l sm:pt-0 sm:pl-2.5">
+                  <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-t border-hairline pt-2 sm:flex-nowrap sm:justify-end sm:gap-2 sm:border-t-0 sm:border-l sm:pt-0 sm:pl-2.5">
                     {composerAccessory}
                     {isBrowsingOtherDuringCall && showComposerSwitchCall && (
                       <button
