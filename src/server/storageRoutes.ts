@@ -82,7 +82,11 @@ import {
   normalizePersonaVibePrompt,
   toNullablePersonaThinkingLevel,
 } from '../utils/personaStorage.ts';
-import { areVoiceFxEqual, toNullableVoiceFx } from '../utils/voiceFx.ts';
+import {
+  areVoiceFxEqual,
+  sanitizeVoiceFxCustomPresets,
+  toNullableVoiceFx,
+} from '../utils/voiceFx.ts';
 import {
   buildMessageImageApiUrl,
   decodeRasterImageDataUrl,
@@ -4108,8 +4112,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         user_avatar_type: string | null;
         user_avatar_value: string | null;
         user_accent_color: string | null;
+        voice_fx_presets: unknown | null;
       }>(
-        `SELECT encrypted_api_key, settings_json, user_avatar_type, user_avatar_value, user_accent_color
+        `SELECT encrypted_api_key, settings_json, user_avatar_type, user_avatar_value, user_accent_color, voice_fx_presets
          FROM user_settings
          WHERE user_id = $1
          LIMIT 1`,
@@ -4126,6 +4131,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         value: row?.user_avatar_value,
       });
       const userAccentColor = sanitizeUserAccentColor(row?.user_accent_color);
+      const voiceFxPresets = sanitizeVoiceFxCustomPresets(row?.voice_fx_presets);
 
       res.json({
         settings: {
@@ -4155,6 +4161,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           userAvatarType: avatar.avatarType,
           userAvatarValue: avatar.avatarValue,
           userAccentColor,
+          voiceFxPresets,
         },
         hasSavedCustomApiKey: Boolean(decryptedKey),
         apiKeyPreview: maskApiKeyPreview(decryptedKey),
@@ -4178,6 +4185,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     const hasAvatarType = 'userAvatarType' in rawSettingsObj;
     const hasAvatarValue = 'userAvatarValue' in rawSettingsObj;
     const hasAccentColor = 'userAccentColor' in rawSettingsObj;
+    const hasVoiceFxPresets = 'voiceFxPresets' in rawSettingsObj;
 
     if (
       (hasAvatarType || hasAvatarValue) &&
@@ -4208,8 +4216,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         user_avatar_type: string | null;
         user_avatar_value: string | null;
         user_accent_color: string | null;
+        voice_fx_presets: unknown | null;
       }>(
-        `SELECT encrypted_api_key, settings_json, user_avatar_type, user_avatar_value, user_accent_color
+        `SELECT encrypted_api_key, settings_json, user_avatar_type, user_avatar_value, user_accent_color, voice_fx_presets
          FROM user_settings
          WHERE user_id = $1
          LIMIT 1`,
@@ -4239,6 +4248,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         ? sanitizeUserAccentColor(rawSettingsObj.userAccentColor)
         : sanitizeUserAccentColor(existing?.user_accent_color);
 
+      const nextVoiceFxPresets = hasVoiceFxPresets
+        ? sanitizeVoiceFxCustomPresets(rawSettingsObj.voiceFxPresets)
+        : sanitizeVoiceFxCustomPresets(existing?.voice_fx_presets);
+
       const secret = getActiveSessionSecret();
       let nextEncryptedKey = existing?.encrypted_api_key ?? null;
       if (clearCustomApiKey) {
@@ -4250,15 +4263,16 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       await pool.query(
         `INSERT INTO user_settings (
            user_id, encrypted_api_key, settings_json,
-           user_avatar_type, user_avatar_value, user_accent_color, updated_at
+           user_avatar_type, user_avatar_value, user_accent_color, voice_fx_presets, updated_at
          )
-         VALUES ($1, $2, $3::jsonb, $4, $5, $6, NOW())
+         VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7::jsonb, NOW())
          ON CONFLICT (user_id) DO UPDATE SET
            encrypted_api_key = EXCLUDED.encrypted_api_key,
            settings_json = EXCLUDED.settings_json,
            user_avatar_type = EXCLUDED.user_avatar_type,
            user_avatar_value = EXCLUDED.user_avatar_value,
            user_accent_color = EXCLUDED.user_accent_color,
+           voice_fx_presets = EXCLUDED.voice_fx_presets,
            updated_at = NOW()`,
         [
           auth.userId,
@@ -4267,6 +4281,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           nextAvatar.avatarType,
           nextAvatar.avatarValue,
           nextAccentColor,
+          nextVoiceFxPresets.length > 0 ? JSON.stringify(nextVoiceFxPresets) : null,
         ]
       );
 
@@ -4302,6 +4317,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           userAvatarType: nextAvatar.avatarType,
           userAvatarValue: nextAvatar.avatarValue,
           userAccentColor: nextAccentColor,
+          voiceFxPresets: nextVoiceFxPresets,
         },
         hasSavedCustomApiKey: Boolean(decryptedKey),
         apiKeyPreview: maskApiKeyPreview(decryptedKey),

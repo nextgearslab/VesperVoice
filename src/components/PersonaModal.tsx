@@ -88,7 +88,7 @@ import {
   resolveVoiceFx,
   serializePersonaVoiceFxPatch,
 } from '../utils/voiceFx';
-import type { VoiceFxConfig } from '../utils/voiceFx';
+import type { VoiceFxConfig, VoiceFxCustomPreset } from '../utils/voiceFx';
 import { VoiceFxControls } from './VoiceFxControls';
 import {
   filterVoicesByGender,
@@ -131,6 +131,10 @@ interface PersonaModalProps {
   onClose: () => void;
   onSave: (draft: PersonaDraftInput, editingId: string | null) => void;
   onPreviewVoiceFx?: (personaId: string, fx: VoiceFxConfig | null) => void;
+  customVoiceFxPresets?: readonly VoiceFxCustomPreset[];
+  onSaveCustomVoiceFxPreset?: (name: string, fx: VoiceFxConfig) => void;
+  onDeleteCustomVoiceFxPreset?: (presetId: string) => void;
+  onApplyVoiceFxToAll?: (fx: VoiceFxConfig) => void;
   onToggleLockPersona?: (persona: Persona, nextLocked: boolean) => void;
   onSaveCustomTemplate?: (
     input: CustomPersonaTemplateInput,
@@ -285,6 +289,10 @@ export function PersonaModal({
   onClose,
   onSave,
   onPreviewVoiceFx,
+  customVoiceFxPresets = [],
+  onSaveCustomVoiceFxPreset,
+  onDeleteCustomVoiceFxPreset,
+  onApplyVoiceFxToAll,
   onToggleLockPersona,
   onSaveCustomTemplate,
   onDeleteCustomTemplate,
@@ -2871,6 +2879,18 @@ export function PersonaModal({
                       <VoiceFxControls
                         value={voiceFx}
                         onChange={handleVoiceFxChange}
+                        customPresets={customVoiceFxPresets}
+                        onSaveCustomPreset={onSaveCustomVoiceFxPreset}
+                        onDeleteCustomPreset={onDeleteCustomVoiceFxPreset}
+                        onApplyToAll={
+                          onApplyVoiceFxToAll
+                            ? (fx) => {
+                                setVoiceFx(fx);
+                                onApplyVoiceFxToAll(fx);
+                              }
+                            : undefined
+                        }
+                        personaCount={existingPersonaNames.length}
                         testIdPrefix="modal-voice-fx"
                       />
                     </div>

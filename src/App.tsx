@@ -238,12 +238,17 @@ import {
 } from './utils/personaStorage';
 import type { Persona, PersonaDraftInput, PersonaMode, PersonaStoreState } from './utils/personaStorage';
 import {
+  deleteVoiceFxCustomPreset,
   formatVoiceFxSummaryBadge,
+  loadCustomVoiceFxPresets,
+  MAX_VOICE_FX_CUSTOM_PRESETS,
   resolveVoiceFx,
+  saveCustomVoiceFxPresets,
   serializePersonaVoiceFxPatch,
   updateVoiceFxParams,
+  upsertVoiceFxCustomPreset,
 } from './utils/voiceFx';
-import type { VoiceFxConfig } from './utils/voiceFx';
+import type { VoiceFxConfig, VoiceFxCustomPreset } from './utils/voiceFx';
 import {
   deleteCustomTemplateFromList,
   loadLocalCustomTemplates,
@@ -397,6 +402,11 @@ export default function App() {
     personaId: string;
     fx: VoiceFxConfig;
   } | null>(null);
+  const [customVoiceFxPresets, setCustomVoiceFxPresets] = useState<VoiceFxCustomPreset[]>(() =>
+    loadCustomVoiceFxPresets()
+  );
+  const customVoiceFxPresetsRef = useRef<VoiceFxCustomPreset[]>(customVoiceFxPresets);
+  customVoiceFxPresetsRef.current = customVoiceFxPresets;
   const pendingVoiceFxSaveRef = useRef<{
     personaId: string;
     fx: VoiceFxConfig;
@@ -771,6 +781,11 @@ export default function App() {
         setCallChimesEnabled(s.callChimesEnabled);
         setAlwaysShowTelemetry(Boolean(s.alwaysShowTelemetry));
         setAiVolume(s.aiVolume);
+        if (Array.isArray(s.voiceFxPresets)) {
+          const syncedPresets = saveCustomVoiceFxPresets(s.voiceFxPresets);
+          customVoiceFxPresetsRef.current = syncedPresets;
+          setCustomVoiceFxPresets(syncedPresets);
+        }
         setUserProfile(
           sanitizeUserProfileAppearance({
             userAvatarType: s.userAvatarType,
@@ -3878,6 +3893,114 @@ export default function App() {
     setVoiceFxPopoverOpen((prev) => !prev);
   }, []);
 
+  const handleToggleActiveCallVoiceFxBypass = useCallback(() => {
+    if (!isCallActive) return;
+    handleDockVoiceFxChange(
+      updateVoiceFxParams(effectiveCallVoiceFx, {
+        enabled: !effectiveCallVoiceFx.enabled,
+      })
+    );
+  }, [effectiveCallVoiceFx, handleDockVoiceFxChange, isCallActive]);
+
+  const handleSaveCustomVoiceFxPreset = useCallback(
+    (rawName: string, fx: VoiceFxConfig) => {
+      const result = upsertVoiceFxCustomPreset(customVoiceFxPresetsRef.current, rawName, fx);
+      if (result.limitReached) {
+        showToast(
+          `Preset limit reached (${MAX_VOICE_FX_CUSTOM_PRESETS}). Delete one or overwrite an existing name.`
+        );
+        return;
+      }
+      if (!result.saved) return;
+      const savedList = saveCustomVoiceFxPresets(result.presets);
+      customVoiceFxPresetsRef.current = savedList;
+      setCustomVoiceFxPresets(savedList);
+      showToast(`Saved Voice FX preset "${result.saved.name}".`);
+      if (authEnabled && authUser && dbHydrated) {
+        void saveDbSettings({ settings: { voiceFxPresets: savedList } }).catch(() => {
+          showToast('Saved locally — failed to sync Voice FX preset.');
+        });
+      }
+    },
+    [authEnabled, authUser, dbHydrated, showToast]
+  );
+
+  const handleDeleteCustomVoiceFxPreset = useCallback(
+    (presetId: string) => {
+      const removed = customVoiceFxPresetsRef.current.find((p) => p.id === presetId);
+      const next = deleteVoiceFxCustomPreset(customVoiceFxPresetsRef.current, presetId);
+      const savedList = saveCustomVoiceFxPresets(next);
+      customVoiceFxPresetsRef.current = savedList;
+      setCustomVoiceFxPresets(savedList);
+      if (removed) {
+        showToast(`Deleted Voice FX preset "${removed.name}".`);
+      }
+      if (authEnabled && authUser && dbHydrated) {
+        void saveDbSettings({ settings: { voiceFxPresets: savedList } }).catch(() => {
+          showToast('Removed locally — failed to sync preset deletion.');
+        });
+      }
+    },
+    [authEnabled, authUser, dbHydrated, showToast]
+  );
+
+  const handleApplyVoiceFxToAll = useCallback(
+    (fx: VoiceFxConfig) => {
+      const targets = personaStoreRef.current.personas;
+      if (targets.length === 0) return;
+
+      cancelPendingVoiceFxSave();
+      setLiveVoiceFxPreview(null);
+
+      const patch = serializePersonaVoiceFxPatch(fx);
+      const resolvedNextFx = resolveVoiceFx(patch.voiceFx);
+
+      if (isCallActive) {
+        if (isDuplexMode) {
+          duplexCall.setVoiceFxImmediate(resolvedNextFx);
+        } else {
+          liveCall.setVoiceFxImmediate(resolvedNextFx);
+        }
+      }
+
+      setPersonaStore((prev) => {
+        let next = prev;
+        for (const persona of prev.personas) {
+          next = updatePersonaInStore(next, persona.id, patch);
+        }
+        return next;
+      });
+
+      if (authEnabled && authUser && dbHydrated) {
+        void Promise.allSettled(
+          targets.map((persona) => updateDbPersona(persona.id, patch))
+        ).then((outcomes) => {
+          const failedCount = outcomes.filter((o) => o.status === 'rejected').length;
+          if (failedCount > 0) {
+            showToast(
+              `Applied Voice FX locally — ${failedCount} of ${targets.length} failed to sync.`
+            );
+          } else {
+            showToast(`Applied Voice FX to all ${targets.length} personas.`);
+          }
+        });
+      } else {
+        showToast(`Applied Voice FX to all ${targets.length} personas.`);
+      }
+    },
+    [
+      authEnabled,
+      authUser,
+      cancelPendingVoiceFxSave,
+      dbHydrated,
+      duplexCall,
+      isCallActive,
+      isDuplexMode,
+      liveCall,
+      showToast,
+    ]
+  );
+
   const handleImportBackup = useCallback(
     (result: MergeImportResult) => {
       if (
@@ -5242,11 +5365,7 @@ export default function App() {
       ) {
         if (event.repeat) return;
         event.preventDefault();
-        handleDockVoiceFxChange(
-          updateVoiceFxParams(effectiveCallVoiceFx, {
-            enabled: !effectiveCallVoiceFx.enabled,
-          })
-        );
+        handleToggleActiveCallVoiceFxBypass();
         return;
       }
 
@@ -5286,9 +5405,8 @@ export default function App() {
   }, [
     activityLogOpen,
     adminOpen,
-    effectiveCallVoiceFx,
     globalSearchOpen,
-    handleDockVoiceFxChange,
+    handleToggleActiveCallVoiceFxBypass,
     isCallActive,
     memoryDrawerOpen,
     personaModalState.open,
@@ -5809,11 +5927,22 @@ export default function App() {
       {isCallActive && (
         <button
           type="button"
-          onClick={(e) => handleToggleVoiceFxPopover(e.currentTarget)}
+          onClick={(e) => {
+            if (e.shiftKey) {
+              e.preventDefault();
+              handleToggleActiveCallVoiceFxBypass();
+              return;
+            }
+            handleToggleVoiceFxPopover(e.currentTarget);
+          }}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            handleToggleActiveCallVoiceFxBypass();
+          }}
           aria-expanded={voiceFxPopoverOpen}
           aria-haspopup="dialog"
           aria-label={`Voice FX for ${resolvedCallPersona.name} (${activeVoiceFxSummary})`}
-          title={`Voice FX · ${resolvedCallPersona.name}: ${activeVoiceFxSummary}`}
+          title={`Voice FX · ${resolvedCallPersona.name}: ${activeVoiceFxSummary} (Shift/Right-click: Bypass [F])`}
           data-voice-fx-trigger="true"
           data-testid="dock-voice-fx-button"
           className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
@@ -6794,6 +6923,11 @@ export default function App() {
         anchorEl={voiceFxAnchorEl}
         personaName={resolvedCallPersona.name}
         value={effectiveCallVoiceFx}
+        customPresets={customVoiceFxPresets}
+        onSaveCustomPreset={handleSaveCustomVoiceFxPreset}
+        onDeleteCustomPreset={handleDeleteCustomVoiceFxPreset}
+        onApplyToAll={handleApplyVoiceFxToAll}
+        personaCount={personaStore.personas.length}
         onChange={handleDockVoiceFxChange}
         onClose={() => {
           flushPendingVoiceFxSave();
@@ -7016,6 +7150,10 @@ export default function App() {
             onClose={() => setPersonaModalState({ open: false, editing: null })}
             onSave={handleSavePersonaModal}
             onPreviewVoiceFx={handlePreviewVoiceFx}
+            customVoiceFxPresets={customVoiceFxPresets}
+            onSaveCustomVoiceFxPreset={handleSaveCustomVoiceFxPreset}
+            onDeleteCustomVoiceFxPreset={handleDeleteCustomVoiceFxPreset}
+            onApplyVoiceFxToAll={handleApplyVoiceFxToAll}
             onToggleLockPersona={handleToggleLockPersona}
             onSaveCustomTemplate={handleSaveCustomTemplate}
             onDeleteCustomTemplate={handleDeleteCustomTemplate}

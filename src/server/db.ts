@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS user_settings (
 ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS user_avatar_type TEXT NULL;
 ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS user_avatar_value TEXT NULL;
 ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS user_accent_color TEXT NULL;
+ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS voice_fx_presets JSONB NULL;
 
 CREATE TABLE IF NOT EXISTS personas (
   id TEXT NOT NULL,

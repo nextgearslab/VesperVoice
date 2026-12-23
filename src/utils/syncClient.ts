@@ -21,7 +21,7 @@ import {
 } from './personaStorage';
 import type { Persona, PersonaMode, PersonaThinkingLevel } from './personaStorage';
 import { toNullableVoiceFx } from './voiceFx';
-import type { VoiceFxConfig } from './voiceFx';
+import type { VoiceFxConfig, VoiceFxCustomPreset } from './voiceFx';
 import type {
   CustomPersonaTemplate,
   CustomPersonaTemplateInput,
@@ -91,6 +91,7 @@ export interface SyncedUserSettings {
   userAvatarType?: UserAvatarType;
   userAvatarValue?: string | null;
   userAccentColor?: string | null;
+  voiceFxPresets?: VoiceFxCustomPreset[];
 }
 
 export interface AdminInviteCode {

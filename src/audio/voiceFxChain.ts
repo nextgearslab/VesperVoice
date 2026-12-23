@@ -1,6 +1,7 @@
 import {
   DEFAULT_VOICE_FX,
   computeVoiceFxDspParams,
+  createAnalogPreampCurve,
   sanitizeVoiceFx,
   VOICE_FX_TIME_CONSTANT_SEC,
 } from '../utils/voiceFx';
@@ -126,7 +127,8 @@ function smoothSetParam(
 /**
  * Always-connected, zero-latency Web Audio API voice mastering chain:
  * - True click-free dry/wet bypass crossfade (never disconnects/recreates nodes mid-word)
- * - Sub-rumble HPF, warmth low-shelf, de-harsh peaking + air shelf
+ * - Sub-rumble HPF, warmth low-shelf, 2x-oversampled analog preamp WaveShaper
+ * - Decoupled 4.1kHz de-harsh peaking + 8.5kHz air shelf (Nyquist-clamped)
  * - Mic character curve (Clean / Broadcast / Headset)
  * - Soft-knee vocal DynamicsCompressor + loudness-matched makeup gain
  * - Subtle stereo early-reflection small-room parallel convolver
@@ -142,6 +144,7 @@ export class VoiceFxChain {
 
   private subHpf: BiquadFilterNode;
   private warmthShelf: BiquadFilterNode;
+  private analogPreamp: WaveShaperNode;
   private deHarshPeak: BiquadFilterNode;
   private airShelf: BiquadFilterNode;
   private charHpf: BiquadFilterNode;
@@ -154,6 +157,7 @@ export class VoiceFxChain {
   private convolver: ConvolverNode;
   private roomDampLpf: BiquadFilterNode;
 
+  private lastAnalogStep = -1;
   private disposed = false;
 
   constructor(ctx: AudioContext, initialFx: VoiceFxConfig = DEFAULT_VOICE_FX) {
@@ -175,6 +179,9 @@ export class VoiceFxChain {
 
     this.warmthShelf = ctx.createBiquadFilter();
     this.warmthShelf.type = 'lowshelf';
+
+    this.analogPreamp = ctx.createWaveShaper();
+    this.analogPreamp.oversample = '2x';
 
     this.deHarshPeak = ctx.createBiquadFilter();
     this.deHarshPeak.type = 'peaking';
@@ -212,7 +219,8 @@ export class VoiceFxChain {
     // Wet vocal mastering chain
     this.input.connect(this.subHpf);
     this.subHpf.connect(this.warmthShelf);
-    this.warmthShelf.connect(this.deHarshPeak);
+    this.warmthShelf.connect(this.analogPreamp);
+    this.analogPreamp.connect(this.deHarshPeak);
     this.deHarshPeak.connect(this.airShelf);
     this.airShelf.connect(this.charHpf);
     this.charHpf.connect(this.charMid);
@@ -243,6 +251,9 @@ export class VoiceFxChain {
     this.subHpf.frequency.setValueAtTime(params.subHpfHz, now);
     this.warmthShelf.frequency.setValueAtTime(params.warmthHz, now);
     this.warmthShelf.gain.setValueAtTime(params.warmthDb, now);
+
+    this.analogPreamp.curve = createAnalogPreampCurve(params.analogStep);
+    this.lastAnalogStep = params.analogStep;
 
     this.deHarshPeak.frequency.setValueAtTime(params.deHarshHz, now);
     this.deHarshPeak.Q.setValueAtTime(params.deHarshQ, now);
@@ -284,6 +295,11 @@ export class VoiceFxChain {
     smoothSetParam(this.warmthShelf.frequency, params.warmthHz, now);
     smoothSetParam(this.warmthShelf.gain, params.warmthDb, now);
 
+    if (params.analogStep !== this.lastAnalogStep) {
+      this.analogPreamp.curve = createAnalogPreampCurve(params.analogStep);
+      this.lastAnalogStep = params.analogStep;
+    }
+
     smoothSetParam(this.deHarshPeak.frequency, params.deHarshHz, now);
     smoothSetParam(this.deHarshPeak.Q, params.deHarshQ, now);
     smoothSetParam(this.deHarshPeak.gain, params.deHarshDb, now);
@@ -316,6 +332,7 @@ export class VoiceFxChain {
       this.dryGain,
       this.subHpf,
       this.warmthShelf,
+      this.analogPreamp,
       this.deHarshPeak,
       this.airShelf,
       this.charHpf,

@@ -1,4 +1,12 @@
-export type VoiceFxPresetId = 'off' | 'warm' | 'discord' | 'intimate' | 'headset' | 'custom';
+export type VoiceFxPresetId =
+  | 'off'
+  | 'warm'
+  | 'discord'
+  | 'intimate'
+  | 'headset'
+  | 'tube'
+  | 'latenight'
+  | 'custom';
 export type VoiceFxSelectablePresetId = Exclude<VoiceFxPresetId, 'custom'>;
 export type VoiceFxMicCharacter = 'clean' | 'broadcast' | 'headset';
 
@@ -7,14 +15,25 @@ export interface VoiceFxConfig {
   preset: VoiceFxPresetId;
   /** Gentle low-mid shelf warmth in dB (-6 to +6). */
   warmth: number;
-  /** Sibilance / harshness tame & subtle air smoothing (0 to 100). */
+  /** Subtle analog mic-preamp soft saturation (0 to 100, integer). */
+  analog: number;
+  /** Sibilance / harshness tame at ~4.1 kHz (0 to 100). */
   deHarsh: number;
+  /** Independent high-shelf Air / Tone at ~8.5 kHz in dB (-6 to +6, 0.5 step). */
+  air: number;
   /** Smooth vocal compression & close-mic consistency (0 to 100). */
   presence: number;
   /** Subtle procedural small-room early reflection blend (0 to 100, internally capped ~21% wet). */
   room: number;
   /** Mic tonal curve character. */
   micCharacter: VoiceFxMicCharacter;
+}
+
+export interface VoiceFxCustomPreset {
+  id: string;
+  name: string;
+  config: VoiceFxConfig;
+  createdAt: string;
 }
 
 export interface VoiceFxPresetMeta {
@@ -28,12 +47,26 @@ export interface VoiceFxPresetMeta {
 export const VOICE_FX_WARMTH_MIN = -6;
 export const VOICE_FX_WARMTH_MAX = 6;
 export const VOICE_FX_WARMTH_STEP = 0.5;
+export const VOICE_FX_AIR_MIN = -6;
+export const VOICE_FX_AIR_MAX = 6;
+export const VOICE_FX_AIR_STEP = 0.5;
 export const VOICE_FX_PERCENT_MIN = 0;
 export const VOICE_FX_PERCENT_MAX = 100;
 export const VOICE_FX_MAX_ROOM_WET = 0.21;
 export const VOICE_FX_MAKEUP_MIN_DB = -4.0;
 export const VOICE_FX_MAKEUP_MAX_DB = 4.5;
 export const VOICE_FX_TIME_CONSTANT_SEC = 0.02;
+/** Odd length guarantees exact midpoint index maps to input x = 0 (DC-zero). */
+export const VOICE_FX_SHAPER_SAMPLES = 2049;
+export const MAX_VOICE_FX_CUSTOM_PRESETS = 12;
+export const MAX_VOICE_FX_CUSTOM_PRESET_NAME_CHARS = 24;
+export const VOICE_FX_CUSTOM_PRESETS_STORAGE_KEY = 'vesper_voice_fx_presets_v1';
+export const VOICE_FX_CLIPBOARD_STORAGE_KEY = 'vesper_voice_fx_clipboard_v1';
+
+interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
 
 export const VOICE_FX_MIC_CHARACTERS: readonly {
   id: VoiceFxMicCharacter;
@@ -50,7 +83,9 @@ export const VOICE_FX_PRESETS: Record<VoiceFxSelectablePresetId, VoiceFxConfig> 
     enabled: false,
     preset: 'off',
     warmth: 0,
+    analog: 0,
     deHarsh: 0,
+    air: 0,
     presence: 0,
     room: 0,
     micCharacter: 'clean',
@@ -59,7 +94,9 @@ export const VOICE_FX_PRESETS: Record<VoiceFxSelectablePresetId, VoiceFxConfig> 
     enabled: true,
     preset: 'warm',
     warmth: 2.5,
+    analog: 0,
     deHarsh: 35,
+    air: 0,
     presence: 40,
     room: 18,
     micCharacter: 'clean',
@@ -68,7 +105,9 @@ export const VOICE_FX_PRESETS: Record<VoiceFxSelectablePresetId, VoiceFxConfig> 
     enabled: true,
     preset: 'discord',
     warmth: 2,
+    analog: 0,
     deHarsh: 25,
+    air: 0,
     presence: 65,
     room: 10,
     micCharacter: 'broadcast',
@@ -77,7 +116,9 @@ export const VOICE_FX_PRESETS: Record<VoiceFxSelectablePresetId, VoiceFxConfig> 
     enabled: true,
     preset: 'intimate',
     warmth: 3.5,
+    analog: 0,
     deHarsh: 55,
+    air: 0,
     presence: 35,
     room: 42,
     micCharacter: 'clean',
@@ -86,10 +127,34 @@ export const VOICE_FX_PRESETS: Record<VoiceFxSelectablePresetId, VoiceFxConfig> 
     enabled: true,
     preset: 'headset',
     warmth: -2,
+    analog: 0,
     deHarsh: 20,
+    air: 0,
     presence: 75,
     room: 12,
     micCharacter: 'headset',
+  },
+  tube: {
+    enabled: true,
+    preset: 'tube',
+    warmth: 2,
+    analog: 58,
+    deHarsh: 22,
+    air: 1,
+    presence: 32,
+    room: 12,
+    micCharacter: 'clean',
+  },
+  latenight: {
+    enabled: true,
+    preset: 'latenight',
+    warmth: 3,
+    analog: 22,
+    deHarsh: 40,
+    air: -2.5,
+    presence: 52,
+    room: 10,
+    micCharacter: 'clean',
   },
 };
 
@@ -129,6 +194,20 @@ export const VOICE_FX_PRESET_LIST: readonly VoiceFxPresetMeta[] = [
     description: 'Authentic slightly scuffed Discord gaming headset vibe',
     config: VOICE_FX_PRESETS.headset,
   },
+  {
+    id: 'tube',
+    label: 'Studio Tube',
+    shortLabel: 'Tube',
+    description: 'Rich analog preamp warmth, light body, gentle de-harsh & tight natural room',
+    config: VOICE_FX_PRESETS.tube,
+  },
+  {
+    id: 'latenight',
+    label: 'Late Night',
+    shortLabel: 'Late Night',
+    description: 'Cozy low-mids, rolled-off air (-2.5 dB) & smooth compression for zero ear fatigue',
+    config: VOICE_FX_PRESETS.latenight,
+  },
 ] as const;
 
 export const DEFAULT_VOICE_FX: VoiceFxConfig = { ...VOICE_FX_PRESETS.off };
@@ -139,6 +218,8 @@ const SELECTABLE_PRESET_IDS: readonly VoiceFxSelectablePresetId[] = [
   'discord',
   'intimate',
   'headset',
+  'tube',
+  'latenight',
 ];
 
 function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
@@ -162,6 +243,8 @@ function isValidPresetId(value: unknown): value is VoiceFxPresetId {
     value === 'discord' ||
     value === 'intimate' ||
     value === 'headset' ||
+    value === 'tube' ||
+    value === 'latenight' ||
     value === 'custom'
   );
 }
@@ -171,14 +254,19 @@ function isValidPresetId(value: unknown): value is VoiceFxPresetId {
  * Ignores `enabled` so toggling A/B Bypass off preserves the selected preset identity.
  */
 export function detectMatchingVoiceFxPreset(
-  params: Pick<VoiceFxConfig, 'warmth' | 'deHarsh' | 'presence' | 'room' | 'micCharacter'>
+  params: Pick<
+    VoiceFxConfig,
+    'warmth' | 'analog' | 'deHarsh' | 'air' | 'presence' | 'room' | 'micCharacter'
+  >
 ): VoiceFxPresetId {
   const eps = 0.05;
   for (const id of SELECTABLE_PRESET_IDS) {
     const preset = VOICE_FX_PRESETS[id];
     if (
       Math.abs(params.warmth - preset.warmth) <= eps &&
+      params.analog === preset.analog &&
       Math.abs(params.deHarsh - preset.deHarsh) <= eps &&
+      Math.abs(params.air - preset.air) <= eps &&
       Math.abs(params.presence - preset.presence) <= eps &&
       Math.abs(params.room - preset.room) <= eps &&
       params.micCharacter === preset.micCharacter
@@ -191,6 +279,7 @@ export function detectMatchingVoiceFxPreset(
 
 /**
  * Sanitizes untrusted JSON/input into a valid, clamped `VoiceFxConfig`.
+ * Legacy saved configs missing `analog` or `air` safely default both to `0`.
  */
 export function sanitizeVoiceFx(raw: unknown): VoiceFxConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -200,8 +289,14 @@ export function sanitizeVoiceFx(raw: unknown): VoiceFxConfig {
   const warmth = roundHalfStep(
     clampNumber(obj.warmth, VOICE_FX_WARMTH_MIN, VOICE_FX_WARMTH_MAX, 0)
   );
+  const analog = Math.round(
+    clampNumber(obj.analog, VOICE_FX_PERCENT_MIN, VOICE_FX_PERCENT_MAX, 0)
+  );
   const deHarsh = Math.round(
     clampNumber(obj.deHarsh, VOICE_FX_PERCENT_MIN, VOICE_FX_PERCENT_MAX, 0)
+  );
+  const air = roundHalfStep(
+    clampNumber(obj.air, VOICE_FX_AIR_MIN, VOICE_FX_AIR_MAX, 0)
   );
   const presence = Math.round(
     clampNumber(obj.presence, VOICE_FX_PERCENT_MIN, VOICE_FX_PERCENT_MAX, 0)
@@ -215,7 +310,9 @@ export function sanitizeVoiceFx(raw: unknown): VoiceFxConfig {
 
   const matchedPreset = detectMatchingVoiceFxPreset({
     warmth,
+    analog,
     deHarsh,
+    air,
     presence,
     room,
     micCharacter,
@@ -231,7 +328,9 @@ export function sanitizeVoiceFx(raw: unknown): VoiceFxConfig {
     enabled,
     preset,
     warmth,
+    analog,
     deHarsh,
+    air,
     presence,
     room,
     micCharacter,
@@ -259,7 +358,9 @@ export function isNeutralOffVoiceFx(fx: VoiceFxConfig | null | undefined): boole
     !fx.enabled &&
     fx.preset === 'off' &&
     Math.abs(fx.warmth) <= 0.05 &&
+    fx.analog === 0 &&
     fx.deHarsh === 0 &&
+    Math.abs(fx.air) <= 0.05 &&
     fx.presence === 0 &&
     fx.room === 0 &&
     fx.micCharacter === 'clean'
@@ -303,7 +404,9 @@ export function updateVoiceFxParams(
 ): VoiceFxConfig {
   const hasTonePatch =
     patch.warmth !== undefined ||
+    patch.analog !== undefined ||
     patch.deHarsh !== undefined ||
+    patch.air !== undefined ||
     patch.presence !== undefined ||
     patch.room !== undefined ||
     patch.micCharacter !== undefined;
@@ -312,10 +415,18 @@ export function updateVoiceFxParams(
     patch.warmth !== undefined
       ? roundHalfStep(clampNumber(patch.warmth, VOICE_FX_WARMTH_MIN, VOICE_FX_WARMTH_MAX, current.warmth))
       : current.warmth;
+  const analog =
+    patch.analog !== undefined
+      ? Math.round(clampNumber(patch.analog, VOICE_FX_PERCENT_MIN, VOICE_FX_PERCENT_MAX, current.analog))
+      : current.analog;
   const deHarsh =
     patch.deHarsh !== undefined
       ? Math.round(clampNumber(patch.deHarsh, VOICE_FX_PERCENT_MIN, VOICE_FX_PERCENT_MAX, current.deHarsh))
       : current.deHarsh;
+  const air =
+    patch.air !== undefined
+      ? roundHalfStep(clampNumber(patch.air, VOICE_FX_AIR_MIN, VOICE_FX_AIR_MAX, current.air))
+      : current.air;
   const presence =
     patch.presence !== undefined
       ? Math.round(clampNumber(patch.presence, VOICE_FX_PERCENT_MIN, VOICE_FX_PERCENT_MAX, current.presence))
@@ -331,7 +442,9 @@ export function updateVoiceFxParams(
 
   const preset = detectMatchingVoiceFxPreset({
     warmth,
+    analog,
     deHarsh,
+    air,
     presence,
     room,
     micCharacter,
@@ -346,7 +459,9 @@ export function updateVoiceFxParams(
     enabled,
     preset,
     warmth,
+    analog,
     deHarsh,
+    air,
     presence,
     room,
     micCharacter,
@@ -363,7 +478,26 @@ export function areVoiceFxEqual(
     normA.enabled === normB.enabled &&
     normA.preset === normB.preset &&
     Math.abs(normA.warmth - normB.warmth) <= 0.05 &&
+    normA.analog === normB.analog &&
     normA.deHarsh === normB.deHarsh &&
+    Math.abs(normA.air - normB.air) <= 0.05 &&
+    normA.presence === normB.presence &&
+    normA.room === normB.room &&
+    normA.micCharacter === normB.micCharacter
+  );
+}
+
+export function areVoiceFxTonesEqual(
+  a: VoiceFxConfig | null | undefined,
+  b: VoiceFxConfig | null | undefined
+): boolean {
+  const normA = resolveVoiceFx(a);
+  const normB = resolveVoiceFx(b);
+  return (
+    Math.abs(normA.warmth - normB.warmth) <= 0.05 &&
+    normA.analog === normB.analog &&
+    normA.deHarsh === normB.deHarsh &&
+    Math.abs(normA.air - normB.air) <= 0.05 &&
     normA.presence === normB.presence &&
     normA.room === normB.room &&
     normA.micCharacter === normB.micCharacter
@@ -380,6 +514,10 @@ export function getVoiceFxPresetLabel(preset: VoiceFxPresetId): string {
       return 'Intimate Room';
     case 'headset':
       return 'Headset Mic';
+    case 'tube':
+      return 'Studio Tube';
+    case 'latenight':
+      return 'Late Night';
     case 'custom':
       return 'Custom';
     case 'off':
@@ -394,6 +532,68 @@ export function formatVoiceFxSummaryBadge(fx: VoiceFxConfig | null | undefined):
     return resolved.preset === 'off' ? 'Off' : `Bypassed · ${getVoiceFxPresetLabel(resolved.preset)}`;
   }
   return getVoiceFxPresetLabel(resolved.preset);
+}
+
+// ---- Analog Preamp WaveShaper Curve Cache (Zero-GC, DC-Zero, Strictly Monotonic) ----
+
+const cachedAnalogCurves = new Map<string, Float32Array<ArrayBuffer>>();
+
+/**
+ * Generates and caches a subtle, musical asymmetric soft-clip/even-harmonic preamp curve.
+ * - `analog === 0`: exact linear identity `y = x` (avoids Chromium curve-null toggle clicks).
+ * - `analog > 0`: unity small-signal slope at `x = 0`, exact DC midpoint `y(0) === 0`,
+ *   strictly monotonic over `[-1, 1]`, bounded inside `[-1, 1]`, zero buzzy clipping.
+ */
+export function createAnalogPreampCurve(
+  rawAnalog: number,
+  samples: number = VOICE_FX_SHAPER_SAMPLES
+): Float32Array<ArrayBuffer> {
+  const analogStep = Math.round(
+    clampNumber(rawAnalog, VOICE_FX_PERCENT_MIN, VOICE_FX_PERCENT_MAX, 0)
+  );
+  const safeSamples =
+    typeof samples === 'number' && Number.isFinite(samples) && samples >= 3
+      ? Math.round(samples)
+      : VOICE_FX_SHAPER_SAMPLES;
+  const cacheKey = `${analogStep}:${safeSamples}`;
+  const cached = cachedAnalogCurves.get(cacheKey);
+  if (cached) return cached;
+
+  const buffer = new ArrayBuffer(safeSamples * 4);
+  const curve = new Float32Array(buffer);
+  const lastIdx = safeSamples - 1;
+
+  if (analogStep === 0) {
+    for (let i = 0; i < safeSamples; i += 1) {
+      curve[i] = (i * 2) / lastIdx - 1;
+    }
+    if (safeSamples % 2 === 1) {
+      curve[lastIdx / 2] = 0;
+    }
+    cachedAnalogCurves.set(cacheKey, curve);
+    return curve;
+  }
+
+  const a = analogStep / 100;
+  const drive = 1 + a * 1.15;
+  const asym = a * 0.08;
+  const biasOffset = Math.tanh(drive * asym);
+  const slope0 = drive * (1 - biasOffset * biasOffset);
+  const wet = a * 0.55;
+
+  for (let i = 0; i < safeSamples; i += 1) {
+    const x = (i * 2) / lastIdx - 1;
+    const shaped = (Math.tanh(drive * (x + asym)) - biasOffset) / slope0;
+    const blended = (1 - wet) * x + wet * shaped;
+    curve[i] = Math.max(-1, Math.min(1, blended));
+  }
+
+  if (safeSamples % 2 === 1) {
+    curve[lastIdx / 2] = 0;
+  }
+
+  cachedAnalogCurves.set(cacheKey, curve);
+  return curve;
 }
 
 /**
@@ -412,6 +612,7 @@ export interface VoiceFxDspParams {
   subHpfHz: number;
   warmthHz: number;
   warmthDb: number;
+  analogStep: number;
   deHarshHz: number;
   deHarshQ: number;
   deHarshDb: number;
@@ -447,13 +648,16 @@ export function computeVoiceFxMakeupDb(fx: VoiceFxConfig): number {
   const estGainReductionDb = overDb * (1 - 1 / ratio);
   const compMakeupDb = estGainReductionDb * 0.65;
 
-  // Offset perceived EQ loudness shifts
+  // Offset perceived EQ & mild preamp soft-clip loudness shifts
   const warmthCompDb = -fx.warmth * 0.22;
+  const analogCompDb = (fx.analog / 100) * 0.65;
   const deHarshCompDb = (fx.deHarsh / 100) * 1.1;
+  const airCompDb = -fx.air * 0.14;
   const charCompDb =
     fx.micCharacter === 'headset' ? -0.9 : fx.micCharacter === 'broadcast' ? -0.4 : 0;
 
-  const total = compMakeupDb + warmthCompDb + deHarshCompDb + charCompDb;
+  const total =
+    compMakeupDb + warmthCompDb + analogCompDb + deHarshCompDb + airCompDb + charCompDb;
   return Math.max(VOICE_FX_MAKEUP_MIN_DB, Math.min(VOICE_FX_MAKEUP_MAX_DB, total));
 }
 
@@ -499,11 +703,12 @@ export function computeVoiceFxDspParams(
     subHpfHz: clampFreqForSampleRate(65, sampleRate),
     warmthHz: clampFreqForSampleRate(195, sampleRate),
     warmthDb: fx.warmth,
+    analogStep: fx.analog,
     deHarshHz: clampFreqForSampleRate(4100, sampleRate),
     deHarshQ: 1.6,
     deHarshDb: -d * 6.5,
-    airShelfHz: clampFreqForSampleRate(7800, sampleRate),
-    airShelfDb: -d * 4.5,
+    airShelfHz: clampFreqForSampleRate(8500, sampleRate),
+    airShelfDb: fx.air,
     charHpfHz: clampFreqForSampleRate(charHpfRaw, sampleRate),
     charMidHz: clampFreqForSampleRate(charMidRaw, sampleRate),
     charMidQ,
@@ -520,4 +725,202 @@ export function computeVoiceFxDspParams(
     roomSendGain: fx.enabled ? r * VOICE_FX_MAX_ROOM_WET : 0,
     roomDampLpfHz: clampFreqForSampleRate(3400, sampleRate),
   };
+}
+
+// ---- Synced Custom User Presets & Copy/Paste Clipboard ----
+
+export function sanitizeVoiceFxCustomPresetName(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_VOICE_FX_CUSTOM_PRESET_NAME_CHARS)
+    .trim();
+}
+
+function generateCustomPresetId(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return `fxp-${globalThis.crypto.randomUUID().slice(0, 10)}`;
+  }
+  return `fxp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export function sanitizeVoiceFxCustomPresets(raw: unknown): VoiceFxCustomPreset[] {
+  if (!Array.isArray(raw)) return [];
+  const seenIds = new Set<string>();
+  const out: VoiceFxCustomPreset[] = [];
+
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const obj = entry as Record<string, unknown>;
+    const name = sanitizeVoiceFxCustomPresetName(obj.name);
+    if (!name) continue;
+    const rawId = typeof obj.id === 'string' ? obj.id.trim().slice(0, 64) : '';
+    const id = rawId && !seenIds.has(rawId) ? rawId : generateCustomPresetId();
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
+
+    const sanitizedConfig = sanitizeVoiceFx(obj.config);
+    // Custom presets always enable FX when recalled so clicking a saved chip is audible.
+    const config: VoiceFxConfig = { ...sanitizedConfig, enabled: true };
+    const createdAt =
+      typeof obj.createdAt === 'string' && Number.isFinite(Date.parse(obj.createdAt))
+        ? new Date(Date.parse(obj.createdAt)).toISOString()
+        : new Date().toISOString();
+
+    out.push({ id, name, config, createdAt });
+    if (out.length >= MAX_VOICE_FX_CUSTOM_PRESETS) break;
+  }
+
+  return out;
+}
+
+export function upsertVoiceFxCustomPreset(
+  existing: readonly VoiceFxCustomPreset[],
+  rawName: string,
+  fx: VoiceFxConfig
+): { presets: VoiceFxCustomPreset[]; saved: VoiceFxCustomPreset | null; limitReached: boolean } {
+  const name = sanitizeVoiceFxCustomPresetName(rawName);
+  if (!name) {
+    return { presets: [...existing], saved: null, limitReached: false };
+  }
+
+  const normalizedConfig: VoiceFxConfig = { ...sanitizeVoiceFx(fx), enabled: true };
+  const lower = name.toLowerCase();
+  const matchIdx = existing.findIndex((p) => p.name.toLowerCase() === lower);
+
+  if (matchIdx >= 0) {
+    const updated: VoiceFxCustomPreset = {
+      ...existing[matchIdx],
+      name,
+      config: normalizedConfig,
+    };
+    const next = [...existing];
+    next[matchIdx] = updated;
+    return { presets: next, saved: updated, limitReached: false };
+  }
+
+  if (existing.length >= MAX_VOICE_FX_CUSTOM_PRESETS) {
+    return { presets: [...existing], saved: null, limitReached: true };
+  }
+
+  const created: VoiceFxCustomPreset = {
+    id: generateCustomPresetId(),
+    name,
+    config: normalizedConfig,
+    createdAt: new Date().toISOString(),
+  };
+  return { presets: [...existing, created], saved: created, limitReached: false };
+}
+
+export function deleteVoiceFxCustomPreset(
+  existing: readonly VoiceFxCustomPreset[],
+  presetId: string
+): VoiceFxCustomPreset[] {
+  return existing.filter((p) => p.id !== presetId);
+}
+
+/**
+ * Matches a Voice FX config against saved custom presets, ignoring `enabled`
+ * so toggling A/B Bypass preserves the active custom preset chip highlight.
+ */
+export function findMatchingCustomPresetId(
+  presets: readonly VoiceFxCustomPreset[],
+  fx: VoiceFxConfig | null | undefined
+): string | null {
+  if (!presets.length || !fx) return null;
+  for (const preset of presets) {
+    if (areVoiceFxTonesEqual(preset.config, fx)) {
+      return preset.id;
+    }
+  }
+  return null;
+}
+
+export function loadCustomVoiceFxPresets(storage?: StorageLike | null): VoiceFxCustomPreset[] {
+  const target =
+    storage !== undefined
+      ? storage
+      : typeof window !== 'undefined'
+        ? window.localStorage
+        : null;
+  if (!target) return [];
+  try {
+    const raw = target.getItem(VOICE_FX_CUSTOM_PRESETS_STORAGE_KEY);
+    if (!raw) return [];
+    return sanitizeVoiceFxCustomPresets(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+export function saveCustomVoiceFxPresets(
+  presets: readonly VoiceFxCustomPreset[],
+  storage?: StorageLike | null
+): VoiceFxCustomPreset[] {
+  const sanitized = sanitizeVoiceFxCustomPresets(presets);
+  const target =
+    storage !== undefined
+      ? storage
+      : typeof window !== 'undefined'
+        ? window.localStorage
+        : null;
+  if (target) {
+    try {
+      target.setItem(VOICE_FX_CUSTOM_PRESETS_STORAGE_KEY, JSON.stringify(sanitized));
+    } catch {
+      // Ignore quota / private mode storage errors
+    }
+  }
+  return sanitized;
+}
+
+let inMemoryVoiceFxClipboard: VoiceFxConfig | null = null;
+
+export function saveVoiceFxClipboard(
+  fx: VoiceFxConfig,
+  storage?: StorageLike | null
+): VoiceFxConfig {
+  const sanitized = sanitizeVoiceFx(fx);
+  inMemoryVoiceFxClipboard = sanitized;
+  const target =
+    storage !== undefined
+      ? storage
+      : typeof window !== 'undefined'
+        ? window.localStorage
+        : null;
+  if (target) {
+    try {
+      target.setItem(VOICE_FX_CLIPBOARD_STORAGE_KEY, JSON.stringify(sanitized));
+    } catch {
+      // In-memory fallback already captured above
+    }
+  }
+  return sanitized;
+}
+
+export function loadVoiceFxClipboard(storage?: StorageLike | null): VoiceFxConfig | null {
+  const target =
+    storage !== undefined
+      ? storage
+      : typeof window !== 'undefined'
+        ? window.localStorage
+        : null;
+  if (target) {
+    try {
+      const raw = target.getItem(VOICE_FX_CLIPBOARD_STORAGE_KEY);
+      if (raw) {
+        const parsed = sanitizeVoiceFx(JSON.parse(raw));
+        inMemoryVoiceFxClipboard = parsed;
+        return { ...parsed };
+      }
+    } catch {
+      // Fall through to in-memory copy
+    }
+  }
+  return inMemoryVoiceFxClipboard ? { ...inMemoryVoiceFxClipboard } : null;
+}
+
+export function clearVoiceFxClipboardForTests(): void {
+  inMemoryVoiceFxClipboard = null;
 }
