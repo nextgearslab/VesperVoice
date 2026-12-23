@@ -17,11 +17,20 @@ export const TODAY_ARC_SILENT_MAX_CHARS = 2500;
 
 export type TodayArcCheckpointTrigger = 'mid_call' | 'compression' | 'call_end';
 
+export type TodayArcMidCallSkipReason =
+  | 'cooldown'
+  | 'no_new_beats'
+  | 'expired_busy'
+  | 'cancelled_rollover';
+
 export interface TodayArcMidCallRefreshStatus {
-  status: 'idle' | 'queued' | 'sent' | 'deferred';
+  status: 'idle' | 'queued' | 'sent' | 'deferred' | 'skipped';
   refreshedAtMs: number | null;
   beatsCount: number;
   estimatedTokens: number;
+  refreshedLines?: string[];
+  lastSkipReason?: TodayArcMidCallSkipReason | null;
+  lastAttemptAtMs?: number | null;
 }
 
 export interface TodayArcBeat {

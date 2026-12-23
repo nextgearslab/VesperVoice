@@ -89,7 +89,12 @@ import { hexToRgba } from './utils/visualizerMath';
 import { useDocumentPip } from './hooks/useDocumentPip';
 import { useDuplexVoiceCall } from './hooks/useDuplexVoiceCall';
 import { useLiveVoiceCall } from './hooks/useLiveVoiceCall';
-import type { CallNotice, CallStatus, LiveContextCompressedEvent } from './hooks/useLiveVoiceCall';
+import type {
+  CallNotice,
+  CallStatus,
+  LiveContextCompressedEvent,
+  LiveSessionConnectedEvent,
+} from './hooks/useLiveVoiceCall';
 import { useUsageSessionTracker } from './hooks/useUsageSessionTracker';
 import {
   buildBackupFilename,
@@ -365,11 +370,14 @@ import {
   computeTodayArcVersionKey,
   countUnsummarizedTodayArcTurns,
   createEmptyTodayArcState,
+  formatTodayArcPromptLines,
   resolveActiveTodayArc,
   shouldTriggerMidCallArcRefresh,
   shouldTriggerTodayArcCheckpoint,
 } from './utils/todayArc';
 import type { PersonaTodayArcState, TodayArcCheckpointTrigger } from './utils/todayArc';
+import { diffMemoryInjectionPreviews } from './utils/callContextStatus';
+import type { ActiveCallContextSnapshot } from './utils/callContextStatus';
 import {
   DEFAULT_USER_PROFILE,
   sanitizeUserProfileAppearance,
@@ -449,6 +457,8 @@ export default function App() {
   const [voiceFxAnchorEl, setVoiceFxAnchorEl] = useState<HTMLElement | null>(null);
   const [contextPreviewOpen, setContextPreviewOpen] = useState(false);
   const [contextPreviewAnchorEl, setContextPreviewAnchorEl] = useState<HTMLElement | null>(null);
+  const [activeCallContextSnapshot, setActiveCallContextSnapshot] =
+    useState<ActiveCallContextSnapshot | null>(null);
   const [liveVoiceFxPreview, setLiveVoiceFxPreview] = useState<{
     personaId: string;
     fx: VoiceFxConfig;
@@ -642,6 +652,12 @@ export default function App() {
   );
   const handleLiveContextCompressedStable = useCallback((event: LiveContextCompressedEvent) => {
     onLiveContextCompressedRef.current?.(event);
+  }, []);
+  const onLiveSessionConnectedRef = useRef<((event: LiveSessionConnectedEvent) => void) | null>(
+    null
+  );
+  const handleLiveSessionConnectedStable = useCallback((event: LiveSessionConnectedEvent) => {
+    onLiveSessionConnectedRef.current?.(event);
   }, []);
   const callStartSnapshotRef = useRef<{
     personaId: string;
@@ -1263,6 +1279,7 @@ export default function App() {
     onUpdatePersonaHandle: handleUpdatePersonaHandle,
     onVisionFrameSent: handleVisionFrameSent,
     onContextCompressed: handleLiveContextCompressedStable,
+    onSessionConnected: handleLiveSessionConnectedStable,
     onNotice: pushToast,
   });
 
@@ -1351,6 +1368,7 @@ export default function App() {
       flushPendingVoiceFxSave();
       setVoiceFxPopoverOpen(false);
       setLiveVoiceFxPreview(null);
+      setActiveCallContextSnapshot(null);
       if (callPersonaId !== null) {
         callPersonaIdRef.current = null;
         setCallPersonaId(null);
@@ -1469,17 +1487,42 @@ export default function App() {
       }
 
       lastActiveCallDurationSecRef.current = 0;
+      const startNow = new Date();
       const startArcForSeed = resolveActiveTodayArc(bundle.todayArc, {
-        now: new Date(),
+        now: startNow,
         isInActiveCall: false,
+      });
+      const startTodayArcVersionKey =
+        !targetIsDuplex && bundle.memory.memoryEnabled && todayArcEnabledRef.current
+          ? computeTodayArcVersionKey(startArcForSeed.beats)
+          : '';
+      const startPreviewSnapshot = buildMemoryInjectionPreview({
+        now: startNow,
+        timeZone: resolveClientTimeZone(),
+        memoryEnabled: bundle.memory.memoryEnabled !== false,
+        globalMemory: memoryStoreRef.current.global.content,
+        aboutYouProfile: memoryStoreRef.current.global.profile,
+        personaMemory: bundle.memory.content,
+        useGlobalMemory: bundle.memory.useGlobalMemory,
+        injectRecaps: bundle.memory.injectRecaps,
+        todayArcEnabled: todayArcEnabledRef.current,
+        todayArc: bundle.todayArc,
+        isInActiveCall: false,
+        recentSummaries: bundle.summaries,
+      });
+      setActiveCallContextSnapshot({
+        personaId: targetPersona.id,
+        engine: targetIsDuplex ? 'duplex' : 'live',
+        capturedAtMs: startNow.getTime(),
+        source: 'start_call',
+        preview: startPreviewSnapshot,
+        todayArcVersionKey: startTodayArcVersionKey,
+        seededTranscriptLines: 0,
       });
       midCallArcRefreshTrackerRef.current = {
         personaId: targetPersona.id,
         lastRefreshedCompressionId: 0,
-        lastRefreshedVersionKey:
-          !targetIsDuplex && bundle.memory.memoryEnabled && todayArcEnabledRef.current
-            ? computeTodayArcVersionKey(startArcForSeed.beats)
-            : '',
+        lastRefreshedVersionKey: startTodayArcVersionKey,
         lastRefreshedAtMs: null,
       };
       callPersonaIdRef.current = targetPersona.id;
@@ -1979,6 +2022,9 @@ export default function App() {
       });
 
       if (!decision.shouldRefresh) {
+        if (decision.reason === 'cooldown' || decision.reason === 'no_new_beats') {
+          liveCall.recordArcRefreshSkip(decision.reason);
+        }
         return;
       }
 
@@ -1991,6 +2037,7 @@ export default function App() {
         targetPersonaId: personaId,
         beatsCount: activeArc.beats.length,
         estimatedTokens: decision.estimatedTokens,
+        beatLines: formatTodayArcPromptLines(activeArc.beats),
         onSent: (sentAtMs) => {
           if (midCallArcRefreshTrackerRef.current.personaId === personaId) {
             midCallArcRefreshTrackerRef.current = {
@@ -2007,6 +2054,61 @@ export default function App() {
   );
   onLiveContextCompressedRef.current = (event) => {
     void handleLiveContextCompressed(event);
+  };
+  onLiveSessionConnectedRef.current = (event) => {
+    if (callPersonaIdRef.current !== event.personaId) return;
+    if (event.mode === 'reconnect' && !event.resumed) {
+      // Manual Reconnect re-runs buildSystemInstructionForPersona with the latest live Memory & Arc
+      const currentMem = memoryStoreRef.current;
+      const bundle = getPersonaMemoryBundle(currentMem, event.personaId);
+      const now = new Date(event.atMs);
+      const activeArc = resolveActiveTodayArc(bundle.todayArc, {
+        now,
+        isInActiveCall: true,
+      });
+      const freshPreview = buildMemoryInjectionPreview({
+        now,
+        timeZone: resolveClientTimeZone(),
+        memoryEnabled: bundle.memory.memoryEnabled !== false,
+        globalMemory: currentMem.global.content,
+        aboutYouProfile: currentMem.global.profile,
+        personaMemory: bundle.memory.content,
+        useGlobalMemory: bundle.memory.useGlobalMemory,
+        injectRecaps: bundle.memory.injectRecaps,
+        todayArcEnabled: todayArcEnabledRef.current,
+        todayArc: bundle.todayArc,
+        isInActiveCall: true,
+        recentSummaries: bundle.summaries,
+      });
+      const freshVersionKey =
+        bundle.memory.memoryEnabled && todayArcEnabledRef.current
+          ? computeTodayArcVersionKey(activeArc.beats)
+          : '';
+      setActiveCallContextSnapshot({
+        personaId: event.personaId,
+        engine: 'live',
+        capturedAtMs: event.atMs,
+        source: 'manual_reconnect',
+        preview: freshPreview,
+        todayArcVersionKey: freshVersionKey,
+        seededTranscriptLines: event.seededLines,
+      });
+      if (midCallArcRefreshTrackerRef.current.personaId === event.personaId) {
+        midCallArcRefreshTrackerRef.current = {
+          ...midCallArcRefreshTrackerRef.current,
+          lastRefreshedVersionKey: freshVersionKey,
+        };
+      }
+      return;
+    }
+
+    if (!event.resumed && !event.fallbackFresh && event.seededLines > 0) {
+      setActiveCallContextSnapshot((prev) =>
+        prev && prev.personaId === event.personaId
+          ? { ...prev, seededTranscriptLines: event.seededLines }
+          : prev
+      );
+    }
   };
 
   const schedulePostCallConsolidation = useCallback(
@@ -6650,7 +6752,25 @@ export default function App() {
 
   useEffect(() => {
     setContextPreviewOpen(false);
-  }, [activePersona.id, isViewingCallPersona]);
+  }, [activePersona.id]);
+
+  const activeSessionContextSnapshotForViewed = useMemo(
+    () =>
+      isViewingCallPersona &&
+      activeCallContextSnapshot &&
+      activeCallContextSnapshot.personaId === activePersona.id
+        ? activeCallContextSnapshot
+        : null,
+    [activeCallContextSnapshot, activePersona.id, isViewingCallPersona]
+  );
+
+  const hasActiveSessionContextDrift = useMemo(() => {
+    if (!activeSessionContextSnapshotForViewed) return false;
+    return diffMemoryInjectionPreviews(
+      activeSessionContextSnapshotForViewed.preview,
+      activeContextInjectionPreview
+    ).hasChanges;
+  }, [activeContextInjectionPreview, activeSessionContextSnapshotForViewed]);
 
   const handleToggleContextPreview = useCallback((triggerEl: HTMLElement) => {
     setContextPreviewAnchorEl(triggerEl);
@@ -6658,10 +6778,51 @@ export default function App() {
   }, []);
 
   const contextPeekTrigger = useMemo(() => {
-    const hasArcBeats = activeContextInjectionPreview.todayArcBeatCount > 0;
-    const isMemOff = !activeContextInjectionPreview.memoryEnabled;
-    const tokCount = activeContextInjectionPreview.estimatedTokens;
+    const displayedPreview = activeSessionContextSnapshotForViewed
+      ? activeSessionContextSnapshotForViewed.preview
+      : activeContextInjectionPreview;
+    const hasArcBeats = displayedPreview.todayArcBeatCount > 0;
+    const isMemOff = !displayedPreview.memoryEnabled;
+    const tokCount = displayedPreview.estimatedTokens;
     const compactTokLabel = isMemOff ? 'Off' : tokCount > 0 ? `~${tokCount}t` : '0t';
+
+    const inLive1Call = Boolean(isViewingCallPersona && !isDuplexMode);
+    const liveWipeAtMs = inLive1Call ? liveCall.compressionStats.lastWipe?.atMs ?? null : null;
+    const liveRefreshStatus = inLive1Call ? liveCall.lastArcRefresh : null;
+    const isRefreshQueued = inLive1Call && liveRefreshStatus?.status === 'queued';
+    const isWipedSinceRefresh = Boolean(
+      inLive1Call &&
+        liveWipeAtMs !== null &&
+        (!liveRefreshStatus?.refreshedAtMs || liveWipeAtMs > liveRefreshStatus.refreshedAtMs)
+    );
+    const isRefreshedAfterWipe = Boolean(
+      inLive1Call &&
+        liveRefreshStatus?.refreshedAtMs &&
+        (liveWipeAtMs === null || liveRefreshStatus.refreshedAtMs >= liveWipeAtMs)
+    );
+
+    const showAmberTone = isViewingCallPersona
+      ? isWipedSinceRefresh || hasActiveSessionContextDrift
+      : hasArcBeats;
+    const dotClass = isRefreshQueued
+      ? 'bg-[#8E9BFF] animate-pulse'
+      : showAmberTone
+        ? 'bg-[#F0B232]'
+        : isRefreshedAfterWipe
+          ? 'bg-[#57F287]'
+          : hasArcBeats
+            ? 'bg-[#F0B232]'
+            : null;
+
+    const triggerTitle = isViewingCallPersona
+      ? isRefreshQueued
+        ? 'Active call context (mid-call refresh queued)'
+        : isWipedSinceRefresh
+          ? 'Active call context (14k→8k wipe occurred — click to inspect)'
+          : hasActiveSessionContextDrift
+            ? 'Active call context (live memory changed since Start Call)'
+            : 'Inspect active call Living Memory & Today’s Arc snapshot'
+      : 'Preview exact Living Memory injected at Start Call';
 
     return (
       <button
@@ -6671,33 +6832,47 @@ export default function App() {
         aria-haspopup="true"
         data-context-preview-trigger="true"
         data-testid="precall-context-peek-trigger"
-        title="Preview exact Living Memory injected at Start Call"
-        className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-2 font-mono text-[11px] font-medium tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap sm:px-2.5 ${
+        title={triggerTitle}
+        className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 font-mono text-[10px] font-medium tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap sm:gap-1.5 sm:px-2.5 sm:text-[11px] ${
           contextPreviewOpen
             ? 'border-[#5865F2]/60 bg-[#5865F2]/20 text-[#E0E4FF]'
-            : hasArcBeats
-              ? 'border-[#F0B232]/40 bg-[#262014]/85 text-[#FCE4B3] hover:border-[#F0B232]/60 hover:bg-[#312817]'
-              : isMemOff
-                ? 'border-hairline bg-canvas/70 text-[#80848E] hover:bg-white/[0.06] hover:text-[#DBDEE1]'
-                : 'border-hairline bg-canvas/80 text-[#B5BAC1] hover:border-[#5865F2]/40 hover:bg-white/[0.06] hover:text-[#F2F3F5]'
+            : isRefreshQueued
+              ? 'border-[#5865F2]/45 bg-[#1B1F36]/90 text-[#D8DCFF] hover:border-[#5865F2]/70'
+              : showAmberTone
+                ? 'border-[#F0B232]/40 bg-[#262014]/85 text-[#FCE4B3] hover:border-[#F0B232]/60 hover:bg-[#312817]'
+                : isRefreshedAfterWipe
+                  ? 'border-[#23A55A]/40 bg-[#14241B]/85 text-[#8CF5AE] hover:border-[#23A55A]/60'
+                  : isMemOff
+                    ? 'border-hairline bg-canvas/70 text-[#80848E] hover:bg-white/[0.06] hover:text-[#DBDEE1]'
+                    : 'border-hairline bg-white/[0.03] text-[#B5BAC1] hover:border-[#5865F2]/40 hover:bg-white/[0.08] hover:text-[#F2F3F5]'
         }`}
       >
-        {hasArcBeats && (
+        {dotClass && (
           <span
             aria-hidden="true"
-            className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#F0B232]"
+            className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`}
           />
         )}
-        <span>Ctx · {compactTokLabel}</span>
+        <span className="hidden sm:inline">Ctx · </span>
+        <span>{compactTokLabel}</span>
       </button>
     );
-  }, [activeContextInjectionPreview, contextPreviewOpen, handleToggleContextPreview]);
+  }, [
+    activeContextInjectionPreview,
+    activeSessionContextSnapshotForViewed,
+    contextPreviewOpen,
+    handleToggleContextPreview,
+    hasActiveSessionContextDrift,
+    isDuplexMode,
+    isViewingCallPersona,
+    liveCall.compressionStats.lastWipe?.atMs,
+    liveCall.lastArcRefresh,
+  ]);
 
   const idleComposerAccessory = useMemo(
     () =>
       !isCallActive ? (
         <>
-          {contextPeekTrigger}
           {modeSwitcherControl}
           <button
             type="button"
@@ -6710,12 +6885,9 @@ export default function App() {
           </button>
         </>
       ) : isBrowsingOtherDuringCall ? (
-        <>
-          {contextPeekTrigger}
-          {modeSwitcherControl}
-        </>
+        <>{modeSwitcherControl}</>
       ) : null,
-    [contextPeekTrigger, handleCallToggle, isBrowsingOtherDuringCall, isCallActive, modeSwitcherControl]
+    [handleCallToggle, isBrowsingOtherDuringCall, isCallActive, modeSwitcherControl]
   );
 
   const handleOpenGlobalSearch = useCallback(() => setGlobalSearchOpen(true), []);
@@ -7129,19 +7301,21 @@ export default function App() {
                   ? `${activePersona.name}: ${headerPersonaStatsLabel} talk time (${activePersonaHeaderStats.callCount} ${activePersonaHeaderStats.callCount === 1 ? 'call' : 'calls'}) — click for details`
                   : `View detailed stats for ${activePersona.name}`
               }
-              className="inline-flex h-8 w-8 shrink-0 items-center justify-center gap-1.5 rounded-full border border-hairline bg-white/[0.03] px-0 text-xs font-medium text-[#B5BAC1] transition-colors hover:bg-white/[0.08] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap sm:w-auto sm:px-2.5"
+              className="hidden h-8 shrink-0 items-center justify-center gap-1.5 rounded-full border border-hairline bg-white/[0.03] px-2.5 text-xs font-medium text-[#B5BAC1] transition-colors hover:bg-white/[0.08] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap sm:inline-flex"
             >
               <BarChart3 className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
               <span
                 className={
                   activePersonaHeaderStats.totalDurationSeconds > 0
-                    ? 'hidden font-mono tabular-nums text-[#DBDEE1] sm:inline'
-                    : 'hidden sm:inline'
+                    ? 'font-mono tabular-nums text-[#DBDEE1]'
+                    : undefined
                 }
               >
                 {headerPersonaStatsLabel}
               </span>
             </button>
+
+            {contextPeekTrigger}
           </div>
 
           {/* Right: Clean, Compact Icon-Button Toolbar */}
@@ -7377,6 +7551,9 @@ export default function App() {
                   }
                   tokenCount={tokenCount}
                   recentlyCompressed={recentlyCompressed}
+                  compressionStats={isDuplexMode ? null : liveCall.compressionStats}
+                  todayArcMidCallRefreshEnabled={todayArcMidCallRefreshEnabled}
+                  liveArcRefreshStatus={isDuplexMode ? null : liveCall.lastArcRefresh}
                   hasResumptionHandle={hasResumptionHandle}
                   goAwaySecondsLeft={goAwaySecondsLeft}
                   lastResponseLatencyMs={lastResponseLatencyMs}
@@ -7938,14 +8115,24 @@ export default function App() {
         }}
       />
 
-      {/* Lightweight pre-call Living Memory quick-peek popover (no backdrop, no <dialog>) */}
+      {/* Persistent pre-call & in-call Living Memory quick-peek popover (no backdrop, no <dialog>) */}
       <ContextPreviewPopover
-        isOpen={!isViewingCallPersona && contextPreviewOpen}
+        isOpen={contextPreviewOpen}
         anchorEl={contextPreviewAnchorEl}
         personaId={activePersona.id}
         personaName={activePersona.name}
         personaColor={activePersona.avatarColor}
         preview={activeContextInjectionPreview}
+        isInActiveCall={isViewingCallPersona}
+        callEngine={isViewingCallPersona ? activeCallEngine : null}
+        sessionSnapshot={activeSessionContextSnapshotForViewed}
+        liveCompressionStats={
+          isViewingCallPersona && !isDuplexMode ? liveCall.compressionStats : null
+        }
+        todayArcMidCallRefreshEnabled={todayArcMidCallRefreshEnabled}
+        liveArcRefreshStatus={
+          isViewingCallPersona && !isDuplexMode ? liveCall.lastArcRefresh : null
+        }
         onClearTodayArc={handleClearTodayArc}
         onOpenLivingMemory={() => setMemoryDrawerOpen(true)}
         onClose={() => setContextPreviewOpen(false)}
@@ -8128,6 +8315,12 @@ export default function App() {
                 ? liveCall.lastArcRefresh
                 : null
             }
+            liveCompressionStats={
+              isCallActive && !isDuplexMode && activeCallPersonaId === activePersona.id
+                ? liveCall.compressionStats
+                : null
+            }
+            hasActiveSessionDrift={hasActiveSessionContextDrift}
             isActivePersonaDuplex={
               Boolean(isCallActive && activeCallPersonaId === activePersona.id && isDuplexMode)
             }

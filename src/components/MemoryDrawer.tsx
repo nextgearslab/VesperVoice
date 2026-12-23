@@ -87,6 +87,11 @@ import {
 } from '../utils/memoryHistory';
 import type { PersonaMemorySnapshot } from '../utils/memoryHistory';
 import {
+  deriveMidCallRefreshDisplay,
+  formatLastWipeSummary,
+} from '../utils/callContextStatus';
+import type { LiveCompressionStats } from '../utils/callContextStatus';
+import {
   createEmptyTodayArcState,
   resolveActiveTodayArc,
 } from '../utils/todayArc';
@@ -126,6 +131,8 @@ interface MemoryDrawerProps {
   todayArcEnabled?: boolean;
   todayArcMidCallRefreshEnabled?: boolean;
   liveArcRefreshStatus?: TodayArcMidCallRefreshStatus | null;
+  liveCompressionStats?: LiveCompressionStats | null;
+  hasActiveSessionDrift?: boolean;
   isActivePersonaDuplex?: boolean;
   snapshots?: PersonaMemorySnapshot[];
   isLoadingHistory?: boolean;
@@ -197,6 +204,8 @@ export function MemoryDrawer({
   todayArcEnabled = true,
   todayArcMidCallRefreshEnabled = false,
   liveArcRefreshStatus = null,
+  liveCompressionStats = null,
+  hasActiveSessionDrift = false,
   isActivePersonaDuplex = false,
   snapshots = [],
   isLoadingHistory = false,
@@ -2219,9 +2228,17 @@ export function MemoryDrawer({
                   >
                     <div className="min-w-0">
                       <p className="text-xs font-semibold text-[#DBDEE1]">
-                        {injectionPreview.memoryBlock
-                          ? `Injected at Start Call · ~${injectionPreview.estimatedTokens} tok`
-                          : 'Nothing injected at Start Call · 0 tok'}
+                        {isActivePersonaInCall
+                          ? injectionPreview.memoryBlock
+                            ? hasActiveSessionDrift
+                              ? `Next Call Context · ~${injectionPreview.estimatedTokens} tok (edited since Start Call)`
+                              : `Active Session & Next Call · ~${injectionPreview.estimatedTokens} tok`
+                            : hasActiveSessionDrift
+                              ? 'Next Call Context · 0 tok (cleared since Start Call)'
+                              : 'Nothing injected at Start Call · 0 tok'
+                          : injectionPreview.memoryBlock
+                            ? `Injected at Start Call · ~${injectionPreview.estimatedTokens} tok`
+                            : 'Nothing injected at Start Call · 0 tok'}
                       </p>
                       <p className="mt-0.5 font-mono text-[10px] leading-snug tabular-nums text-[#80848E]">
                         {injectionPreview.memoryEnabled
@@ -3042,41 +3059,45 @@ export function MemoryDrawer({
 
                 {isActivePersonaInCall &&
                   !isActivePersonaDuplex &&
-                  liveArcRefreshStatus &&
-                  liveArcRefreshStatus.status !== 'idle' && (
-                    <div
-                      data-testid="today-arc-mid-call-status"
-                      className="flex flex-wrap items-center gap-1.5 rounded-lg border border-[#5865F2]/30 bg-[#1A1D30] px-2.5 py-1.5 font-mono text-[10px] leading-snug text-[#C5CCFF]"
-                    >
-                      {liveArcRefreshStatus.status === 'queued' ? (
-                        <span>
-                          Mid-call refresh queued (waiting for pause · {liveArcRefreshStatus.beatsCount}{' '}
-                          {liveArcRefreshStatus.beatsCount === 1 ? 'beat' : 'beats'})
-                        </span>
-                      ) : liveArcRefreshStatus.status === 'sent' &&
-                        liveArcRefreshStatus.refreshedAtMs ? (
-                        <span>
-                          Last mid-call refresh:{' '}
-                          {new Date(liveArcRefreshStatus.refreshedAtMs).toLocaleTimeString([], {
-                            hour: 'numeric',
-                            minute: '2-digit',
-                          })}{' '}
-                          ({liveArcRefreshStatus.beatsCount}{' '}
-                          {liveArcRefreshStatus.beatsCount === 1 ? 'beat' : 'beats'} · ~
-                          {liveArcRefreshStatus.estimatedTokens} tok)
-                        </span>
-                      ) : (
-                        <span>
-                          Mid-call refresh deferred (call stayed busy)
-                          {liveArcRefreshStatus.refreshedAtMs
-                            ? ` · Last sent ${new Date(
-                                liveArcRefreshStatus.refreshedAtMs
-                              ).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
-                            : ''}
-                        </span>
-                      )}
-                    </div>
-                  )}
+                  (() => {
+                    const lastWipeSummaryText = formatLastWipeSummary(liveCompressionStats);
+                    const hasRefreshActivity =
+                      Boolean(liveArcRefreshStatus && liveArcRefreshStatus.status !== 'idle') ||
+                      Boolean(liveArcRefreshStatus?.refreshedAtMs);
+                    if (!hasRefreshActivity && !lastWipeSummaryText) return null;
+                    const refreshDisplay = deriveMidCallRefreshDisplay({
+                      isLive1: true,
+                      memoryEnabled,
+                      todayArcEnabled,
+                      midCallRefreshEnabled: todayArcMidCallRefreshEnabled,
+                      refreshStatus: liveArcRefreshStatus,
+                      lastWipeAtMs: liveCompressionStats?.lastWipe?.atMs ?? null,
+                    });
+                    return (
+                      <div
+                        data-testid="today-arc-mid-call-status"
+                        className="space-y-1 rounded-lg border border-[#5865F2]/30 bg-[#1A1D30] px-2.5 py-1.5 font-mono text-[10px] leading-snug text-[#C5CCFF]"
+                      >
+                        {lastWipeSummaryText && (
+                          <div className="text-[#FCE4B3]">{lastWipeSummaryText}</div>
+                        )}
+                        {hasRefreshActivity && (
+                          <div
+                            className={
+                              refreshDisplay.tone === 'amber'
+                                ? 'text-[#F6C860]'
+                                : refreshDisplay.tone === 'good'
+                                  ? 'text-[#7BF2A4]'
+                                  : 'text-[#C5CCFF]'
+                            }
+                          >
+                            Mid-call refresh: {refreshDisplay.label}
+                            {refreshDisplay.detail ? ` · ${refreshDisplay.detail}` : ''}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                 {activeTodayArc.beats.length > 0 && (
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline/70 pt-2">

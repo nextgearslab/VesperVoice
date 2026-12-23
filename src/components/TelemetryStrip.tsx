@@ -22,6 +22,14 @@ import { formatThinkingLevelBadge } from '../utils/personaStorage';
 import type { PersonaThinkingLevel } from '../utils/personaStorage';
 import type { VoiceEngineMode } from '../utils/settingsStorage';
 import {
+  deriveMidCallRefreshDisplay,
+  formatCompactWipeAge,
+  formatLastWipeSummary,
+  formatShortClockTime,
+} from '../utils/callContextStatus';
+import type { LiveCompressionStats } from '../utils/callContextStatus';
+import type { TodayArcMidCallRefreshStatus } from '../utils/todayArc';
+import {
   formatContextGaugeLabel,
   formatLatencyMs,
   formatTelemetryVisionLabel,
@@ -39,6 +47,9 @@ interface TelemetryStripProps {
   showHighThinkingVisionWarning?: boolean;
   tokenCount: number | null;
   recentlyCompressed: boolean;
+  compressionStats?: LiveCompressionStats | null;
+  todayArcMidCallRefreshEnabled?: boolean;
+  liveArcRefreshStatus?: TodayArcMidCallRefreshStatus | null;
   hasResumptionHandle: boolean;
   goAwaySecondsLeft: number | null;
   lastResponseLatencyMs: number | null;
@@ -364,6 +375,9 @@ export const TelemetryStrip = memo(function TelemetryStrip({
   showHighThinkingVisionWarning = false,
   tokenCount,
   recentlyCompressed,
+  compressionStats = null,
+  todayArcMidCallRefreshEnabled = false,
+  liveArcRefreshStatus = null,
   hasResumptionHandle,
   goAwaySecondsLeft,
   lastResponseLatencyMs,
@@ -380,12 +394,56 @@ export const TelemetryStrip = memo(function TelemetryStrip({
   alwaysShowTelemetry = false,
 }: TelemetryStripProps) {
   const [expanded, setExpanded] = useState(alwaysShowTelemetry);
+  const [wipeAgeTickMs, setWipeAgeTickMs] = useState<number>(() => Date.now());
 
   useEffect(() => {
     setExpanded(alwaysShowTelemetry);
   }, [alwaysShowTelemetry]);
 
+  const lastWipeAtMs = compressionStats?.lastWipe?.atMs ?? null;
+  const lastResetAtMs = compressionStats?.lastSessionReset?.atMs ?? null;
+
+  // Lightweight 30s relative-age tick strictly when a wipe or reset exists (zero 20Hz re-renders)
+  useEffect(() => {
+    if (lastWipeAtMs === null && lastResetAtMs === null) return;
+    setWipeAgeTickMs(Date.now());
+    const timer = window.setInterval(() => {
+      setWipeAgeTickMs(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [lastResetAtMs, lastWipeAtMs]);
+
   const isDuplex = voiceMode === 'duplex1';
+  const lastWipeSummary = isDuplex ? null : formatLastWipeSummary(compressionStats);
+  const lastWipeAge =
+    !isDuplex && lastWipeAtMs !== null
+      ? formatCompactWipeAge(lastWipeAtMs, wipeAgeTickMs)
+      : null;
+  const lastResetAge =
+    !isDuplex && lastResetAtMs !== null
+      ? formatCompactWipeAge(lastResetAtMs, wipeAgeTickMs)
+      : null;
+  const showResetOverWipe = Boolean(
+    !isDuplex &&
+      lastResetAtMs !== null &&
+      (lastWipeAtMs === null || lastResetAtMs > lastWipeAtMs)
+  );
+  const showArcRefreshInContextCard = Boolean(
+    !isDuplex &&
+      (todayArcMidCallRefreshEnabled ||
+        (liveArcRefreshStatus && liveArcRefreshStatus.status !== 'idle') ||
+        Boolean(liveArcRefreshStatus?.refreshedAtMs))
+  );
+  const arcRefreshDisplay = showArcRefreshInContextCard
+    ? deriveMidCallRefreshDisplay({
+        isLive1: true,
+        memoryEnabled: true,
+        todayArcEnabled: true,
+        midCallRefreshEnabled: todayArcMidCallRefreshEnabled,
+        refreshStatus: liveArcRefreshStatus,
+        lastWipeAtMs,
+      })
+    : null;
   const thinkingBadge = isDuplex ? null : formatThinkingLevelBadge(thinkingLevel);
   const usagePercent = getContextUsagePercent(tokenCount);
   const nearCompression = isContextNearCompression(tokenCount);
@@ -435,15 +493,15 @@ export const TelemetryStrip = memo(function TelemetryStrip({
 
   return (
     <div className="space-y-1.5" data-testid="telemetry-container" data-voice-mode={voiceMode}>
-      {/* Compact Discord-Style Signal Pill (Default) */}
-      <div className="flex items-center justify-between gap-2">
+      {/* Compact Discord-Style Signal Pill (Default) — strictly single-line at 360px+ */}
+      <div className="flex min-w-0 flex-nowrap items-center justify-between gap-2">
         <button
           type="button"
           onClick={() => setExpanded((prev) => !prev)}
           aria-expanded={expanded}
           data-testid="signal-pill-toggle"
           title={expanded ? 'Hide detailed call telemetry' : 'Show detailed call telemetry'}
-          className="inline-flex max-w-full items-center gap-2 rounded-full border border-hairline bg-sidebar/95 px-3 py-1 text-[11px] font-medium text-[#B5BAC1] transition-colors hover:border-[#343740] hover:bg-elevated hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+          className="inline-flex min-w-0 max-w-full shrink items-center gap-2 rounded-full border border-hairline bg-sidebar/95 px-3 py-1 text-[11px] font-medium text-[#B5BAC1] transition-colors hover:border-[#343740] hover:bg-elevated hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
         >
           {/* 3-Bar Signal Icon */}
           <span className="inline-flex h-3 items-end gap-[2px]" aria-hidden="true">
@@ -489,19 +547,52 @@ export const TelemetryStrip = memo(function TelemetryStrip({
           </span>
         </button>
 
-        {/* Subtle status summary on right side when collapsed */}
+        {/* Subtle status summary on right side when collapsed (single-line safe at 360px) */}
         {!expanded && (
-          <div className="hidden items-center gap-2 text-[11px] text-[#6D717A] sm:flex">
-            {!isDuplex && nearCompression && (
-              <span className="font-mono tabular-nums text-[#F0B232]">{contextLabel}</span>
-            )}
-            {recentlyCompressed && (
-              <span className="rounded bg-[#23A55A]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#57F287]">
-                Compressed ↓
+          <div className="flex shrink-0 items-center gap-1.5 text-[11px] text-[#6D717A] whitespace-nowrap sm:gap-2">
+            {!isDuplex && tokenCount !== null && (
+              <span
+                className={`hidden font-mono tabular-nums sm:inline ${
+                  nearCompression ? 'font-medium text-[#F0B232]' : 'text-[#80848E]'
+                }`}
+              >
+                {contextLabel}
               </span>
             )}
+            {recentlyCompressed ? (
+              <span
+                data-testid="collapsed-compressed-badge"
+                className="inline-flex items-center rounded bg-[#23A55A]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#57F287] whitespace-nowrap"
+              >
+                Compressed ↓
+              </span>
+            ) : showResetOverWipe && lastResetAge ? (
+              <span
+                data-testid="collapsed-last-reset-badge"
+                title={
+                  compressionStats?.lastSessionReset?.kind === 'manual_reconnect'
+                    ? `Manual reconnect at ${formatShortClockTime(lastResetAtMs)} (${compressionStats.lastSessionReset.seededLines} seeded lines)`
+                    : `Rollover fallback re-seed at ${formatShortClockTime(lastResetAtMs)} (${compressionStats?.lastSessionReset?.seededLines ?? 0} lines · kept Start Call memory)`
+                }
+                className="inline-flex items-center gap-1 rounded-full border border-[#5865F2]/30 bg-[#181B2C]/85 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[#C5CCFF] whitespace-nowrap"
+              >
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#8E9BFF]" aria-hidden="true" />
+                <span className="sm:hidden">re-seed {lastResetAge}</span>
+                <span className="hidden sm:inline">re-seed {lastResetAge} ago</span>
+              </span>
+            ) : lastWipeAge ? (
+              <span
+                data-testid="collapsed-last-wipe-badge"
+                title={lastWipeSummary ?? 'Last 14k→8k context compression wipe'}
+                className="inline-flex items-center gap-1 rounded-full border border-[#F0B232]/25 bg-[#221C11]/75 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[#E9D19C] whitespace-nowrap"
+              >
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#F0B232]" aria-hidden="true" />
+                <span className="sm:hidden">wipe {lastWipeAge}</span>
+                <span className="hidden sm:inline">wipe {lastWipeAge} ago</span>
+              </span>
+            ) : null}
             {lastServerPacketTone === 'amber' && lastServerPacketAgoSec !== null && (
-              <span className="font-mono tabular-nums text-[#F0B232]">
+              <span className="hidden font-mono tabular-nums text-[#F0B232] sm:inline">
                 Packet {lastServerPacketAgoSec}s ago
               </span>
             )}
@@ -604,6 +695,40 @@ export const TelemetryStrip = memo(function TelemetryStrip({
                       >
                         Compressed ↓
                       </span>
+                    )}
+                  </div>
+                  <div className="space-y-0.5 pt-0.5 font-mono text-[10px] leading-tight tabular-nums">
+                    <p
+                      data-testid="telemetry-last-wipe-detail"
+                      className={lastWipeSummary ? 'text-[#E9D19C]' : 'text-[#6D717A]'}
+                    >
+                      {lastWipeSummary ?? 'No wipes yet this call'}
+                    </p>
+                    {compressionStats?.lastSessionReset && (
+                      <p
+                        data-testid="telemetry-last-reset-detail"
+                        className="text-[#A6B0FA]"
+                      >
+                        {compressionStats.lastSessionReset.kind === 'manual_reconnect'
+                          ? `Reconnect: ${formatShortClockTime(compressionStats.lastSessionReset.atMs)}`
+                          : `Re-seeded: ${formatShortClockTime(compressionStats.lastSessionReset.atMs)} (${compressionStats.lastSessionReset.seededLines}L)`}
+                      </p>
+                    )}
+                    {arcRefreshDisplay && (
+                      <p
+                        data-testid="telemetry-arc-refresh-detail"
+                        className={
+                          arcRefreshDisplay.tone === 'amber'
+                            ? 'text-[#F6C860]'
+                            : arcRefreshDisplay.tone === 'good'
+                              ? 'text-[#7BF2A4]'
+                              : arcRefreshDisplay.tone === 'indigo'
+                                ? 'text-[#C5CCFF]'
+                                : 'text-[#80848E]'
+                        }
+                      >
+                        Arc refresh: {arcRefreshDisplay.label}
+                      </p>
                     )}
                   </div>
                 </div>
