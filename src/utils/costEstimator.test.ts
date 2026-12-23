@@ -284,3 +284,41 @@ test('aggregateFlashLiteTokenEvents counts audio_transcribe in totals without in
   assert.equal(aggregated.textChatTokens, 600);
   assert.ok(aggregated.flashLiteCost > 0);
 });
+
+test('aggregateFlashLiteTokenEvents tracks today_arc separately without inflating memoryRuns or skewing cost', () => {
+  const aggregated = aggregateFlashLiteTokenEvents([
+    {
+      model: 'gemini-3.5-flash-lite',
+      operation: 'memory_auto',
+      inputTokens: 1_000,
+      outputTokens: 200,
+      totalTokens: 1_200,
+    },
+    {
+      model: 'gemini-3.5-flash-lite',
+      operation: 'today_arc',
+      inputTokens: 2_000,
+      outputTokens: 150,
+      totalTokens: 2_150,
+    },
+    {
+      model: 'gemini-3.5-flash-lite',
+      operation: 'text_chat',
+      inputTokens: 500,
+      outputTokens: 100,
+      totalTokens: 600,
+    },
+  ]);
+
+  assert.equal(aggregated.runs, 3);
+  assert.equal(aggregated.inputTokens, 3_500);
+  assert.equal(aggregated.outputTokens, 450);
+  assert.equal(aggregated.totalTokens, 3_950);
+  assert.equal(aggregated.memoryRuns, 1);
+  assert.equal(aggregated.memoryTokens, 1_200);
+  assert.equal(aggregated.arcRuns, 1);
+  assert.equal(aggregated.arcTokens, 2_150);
+  assert.equal(aggregated.textChatRuns, 1);
+  assert.equal(aggregated.textChatTokens, 600);
+  assert.equal(aggregated.flashLiteCost, calculateFlashLiteCost(3_500, 450));
+});

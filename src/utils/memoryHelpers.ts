@@ -1,3 +1,9 @@
+import {
+  formatTodayArcPromptLines,
+  resolveActiveTodayArc,
+} from './todayArc.ts';
+import type { PersonaTodayArcState } from './todayArc.ts';
+
 export const DEFAULT_MAX_INJECTED_SUMMARIES = 3;
 export const MIN_CONVERSATION_GAP_MS = 15 * 60 * 1000;
 export const LAST_CONVERSATION_GAP_RULE =
@@ -69,6 +75,7 @@ export interface CallSummaryEntry {
 export interface PersonaMemoryBundle {
   memory: PersonaMemoryState;
   summaries: CallSummaryEntry[];
+  todayArc?: PersonaTodayArcState;
 }
 
 export interface MemoryTranscriptLine {
@@ -95,9 +102,13 @@ export interface ComposeMemoryInstructionInput {
   personaMemory?: string | null;
   useGlobalMemory?: boolean;
   injectRecaps?: boolean;
+  todayArcEnabled?: boolean;
+  todayArc?: PersonaTodayArcState | null;
+  isInActiveCall?: boolean;
   recentSummaries?: Array<{
     summary: string;
     createdAt?: string | null;
+    startedAt?: string | null;
   }>;
   maxSummaries?: number;
 }
@@ -2452,13 +2463,17 @@ export interface MemoryInjectionPreviewResult {
   memoryEnabled: boolean;
   includeGlobal: boolean;
   injectRecaps: boolean;
+  todayArcEnabled: boolean;
   globalText: string;
   personaText: string;
+  todayArcLines: string[];
+  todayArcBeatCount: number;
   recapLines: string[];
   recapCount: number;
   memoryBlock: string;
   personaWords: number;
   globalWords: number;
+  todayArcWords: number;
   recapWords: number;
   totalWords: number;
   estimatedTokens: number;
@@ -2478,13 +2493,17 @@ export function buildMemoryInjectionPreview(
       memoryEnabled: false,
       includeGlobal: false,
       injectRecaps: false,
+      todayArcEnabled: false,
       globalText: '',
       personaText: '',
+      todayArcLines: [],
+      todayArcBeatCount: 0,
       recapLines: [],
       recapCount: 0,
       memoryBlock: '',
       personaWords: 0,
       globalWords: 0,
+      todayArcWords: 0,
       recapWords: 0,
       totalWords: 0,
       estimatedTokens: 0,
@@ -2493,6 +2512,7 @@ export function buildMemoryInjectionPreview(
 
   const includeGlobal = input.useGlobalMemory !== false;
   const shouldInjectRecaps = input.injectRecaps === true;
+  const todayArcEnabled = input.todayArcEnabled !== false;
   const maxSummaries =
     typeof input.maxSummaries === 'number' && Number.isFinite(input.maxSummaries) && input.maxSummaries >= 0
       ? Math.floor(input.maxSummaries)
@@ -2516,24 +2536,58 @@ export function buildMemoryInjectionPreview(
 
   const personaText = sanitizeMemoryText(input.personaMemory, MAX_PERSONA_MEMORY_CHARS);
 
+  const activeTodayArc =
+    todayArcEnabled && input.todayArc
+      ? resolveActiveTodayArc(input.todayArc, {
+          now: input.now ?? new Date(),
+          isInActiveCall: input.isInActiveCall,
+        })
+      : { beats: [], wakingDayStartedAt: null, lastActivityAt: null, expiredBySleepGap: false };
+  const todayArcLines = formatTodayArcPromptLines(activeTodayArc.beats);
+  const wakingDayStartMs = activeTodayArc.wakingDayStartedAt
+    ? Date.parse(activeTodayArc.wakingDayStartedAt)
+    : NaN;
+  const hasActiveTodayArc = todayArcLines.length > 0;
+
+  // When Today's Arc has active waking-day beats, deduplicate same-waking-day call recaps
+  // (comparing `createdAt` first so a call whose `startedAt` was 10–60s before its first spoken
+  // turn is never duplicated alongside Today's Arc) and cap remaining prior-day recaps to 2.
+  const effectiveMaxSummaries = hasActiveTodayArc ? Math.min(maxSummaries, 2) : maxSummaries;
+
   const validSummaries =
     shouldInjectRecaps && Array.isArray(input.recentSummaries)
       ? input.recentSummaries
-          .map((item) => ({
-            summary: sanitizeMemoryText(item?.summary, MAX_CALL_SUMMARY_CHARS).replace(/\n+/g, ' '),
-            createdAt: item?.createdAt ?? null,
-            ts: item?.createdAt ? Date.parse(item.createdAt) : NaN,
-          }))
-          .filter((item) => item.summary.length > 0)
+          .map((item) => {
+            const createdTs = item?.createdAt ? Date.parse(item.createdAt) : NaN;
+            const startedTs = item?.startedAt ? Date.parse(item.startedAt) : NaN;
+            return {
+              summary: sanitizeMemoryText(item?.summary, MAX_CALL_SUMMARY_CHARS).replace(/\n+/g, ' '),
+              createdAt: item?.createdAt ?? null,
+              ts: Number.isFinite(createdTs) ? createdTs : startedTs,
+              dedupTs: Number.isFinite(createdTs) ? createdTs : startedTs,
+            };
+          })
+          .filter((item) => {
+            if (item.summary.length === 0) return false;
+            if (
+              hasActiveTodayArc &&
+              Number.isFinite(wakingDayStartMs) &&
+              Number.isFinite(item.dedupTs) &&
+              item.dedupTs >= wakingDayStartMs
+            ) {
+              return false;
+            }
+            return true;
+          })
       : [];
 
-  // Sort newest-first when timestamps exist, cap to `maxSummaries`, then present oldest-to-newest
+  // Sort newest-first when timestamps exist, cap to `effectiveMaxSummaries`, then present oldest-to-newest
   const hasTimestamps = validSummaries.some((s) => Number.isFinite(s.ts));
   const cappedNewest = (
     hasTimestamps
       ? [...validSummaries].sort((a, b) => (Number.isFinite(b.ts) ? b.ts : 0) - (Number.isFinite(a.ts) ? a.ts : 0))
       : validSummaries
-  ).slice(0, maxSummaries);
+  ).slice(0, effectiveMaxSummaries);
 
   const summariesForPrompt = hasTimestamps ? [...cappedNewest].reverse() : cappedNewest;
 
@@ -2547,18 +2601,22 @@ export function buildMemoryInjectionPreview(
         })
       : [];
 
-  if (!globalText && !personaText && recapLines.length === 0) {
+  if (!globalText && !personaText && todayArcLines.length === 0 && recapLines.length === 0) {
     return {
       memoryEnabled: true,
       includeGlobal,
       injectRecaps: shouldInjectRecaps,
+      todayArcEnabled,
       globalText,
       personaText,
+      todayArcLines: [],
+      todayArcBeatCount: 0,
       recapLines: [],
       recapCount: 0,
       memoryBlock: '',
       personaWords: 0,
       globalWords: 0,
+      todayArcWords: 0,
       recapWords: 0,
       totalWords: 0,
       estimatedTokens: 0,
@@ -2578,6 +2636,12 @@ export function buildMemoryInjectionPreview(
     sections.push(`What you remember with this user:\n${personaText}`);
   }
 
+  if (todayArcLines.length > 0) {
+    sections.push(
+      `Today's arc (earlier today — quiet background timeline; do not force callbacks unless relevant):\n${todayArcLines.join('\n')}`
+    );
+  }
+
   if (recapLines.length > 0) {
     sections.push(`Recent call recaps:\n${recapLines.join('\n')}`);
   }
@@ -2585,6 +2649,7 @@ export function buildMemoryInjectionPreview(
   const memoryBlock = sections.join('\n\n');
   const personaWords = countWords(personaText);
   const globalWords = countWords(globalText);
+  const todayArcWords = countWords(todayArcLines.join('\n'));
   const recapWords = countWords(recapLines.join('\n'));
   const totalWords = countWords(memoryBlock);
   const estimatedTokens = memoryBlock ? Math.ceil(memoryBlock.length / 4) : 0;
@@ -2593,13 +2658,17 @@ export function buildMemoryInjectionPreview(
     memoryEnabled: true,
     includeGlobal,
     injectRecaps: shouldInjectRecaps,
+    todayArcEnabled,
     globalText,
     personaText,
+    todayArcLines,
+    todayArcBeatCount: todayArcLines.length,
     recapLines,
     recapCount: recapLines.length,
     memoryBlock,
     personaWords,
     globalWords,
+    todayArcWords,
     recapWords,
     totalWords,
     estimatedTokens,
@@ -2809,6 +2878,8 @@ export function formatMemoryInjectionLog(input: {
   useGlobalMemory?: boolean;
   injectRecaps?: boolean;
   recapCount?: number;
+  todayArcEnabled?: boolean;
+  todayArcBeatCount?: number;
 }): string | null {
   if (input.memoryEnabled === false) {
     return null;
@@ -2823,17 +2894,27 @@ export function formatMemoryInjectionLog(input: {
       : rawGlobal;
   }
   const globalWords = countWords(effectiveGlobal);
+  const arcBeats =
+    input.todayArcEnabled === false
+      ? 0
+      : Math.max(0, Math.floor(input.todayArcBeatCount ?? 0));
+  const maxRecaps = arcBeats > 0 ? Math.min(DEFAULT_MAX_INJECTED_SUMMARIES, 2) : DEFAULT_MAX_INJECTED_SUMMARIES;
   const recaps =
     input.injectRecaps === false
       ? 0
-      : Math.min(DEFAULT_MAX_INJECTED_SUMMARIES, Math.max(0, Math.floor(input.recapCount ?? 0)));
+      : Math.min(maxRecaps, Math.max(0, Math.floor(input.recapCount ?? 0)));
 
-  if (personaWords === 0 && globalWords === 0 && recaps === 0) {
+  if (personaWords === 0 && globalWords === 0 && arcBeats === 0 && recaps === 0) {
     return null;
   }
 
   const recapLabel = recaps === 1 ? '1 recap' : `${recaps} recaps`;
-  return `Living Memory injected (Persona: ${personaWords}w · Global: ${globalWords}w · ${recapLabel})`;
+  const parts = [`Persona: ${personaWords}w`, `Global: ${globalWords}w`];
+  if (arcBeats > 0) {
+    parts.push(`Arc: ${arcBeats} ${arcBeats === 1 ? 'beat' : 'beats'}`);
+  }
+  parts.push(recapLabel);
+  return `Living Memory injected (${parts.join(' · ')})`;
 }
 
 export interface CallConsolidationGuardInput {

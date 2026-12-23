@@ -1,0 +1,386 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type { CaptionEntry } from './captions.ts';
+import {
+  buildMemoryInjectionPreview,
+  composeSystemInstructionWithMemory,
+  formatMemoryInjectionLog,
+} from './memoryHelpers.ts';
+import {
+  applyTodayArcCheckpointBeats,
+  countUnsummarizedTodayArcTurns,
+  formatTodayArcPromptLines,
+  formatTodayArcTimeRange,
+  parseTodayArcCheckpointPayload,
+  resolveActiveTodayArc,
+  shouldResetTodayArcForSleepGap,
+  shouldTriggerTodayArcCheckpoint,
+  sliceLatestWakingDayMessages,
+  TODAY_ARC_CALL_END_MIN_TURNS,
+  TODAY_ARC_MAX_BEATS,
+  TODAY_ARC_MAX_BLOCK_CHARS,
+  TODAY_ARC_MID_CALL_TURN_THRESHOLD,
+  TODAY_ARC_SLEEP_GAP_MS,
+} from './todayArc.ts';
+import type { PersonaTodayArcState, TodayArcBeat, TodayArcMessageRow } from './todayArc.ts';
+
+function makeBeat(idx: number, startIso: string, endIso: string, summary?: string): TodayArcBeat {
+  return {
+    id: `arc_beat_${idx}`,
+    timeLabel: formatTodayArcTimeRange(startIso, endIso, 'America/New_York'),
+    startedAt: startIso,
+    endedAt: endIso,
+    summary: summary ?? `Beat ${idx}: worked on project milestone ${idx} and reviewed next steps.`,
+    turnCount: 55,
+    createdAt: endIso,
+  };
+}
+
+test('sleep-gap reset enforces >= 5h inactivity, survives midnight, and NEVER wipes mid-call', () => {
+  const lastAt = '2026-12-23T04:45:00.000Z'; // 11:45 PM EST
+
+  // 35 min across midnight (11:45 PM -> 12:20 AM EST) => must NOT wipe
+  assert.equal(
+    shouldResetTodayArcForSleepGap({
+      lastActivityAt: lastAt,
+      now: '2026-12-23T05:20:00.000Z',
+      isInActiveCall: false,
+    }),
+    false
+  );
+
+  // 4h 59m 59s idle => must NOT wipe
+  assert.equal(
+    shouldResetTodayArcForSleepGap({
+      lastActivityAt: lastAt,
+      now: new Date(Date.parse(lastAt) + TODAY_ARC_SLEEP_GAP_MS - 1000).toISOString(),
+      isInActiveCall: false,
+    }),
+    false
+  );
+
+  // Exactly 5h 00m idle when NOT in an active call => resets waking day
+  assert.equal(
+    shouldResetTodayArcForSleepGap({
+      lastActivityAt: lastAt,
+      now: new Date(Date.parse(lastAt) + TODAY_ARC_SLEEP_GAP_MS).toISOString(),
+      isInActiveCall: false,
+    }),
+    true
+  );
+
+  // 6 hours elapsed while IN an active call => NEVER wipes mid-call
+  assert.equal(
+    shouldResetTodayArcForSleepGap({
+      lastActivityAt: lastAt,
+      now: new Date(Date.parse(lastAt) + 6 * 60 * 60 * 1000).toISOString(),
+      isInActiveCall: true,
+    }),
+    false
+  );
+});
+
+test('Patch 1: sliceLatestWakingDayMessages detects intra-batch >= 5h gap after skipped <8-turn tail', () => {
+  // Scenario: Previous night call ended with 5 unsummarized leftover turns (skipped because < 8).
+  // User slept 7 hours, then started a morning call and hit 10 new turns.
+  const preSleepStartMs = Date.parse('2026-12-23T03:50:00.000Z'); // 10:50 PM EST
+  const postSleepStartMs = Date.parse('2026-12-23T11:00:00.000Z'); // 6:00 AM EST (7h+ later)
+
+  const preSleepRows: TodayArcMessageRow[] = Array.from({ length: 5 }, (_, i) => ({
+    id: `old-${i}`,
+    speaker: i % 2 === 0 ? 'user' : 'model',
+    text: `Late night leftover turn ${i}`,
+    createdAt: new Date(preSleepStartMs + i * 30_000).toISOString(),
+  }));
+
+  const postSleepRows: TodayArcMessageRow[] = Array.from({ length: 10 }, (_, i) => ({
+    id: `morning-${i}`,
+    speaker: i % 2 === 0 ? 'user' : 'model',
+    text: `Morning turn ${i}`,
+    createdAt: new Date(postSleepStartMs + i * 30_000).toISOString(),
+  }));
+
+  const sliced = sliceLatestWakingDayMessages([...preSleepRows, ...postSleepRows], {
+    lastActivityAt: '2026-12-23T03:45:00.000Z',
+    isInActiveCall: true,
+    callStartedAt: '2026-12-23T10:59:30.000Z',
+  });
+
+  assert.equal(sliced.shouldResetWakingDay, true);
+  assert.equal(sliced.messages.length, 10);
+  assert.equal(sliced.messages[0].id, 'morning-0');
+  assert.equal(sliced.firstMessageAt, postSleepRows[0].createdAt);
+  assert.equal(sliced.lastMessage?.id, 'morning-9');
+
+  // Counter-case: 5h 15m quiet stretch strictly INSIDE the same unbroken active call => NEVER splits!
+  const sameCallStart = '2026-12-23T10:00:00.000Z';
+  const sameCallRows: TodayArcMessageRow[] = [
+    { id: 'c1', speaker: 'user', text: 'Starting marathon', createdAt: '2026-12-23T10:05:00.000Z' },
+    { id: 'c2', speaker: 'model', text: 'Ready!', createdAt: '2026-12-23T10:06:00.000Z' },
+    { id: 'c3', speaker: 'user', text: 'Back after mute', createdAt: '2026-12-23T15:30:00.000Z' },
+    { id: 'c4', speaker: 'model', text: 'Welcome back!', createdAt: '2026-12-23T15:31:00.000Z' },
+  ];
+  const unbroken = sliceLatestWakingDayMessages(sameCallRows, {
+    lastActivityAt: '2026-12-23T10:04:00.000Z',
+    isInActiveCall: true,
+    callStartedAt: sameCallStart,
+  });
+  assert.equal(unbroken.shouldResetWakingDay, false);
+  assert.equal(unbroken.messages.length, 4);
+});
+
+test('Patch 2: buildMemoryInjectionPreview deduplicates morning call recap even when startedAt is 35s before wakingDayStartedAt', () => {
+  const wakingStart = '2026-12-23T14:00:35.000Z'; // First spoken turn at 9:00:35 AM EST
+  const todayArc: PersonaTodayArcState = {
+    personaId: 'maya',
+    beats: [
+      makeBeat(
+        1,
+        wakingStart,
+        '2026-12-23T14:45:00.000Z',
+        'Planned the morning workout and sketched out the Today Arc database schema.'
+      ),
+    ],
+    wakingDayStartedAt: wakingStart,
+    lastActivityAt: '2026-12-23T14:45:00.000Z',
+    lastSummarizedMessageId: 'msg-55',
+    lastSummarizedCreatedAt: '2026-12-23T14:45:00.000Z',
+    updatedAt: '2026-12-23T14:45:00.000Z',
+  };
+
+  const summaries = [
+    // Same-morning call whose `startedAt` was 35s BEFORE first spoken turn, createdAt after call end
+    {
+      summary: 'Morning call recap that should be deduplicated by Today Arc.',
+      startedAt: '2026-12-23T14:00:00.000Z',
+      createdAt: '2026-12-23T14:46:00.000Z',
+    },
+    // Three prior-day recaps — should be capped to 2 when Today's Arc is active
+    {
+      summary: 'Yesterday evening: compared mechanical keyboards.',
+      startedAt: '2026-12-22T22:00:00.000Z',
+      createdAt: '2026-12-22T22:30:00.000Z',
+    },
+    {
+      summary: 'Two days ago: debugged Postgres connection pool.',
+      startedAt: '2026-12-21T18:00:00.000Z',
+      createdAt: '2026-12-21T18:45:00.000Z',
+    },
+    {
+      summary: 'Three days ago: oldest recap should be trimmed by 2-recap cap.',
+      startedAt: '2026-12-20T15:00:00.000Z',
+      createdAt: '2026-12-20T15:30:00.000Z',
+    },
+  ];
+
+  const input = {
+    now: '2026-12-23T15:10:00.000Z',
+    timeZone: 'America/New_York',
+    memoryEnabled: true,
+    useGlobalMemory: false,
+    personaMemory: '- Prefers concise answers.',
+    injectRecaps: true,
+    todayArcEnabled: true,
+    todayArc,
+    recentSummaries: summaries,
+  };
+
+  const preview = buildMemoryInjectionPreview(input);
+  assert.equal(preview.todayArcBeatCount, 1);
+  assert.equal(preview.recapCount, 2);
+  assert.ok(preview.memoryBlock.includes("Today's arc"));
+  assert.ok(preview.memoryBlock.includes('sketched out the Today Arc database schema'));
+  assert.ok(!preview.memoryBlock.includes('Morning call recap that should be deduplicated'));
+  assert.ok(preview.memoryBlock.includes('compared mechanical keyboards'));
+  assert.ok(preview.memoryBlock.includes('debugged Postgres connection pool'));
+  assert.ok(!preview.memoryBlock.includes('Three days ago'));
+
+  // Exact byte-for-byte parity between preview and Start Call composition
+  const fullInstruction = composeSystemInstructionWithMemory({
+    baseInstruction: 'You are Maya.',
+    personaName: 'Maya',
+    ...input,
+  });
+  assert.ok(fullInstruction.endsWith(preview.memoryBlock));
+
+  // Expired (> 5h idle, not in call) Today's Arc is silently omitted from injection
+  const expiredPreview = buildMemoryInjectionPreview({
+    ...input,
+    now: '2026-12-23T20:30:00.000Z', // 5h 45m after lastActivityAt
+    isInActiveCall: false,
+  });
+  assert.equal(expiredPreview.todayArcBeatCount, 0);
+  assert.ok(!expiredPreview.memoryBlock.includes("Today's arc"));
+  assert.equal(expiredPreview.recapCount, 3); // falls back to standard 3-recap slot
+
+  // Memory Off disables Today's Arc completely
+  const disabledPreview = buildMemoryInjectionPreview({
+    ...input,
+    memoryEnabled: false,
+  });
+  assert.equal(disabledPreview.memoryBlock, '');
+  assert.equal(disabledPreview.todayArcBeatCount, 0);
+
+  // Activity log includes Arc beat count
+  const logLine = formatMemoryInjectionLog({
+    memoryEnabled: true,
+    personaMemory: '- Prefers concise answers.',
+    injectRecaps: true,
+    recapCount: 2,
+    todayArcEnabled: true,
+    todayArcBeatCount: 1,
+  });
+  assert.equal(logLine, 'Living Memory injected (Persona: 4w · Global: 0w · Arc: 1 beat · 2 recaps)');
+});
+
+test('applyTodayArcCheckpointBeats folds oldest 3 beats into 1 compacted beat at cap and stays bounded', () => {
+  const baseMs = Date.parse('2026-12-23T13:00:00.000Z');
+  const existing: TodayArcBeat[] = Array.from({ length: TODAY_ARC_MAX_BEATS }, (_, idx) => {
+    const start = new Date(baseMs + idx * 30 * 60_000).toISOString();
+    const end = new Date(baseMs + (idx + 1) * 30 * 60_000).toISOString();
+    return makeBeat(idx + 1, start, end);
+  });
+
+  const beat9 = makeBeat(
+    9,
+    new Date(baseMs + 8 * 30 * 60_000).toISOString(),
+    new Date(baseMs + 9 * 30 * 60_000).toISOString(),
+    'Wrapped up deployment checks and verified Postgres logs.'
+  );
+
+  const compacted = applyTodayArcCheckpointBeats(existing, beat9, {
+    compactedEarlySummary: 'Morning sprint covered milestones 1 through 3 and locked down architecture.',
+    timeZone: 'America/New_York',
+  });
+
+  assert.equal(compacted.length, 7); // 1 compacted + 5 remaining + 1 new = 7 <= 8
+  assert.equal(compacted[0].compacted, true);
+  assert.equal(compacted[0].startedAt, existing[0].startedAt);
+  assert.equal(compacted[0].endedAt, existing[2].endedAt);
+  assert.equal(compacted[0].turnCount, 165);
+  assert.equal(compacted[compacted.length - 1].id, beat9.id);
+
+  // Deterministic fallback without LLM compacted summary still respects max beats & char budget
+  const deterministic = applyTodayArcCheckpointBeats(existing, beat9, {
+    compactedEarlySummary: null,
+    timeZone: 'America/New_York',
+  });
+  assert.ok(deterministic.length <= TODAY_ARC_MAX_BEATS);
+  const renderedChars = formatTodayArcPromptLines(deterministic).join('\n').length;
+  assert.ok(renderedChars <= TODAY_ARC_MAX_BLOCK_CHARS);
+});
+
+test('countUnsummarizedTodayArcTurns tracks high-water mark and excludes dividers, streaming, and cameos', () => {
+  const baseMs = Date.parse('2026-12-23T15:00:00.000Z');
+  const captions: CaptionEntry[] = [
+    { id: 'm1', speaker: 'user', text: 'First', timestamp: baseMs, isFinal: true },
+    { id: 'm2', speaker: 'model', text: 'Second', timestamp: baseMs + 1000, isFinal: true },
+    { id: 'div1', speaker: 'system', kind: 'divider', text: 'Call started', timestamp: baseMs + 2000, isFinal: true },
+    { id: 'm3', speaker: 'user', text: 'Third', timestamp: baseMs + 3000, isFinal: true },
+    {
+      id: 'm4',
+      speaker: 'model',
+      text: 'Cameo line',
+      timestamp: baseMs + 4000,
+      isFinal: true,
+      cameoSpeaker: { personaId: 'guest', name: 'Guest', color: '#fff' },
+    },
+    { id: 'm5', speaker: 'model', text: 'Fourth', timestamp: baseMs + 5000, isFinal: true },
+    { id: 'm6', speaker: 'user', text: 'Still speaking...', timestamp: baseMs + 6000, isFinal: false },
+  ];
+
+  // Exact high-water mark id match -> only m3 and m5 count
+  const afterM2 = countUnsummarizedTodayArcTurns(captions, {
+    lastSummarizedMessageId: 'm2',
+    lastSummarizedCreatedAt: new Date(baseMs + 1000).toISOString(),
+  });
+  assert.deepEqual(
+    afterM2.turns.map((t) => t.id),
+    ['m3', 'm5']
+  );
+
+  // Fallback to createdAt when high-water mark id scrolled out of loaded captions
+  const afterMissingId = countUnsummarizedTodayArcTurns(captions, {
+    lastSummarizedMessageId: 'older-unloaded-id',
+    lastSummarizedCreatedAt: new Date(baseMs + 1500).toISOString(),
+  });
+  assert.deepEqual(
+    afterMissingId.turns.map((t) => t.id),
+    ['m3', 'm5']
+  );
+
+  // First-ever call with no high-water mark -> bounded by callStartedAtMs
+  const fromCallStart = countUnsummarizedTodayArcTurns(captions, {
+    callStartedAtMs: baseMs + 2500,
+  });
+  assert.deepEqual(
+    fromCallStart.turns.map((t) => t.id),
+    ['m3', 'm5']
+  );
+});
+
+test('shouldTriggerTodayArcCheckpoint & parseTodayArcCheckpointPayload enforce thresholds and clean JSON', () => {
+  assert.equal(
+    shouldTriggerTodayArcCheckpoint({
+      trigger: 'mid_call',
+      unsummarizedTurnCount: TODAY_ARC_MID_CALL_TURN_THRESHOLD - 1,
+      memoryEnabled: true,
+      todayArcEnabled: true,
+      isInFlight: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldTriggerTodayArcCheckpoint({
+      trigger: 'mid_call',
+      unsummarizedTurnCount: TODAY_ARC_MID_CALL_TURN_THRESHOLD,
+      memoryEnabled: true,
+      todayArcEnabled: true,
+      isInFlight: false,
+    }),
+    true
+  );
+  assert.equal(
+    shouldTriggerTodayArcCheckpoint({
+      trigger: 'call_end',
+      unsummarizedTurnCount: TODAY_ARC_CALL_END_MIN_TURNS,
+      memoryEnabled: true,
+      todayArcEnabled: false,
+      isInFlight: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldTriggerTodayArcCheckpoint({
+      trigger: 'call_end',
+      unsummarizedTurnCount: TODAY_ARC_CALL_END_MIN_TURNS,
+      memoryEnabled: false,
+      todayArcEnabled: true,
+      isInFlight: false,
+    }),
+    false
+  );
+
+  const parsed = parseTodayArcCheckpointPayload(
+    '```json\n{"beatSummary": "- Debugged Docker logs and mapped out Today Arc.", "compactedEarlySummary": null}\n```'
+  );
+  assert.equal(parsed.beatSummary, 'Debugged Docker logs and mapped out Today Arc.');
+  assert.equal(parsed.compactedEarlySummary, null);
+
+  // resolveActiveTodayArc keeps active beats during active call even past 5h
+  const state: PersonaTodayArcState = {
+    personaId: 'maya',
+    beats: [makeBeat(1, '2026-12-23T10:00:00.000Z', '2026-12-23T10:30:00.000Z')],
+    wakingDayStartedAt: '2026-12-23T10:00:00.000Z',
+    lastActivityAt: '2026-12-23T10:30:00.000Z',
+    lastSummarizedMessageId: 'm10',
+    lastSummarizedCreatedAt: '2026-12-23T10:30:00.000Z',
+    updatedAt: '2026-12-23T10:30:00.000Z',
+  };
+  const midCallResolved = resolveActiveTodayArc(state, {
+    now: '2026-12-23T16:30:00.000Z',
+    isInActiveCall: true,
+  });
+  assert.equal(midCallResolved.beats.length, 1);
+  assert.equal(midCallResolved.expiredBySleepGap, false);
+});

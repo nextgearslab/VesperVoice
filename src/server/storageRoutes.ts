@@ -30,6 +30,8 @@ import { getPool, isDbConfigured, isDbConnected } from './db.ts';
 import {
   buildMemoryConsolidationSystemInstruction,
   buildMemoryConsolidationUserPrompt,
+  buildTodayArcSystemInstruction,
+  buildTodayArcUserPrompt,
   extractGeminiUsageMetadata,
   MAX_CONSOLIDATION_TRANSCRIPT_LINES,
   MEMORY_CONSOLIDATION_MODEL,
@@ -37,7 +39,26 @@ import {
   parseMemoryConsolidationPayload,
   sanitizeMemoryText,
   sanitizeTranscriptForConsolidation,
+  TODAY_ARC_CHECKPOINT_RESPONSE_SCHEMA,
 } from './memoryEngine.ts';
+import {
+  applyTodayArcCheckpointBeats,
+  createEmptyTodayArcState,
+  formatTodayArcTimeRange,
+  generateTodayArcBeatId,
+  getTodayArcMinTurnsForTrigger,
+  parseTodayArcCheckpointPayload,
+  sanitizeTodayArcState,
+  sliceLatestWakingDayMessages,
+  TODAY_ARC_MAX_BEATS,
+  TODAY_ARC_MAX_CHECKPOINT_FETCH_ROWS,
+} from '../utils/todayArc.ts';
+import type {
+  PersonaTodayArcState,
+  TodayArcBeat,
+  TodayArcCheckpointTrigger,
+  TodayArcMessageRow,
+} from '../utils/todayArc.ts';
 import {
   countNonDividerCaptions,
   parsePaginationCursorTimestamp,
@@ -293,6 +314,16 @@ interface PersonaMemorySnapshotRow {
   modified_json: unknown;
   word_count: number;
   created_at: Date | string;
+}
+
+interface PersonaTodayArcRow {
+  persona_id: string;
+  beats_json: unknown;
+  waking_day_started_at: Date | string | null;
+  last_activity_at: Date | string | null;
+  last_summarized_message_id: string | null;
+  last_summarized_created_at: Date | string | null;
+  updated_at: Date | string;
 }
 
 type SqlExecutor = Pick<ReturnType<typeof getPool>, 'query'>;
@@ -717,6 +748,9 @@ function sanitizeSyncedSettingsPatch(raw: unknown): Record<string, unknown> {
   if (typeof obj.alwaysShowTelemetry === 'boolean') {
     patch.alwaysShowTelemetry = obj.alwaysShowTelemetry;
   }
+  if (typeof obj.todayArcEnabled === 'boolean') {
+    patch.todayArcEnabled = obj.todayArcEnabled;
+  }
   if (typeof obj.aiVolume === 'number' && Number.isFinite(obj.aiVolume)) {
     patch.aiVolume = clampAiVolume(obj.aiVolume, AI_VOLUME_DEFAULT);
   }
@@ -730,9 +764,36 @@ function sanitizeSyncedSettingsPatch(raw: unknown): Record<string, unknown> {
 export function createStorageRouter(options: StorageRouterOptions = {}): express.Router {
   const router = express.Router();
   const inFlightConsolidations = new Set<string>();
+  const inFlightTodayArcCheckpoints = new Set<string>();
   const resetEpochByKey = new Map<string, number>();
+  const todayArcMutationEpochByKey = new Map<string, number>();
   const textChatCooldowns = new ModelCooldownTracker();
   const semanticIndexer = createSemanticIndexer();
+
+  function bumpTodayArcMutationEpoch(lockKey: string): void {
+    todayArcMutationEpochByKey.set(lockKey, (todayArcMutationEpochByKey.get(lockKey) ?? 0) + 1);
+  }
+
+  function mapTodayArcRow(
+    row: PersonaTodayArcRow | undefined | null,
+    personaId: string
+  ): PersonaTodayArcState {
+    if (!row) {
+      return createEmptyTodayArcState(personaId);
+    }
+    return sanitizeTodayArcState(
+      {
+        personaId: row.persona_id || personaId,
+        beats: row.beats_json,
+        wakingDayStartedAt: toIsoOrNull(row.waking_day_started_at),
+        lastActivityAt: toIsoOrNull(row.last_activity_at),
+        lastSummarizedMessageId: row.last_summarized_message_id,
+        lastSummarizedCreatedAt: toIsoOrNull(row.last_summarized_created_at),
+        updatedAt: toIsoOrNull(row.updated_at),
+      },
+      personaId
+    );
+  }
 
   function mapPersonaTemplateRow(row: PersonaTemplateRow): CustomPersonaTemplate {
     const avatarIcon = sanitizeAvatarIcon(row.avatar_icon);
@@ -3222,6 +3283,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       let memoryEnabled = true;
       let useGlobalMemory = true;
       let injectRecaps = false;
+      let todayArcEnabled = true;
+      let todayArcState: PersonaTodayArcState | null = null;
       let globalMemoryContent = '';
       let aboutYouProfile = sanitizeAboutYouProfile(null);
       let personaMemoryContent = '';
@@ -3287,7 +3350,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           });
         }
 
-        const [globalRes, memRes, sumRes, histRes, safeTz] = await Promise.all([
+        const [globalRes, memRes, sumRes, histRes, safeTz, todayArcRes, userSettingsRes] = await Promise.all([
           pool.query<{ content: string; profile_json: Record<string, unknown> | null }>(
             'SELECT content, profile_json FROM user_global_memory WHERE user_id = $1 LIMIT 1',
             [userId]
@@ -3305,8 +3368,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              LIMIT 1`,
             [userId, responderPersonaId]
           ),
-          pool.query<{ summary: string; created_at: Date | string }>(
-            `SELECT summary, created_at
+          pool.query<{ summary: string; started_at: Date | string | null; created_at: Date | string }>(
+            `SELECT summary, started_at, created_at
              FROM call_summaries
              WHERE user_id = $1 AND persona_id = $2
              ORDER BY created_at DESC
@@ -3327,6 +3390,22 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             [userId, personaId, DEFAULT_TEXT_CHAT_CONTEXT_WINDOW]
           ),
           resolveSafePostgresTimeZone(pool, body.timeZone),
+          !isCameoRequest
+            ? pool.query<PersonaTodayArcRow>(
+                `SELECT persona_id, beats_json, waking_day_started_at, last_activity_at,
+                        last_summarized_message_id, last_summarized_created_at, updated_at
+                 FROM persona_today_arc
+                 WHERE user_id = $1 AND persona_id = $2
+                 LIMIT 1`,
+                [userId, responderPersonaId]
+              )
+            : Promise.resolve({ rows: [] as PersonaTodayArcRow[] }),
+          !isCameoRequest
+            ? pool.query<{ settings_json: Record<string, unknown> | null }>(
+                'SELECT settings_json FROM user_settings WHERE user_id = $1 LIMIT 1',
+                [userId]
+              )
+            : Promise.resolve({ rows: [] as Array<{ settings_json: Record<string, unknown> | null }> }),
         ]);
 
         if (reuseExistingUserMessage) {
@@ -3365,8 +3444,22 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         }
         recentSummaries = sumRes.rows.map((row) => ({
           summary: row.summary,
+          startedAt: toIsoOrNull(row.started_at),
           createdAt: toIsoOrNull(row.created_at),
         }));
+        if (!isCameoRequest) {
+          const rawUserSettings = userSettingsRes.rows[0]?.settings_json;
+          todayArcEnabled =
+            rawUserSettings && typeof rawUserSettings.todayArcEnabled === 'boolean'
+              ? rawUserSettings.todayArcEnabled
+              : true;
+          todayArcState = todayArcRes.rows[0]
+            ? mapTodayArcRow(todayArcRes.rows[0], responderPersonaId)
+            : null;
+        } else {
+          todayArcEnabled = false;
+          todayArcState = null;
+        }
         historyItems = histRes.rows.map((row) => {
           const rowTs = new Date(row.created_at).getTime();
           if (Number.isFinite(rowTs) && rowTs > latestHistoryCreatedAtMs) {
@@ -3446,6 +3539,15 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         if (typeof memCtx.memoryEnabled === 'boolean') memoryEnabled = memCtx.memoryEnabled;
         if (typeof memCtx.useGlobalMemory === 'boolean') useGlobalMemory = memCtx.useGlobalMemory;
         if (typeof memCtx.injectRecaps === 'boolean') injectRecaps = memCtx.injectRecaps;
+        if (!isCameoRequest) {
+          if (typeof memCtx.todayArcEnabled === 'boolean') todayArcEnabled = memCtx.todayArcEnabled;
+          if (memCtx.todayArc && typeof memCtx.todayArc === 'object') {
+            todayArcState = sanitizeTodayArcState(memCtx.todayArc, responderPersonaId);
+          }
+        } else {
+          todayArcEnabled = false;
+          todayArcState = null;
+        }
         if (typeof memCtx.globalMemory === 'string') globalMemoryContent = memCtx.globalMemory;
         if (memCtx.aboutYouProfile !== undefined) {
           aboutYouProfile = sanitizeAboutYouProfile(memCtx.aboutYouProfile);
@@ -3492,6 +3594,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         personaMemory: personaMemoryContent,
         useGlobalMemory,
         injectRecaps,
+        todayArcEnabled,
+        todayArc: todayArcState,
         recentSummaries,
         cameoContext,
         continuityBlocks,
@@ -4144,6 +4248,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       if (scope === 'full') {
         const lockKey = `${auth.userId}::${personaId}`;
         resetEpochByKey.set(lockKey, (resetEpochByKey.get(lockKey) ?? 0) + 1);
+        bumpTodayArcMutationEpoch(lockKey);
         const memRes = await client.query<{
           memory_enabled: boolean;
           auto_update: boolean;
@@ -4164,6 +4269,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           'DELETE FROM persona_memory_snapshots WHERE user_id = $1 AND persona_id = $2',
           [auth.userId, personaId]
         );
+        await client.query(
+          'DELETE FROM persona_today_arc WHERE user_id = $1 AND persona_id = $2',
+          [auth.userId, personaId]
+        );
         await client.query('COMMIT');
         semanticIndexer.invalidateUserCache(auth.userId);
 
@@ -4182,6 +4291,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             updatedAt: null,
           },
           summaries: [],
+          todayArc: createEmptyTodayArcState(personaId),
         });
         return;
       }
@@ -4251,6 +4361,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             typeof rawSettings.alwaysShowTelemetry === 'boolean'
               ? rawSettings.alwaysShowTelemetry
               : false,
+          todayArcEnabled:
+            typeof rawSettings.todayArcEnabled === 'boolean'
+              ? rawSettings.todayArcEnabled
+              : true,
           aiVolume: clampAiVolume(rawSettings.aiVolume, AI_VOLUME_DEFAULT),
           activePersonaId:
             typeof rawSettings.activePersonaId === 'string' ? rawSettings.activePersonaId : null,
@@ -4402,6 +4516,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             typeof mergedSettings.alwaysShowTelemetry === 'boolean'
               ? mergedSettings.alwaysShowTelemetry
               : false,
+          todayArcEnabled:
+            typeof mergedSettings.todayArcEnabled === 'boolean'
+              ? mergedSettings.todayArcEnabled
+              : true,
           aiVolume: clampAiVolume(mergedSettings.aiVolume, AI_VOLUME_DEFAULT),
           activePersonaId:
             typeof mergedSettings.activePersonaId === 'string'
@@ -4671,7 +4789,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
     try {
       const pool = getPool();
-      const [memRes, sumRes] = await Promise.all([
+      const [memRes, sumRes, arcRes] = await Promise.all([
         pool.query<{
           content: string;
           items_json: unknown;
@@ -4711,6 +4829,14 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
            LIMIT 50`,
           [auth.userId, personaId]
         ),
+        pool.query<PersonaTodayArcRow>(
+          `SELECT persona_id, beats_json, waking_day_started_at, last_activity_at,
+                  last_summarized_message_id, last_summarized_created_at, updated_at
+           FROM persona_today_arc
+           WHERE user_id = $1 AND persona_id = $2
+           LIMIT 1`,
+          [auth.userId, personaId]
+        ),
       ]);
 
       const memRow = memRes.rows[0];
@@ -4736,6 +4862,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           updatedAt: updatedAtIso,
         },
         summaries: sumRes.rows.map(mapCallSummaryRow),
+        todayArc: mapTodayArcRow(arcRes.rows[0], personaId),
       });
     } catch {
       res.status(500).json({ error: 'Failed to load persona memory.' });
@@ -5125,6 +5252,530 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     }
   );
 
+  // ---- Today's Arc (Waking-Day Rolling Timeline; works on is_locked personas like Maya) ----
+
+  router.delete(
+    '/personas/:id/today-arc/beats/:beatId',
+    async (req: RequestWithAuth, res: Response) => {
+      const auth = requireAuthedDbUser(req, res);
+      if (!auth) return;
+
+      const personaId = String(req.params.id ?? '').trim().slice(0, 120);
+      const beatId = String(req.params.beatId ?? '').trim().slice(0, 64);
+      if (!personaId || !beatId) {
+        res.status(400).json({ error: 'Invalid persona or beat ID.' });
+        return;
+      }
+
+      const lockKey = `${auth.userId}::${personaId}`;
+      bumpTodayArcMutationEpoch(lockKey);
+
+      try {
+        const pool = getPool();
+        const existingRes = await pool.query<PersonaTodayArcRow>(
+          `SELECT persona_id, beats_json, waking_day_started_at, last_activity_at,
+                  last_summarized_message_id, last_summarized_created_at, updated_at
+           FROM persona_today_arc
+           WHERE user_id = $1 AND persona_id = $2
+           LIMIT 1`,
+          [auth.userId, personaId]
+        );
+        const current = mapTodayArcRow(existingRes.rows[0], personaId);
+        const nextBeats = current.beats.filter((beat) => beat.id !== beatId);
+        const nextWakingStart = nextBeats.length > 0 ? nextBeats[0].startedAt : null;
+
+        // Preserve high-water mark so deleting a beat never causes those turns to re-generate.
+        const savedRes = await pool.query<PersonaTodayArcRow>(
+          `INSERT INTO persona_today_arc (
+             user_id, persona_id, beats_json, waking_day_started_at, last_activity_at,
+             last_summarized_message_id, last_summarized_created_at, updated_at
+           )
+           VALUES ($1, $2, $3::jsonb, $4::timestamptz, $5::timestamptz, $6, $7::timestamptz, NOW())
+           ON CONFLICT (user_id, persona_id) DO UPDATE SET
+             beats_json = EXCLUDED.beats_json,
+             waking_day_started_at = EXCLUDED.waking_day_started_at,
+             updated_at = NOW()
+           RETURNING persona_id, beats_json, waking_day_started_at, last_activity_at,
+                     last_summarized_message_id, last_summarized_created_at, updated_at`,
+          [
+            auth.userId,
+            personaId,
+            JSON.stringify(nextBeats),
+            nextWakingStart,
+            current.lastActivityAt,
+            current.lastSummarizedMessageId,
+            current.lastSummarizedCreatedAt,
+          ]
+        );
+
+        res.json({
+          ok: true,
+          todayArc: mapTodayArcRow(savedRes.rows[0], personaId),
+        });
+      } catch {
+        res.status(500).json({ error: "Failed to delete Today's Arc beat." });
+      }
+    }
+  );
+
+  router.delete('/personas/:id/today-arc', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    const personaId = String(req.params.id ?? '').trim().slice(0, 120);
+    if (!personaId) {
+      res.status(400).json({ error: 'Invalid persona ID.' });
+      return;
+    }
+
+    const lockKey = `${auth.userId}::${personaId}`;
+    bumpTodayArcMutationEpoch(lockKey);
+
+    try {
+      const pool = getPool();
+      const ownerCheck = await pool.query<{ id: string }>(
+        'SELECT id FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1',
+        [auth.userId, personaId]
+      );
+      if (ownerCheck.rows.length === 0) {
+        res.status(404).json({ error: 'Persona not found.' });
+        return;
+      }
+
+      // Advance high-water mark to NOW() so Clear Today starts clean from this moment
+      // and never immediately re-summarizes earlier turns from this morning.
+      const savedRes = await pool.query<PersonaTodayArcRow>(
+        `INSERT INTO persona_today_arc (
+           user_id, persona_id, beats_json, waking_day_started_at, last_activity_at,
+           last_summarized_message_id, last_summarized_created_at, updated_at
+         )
+         VALUES ($1, $2, '[]'::jsonb, NULL, NULL, NULL, NOW(), NOW())
+         ON CONFLICT (user_id, persona_id) DO UPDATE SET
+           beats_json = '[]'::jsonb,
+           waking_day_started_at = NULL,
+           last_activity_at = NULL,
+           last_summarized_message_id = NULL,
+           last_summarized_created_at = NOW(),
+           updated_at = NOW()
+         RETURNING persona_id, beats_json, waking_day_started_at, last_activity_at,
+                   last_summarized_message_id, last_summarized_created_at, updated_at`,
+        [auth.userId, personaId]
+      );
+
+      res.json({
+        ok: true,
+        todayArc: mapTodayArcRow(savedRes.rows[0], personaId),
+      });
+    } catch {
+      res.status(500).json({ error: "Failed to clear Today's Arc." });
+    }
+  });
+
+  router.post(
+    '/personas/:id/today-arc/checkpoint',
+    async (req: RequestWithAuth, res: Response) => {
+      const dbEnabled = isDbConfigured();
+      if (dbEnabled && !isDbConnected()) {
+        res.status(503).json({ error: 'Database persistence is currently unavailable.' });
+        return;
+      }
+      if (dbEnabled && !req.authUser?.id) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+
+      const personaId = String(req.params.id ?? '').trim().slice(0, 120);
+      if (!personaId) {
+        res.status(400).json({ error: 'Invalid persona ID.' });
+        return;
+      }
+
+      const userId = req.authUser?.id ?? null;
+      const lockKey = `${userId ?? 'local'}::${personaId}`;
+      if (inFlightTodayArcCheckpoints.has(lockKey)) {
+        res.status(409).json({
+          error: "Today's Arc checkpoint is already running for this persona.",
+          code: 'already_checkpointing',
+        });
+        return;
+      }
+
+      const body =
+        req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const trigger: TodayArcCheckpointTrigger =
+        body.trigger === 'mid_call' ? 'mid_call' : 'call_end';
+      const isMidCall = body.isMidCall === true || trigger === 'mid_call';
+      const callStartedAtIso = sanitizeCreatedAtInput(body.callStartedAt);
+      const clientCustomApiKey =
+        typeof body.customApiKey === 'string' ? body.customApiKey.trim().slice(0, 256) : '';
+      const rawTimeZone = typeof body.timeZone === 'string' ? body.timeZone.trim().slice(0, 80) : '';
+
+      inFlightTodayArcCheckpoints.add(lockKey);
+      const startResetEpoch = resetEpochByKey.get(lockKey) ?? 0;
+      const startMutationEpoch = todayArcMutationEpochByKey.get(lockKey) ?? 0;
+      const checkpointStartMs = Date.now();
+
+      try {
+        let personaName =
+          typeof body.personaName === 'string' && body.personaName.trim()
+            ? body.personaName.trim().slice(0, 60)
+            : 'Persona';
+        let memoryEnabled =
+          typeof body.memoryEnabled === 'boolean' ? body.memoryEnabled : true;
+        let todayArcEnabled =
+          typeof body.todayArcEnabled === 'boolean' ? body.todayArcEnabled : true;
+        let currentArc: PersonaTodayArcState = sanitizeTodayArcState(
+          body.existingTodayArc,
+          personaId
+        );
+        let safeTimeZone = isValidIanaTimeZone(rawTimeZone) ? rawTimeZone : undefined;
+        let candidateRows: TodayArcMessageRow[] = [];
+
+        if (dbEnabled && userId) {
+          const pool = getPool();
+          const [personaRes, memRes, arcRes, settingsRes, resolvedTz] = await Promise.all([
+            pool.query<{ id: string; name: string }>(
+              'SELECT id, name FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1',
+              [userId, personaId]
+            ),
+            pool.query<{ memory_enabled: boolean }>(
+              'SELECT memory_enabled FROM persona_memory WHERE user_id = $1 AND persona_id = $2 LIMIT 1',
+              [userId, personaId]
+            ),
+            pool.query<PersonaTodayArcRow>(
+              `SELECT persona_id, beats_json, waking_day_started_at, last_activity_at,
+                      last_summarized_message_id, last_summarized_created_at, updated_at
+               FROM persona_today_arc
+               WHERE user_id = $1 AND persona_id = $2
+               LIMIT 1`,
+              [userId, personaId]
+            ),
+            pool.query<{ settings_json: Record<string, unknown> | null }>(
+              'SELECT settings_json FROM user_settings WHERE user_id = $1 LIMIT 1',
+              [userId]
+            ),
+            resolveSafePostgresTimeZone(pool, rawTimeZone),
+          ]);
+
+          const personaRow = personaRes.rows[0];
+          if (!personaRow) {
+            res.status(404).json({ error: 'Persona not found.' });
+            return;
+          }
+          personaName = personaRow.name;
+          memoryEnabled = memRes.rows[0] ? memRes.rows[0].memory_enabled !== false : true;
+          const rawUserSettings = settingsRes.rows[0]?.settings_json;
+          todayArcEnabled =
+            rawUserSettings && typeof rawUserSettings.todayArcEnabled === 'boolean'
+              ? rawUserSettings.todayArcEnabled
+              : true;
+          currentArc = mapTodayArcRow(arcRes.rows[0], personaId);
+          safeTimeZone = resolvedTz;
+
+          if (!memoryEnabled) {
+            res.json({ skipped: true, reason: 'memory_disabled', todayArc: currentArc });
+            return;
+          }
+          if (!todayArcEnabled) {
+            res.json({ skipped: true, reason: 'today_arc_disabled', todayArc: currentArc });
+            return;
+          }
+
+          // When no high-water mark exists yet (first-ever checkpoint on an existing persona),
+          // bound the scan strictly to this session/window (<= 12h) so past days are never backfilled.
+          const nowMs = Date.now();
+          const twelveHoursAgoIso = new Date(nowMs - 12 * 60 * 60 * 1000).toISOString();
+          const fiveHoursAgoIso = new Date(nowMs - 5 * 60 * 60 * 1000).toISOString();
+          const fallbackWindowStartIso =
+            callStartedAtIso && Date.parse(callStartedAtIso) >= Date.parse(twelveHoursAgoIso)
+              ? callStartedAtIso
+              : fiveHoursAgoIso;
+
+          const msgRes = currentArc.lastSummarizedCreatedAt && currentArc.lastSummarizedMessageId
+            ? await pool.query<{ id: string; role: string; text: string; created_at: Date | string }>(
+                `SELECT id, role, text, created_at
+                 FROM messages
+                 WHERE user_id = $1
+                   AND persona_id = $2
+                   AND role IN ('user', 'model')
+                   AND COALESCE(meta_json->>'kind', 'message') <> 'divider'
+                   AND meta_json->'cameoSpeaker' IS NULL
+                   AND (created_at, id) > ($3::timestamptz, $4::text)
+                 ORDER BY created_at ASC, id ASC
+                 LIMIT $5`,
+                [
+                  userId,
+                  personaId,
+                  currentArc.lastSummarizedCreatedAt,
+                  currentArc.lastSummarizedMessageId,
+                  TODAY_ARC_MAX_CHECKPOINT_FETCH_ROWS,
+                ]
+              )
+            : await pool.query<{ id: string; role: string; text: string; created_at: Date | string }>(
+                `SELECT id, role, text, created_at
+                 FROM messages
+                 WHERE user_id = $1
+                   AND persona_id = $2
+                   AND role IN ('user', 'model')
+                   AND COALESCE(meta_json->>'kind', 'message') <> 'divider'
+                   AND meta_json->'cameoSpeaker' IS NULL
+                   AND created_at > $3::timestamptz
+                 ORDER BY created_at ASC, id ASC
+                 LIMIT $4`,
+                [
+                  userId,
+                  personaId,
+                  currentArc.lastSummarizedCreatedAt ?? fallbackWindowStartIso,
+                  TODAY_ARC_MAX_CHECKPOINT_FETCH_ROWS,
+                ]
+              );
+
+          candidateRows = msgRes.rows
+            .map((row) => ({
+              id: row.id,
+              speaker: (row.role === 'user' ? 'user' : 'model') as 'user' | 'model',
+              text: typeof row.text === 'string' ? row.text.replace(/\s+/g, ' ').trim().slice(0, 600) : '',
+              createdAt: toIsoOrNull(row.created_at) ?? new Date().toISOString(),
+            }))
+            .filter((row) => row.text.length > 0);
+        } else {
+          if (!memoryEnabled) {
+            res.json({ skipped: true, reason: 'memory_disabled', todayArc: currentArc });
+            return;
+          }
+          if (!todayArcEnabled) {
+            res.json({ skipped: true, reason: 'today_arc_disabled', todayArc: currentArc });
+            return;
+          }
+          const rawTranscript = Array.isArray(body.transcript) ? body.transcript : [];
+          candidateRows = rawTranscript
+            .map((item, idx) => {
+              if (!item || typeof item !== 'object') return null;
+              const rec = item as Record<string, unknown>;
+              if (rec.cameoSpeaker) return null;
+              const speaker =
+                rec.speaker === 'user' || rec.role === 'user'
+                  ? 'user'
+                  : rec.speaker === 'model' || rec.role === 'model'
+                    ? 'model'
+                    : null;
+              if (!speaker) return null;
+              const text =
+                typeof rec.text === 'string' ? rec.text.replace(/\s+/g, ' ').trim().slice(0, 600) : '';
+              if (!text) return null;
+              const createdAt =
+                toIsoOrNull(rec.createdAt as string | undefined) ?? new Date().toISOString();
+              const id =
+                typeof rec.id === 'string' && rec.id.trim()
+                  ? rec.id.trim().slice(0, 140)
+                  : `local-${idx}-${Date.parse(createdAt)}`;
+              return { id, speaker, text, createdAt } satisfies TodayArcMessageRow;
+            })
+            .filter((row): row is TodayArcMessageRow => row !== null)
+            .slice(-TODAY_ARC_MAX_CHECKPOINT_FETCH_ROWS);
+        }
+
+        // Intra-batch + boundary 5h sleep-gap detection (NEVER wipes mid-call)
+        const sliced = sliceLatestWakingDayMessages(candidateRows, {
+          lastActivityAt: currentArc.lastActivityAt,
+          isInActiveCall: isMidCall,
+          callStartedAt: callStartedAtIso,
+        });
+
+        const minTurns = getTodayArcMinTurnsForTrigger(trigger);
+        if (sliced.messages.length < minTurns || !sliced.lastMessage) {
+          res.json({
+            skipped: true,
+            reason: 'below_threshold',
+            unsummarizedCount: sliced.messages.length,
+            todayArc: currentArc,
+          });
+          return;
+        }
+
+        const rawCustomApiKey =
+          clientCustomApiKey || (userId ? await getUserDecryptedApiKey(userId) : null) || '';
+        const resolver = options.getTextClient;
+        if (!resolver) {
+          res.status(500).json({ error: 'Memory distiller client is not configured.' });
+          return;
+        }
+        const { client } = resolver(rawCustomApiKey);
+        if (!client) {
+          res.status(400).json({
+            error: 'No Gemini API key configured. Open Settings to paste your Custom API Key.',
+          });
+          return;
+        }
+
+        const existingBeatsForWakingDay = sliced.shouldResetWakingDay ? [] : currentArc.beats;
+        const shouldCompactOldest = existingBeatsForWakingDay.length >= TODAY_ARC_MAX_BEATS;
+        const beatStartedAt = sliced.firstMessageAt ?? sliced.messages[0].createdAt;
+        const beatEndedAt = sliced.lastMessage.createdAt;
+        const timeRangeLabel = formatTodayArcTimeRange(beatStartedAt, beatEndedAt, safeTimeZone);
+
+        // Strictly Gemini Flash-Lite cascade (`memory_bg`), NEVER Ollama.
+        const cascadeResult = await runGeminiWithProfileCascade({
+          client,
+          profile: 'memory_bg',
+          contents: buildTodayArcUserPrompt({
+            existingBeats: existingBeatsForWakingDay,
+            newTranscript: sliced.messages.map((m) => ({ speaker: m.speaker, text: m.text })),
+            timeRangeLabel,
+            shouldCompactOldest,
+          }),
+          config: {
+            systemInstruction: buildTodayArcSystemInstruction(personaName, {
+              shouldCompactOldest,
+            }),
+            responseMimeType: 'application/json',
+            responseSchema: TODAY_ARC_CHECKPOINT_RESPONSE_SCHEMA,
+          },
+          parseResult: (response) => parseTodayArcCheckpointPayload(response.text ?? ''),
+        });
+
+        const tokenUsage = cascadeResult.usage;
+        const usedModel = cascadeResult.modelUsed;
+        if (
+          dbEnabled &&
+          userId &&
+          (tokenUsage.inputTokens > 0 ||
+            tokenUsage.outputTokens > 0 ||
+            tokenUsage.totalTokens > 0)
+        ) {
+          try {
+            const pool = getPool();
+            await pool.query(
+              `INSERT INTO ai_token_events (
+                 id, user_id, persona_id, model, operation,
+                 input_tokens, output_tokens, total_tokens, created_at
+               )
+               VALUES ($1, $2, $3, $4, 'today_arc', $5, $6, $7, NOW())`,
+              [
+                crypto.randomUUID(),
+                userId,
+                personaId,
+                usedModel,
+                tokenUsage.inputTokens,
+                tokenUsage.outputTokens,
+                tokenUsage.totalTokens,
+              ]
+            );
+          } catch (tokenLogErr) {
+            const msg = tokenLogErr instanceof Error ? tokenLogErr.message : String(tokenLogErr);
+            console.warn('[Vesper TokenLog] Failed to persist today_arc ai_token_events row:', msg);
+          }
+        }
+
+        // Guard against concurrent Clear Today / Delete Beat / Full Reset while awaiting Gemini
+        if (
+          (resetEpochByKey.get(lockKey) ?? 0) !== startResetEpoch ||
+          (todayArcMutationEpochByKey.get(lockKey) ?? 0) !== startMutationEpoch
+        ) {
+          res.json({
+            skipped: true,
+            reason: 'stale_mutation',
+          });
+          return;
+        }
+
+        const nowIso = new Date().toISOString();
+        const usedBeatIds = new Set(existingBeatsForWakingDay.map((b) => b.id));
+        const newBeat: TodayArcBeat = {
+          id: generateTodayArcBeatId(usedBeatIds, cascadeResult.value.beatSummary),
+          timeLabel: timeRangeLabel,
+          startedAt: beatStartedAt,
+          endedAt: beatEndedAt,
+          summary: cascadeResult.value.beatSummary,
+          turnCount: sliced.messages.length,
+          createdAt: nowIso,
+        };
+
+        const nextBeats = applyTodayArcCheckpointBeats(existingBeatsForWakingDay, newBeat, {
+          compactedEarlySummary: cascadeResult.value.compactedEarlySummary,
+          timeZone: safeTimeZone,
+        });
+        const nextWakingDayStartedAt =
+          sliced.shouldResetWakingDay || !currentArc.wakingDayStartedAt
+            ? (nextBeats[0]?.startedAt ?? beatStartedAt)
+            : currentArc.wakingDayStartedAt;
+
+        let savedArc: PersonaTodayArcState = {
+          personaId,
+          beats: nextBeats,
+          wakingDayStartedAt: nextWakingDayStartedAt,
+          lastActivityAt: beatEndedAt,
+          lastSummarizedMessageId: sliced.lastMessage.id,
+          lastSummarizedCreatedAt: beatEndedAt,
+          updatedAt: nowIso,
+        };
+
+        if (dbEnabled && userId) {
+          const pool = getPool();
+          const saveRes = await pool.query<PersonaTodayArcRow>(
+            `INSERT INTO persona_today_arc (
+               user_id, persona_id, beats_json, waking_day_started_at, last_activity_at,
+               last_summarized_message_id, last_summarized_created_at, updated_at
+             )
+             VALUES ($1, $2, $3::jsonb, $4::timestamptz, $5::timestamptz, $6, $7::timestamptz, NOW())
+             ON CONFLICT (user_id, persona_id) DO UPDATE SET
+               beats_json = EXCLUDED.beats_json,
+               waking_day_started_at = EXCLUDED.waking_day_started_at,
+               last_activity_at = EXCLUDED.last_activity_at,
+               last_summarized_message_id = EXCLUDED.last_summarized_message_id,
+               last_summarized_created_at = EXCLUDED.last_summarized_created_at,
+               updated_at = NOW()
+             RETURNING persona_id, beats_json, waking_day_started_at, last_activity_at,
+                       last_summarized_message_id, last_summarized_created_at, updated_at`,
+            [
+              userId,
+              personaId,
+              JSON.stringify(nextBeats),
+              nextWakingDayStartedAt,
+              beatEndedAt,
+              sliced.lastMessage.id,
+              beatEndedAt,
+            ]
+          );
+          if (saveRes.rows[0]) {
+            savedArc = mapTodayArcRow(saveRes.rows[0], personaId);
+          }
+        }
+
+        res.json({
+          skipped: false,
+          todayArc: savedArc,
+          newBeat,
+          resetWakingDay: sliced.shouldResetWakingDay,
+          model: usedModel,
+          tokenUsage,
+        });
+      } catch (err) {
+        const elapsedMs = Date.now() - checkpointStartMs;
+        if (err instanceof AiCascadeError) {
+          console.warn(
+            `[TodayArc] error persona=${personaId} trigger=${trigger} status=${err.httpStatus} attempts="${err.attemptsSummary}" elapsed=${elapsedMs}ms`
+          );
+          res.status(err.httpStatus).json({
+            error:
+              err.httpStatus === 429
+                ? "Rate limit hit (429) — Today's Arc checkpoint skipped for now."
+                : err.userMessage,
+          });
+          return;
+        }
+        console.warn(
+          `[TodayArc] error persona=${personaId} trigger=${trigger} status=500 elapsed=${elapsedMs}ms`
+        );
+        res.status(500).json({
+          error: formatHumanReadableAiError(err),
+        });
+      } finally {
+        inFlightTodayArcCheckpoints.delete(lockKey);
+      }
+    }
+  );
+
   router.post(
     '/personas/:id/memory/consolidate',
     async (req: RequestWithAuth, res: Response) => {
@@ -5158,6 +5809,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const durationSeconds =
         typeof body.durationSeconds === 'number' && Number.isFinite(body.durationSeconds)
           ? Math.max(0, Math.floor(body.durationSeconds))
+          : 0;
+      const requestedTotalTurnCount =
+        typeof body.totalTurnCount === 'number' && Number.isFinite(body.totalTurnCount)
+          ? Math.min(100_000, Math.max(0, Math.floor(body.totalTurnCount)))
           : 0;
       const startMessageId =
         typeof body.startMessageId === 'string' && body.startMessageId.trim().length > 0
@@ -5403,6 +6058,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
         const skipCallSummary = body.skipCallSummary === true;
         const nowIso = consolidationNow.toISOString();
+        const summaryTurnCount = Math.max(transcript.length, requestedTotalTurnCount);
         let savedSummary: CallSummaryEntry | null =
           !skipCallSummary && parsed.callSummary
             ? {
@@ -5411,7 +6067,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
                 mode,
                 summary: parsed.callSummary,
                 durationSeconds,
-                messageCount: transcript.length,
+                messageCount: summaryTurnCount,
                 createdAt: nowIso,
                 startMessageId,
                 startedAt: startedAtIso,
@@ -5499,7 +6155,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
                 mode,
                 savedSummary.summary,
                 durationSeconds,
-                transcript.length,
+                summaryTurnCount,
                 startMessageId,
                 startedAtIso,
               ]
@@ -5920,8 +6576,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         total_tokens: string | number;
         memory_runs: string | number;
         text_chat_runs: string | number;
+        arc_runs: string | number;
         memory_tokens: string | number;
         text_chat_tokens: string | number;
+        arc_tokens: string | number;
         text_chat_input_tokens: string | number;
         text_chat_output_tokens: string | number;
       };
@@ -6282,10 +6940,12 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
                COALESCE(SUM(GREATEST(input_tokens, 0)), 0)::bigint AS input_tokens,
                COALESCE(SUM(GREATEST(output_tokens, 0)), 0)::bigint AS output_tokens,
                COALESCE(SUM(GREATEST(total_tokens, 0)), 0)::bigint AS total_tokens,
-               COUNT(*) FILTER (WHERE operation NOT IN ('text_chat', 'audio_transcribe'))::int AS memory_runs,
+               COUNT(*) FILTER (WHERE operation NOT IN ('text_chat', 'audio_transcribe', 'today_arc'))::int AS memory_runs,
                COUNT(*) FILTER (WHERE operation = 'text_chat')::int AS text_chat_runs,
-               COALESCE(SUM(GREATEST(total_tokens, 0)) FILTER (WHERE operation NOT IN ('text_chat', 'audio_transcribe')), 0)::bigint AS memory_tokens,
+               COUNT(*) FILTER (WHERE operation = 'today_arc')::int AS arc_runs,
+               COALESCE(SUM(GREATEST(total_tokens, 0)) FILTER (WHERE operation NOT IN ('text_chat', 'audio_transcribe', 'today_arc')), 0)::bigint AS memory_tokens,
                COALESCE(SUM(GREATEST(total_tokens, 0)) FILTER (WHERE operation = 'text_chat'), 0)::bigint AS text_chat_tokens,
+               COALESCE(SUM(GREATEST(total_tokens, 0)) FILTER (WHERE operation = 'today_arc'), 0)::bigint AS arc_tokens,
                COALESCE(SUM(GREATEST(input_tokens, 0)) FILTER (WHERE operation = 'text_chat'), 0)::bigint AS text_chat_input_tokens,
                COALESCE(SUM(GREATEST(output_tokens, 0)) FILTER (WHERE operation = 'text_chat'), 0)::bigint AS text_chat_output_tokens
              FROM ai_token_events
@@ -6688,8 +7348,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       );
       const flashLiteMemoryRuns = Math.max(0, Number(tokenRow?.memory_runs) || 0);
       const flashLiteTextChatRuns = Math.max(0, Number(tokenRow?.text_chat_runs) || 0);
+      const flashLiteArcRuns = Math.max(0, Number(tokenRow?.arc_runs) || 0);
       const flashLiteMemoryTokens = Math.max(0, Number(tokenRow?.memory_tokens) || 0);
       const flashLiteTextChatTokens = Math.max(0, Number(tokenRow?.text_chat_tokens) || 0);
+      const flashLiteArcTokens = Math.max(0, Number(tokenRow?.arc_tokens) || 0);
       const flashLiteTextChatInputTokens = Math.max(
         0,
         Number(tokenRow?.text_chat_input_tokens) || 0
@@ -6867,8 +7529,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           totalTokens: flashLiteTotalTokens,
           memoryRuns: flashLiteMemoryRuns,
           textChatRuns: flashLiteTextChatRuns,
+          arcRuns: flashLiteArcRuns,
           memoryTokens: flashLiteMemoryTokens,
           textChatTokens: flashLiteTextChatTokens,
+          arcTokens: flashLiteArcTokens,
           textChatInputTokens: flashLiteTextChatInputTokens,
           textChatOutputTokens: flashLiteTextChatOutputTokens,
           byModel: aggregatedTokenModels.byModel,

@@ -12,6 +12,8 @@ import {
   sanitizeTranscriptForConsolidation,
   serializeMemoryItemsToContent,
 } from '../utils/memoryHelpers.ts';
+import type { TodayArcBeat } from '../utils/todayArc.ts';
+import { TODAY_ARC_COMPACT_OLDEST_COUNT } from '../utils/todayArc.ts';
 import type {
   CallSummaryEntry,
   ComposeMemoryInstructionInput,
@@ -197,4 +199,75 @@ ${personaBlock}
 
 RECENT CALL TRANSCRIPT (${params.transcript.length} lines):
 ${transcriptText}`;
+}
+
+export const TODAY_ARC_CHECKPOINT_RESPONSE_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  properties: {
+    beatSummary: {
+      type: Type.STRING,
+      description:
+        'Crisp 1-sentence factual chronological beat (15-35 words, <= 220 chars) summarizing what was discussed, worked on, decided, or shifted during this specific slice of today. Never hardcode any AI/persona name or legacy names like "N2"; write neutrally or use "you".',
+    },
+    compactedEarlySummary: {
+      type: Type.STRING,
+      nullable: true,
+      description:
+        'ONLY when explicitly requested to compact the oldest beats from earlier today: a single crisp 1-sentence summary (<= 220 chars) combining those oldest beats into one earlier-today milestone. Otherwise return null.',
+    },
+  },
+  required: ['beatSummary'],
+};
+
+export function buildTodayArcSystemInstruction(
+  personaName: string,
+  options: { shouldCompactOldest?: boolean } = {}
+): string {
+  const safeName = (personaName || 'this persona').trim().slice(0, 60);
+  const compactRule = options.shouldCompactOldest
+    ? `2. "compactedEarlySummary": You are also given the oldest ${TODAY_ARC_COMPACT_OLDEST_COUNT} beats from earlier today. Merge their key concrete topics/decisions into ONE crisp factual sentence (<= 220 chars) without inventing details.`
+    : `2. "compactedEarlySummary": Return null (no compaction needed right now).`;
+
+  return `You maintain a compact waking-day chronological timeline ("Today's Arc") for a live voice companion.
+Given any existing beats from earlier today and a NEW incremental slice of conversation turns, return STRICT JSON matching the schema:
+
+1. "beatSummary": Write ONE crisp, specific chronological sentence (15-35 words, strictly <= 220 characters) capturing what actually happened, was discussed, debugged, watched, or decided in this NEW slice only.
+   - Focus on concrete topics, projects, plans, or shifts in direction — skip small-talk filler and do NOT repeat earlier beats.
+   - Stay strictly faithful to the transcript; never invent facts or outcomes.
+   - NEVER hardcode the persona's own name ("${safeName}") and NEVER invent or output unrelated/legacy AI names (like "N2") — refer to the AI neutrally ("you") or omit self-name.
+   - No leading bullet characters, timestamps, or meta-commentary.
+
+${compactRule}`;
+}
+
+export function buildTodayArcUserPrompt(params: {
+  existingBeats: ReadonlyArray<TodayArcBeat>;
+  newTranscript: ReadonlyArray<MemoryTranscriptLine>;
+  timeRangeLabel: string;
+  shouldCompactOldest?: boolean;
+}): string {
+  const existingBlock =
+    params.existingBeats.length > 0
+      ? params.existingBeats
+          .map((beat, idx) => `${idx + 1}. [${beat.timeLabel}] ${beat.summary}`)
+          .join('\n')
+      : '(none yet today)';
+
+  const compactSection =
+    params.shouldCompactOldest && params.existingBeats.length >= TODAY_ARC_COMPACT_OLDEST_COUNT
+      ? `\nOLDEST ${TODAY_ARC_COMPACT_OLDEST_COUNT} BEATS TO COMPACT INTO "compactedEarlySummary":\n${params.existingBeats
+          .slice(0, TODAY_ARC_COMPACT_OLDEST_COUNT)
+          .map((beat, idx) => `${idx + 1}. [${beat.timeLabel}] ${beat.summary}`)
+          .join('\n')}\n`
+      : '';
+
+  const transcriptBlock = params.newTranscript
+    .map((line) => `${line.speaker === 'user' ? 'User' : 'AI'}: ${line.text}`)
+    .join('\n');
+
+  return `EXISTING BEATS EARLIER TODAY:
+${existingBlock}
+${compactSection}
+NEW CONVERSATION SLICE (${params.timeRangeLabel || 'just now'} · ${params.newTranscript.length} turns):
+${transcriptBlock}`;
 }

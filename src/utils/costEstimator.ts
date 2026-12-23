@@ -63,8 +63,10 @@ export interface FlashLiteUsageStats {
   totalTokens: number;
   memoryRuns?: number;
   textChatRuns?: number;
+  arcRuns?: number;
   memoryTokens?: number;
   textChatTokens?: number;
+  arcTokens?: number;
   textChatInputTokens?: number;
   textChatOutputTokens?: number;
   byModel?: ModelTokenUsageRow[];
@@ -314,8 +316,10 @@ export function aggregateFlashLiteTokenEvents(
   let totalTokens = 0;
   let memoryRuns = 0;
   let textChatRuns = 0;
+  let arcRuns = 0;
   let memoryTokens = 0;
   let textChatTokens = 0;
+  let arcTokens = 0;
   let textChatInputTokens = 0;
   let textChatOutputTokens = 0;
 
@@ -337,6 +341,9 @@ export function aggregateFlashLiteTokenEvents(
         textChatTokens += totTok;
         textChatInputTokens += inTok;
         textChatOutputTokens += outTok;
+      } else if (op === 'today_arc') {
+        arcRuns += 1;
+        arcTokens += totTok;
       } else if (op !== 'audio_transcribe') {
         memoryRuns += 1;
         memoryTokens += totTok;
@@ -352,8 +359,10 @@ export function aggregateFlashLiteTokenEvents(
     totalTokens,
     memoryRuns,
     textChatRuns,
+    arcRuns,
     memoryTokens,
     textChatTokens,
+    arcTokens,
     textChatInputTokens,
     textChatOutputTokens,
     flashLiteCost: calculateFlashLiteCost(inputTokens, outputTokens),

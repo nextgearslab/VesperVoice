@@ -22,12 +22,18 @@ import {
 } from './memoryHistory.ts';
 import type { PersonaMemorySnapshot } from './memoryHistory.ts';
 import type { StorageLike } from './settingsStorage.ts';
+import {
+  createEmptyTodayArcState,
+  sanitizeTodayArcState,
+} from './todayArc.ts';
+import type { PersonaTodayArcState } from './todayArc.ts';
 
 export const MEMORY_STORAGE_KEY = 'vesper_memory_state_v1';
 const MAX_STORED_SUMMARIES_PER_PERSONA = 50;
 
 export interface LocalPersonaMemoryBundle extends PersonaMemoryBundle {
   snapshots?: PersonaMemorySnapshot[];
+  todayArc?: PersonaTodayArcState;
 }
 
 export interface LocalMemoryStoreState {
@@ -110,9 +116,13 @@ export function loadLocalMemoryStore(storage?: StorageLike | null): LocalMemoryS
               MAX_MEMORY_SNAPSHOTS
             )
           : [];
+        const todayArc = bundle.todayArc
+          ? sanitizeTodayArcState(bundle.todayArc, personaId)
+          : createEmptyTodayArcState(personaId);
         byPersona[personaId] = {
           memory,
           summaries,
+          todayArc,
           ...(snapshots.length > 0 ? { snapshots } : {}),
         };
       }
@@ -143,13 +153,18 @@ export function getPersonaMemoryBundle(
   state: LocalMemoryStoreState,
   personaId: string
 ): LocalPersonaMemoryBundle {
-  return (
-    state.byPersona[personaId] ?? {
-      memory: createDefaultPersonaMemory(personaId),
-      summaries: [],
-      snapshots: [],
-    }
-  );
+  const existing = state.byPersona[personaId];
+  if (existing) {
+    return existing.todayArc
+      ? existing
+      : { ...existing, todayArc: createEmptyTodayArcState(personaId) };
+  }
+  return {
+    memory: createDefaultPersonaMemory(personaId),
+    summaries: [],
+    snapshots: [],
+    todayArc: createEmptyTodayArcState(personaId),
+  };
 }
 
 /**
@@ -178,6 +193,7 @@ export function resetPersonaMemoryInStore(
         },
         summaries: [],
         snapshots: [],
+        todayArc: createEmptyTodayArcState(personaId),
       },
     },
   };

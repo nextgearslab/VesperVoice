@@ -56,7 +56,7 @@ import { VisionPreviewStage } from './components/VisionPreviewStage';
 import { VoiceFxPopover } from './components/VoiceFxPopover';
 import { VoiceStage } from './components/VoiceStage';
 import { WorkspaceBootShell } from './components/WorkspaceBootShell';
-import { getCallDurationSeconds } from './utils/callDurationStore';
+import { getCallDurationSeconds, subscribeCallDuration } from './utils/callDurationStore';
 import { selectDirtyPersonasForCaptionSync } from './utils/captionSyncCache';
 
 const AdminModal = lazy(() =>
@@ -293,6 +293,8 @@ import {
 import type { UserStatsResponse } from './utils/statsHelpers';
 import {
   bulkImportToDb,
+  checkpointPersonaTodayArc,
+  clearDbTodayArc,
   cloneDbPersona,
   consolidatePersonaMemory,
   createDbCustomTemplate,
@@ -301,6 +303,7 @@ import {
   deleteDbCustomTemplate,
   deleteDbMessage,
   deleteDbPersona,
+  deleteDbTodayArcBeat,
   detectLegacyLocalData,
   exportDbPersonaMarkdown,
   fetchAiCapabilities,
@@ -342,6 +345,13 @@ import type { DbHydrationState } from './utils/workspaceBoot';
 import type { SemanticSearchStatusResponse } from './utils/semanticSearch';
 import type { AuthUser, LegacyLocalDataSummary } from './utils/syncClient';
 import { buildTurnMetricsFingerprint } from './utils/turnMetrics';
+import {
+  countUnsummarizedTodayArcTurns,
+  createEmptyTodayArcState,
+  resolveActiveTodayArc,
+  shouldTriggerTodayArcCheckpoint,
+} from './utils/todayArc';
+import type { TodayArcCheckpointTrigger } from './utils/todayArc';
 import {
   DEFAULT_USER_PROFILE,
   sanitizeUserProfileAppearance,
@@ -390,6 +400,11 @@ export default function App() {
   const [alwaysShowTelemetry, setAlwaysShowTelemetry] = useState<boolean>(
     initialSettings.alwaysShowTelemetry ?? false
   );
+  const [todayArcEnabled, setTodayArcEnabled] = useState<boolean>(
+    initialSettings.todayArcEnabled ?? true
+  );
+  const todayArcEnabledRef = useRef<boolean>(todayArcEnabled);
+  todayArcEnabledRef.current = todayArcEnabled;
   const [snowfallEnabled, setSnowfallEnabled] = useState<boolean>(
     initialSettings.snowfallEnabled ?? true
   );
@@ -581,6 +596,9 @@ export default function App() {
   }, []);
   const resetGenerationByPersonaRef = useRef<Map<string, number>>(new Map());
   const postCallConsolidationTimersRef = useRef<Map<string, number>>(new Map());
+  const todayArcInFlightIdsRef = useRef<Set<string>>(new Set());
+  const lastActiveCallDurationSecRef = useRef<number>(0);
+  const isCallActiveRef = useRef<boolean>(false);
   const callStartSnapshotRef = useRef<{
     personaId: string;
     mode: PersonaMode;
@@ -802,6 +820,7 @@ export default function App() {
         setPushToTalkEnabled(s.pushToTalkEnabled);
         setCallChimesEnabled(s.callChimesEnabled);
         setAlwaysShowTelemetry(Boolean(s.alwaysShowTelemetry));
+        setTodayArcEnabled(s.todayArcEnabled !== false);
         setAiVolume(s.aiVolume);
         if (Array.isArray(s.voiceFxPresets)) {
           const syncedPresets = saveCustomVoiceFxPresets(s.voiceFxPresets);
@@ -1127,6 +1146,9 @@ export default function App() {
         personaMemory: bundle.memory.content,
         useGlobalMemory: bundle.memory.useGlobalMemory,
         injectRecaps: bundle.memory.injectRecaps,
+        todayArcEnabled: todayArcEnabledRef.current,
+        todayArc: bundle.todayArc,
+        isInActiveCall: Boolean(isCallActiveRef.current && callPersonaIdRef.current === persona.id),
         recentSummaries: bundle.summaries,
       });
       // Local-only mode: derive read-only outbound cameo continuity on fresh starts from memory.
@@ -1156,16 +1178,23 @@ export default function App() {
         personaMemory: callMemoryBundle.memory.content,
         useGlobalMemory: callMemoryBundle.memory.useGlobalMemory,
         injectRecaps: callMemoryBundle.memory.injectRecaps,
+        todayArcEnabled,
+        todayArc: callMemoryBundle.todayArc,
+        isInActiveCall: Boolean(callPersonaId && callPersonaId === callPersona.id),
         recentSummaries: callMemoryBundle.summaries,
       }),
     [
+      callPersona.id,
       callPersona.name,
       callPersona.systemInstruction,
+      callPersonaId,
       callMemoryBundle.memory.content,
       callMemoryBundle.memory.memoryEnabled,
       callMemoryBundle.memory.useGlobalMemory,
       callMemoryBundle.memory.injectRecaps,
       callMemoryBundle.summaries,
+      callMemoryBundle.todayArc,
+      todayArcEnabled,
       memoryStore.global.content,
       memoryStore.global.profile,
     ]
@@ -1372,6 +1401,10 @@ export default function App() {
           `Living Memory is OFF for ${targetPersona.name} (stateless call)`
         );
       } else {
+        const activeArcForLog = resolveActiveTodayArc(bundle.todayArc, {
+          now: new Date(),
+          isInActiveCall: false,
+        });
         const injectionMessage = formatMemoryInjectionLog({
           memoryEnabled: bundle.memory.memoryEnabled,
           personaMemory: bundle.memory.content,
@@ -1380,12 +1413,15 @@ export default function App() {
           useGlobalMemory: bundle.memory.useGlobalMemory,
           injectRecaps: bundle.memory.injectRecaps,
           recapCount: bundle.summaries.length,
+          todayArcEnabled: todayArcEnabledRef.current,
+          todayArcBeatCount: activeArcForLog.beats.length,
         });
         if (injectionMessage) {
           targetEngine.logActivityEvent('info', injectionMessage);
         }
       }
 
+      lastActiveCallDurationSecRef.current = 0;
       callPersonaIdRef.current = targetPersona.id;
       setCallPersonaId(targetPersona.id);
       return targetEngine.startCall(targetPersona);
@@ -1465,6 +1501,7 @@ export default function App() {
         trigger: 'auto' | 'checkpoint' | 'manual';
         transcriptOverride?: MemoryTranscriptLine[];
         durationSeconds?: number;
+        totalTurnCount?: number;
         startMessageId?: string | null;
         startedAt?: string | null;
         mode?: PersonaMode;
@@ -1521,6 +1558,9 @@ export default function App() {
           transcript,
           mode: options.mode ?? persona.mode,
           durationSeconds: options.durationSeconds ?? 0,
+          ...(typeof options.totalTurnCount === 'number' && options.totalTurnCount > 0
+            ? { totalTurnCount: options.totalTurnCount }
+            : {}),
           ...(options.startMessageId ? { startMessageId: options.startMessageId } : {}),
           ...(options.startedAt ? { startedAt: options.startedAt } : {}),
           skipCallSummary: options.trigger === 'checkpoint',
@@ -1614,6 +1654,7 @@ export default function App() {
                   ...result.memory,
                 },
                 summaries: nextSummaries,
+                ...(prevBundle.todayArc ? { todayArc: prevBundle.todayArc } : {}),
                 ...(nextLocalSnapshots ? { snapshots: nextLocalSnapshots } : {}),
               },
             },
@@ -1648,6 +1689,138 @@ export default function App() {
     [authEnabled, authUser, customApiKey, dbHydrated, logActiveActivityEvent, showToast]
   );
 
+  // Track latest active call duration without triggering re-renders so post-call recaps
+  // never fall back to 1s after teardownCall() resets callDurationStore synchronously.
+  isCallActiveRef.current = isCallActive;
+  useEffect(() => {
+    return subscribeCallDuration(() => {
+      if (!isCallActiveRef.current) return;
+      const currentSec = getCallDurationSeconds();
+      if (currentSec > 0) {
+        lastActiveCallDurationSecRef.current = currentSec;
+      }
+    });
+  }, []);
+
+  const runTodayArcCheckpoint = useCallback(
+    async (
+      personaId: string,
+      options: {
+        trigger: TodayArcCheckpointTrigger;
+        callStartedAtMs?: number | null;
+        isMidCall?: boolean;
+      }
+    ): Promise<void> => {
+      if (todayArcInFlightIdsRef.current.has(personaId)) {
+        return;
+      }
+
+      const persona = personaStoreRef.current.personas.find((p) => p.id === personaId);
+      if (!persona) return;
+
+      const currentBundle = getPersonaMemoryBundle(memoryStoreRef.current, personaId);
+      const currentArc = currentBundle.todayArc ?? createEmptyTodayArcState(personaId);
+      const unsummarized = countUnsummarizedTodayArcTurns(persona.captions, {
+        lastSummarizedMessageId: currentArc.lastSummarizedMessageId,
+        lastSummarizedCreatedAt: currentArc.lastSummarizedCreatedAt,
+        callStartedAtMs: options.callStartedAtMs ?? null,
+      });
+
+      if (
+        !shouldTriggerTodayArcCheckpoint({
+          trigger: options.trigger,
+          unsummarizedTurnCount: unsummarized.count,
+          memoryEnabled: currentBundle.memory.memoryEnabled,
+          todayArcEnabled: todayArcEnabledRef.current,
+          isInFlight: false,
+        })
+      ) {
+        return;
+      }
+
+      const startResetGen = resetGenerationByPersonaRef.current.get(personaId) ?? 0;
+      todayArcInFlightIdsRef.current.add(personaId);
+
+      try {
+        const isDbMode = Boolean(authEnabled && authUser && dbHydrated);
+        if (isDbMode) {
+          // Flush any newly finalized captions for this persona before querying Postgres
+          const syncedMap = syncedMessageFingerprintsRef.current;
+          const pendingTextChatKeys = pendingTextChatMsgKeysRef.current;
+          const flushPromises: Array<Promise<unknown>> = [];
+          for (const entry of persona.captions) {
+            if (!entry.isFinal) continue;
+            if (!entry.text.trim() && !entry.imageThumbnail) continue;
+            const key = `${persona.id}::${entry.id}`;
+            if (pendingTextChatKeys.has(key)) continue;
+            const fingerprint = buildSyncedMessageFingerprint(entry);
+            if (syncedMap.get(key) !== fingerprint) {
+              syncedMap.set(key, fingerprint);
+              flushPromises.push(saveDbMessage(persona.id, entry).catch(() => {}));
+            }
+          }
+          if (flushPromises.length > 0) {
+            await Promise.allSettled(flushPromises);
+          }
+        }
+
+        const result = await checkpointPersonaTodayArc(personaId, {
+          personaName: persona.name,
+          trigger: options.trigger,
+          isMidCall: options.isMidCall === true || options.trigger === 'mid_call',
+          callStartedAt:
+            typeof options.callStartedAtMs === 'number' && Number.isFinite(options.callStartedAtMs)
+              ? new Date(options.callStartedAtMs).toISOString()
+              : null,
+          timeZone: resolveClientTimeZone(),
+          customApiKey: customApiKey.trim() || undefined,
+          ...(!isDbMode
+            ? {
+                memoryEnabled: currentBundle.memory.memoryEnabled,
+                todayArcEnabled: todayArcEnabledRef.current,
+                existingTodayArc: currentArc,
+                transcript: unsummarized.turns,
+              }
+            : {}),
+        });
+
+        if ((resetGenerationByPersonaRef.current.get(personaId) ?? 0) !== startResetGen) {
+          return;
+        }
+
+        if (!result.skipped && result.todayArc) {
+          const updatedArc = result.todayArc;
+          setMemoryStore((prev) => {
+            const prevBundle = getPersonaMemoryBundle(prev, personaId);
+            return {
+              ...prev,
+              byPersona: {
+                ...prev.byPersona,
+                [personaId]: {
+                  ...prevBundle,
+                  todayArc: updatedArc,
+                },
+              },
+            };
+          });
+          if (result.newBeat) {
+            logActiveActivityEvent(
+              'memory',
+              "Today's Arc beat saved",
+              `${result.newBeat.turnCount} turns · ${result.newBeat.timeLabel}`
+            );
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(`[Vesper TodayArc] Background checkpoint skipped for ${persona.name}:`, msg);
+      } finally {
+        todayArcInFlightIdsRef.current.delete(personaId);
+      }
+    },
+    [authEnabled, authUser, customApiKey, dbHydrated, logActiveActivityEvent]
+  );
+
   const schedulePostCallConsolidation = useCallback(
     (
       snapshot: NonNullable<typeof callStartSnapshotRef.current>
@@ -1669,7 +1842,12 @@ export default function App() {
         return;
       }
 
-      const elapsedSec = Math.max(1, Math.round(getCallDurationSeconds()));
+      const liveDurationSec = getCallDurationSeconds();
+      const wallClockSec = Math.max(1, Math.round((Date.now() - snapshot.startedAtMs) / 1000));
+      const elapsedSec = Math.max(
+        1,
+        liveDurationSec || lastActiveCallDurationSecRef.current || wallClockSec
+      );
       const existingTimer = postCallConsolidationTimersRef.current.get(snapshot.personaId);
       if (existingTimer !== undefined) {
         window.clearTimeout(existingTimer);
@@ -1714,15 +1892,24 @@ export default function App() {
             trigger: 'auto',
             transcriptOverride: newSpokenTurns,
             durationSeconds: elapsedSec,
+            totalTurnCount: callEntries.length,
             startMessageId,
             startedAt,
             mode: snapshot.mode,
           });
         }
-      }, 200);
+
+        if (todayArcEnabledRef.current) {
+          void runTodayArcCheckpoint(snapshot.personaId, {
+            trigger: 'call_end',
+            callStartedAtMs: snapshot.startedAtMs,
+            isMidCall: false,
+          });
+        }
+      }, 250);
       postCallConsolidationTimersRef.current.set(snapshot.personaId, timer);
     },
-    [runMemoryConsolidation]
+    [runMemoryConsolidation, runTodayArcCheckpoint]
   );
 
   // Track call start/end lifecycle strictly for callPersonaId: mid-call 20-turn checkpoints + post-call recap
@@ -1785,6 +1972,39 @@ export default function App() {
             });
           }
         }
+
+        // Incremental Today's Arc mid-call checkpoint (~55 unsummarized finalized turns)
+        if (
+          status === 'connected' &&
+          snapshot.personaId === resolvedCallPersona.id &&
+          !snapshot.suppressedByReset &&
+          currentResetGen === snapshot.resetGenerationAtStart &&
+          todayArcEnabledRef.current &&
+          !todayArcInFlightIdsRef.current.has(snapshot.personaId)
+        ) {
+          const arcBundle = getPersonaMemoryBundle(memoryStoreRef.current, snapshot.personaId);
+          const currentArc = arcBundle.todayArc ?? createEmptyTodayArcState(snapshot.personaId);
+          const unsummarizedArc = countUnsummarizedTodayArcTurns(resolvedCallPersona.captions, {
+            lastSummarizedMessageId: currentArc.lastSummarizedMessageId,
+            lastSummarizedCreatedAt: currentArc.lastSummarizedCreatedAt,
+            callStartedAtMs: snapshot.startedAtMs,
+          });
+          if (
+            shouldTriggerTodayArcCheckpoint({
+              trigger: 'mid_call',
+              unsummarizedTurnCount: unsummarizedArc.count,
+              memoryEnabled: arcBundle.memory.memoryEnabled,
+              todayArcEnabled: todayArcEnabledRef.current,
+              isInFlight: false,
+            })
+          ) {
+            void runTodayArcCheckpoint(snapshot.personaId, {
+              trigger: 'mid_call',
+              callStartedAtMs: snapshot.startedAtMs,
+              isMidCall: true,
+            });
+          }
+        }
       }
       return;
     }
@@ -1799,6 +2019,7 @@ export default function App() {
     resolvedCallPersona.id,
     resolvedCallPersona.mode,
     runMemoryConsolidation,
+    runTodayArcCheckpoint,
     schedulePostCallConsolidation,
     status,
   ]);
@@ -2001,6 +2222,95 @@ export default function App() {
       mode: activePersona.mode,
     });
   }, [activePersona.id, activePersona.mode, runMemoryConsolidation]);
+
+  const handleDeleteTodayArcBeat = useCallback(
+    async (beatId: string) => {
+      const personaId = activePersona.id;
+      if (authEnabled && authUser && dbHydrated) {
+        const res = await deleteDbTodayArcBeat(personaId, beatId);
+        setMemoryStore((prev) => {
+          const prevBundle = getPersonaMemoryBundle(prev, personaId);
+          return {
+            ...prev,
+            byPersona: {
+              ...prev.byPersona,
+              [personaId]: {
+                ...prevBundle,
+                todayArc: res.todayArc,
+              },
+            },
+          };
+        });
+        return;
+      }
+
+      setMemoryStore((prev) => {
+        const prevBundle = getPersonaMemoryBundle(prev, personaId);
+        const currentArc = prevBundle.todayArc ?? createEmptyTodayArcState(personaId);
+        const nextBeats = currentArc.beats.filter((b) => b.id !== beatId);
+        return {
+          ...prev,
+          byPersona: {
+            ...prev.byPersona,
+            [personaId]: {
+              ...prevBundle,
+              todayArc: {
+                ...currentArc,
+                beats: nextBeats,
+                wakingDayStartedAt: nextBeats.length > 0 ? nextBeats[0].startedAt : null,
+                updatedAt: new Date().toISOString(),
+              },
+            },
+          },
+        };
+      });
+    },
+    [activePersona.id, authEnabled, authUser, dbHydrated]
+  );
+
+  const handleClearTodayArc = useCallback(async () => {
+    const personaId = activePersona.id;
+    if (authEnabled && authUser && dbHydrated) {
+      const res = await clearDbTodayArc(personaId);
+      setMemoryStore((prev) => {
+        const prevBundle = getPersonaMemoryBundle(prev, personaId);
+        return {
+          ...prev,
+          byPersona: {
+            ...prev.byPersona,
+            [personaId]: {
+              ...prevBundle,
+              todayArc: res.todayArc,
+            },
+          },
+        };
+      });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    setMemoryStore((prev) => {
+      const prevBundle = getPersonaMemoryBundle(prev, personaId);
+      return {
+        ...prev,
+        byPersona: {
+          ...prev.byPersona,
+          [personaId]: {
+            ...prevBundle,
+            todayArc: {
+              personaId,
+              beats: [],
+              wakingDayStartedAt: null,
+              lastActivityAt: null,
+              lastSummarizedMessageId: null,
+              lastSummarizedCreatedAt: nowIso,
+              updatedAt: nowIso,
+            },
+          },
+        },
+      };
+    });
+  }, [activePersona.id, authEnabled, authUser, dbHydrated]);
 
   const handleRestorePersonaMemorySnapshot = useCallback(
     async (snapshotId: string) => {
@@ -2261,6 +2571,7 @@ export default function App() {
       pushToTalkEnabled?: boolean;
       callChimesEnabled?: boolean;
       alwaysShowTelemetry?: boolean;
+      todayArcEnabled?: boolean;
       snowfallEnabled?: boolean;
       muteKeepaliveEnabled?: boolean;
       aiVolume?: number;
@@ -2277,6 +2588,7 @@ export default function App() {
         pushToTalkEnabled: patch.pushToTalkEnabled ?? pushToTalkEnabled,
         callChimesEnabled: patch.callChimesEnabled ?? callChimesEnabled,
         alwaysShowTelemetry: patch.alwaysShowTelemetry ?? alwaysShowTelemetry,
+        todayArcEnabled: patch.todayArcEnabled ?? todayArcEnabled,
         snowfallEnabled: patch.snowfallEnabled ?? snowfallEnabled,
         muteKeepaliveEnabled: patch.muteKeepaliveEnabled ?? muteKeepaliveEnabled,
         aiVolume: patch.aiVolume ?? aiVolume,
@@ -2298,6 +2610,7 @@ export default function App() {
           patch.pushToTalkEnabled !== undefined ||
           patch.callChimesEnabled !== undefined ||
           patch.alwaysShowTelemetry !== undefined ||
+          patch.todayArcEnabled !== undefined ||
           patch.aiVolume !== undefined ||
           hasProfilePatch ||
           (patch.customApiKey !== undefined && patch.customApiKey.trim().length > 0);
@@ -2309,6 +2622,7 @@ export default function App() {
               pushToTalkEnabled: saved.pushToTalkEnabled,
               callChimesEnabled: saved.callChimesEnabled,
               alwaysShowTelemetry: saved.alwaysShowTelemetry,
+              todayArcEnabled: saved.todayArcEnabled,
               aiVolume: saved.aiVolume,
               ...(hasProfilePatch
                 ? {
@@ -2356,6 +2670,7 @@ export default function App() {
       activePersona.systemInstruction,
       aiVolume,
       alwaysShowTelemetry,
+      todayArcEnabled,
       authEnabled,
       authUser,
       callChimesEnabled,
@@ -2370,6 +2685,15 @@ export default function App() {
       userProfile,
       pushToast,
     ]
+  );
+
+  const handleToggleTodayArcEnabled = useCallback(
+    (enabled: boolean) => {
+      setTodayArcEnabled(enabled);
+      todayArcEnabledRef.current = enabled;
+      persistPrefs({ todayArcEnabled: enabled });
+    },
+    [persistPrefs]
   );
 
   const exitHistoricalJumpView = useCallback(() => {
@@ -3913,6 +4237,7 @@ export default function App() {
       pushToTalkEnabled?: boolean;
       callChimesEnabled?: boolean;
       alwaysShowTelemetry?: boolean;
+      todayArcEnabled?: boolean;
       snowfallEnabled?: boolean;
       muteKeepaliveEnabled?: boolean;
     }) => {
@@ -4417,6 +4742,8 @@ export default function App() {
                         memoryEnabled: currentRoomBundle.memory.memoryEnabled,
                         useGlobalMemory: currentRoomBundle.memory.useGlobalMemory,
                         injectRecaps: currentRoomBundle.memory.injectRecaps,
+                        todayArcEnabled: todayArcEnabledRef.current,
+                        todayArc: currentRoomBundle.todayArc ?? null,
                         globalMemory: currentMemState.global.content,
                         aboutYouProfile: currentMemState.global.profile,
                         personaMemory: currentRoomBundle.memory.content,
@@ -4425,6 +4752,7 @@ export default function App() {
                           .map((s) => ({
                             summary: s.summary,
                             createdAt: s.createdAt,
+                            startedAt: s.startedAt ?? null,
                           })),
                       },
                     }
@@ -7334,6 +7662,8 @@ export default function App() {
             globalMemory={memoryStore.global}
             personaMemory={activeMemoryBundle.memory}
             summaries={activeMemoryBundle.summaries}
+            todayArc={activeMemoryBundle.todayArc}
+            todayArcEnabled={todayArcEnabled}
             snapshots={
               isSyncedDbMode
                 ? (memoryHistoryByPersona[activePersona.id] ?? [])
@@ -7350,6 +7680,9 @@ export default function App() {
             onSavePersonaMemory={handleSavePersonaMemory}
             onSaveGlobalMemory={handleSaveGlobalMemory}
             onDeleteSummary={handleDeleteCallSummary}
+            onToggleTodayArcEnabled={handleToggleTodayArcEnabled}
+            onDeleteTodayArcBeat={handleDeleteTodayArcBeat}
+            onClearTodayArc={handleClearTodayArc}
             onConsolidateNow={handleConsolidateNow}
             onRestoreSnapshot={handleRestorePersonaMemorySnapshot}
             onJumpToCallStart={(personaId, startMessageId) => {

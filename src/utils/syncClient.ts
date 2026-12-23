@@ -12,6 +12,12 @@ import type {
   PersonaMemoryState,
 } from './memoryHelpers';
 import type { PersonaMemorySnapshot } from './memoryHistory';
+import type {
+  PersonaTodayArcState,
+  TodayArcBeat,
+  TodayArcCheckpointTrigger,
+  TodayArcMessageRow,
+} from './todayArc';
 import type { PersonaAvatarIconId } from './personaAvatar';
 import {
   createStarterPersonas,
@@ -87,6 +93,7 @@ export interface SyncedUserSettings {
   pushToTalkEnabled: boolean;
   callChimesEnabled: boolean;
   alwaysShowTelemetry?: boolean;
+  todayArcEnabled?: boolean;
   aiVolume: number;
   activePersonaId: string | null;
   userAvatarType?: UserAvatarType;
@@ -803,10 +810,12 @@ export interface TextChatRequest {
     memoryEnabled: boolean;
     useGlobalMemory: boolean;
     injectRecaps: boolean;
+    todayArcEnabled?: boolean;
+    todayArc?: PersonaTodayArcState | null;
     globalMemory: string;
     aboutYouProfile?: AboutYouProfile;
     personaMemory: string;
-    recentSummaries?: Array<{ summary: string; createdAt?: string | null }>;
+    recentSummaries?: Array<{ summary: string; createdAt?: string | null; startedAt?: string | null }>;
   };
 }
 
@@ -904,6 +913,7 @@ export interface ResetPersonaResponse {
   scope: PersonaResetScope;
   memory?: PersonaMemoryState;
   summaries?: CallSummaryEntry[];
+  todayArc?: PersonaTodayArcState;
 }
 
 export async function resetDbPersona(
@@ -1124,6 +1134,82 @@ export async function deleteDbCallSummary(personaId: string, summaryId: string):
   );
 }
 
+export interface TodayArcCheckpointRequest {
+  personaName: string;
+  trigger: TodayArcCheckpointTrigger;
+  isMidCall?: boolean;
+  callStartedAt?: string | null;
+  timeZone?: string;
+  customApiKey?: string;
+  /** Local-only fallback fields (ignored by server in DB mode). */
+  memoryEnabled?: boolean;
+  todayArcEnabled?: boolean;
+  existingTodayArc?: PersonaTodayArcState;
+  transcript?: TodayArcMessageRow[];
+}
+
+export interface TodayArcCheckpointResponse {
+  skipped: boolean;
+  reason?: string;
+  unsummarizedCount?: number;
+  todayArc?: PersonaTodayArcState;
+  newBeat?: TodayArcBeat;
+  resetWakingDay?: boolean;
+  model?: string;
+  tokenUsage?: {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+  };
+}
+
+export async function checkpointPersonaTodayArc(
+  personaId: string,
+  payload: TodayArcCheckpointRequest
+): Promise<TodayArcCheckpointResponse> {
+  return apiJson<TodayArcCheckpointResponse>(
+    `/api/personas/${encodeURIComponent(personaId)}/today-arc/checkpoint`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        personaName: payload.personaName,
+        trigger: payload.trigger,
+        ...(payload.isMidCall !== undefined ? { isMidCall: payload.isMidCall } : {}),
+        ...(payload.callStartedAt ? { callStartedAt: payload.callStartedAt } : {}),
+        ...(payload.timeZone ? { timeZone: payload.timeZone } : {}),
+        ...(payload.customApiKey?.trim() ? { customApiKey: payload.customApiKey.trim() } : {}),
+        ...(payload.memoryEnabled !== undefined ? { memoryEnabled: payload.memoryEnabled } : {}),
+        ...(payload.todayArcEnabled !== undefined
+          ? { todayArcEnabled: payload.todayArcEnabled }
+          : {}),
+        ...(payload.existingTodayArc !== undefined
+          ? { existingTodayArc: payload.existingTodayArc }
+          : {}),
+        ...(payload.transcript !== undefined ? { transcript: payload.transcript } : {}),
+      }),
+    }
+  );
+}
+
+export async function deleteDbTodayArcBeat(
+  personaId: string,
+  beatId: string
+): Promise<{ ok: boolean; todayArc: PersonaTodayArcState }> {
+  return apiJson<{ ok: boolean; todayArc: PersonaTodayArcState }>(
+    `/api/personas/${encodeURIComponent(personaId)}/today-arc/beats/${encodeURIComponent(beatId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export async function clearDbTodayArc(
+  personaId: string
+): Promise<{ ok: boolean; todayArc: PersonaTodayArcState }> {
+  return apiJson<{ ok: boolean; todayArc: PersonaTodayArcState }>(
+    `/api/personas/${encodeURIComponent(personaId)}/today-arc`,
+    { method: 'DELETE' }
+  );
+}
+
 export interface PersonaMemoryHistoryResponse {
   snapshots: PersonaMemorySnapshot[];
 }
@@ -1160,6 +1246,7 @@ export interface ConsolidateMemoryRequest {
   transcript: MemoryTranscriptLine[];
   mode: PersonaMode;
   durationSeconds?: number;
+  totalTurnCount?: number;
   startMessageId?: string | null;
   startedAt?: string | null;
   customApiKey?: string;
@@ -1212,6 +1299,9 @@ export async function consolidatePersonaMemory(
         transcript: textOnlyTranscript,
         mode: payload.mode,
         durationSeconds: payload.durationSeconds ?? 0,
+        ...(typeof payload.totalTurnCount === 'number' && payload.totalTurnCount > 0
+          ? { totalTurnCount: Math.floor(payload.totalTurnCount) }
+          : {}),
         ...(payload.startMessageId?.trim() ? { startMessageId: payload.startMessageId.trim() } : {}),
         ...(payload.startedAt?.trim() ? { startedAt: payload.startedAt.trim() } : {}),
         ...(payload.customApiKey?.trim() ? { customApiKey: payload.customApiKey.trim() } : {}),

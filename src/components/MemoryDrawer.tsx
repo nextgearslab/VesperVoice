@@ -73,6 +73,11 @@ import {
   MAX_MEMORY_SNAPSHOTS,
 } from '../utils/memoryHistory';
 import type { PersonaMemorySnapshot } from '../utils/memoryHistory';
+import {
+  createEmptyTodayArcState,
+  resolveActiveTodayArc,
+} from '../utils/todayArc';
+import type { PersonaTodayArcState } from '../utils/todayArc';
 import type { Persona } from '../utils/personaStorage';
 
 type MemoryTab = 'persona' | 'global' | 'summaries';
@@ -101,6 +106,8 @@ interface MemoryDrawerProps {
   globalMemory: GlobalMemoryState;
   personaMemory: PersonaMemoryState;
   summaries: CallSummaryEntry[];
+  todayArc?: PersonaTodayArcState;
+  todayArcEnabled?: boolean;
   snapshots?: PersonaMemorySnapshot[];
   isLoadingHistory?: boolean;
   isActivePersonaInCall?: boolean;
@@ -123,6 +130,9 @@ interface MemoryDrawerProps {
     profile?: AboutYouProfile;
   }) => Promise<void>;
   onDeleteSummary: (summaryId: string) => Promise<void>;
+  onToggleTodayArcEnabled?: (enabled: boolean) => Promise<void> | void;
+  onDeleteTodayArcBeat?: (beatId: string) => Promise<void>;
+  onClearTodayArc?: () => Promise<void>;
   onConsolidateNow: () => Promise<void>;
   onRestoreSnapshot?: (snapshotId: string) => Promise<void>;
   onJumpToCallStart?: (personaId: string, startMessageId: string) => Promise<void> | void;
@@ -162,6 +172,8 @@ export function MemoryDrawer({
   globalMemory,
   personaMemory,
   summaries,
+  todayArc,
+  todayArcEnabled = true,
   snapshots = [],
   isLoadingHistory = false,
   isActivePersonaInCall = false,
@@ -174,6 +186,9 @@ export function MemoryDrawer({
   onSavePersonaMemory,
   onSaveGlobalMemory,
   onDeleteSummary,
+  onToggleTodayArcEnabled,
+  onDeleteTodayArcBeat,
+  onClearTodayArc,
   onConsolidateNow,
   onRestoreSnapshot,
   onJumpToCallStart,
@@ -200,6 +215,9 @@ export function MemoryDrawer({
   const [savedGlobalFlash, setSavedGlobalFlash] = useState(false);
   const [profileFeedback, setProfileFeedback] = useState<string | null>(null);
   const [deletingSummaryId, setDeletingSummaryId] = useState<string | null>(null);
+  const [deletingArcBeatId, setDeletingArcBeatId] = useState<string | null>(null);
+  const [confirmClearTodayArc, setConfirmClearTodayArc] = useState(false);
+  const [clearingTodayArc, setClearingTodayArc] = useState(false);
   const [inlineError, setInlineError] = useState<string | null>(null);
   const [inlineNotice, setInlineNotice] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -239,6 +257,7 @@ export function MemoryDrawer({
     setExpandedSnapshotIds({});
     setPreviewSnapshotIds({});
     setConfirmRestoreId(null);
+    setConfirmClearTodayArc(false);
     setEditingTarget(null);
     setEditingDraft('');
     setEditingHint(null);
@@ -276,6 +295,14 @@ export function MemoryDrawer({
   }, [confirmRestoreId]);
 
   useEffect(() => {
+    if (!confirmClearTodayArc) return;
+    const timer = window.setTimeout(() => {
+      setConfirmClearTodayArc(false);
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [confirmClearTodayArc]);
+
+  useEffect(() => {
     setGlobalDraft(globalMemory.content);
     setProfileDraft(sanitizeAboutYouProfile(globalMemory.profile));
   }, [globalMemory.content, globalMemory.profile, globalMemory.updatedAt]);
@@ -293,6 +320,7 @@ export function MemoryDrawer({
       setExpandedSnapshotIds({});
       setPreviewSnapshotIds({});
       setConfirmRestoreId(null);
+      setConfirmClearTodayArc(false);
       setEditingTarget(null);
       setEditingDraft('');
       setEditingHint(null);
@@ -352,6 +380,27 @@ export function MemoryDrawer({
       }),
     [personaItems, searchQuery, effectiveFilterMode, effectiveSortMode]
   );
+  const effectiveTodayArc = useMemo(
+    () => todayArc ?? createEmptyTodayArcState(persona.id),
+    [todayArc, persona.id]
+  );
+  const activeTodayArc = useMemo(
+    () =>
+      resolveActiveTodayArc(effectiveTodayArc, {
+        now: new Date(),
+        isInActiveCall: isActivePersonaInCall,
+      }),
+    [effectiveTodayArc, isActivePersonaInCall]
+  );
+  const filteredTodayArcBeats = useMemo(() => {
+    const needle = searchQuery.trim().toLowerCase();
+    if (!needle) return activeTodayArc.beats;
+    return activeTodayArc.beats.filter(
+      (beat) =>
+        beat.summary.toLowerCase().includes(needle) ||
+        beat.timeLabel.toLowerCase().includes(needle)
+    );
+  }, [activeTodayArc.beats, searchQuery]);
   const injectionPreview = useMemo(
     () =>
       buildMemoryInjectionPreview({
@@ -363,6 +412,9 @@ export function MemoryDrawer({
         personaMemory: personaMemory.content,
         useGlobalMemory: personaMemory.useGlobalMemory,
         injectRecaps: personaMemory.injectRecaps,
+        todayArcEnabled,
+        todayArc: effectiveTodayArc,
+        isInActiveCall: isActivePersonaInCall,
         recentSummaries: summaries,
       }),
     [
@@ -370,6 +422,9 @@ export function MemoryDrawer({
       personaMemory.content,
       personaMemory.useGlobalMemory,
       personaMemory.injectRecaps,
+      todayArcEnabled,
+      effectiveTodayArc,
+      isActivePersonaInCall,
       globalMemory.content,
       globalMemory.profile,
       summaries,
@@ -441,7 +496,9 @@ export function MemoryDrawer({
         ? `${filteredGlobalItems.length} of ${globalItems.length}${
             matchedAboutYouFields.length > 0 ? ' + Profile' : ''
           }`
-        : `${filteredSummaries.length} of ${summaries.length}`;
+        : `${filteredSummaries.length + filteredTodayArcBeats.length} of ${
+            summaries.length + activeTodayArc.beats.length
+          }`;
 
   const handleClearSearch = () => {
     setSearchQuery('');
@@ -768,6 +825,48 @@ export function MemoryDrawer({
     }
   };
 
+  const handleToggleTodayArcClick = async () => {
+    if (!memoryEnabled || !onToggleTodayArcEnabled) return;
+    setInlineError(null);
+    try {
+      await onToggleTodayArcEnabled(!todayArcEnabled);
+    } catch (err) {
+      setInlineError(err instanceof Error ? err.message : "Failed to update Today's Arc preference.");
+    }
+  };
+
+  const handleDeleteTodayArcBeatClick = async (beatId: string) => {
+    if (!onDeleteTodayArcBeat) return;
+    setDeletingArcBeatId(beatId);
+    setInlineError(null);
+    try {
+      await onDeleteTodayArcBeat(beatId);
+    } catch (err) {
+      setInlineError(err instanceof Error ? err.message : "Could not delete Today's Arc beat.");
+    } finally {
+      setDeletingArcBeatId(null);
+    }
+  };
+
+  const handleClearTodayArcClick = async () => {
+    if (!onClearTodayArc) return;
+    if (!confirmClearTodayArc) {
+      setConfirmClearTodayArc(true);
+      return;
+    }
+    setConfirmClearTodayArc(false);
+    setClearingTodayArc(true);
+    setInlineError(null);
+    try {
+      await onClearTodayArc();
+      flashNotice("Cleared Today's Arc for this persona.");
+    } catch (err) {
+      setInlineError(err instanceof Error ? err.message : "Could not clear Today's Arc.");
+    } finally {
+      setClearingTodayArc(false);
+    }
+  };
+
   const handleTogglePersonaHistory = () => {
     setInlineError(null);
     setConfirmRestoreId(null);
@@ -881,6 +980,16 @@ export function MemoryDrawer({
                   }
                 >
                   Global {memoryEnabled && personaMemory.useGlobalMemory ? 'ON' : 'OFF'}
+                </span>
+                <span aria-hidden="true" className="text-white/20">
+                  ·
+                </span>
+                <span
+                  className={
+                    memoryEnabled && todayArcEnabled ? 'text-[#7BF2A4]' : 'text-[#949BA4]'
+                  }
+                >
+                  Arc {memoryEnabled && todayArcEnabled ? 'ON' : 'OFF'}
                 </span>
                 <span aria-hidden="true" className="text-white/20">
                   ·
@@ -1920,7 +2029,11 @@ export function MemoryDrawer({
                       </p>
                       <p className="mt-0.5 font-mono text-[10px] leading-snug tabular-nums text-[#80848E]">
                         {injectionPreview.memoryEnabled
-                          ? `Persona ${injectionPreview.personaWords}w · Global ${injectionPreview.globalWords}w · ${injectionPreview.recapCount} ${injectionPreview.recapCount === 1 ? 'recap' : 'recaps'}`
+                          ? `Persona ${injectionPreview.personaWords}w · Global ${injectionPreview.globalWords}w${
+                              injectionPreview.todayArcBeatCount > 0
+                                ? ` · Arc ${injectionPreview.todayArcWords}w (${injectionPreview.todayArcBeatCount})`
+                                : ''
+                            } · ${injectionPreview.recapCount} ${injectionPreview.recapCount === 1 ? 'recap' : 'recaps'}`
                           : 'Memory: Off (persona prompt & local clock only)'}
                       </p>
                     </div>
@@ -2632,7 +2745,178 @@ export function MemoryDrawer({
               </div>
             </div>
           ) : (
-            <div role="tabpanel" className="space-y-3">
+            <div role="tabpanel" className="space-y-3.5">
+              {/* Today's Arc (Waking-Day Rolling Timeline) */}
+              <section
+                aria-label="Today's Arc"
+                data-testid="today-arc-section"
+                className="space-y-2.5 rounded-xl border border-hairline bg-[#131417] p-3.5"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <h3 className="text-xs font-semibold text-[#F2F3F5]">Today&apos;s Arc</h3>
+                      <span
+                        data-testid="today-arc-beat-count"
+                        className="rounded-full bg-elevated-2 px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums text-[#DBDEE1]"
+                      >
+                        {activeTodayArc.beats.length}{' '}
+                        {activeTodayArc.beats.length === 1 ? 'beat' : 'beats'}
+                      </span>
+                      <span className="rounded-full border border-hairline bg-canvas px-1.5 py-0.5 text-[10px] leading-none text-[#8B909A]">
+                        Resets after 5h idle
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] leading-snug text-[#80848E]">
+                      {!memoryEnabled
+                        ? `Memory: Off for ${persona.name} — Today's Arc is paused.`
+                        : todayArcEnabled
+                          ? 'Waking-day timeline injected quietly at Start Call & Text DM. Builds automatically during long calls.'
+                          : "Paused — enable to keep a rolling timeline across today's calls."}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    role="switch"
+                    disabled={!memoryEnabled || !onToggleTodayArcEnabled}
+                    aria-checked={memoryEnabled && todayArcEnabled}
+                    aria-label="Enable Today's Arc"
+                    data-testid="toggle-today-arc-enabled"
+                    onClick={() => void handleToggleTodayArcClick()}
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
+                      memoryEnabled && todayArcEnabled ? 'bg-[#23A55A]' : 'bg-white/[0.12]'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                        memoryEnabled && todayArcEnabled ? 'translate-x-6' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {activeTodayArc.beats.length > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline/70 pt-2">
+                    <span className="font-mono text-[10px] text-[#80848E]">
+                      {memoryEnabled && todayArcEnabled
+                        ? `Injected · ~${Math.ceil(
+                            injectionPreview.todayArcLines.join('\n').length / 4
+                          )} tok`
+                        : 'Saved only (not injected)'}
+                    </span>
+
+                    {onClearTodayArc && (
+                      <div className="flex flex-wrap items-center gap-1">
+                        {confirmClearTodayArc ? (
+                          <>
+                            <button
+                              type="button"
+                              data-testid="confirm-clear-today-arc"
+                              disabled={clearingTodayArc}
+                              onClick={() => void handleClearTodayArcClick()}
+                              className="inline-flex h-6 items-center gap-1 rounded-md border border-[#DA373C]/60 bg-[#2E1A1C] px-2 text-[11px] font-semibold text-[#F8B4B7] transition-colors hover:bg-[#3B2023] disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                            >
+                              {clearingTodayArc ? (
+                                <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <Trash2 className="h-3 w-3" aria-hidden="true" />
+                              )}
+                              <span>Clear Today?</span>
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="Cancel clear Today's Arc"
+                              onClick={() => setConfirmClearTodayArc(false)}
+                              className="flex h-6 w-6 items-center justify-center rounded-md border border-hairline bg-elevated text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                            >
+                              <X className="h-3 w-3" aria-hidden="true" />
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            data-testid="clear-today-arc"
+                            disabled={clearingTodayArc}
+                            onClick={() => void handleClearTodayArcClick()}
+                            className="inline-flex h-6 items-center gap-1 rounded-md border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#B5BAC1] transition-colors hover:border-[#DA373C]/45 hover:bg-[#2E1A1C] hover:text-[#F8B4B7] disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                          >
+                            <Trash2 className="h-3 w-3" aria-hidden="true" />
+                            <span>Clear Today</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {activeTodayArc.beats.length === 0 ? (
+                  <div
+                    data-testid="today-arc-empty"
+                    className="rounded-lg border border-dashed border-hairline bg-canvas/70 px-3 py-3 text-[11px] leading-relaxed text-[#80848E]"
+                  >
+                    No waking-day beats yet. Checkpoints save automatically every ~55 turns mid-call
+                    or at call end (8+ turns).
+                  </div>
+                ) : isFiltering && filteredTodayArcBeats.length === 0 ? (
+                  <p className="rounded-lg border border-dashed border-hairline bg-canvas/60 px-3 py-2 text-[11px] text-[#80848E]">
+                    No beats in Today&apos;s Arc match &ldquo;{trimmedSearch}&rdquo;.
+                  </p>
+                ) : (
+                  <ul className="space-y-1.5" data-testid="today-arc-beats-list">
+                    {filteredTodayArcBeats.map((beat) => (
+                      <li
+                        key={beat.id}
+                        data-testid={`today-arc-beat-${beat.id}`}
+                        className="group flex items-start justify-between gap-2 rounded-lg border border-hairline bg-canvas/80 px-2.5 py-2 text-xs leading-relaxed text-[#E3E5E8]"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[10px] leading-none text-[#8B909A]">
+                            <span className="font-mono font-medium tabular-nums text-[#B4BDFF]">
+                              {renderHighlightedText(beat.timeLabel, trimmedSearch)}
+                            </span>
+                            {beat.turnCount > 0 && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono tabular-nums">
+                                  {beat.turnCount} turns
+                                </span>
+                              </>
+                            )}
+                            {beat.compacted && (
+                              <span className="rounded bg-[#5865F2]/18 px-1.5 py-0.5 text-[9px] font-medium text-[#C5CCFF]">
+                                Compacted
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-1 break-words text-xs leading-relaxed text-[#DBDEE1]">
+                            {renderHighlightedText(beat.summary, trimmedSearch)}
+                          </p>
+                        </div>
+
+                        {onDeleteTodayArcBeat && (
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteTodayArcBeatClick(beat.id)}
+                            disabled={deletingArcBeatId === beat.id}
+                            aria-label={`Delete Today's Arc beat: ${beat.summary}`}
+                            title="Remove this beat"
+                            data-testid={`delete-today-arc-beat-${beat.id}`}
+                            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[#6D717A] transition-colors hover:bg-[#2E1A1C] hover:text-[#F2797D] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                          >
+                            {deletingArcBeatId === beat.id ? (
+                              <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <Trash2 className="h-3 w-3" aria-hidden="true" />
+                            )}
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+
               <div className="flex items-center justify-between gap-3 rounded-xl border border-hairline bg-[#131417] px-3.5 py-2.5">
                 <p className="text-xs leading-relaxed text-[#949BA4]">
                   {!memoryEnabled ? (

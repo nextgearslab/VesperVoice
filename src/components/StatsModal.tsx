@@ -858,10 +858,15 @@ export function StatsModal({
                         <div className="mt-0.5 font-semibold text-[#F2F3F5]">
                           {flashLiteUsage.runs.toLocaleString()}
                         </div>
-                        {(flashLiteUsage.textChatRuns ?? 0) > 0 && (
+                        {((flashLiteUsage.textChatRuns ?? 0) > 0 || (flashLiteUsage.arcRuns ?? 0) > 0) && (
                           <div className="mt-0.5 text-[9px] text-[#80848E]">
-                            {(flashLiteUsage.memoryRuns ?? 0).toLocaleString()} mem ·{' '}
-                            {(flashLiteUsage.textChatRuns ?? 0).toLocaleString()} DM
+                            {(flashLiteUsage.memoryRuns ?? 0).toLocaleString()} mem
+                            {(flashLiteUsage.arcRuns ?? 0) > 0
+                              ? ` · ${(flashLiteUsage.arcRuns ?? 0).toLocaleString()} arc`
+                              : ''}
+                            {(flashLiteUsage.textChatRuns ?? 0) > 0
+                              ? ` · ${(flashLiteUsage.textChatRuns ?? 0).toLocaleString()} DM`
+                              : ''}
                           </div>
                         )}
                       </div>
@@ -896,7 +901,9 @@ export function StatsModal({
                               ? 'DM'
                               : row.operation === 'audio_transcribe'
                                 ? 'mic'
-                                : 'mem';
+                                : row.operation === 'today_arc'
+                                  ? 'arc'
+                                  : 'mem';
                           return (
                             <div
                               key={`${row.model}:${row.operation}`}

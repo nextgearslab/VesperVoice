@@ -181,6 +181,19 @@ CREATE TABLE IF NOT EXISTS call_summaries (
 CREATE INDEX IF NOT EXISTS idx_call_summaries_user_persona_created
   ON call_summaries(user_id, persona_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS persona_today_arc (
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  persona_id TEXT NOT NULL,
+  beats_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  waking_day_started_at TIMESTAMPTZ NULL,
+  last_activity_at TIMESTAMPTZ NULL,
+  last_summarized_message_id TEXT NULL,
+  last_summarized_created_at TIMESTAMPTZ NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, persona_id),
+  FOREIGN KEY (user_id, persona_id) REFERENCES personas(user_id, id) ON DELETE CASCADE
+);
+
 ALTER TABLE personas ADD COLUMN IF NOT EXISTS avatar_icon TEXT NULL;
 ALTER TABLE personas ADD COLUMN IF NOT EXISTS avatar_image_url TEXT NULL;
 ALTER TABLE personas ADD COLUMN IF NOT EXISTS group_name TEXT NULL;
