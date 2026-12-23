@@ -72,6 +72,16 @@ import {
 } from '../utils/costEstimator.ts';
 import type { CallSummaryEntry, MemoryItem } from '../utils/memoryHelpers.ts';
 import {
+  buildBackupFilename,
+  buildFullBackupPayload,
+  buildSingleChatBackupPayload,
+} from '../utils/backupTransfer.ts';
+import type {
+  BuildFullBackupOptions,
+  ExportedPersonaMemory,
+} from '../utils/backupTransfer.ts';
+import {
+  normalizeCallSummaryEntry,
   countWords,
   DEFAULT_MAX_INJECTED_SUMMARIES,
   getLatestSavedMessageTimestamp,
@@ -139,6 +149,7 @@ import {
 } from '../utils/personaTemplateStorage.ts';
 import type { CustomPersonaTemplate } from '../utils/personaTemplateStorage.ts';
 import type { PinnedMessageEntry } from '../utils/pinnedMessages.ts';
+import { sanitizePinnedMessageEntry } from '../utils/pinnedMessages.ts';
 import {
   buildContentDispositionAttachment,
   formatPersonaMarkdownExport,
@@ -716,6 +727,7 @@ function mapMessageRowToCaption(row: MessageRow): CaptionEntry {
     isFinal: true,
     ...(meta.interrupted === true ? { interrupted: true } : {}),
     ...(meta.grounded === true ? { grounded: true } : {}),
+    ...(row.has_image === true || Boolean(row.image_data_url) ? { hasImage: true } : {}),
     ...(row.image_data_url ? { imageThumbnail: row.image_data_url } : {}),
     ...(linkPreview ? { linkPreview } : {}),
     ...(inputMode ? { inputMode } : {}),
@@ -726,6 +738,19 @@ function mapMessageRowToCaption(row: MessageRow): CaptionEntry {
     ...(turnMetrics ? { turnMetrics } : {}),
     kind,
   };
+}
+
+function toDeterministicUuid(rawId: string, namespaceSeed: string): string {
+  const trimmed = rawId.trim();
+  if (UUID_PATTERN.test(trimmed)) {
+    return trimmed.toLowerCase();
+  }
+  const digest = crypto.createHash('sha256').update(namespaceSeed).digest();
+  // Format first 16 bytes into RFC 4122 v4/v5-shaped UUID
+  digest[6] = (digest[6] & 0x0f) | 0x40;
+  digest[8] = (digest[8] & 0x3f) | 0x80;
+  const hex = digest.subarray(0, 16).toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
 function sanitizeSyncedSettingsPatch(raw: unknown): Record<string, unknown> {
@@ -2960,8 +2985,13 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         name: string;
         voice_name: string;
         mode: string;
+        system_instruction: string;
+        group_name: string | null;
+        sidebar_note: string | null;
+        thinking_level: string | null;
+        voice_fx: unknown | null;
       }>(
-        `SELECT id, name, voice_name, mode
+        `SELECT id, name, voice_name, mode, system_instruction, group_name, sidebar_note, thinking_level, voice_fx
          FROM personas
          WHERE user_id = $1 AND id = $2
          LIMIT 1`,
@@ -2973,7 +3003,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         return;
       }
 
-      const [memRes, globalRes, pinsRes, summariesRes, messagesRes] = await Promise.all([
+      const [memRes, globalRes, arcRes, pinsRes, summariesRes, messagesRes] = await Promise.all([
         pool.query<{
           content: string;
           items_json: unknown;
@@ -2997,6 +3027,14 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
               [auth.userId]
             )
           : Promise.resolve({ rows: [] as Array<{ content: string; profile_json: Record<string, unknown> | null }> }),
+        pool.query<PersonaTodayArcRow>(
+          `SELECT persona_id, beats_json, waking_day_started_at, last_activity_at,
+                  last_summarized_message_id, last_summarized_created_at, updated_at
+           FROM persona_today_arc
+           WHERE user_id = $1 AND persona_id = $2
+           LIMIT 1`,
+          [auth.userId, personaId]
+        ),
         pool.query<PinnedMessageRow>(
           `SELECT
              pm.message_id,
@@ -3097,6 +3135,11 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           name: personaRow.name,
           voiceName: isValidVoiceName(personaRow.voice_name) ? personaRow.voice_name : 'Aoede',
           mode: personaRow.mode === 'duplex' ? 'duplex' : 'live',
+          systemInstruction: personaRow.system_instruction,
+          groupName: normalizePersonaGroupName(personaRow.group_name),
+          sidebarNote: normalizePersonaSidebarNote(personaRow.sidebar_note),
+          thinkingLevel: toNullablePersonaThinkingLevel(personaRow.thinking_level),
+          voiceFx: toNullableVoiceFx(personaRow.voice_fx),
         },
         exportedAt,
         timeZone,
@@ -3109,6 +3152,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           items: resolvedItems,
           updatedAt: memUpdatedIso,
         },
+        todayArc: mapTodayArcRow(arcRes.rows[0], personaId),
         pinnedMessages: pinsRes.rows.map(mapPinnedMessageRow),
         callSummaries: summariesRes.rows.map(mapCallSummaryRow),
         messages: exportMessages,
@@ -4549,7 +4593,285 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     }
   });
 
-  // ---- 1-Click Bulk Import (Merges/Upserts personas & messages cleanly; NEVER imports raw API keys) ----
+  // ---- Full-Fidelity JSON Backup Export (Uncapped Postgres history + memory + recaps + Today's Arc + pins; NEVER exports API keys) ----
+
+  router.get('/backup/export', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    const rawScope = String(req.query.scope ?? 'all').trim().toLowerCase();
+    const scope: 'all' | 'single' = rawScope === 'single' ? 'single' : 'all';
+    const requestedPersonaId =
+      typeof req.query.personaId === 'string' ? req.query.personaId.trim().slice(0, 120) : '';
+
+    if (scope === 'single' && !requestedPersonaId) {
+      res.status(400).json({ error: 'personaId is required for a single-persona backup.' });
+      return;
+    }
+
+    try {
+      const pool = getPool();
+      const personasRes =
+        scope === 'single'
+          ? await pool.query<PersonaRow>(
+              `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, thinking_level, voice_fx, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
+               FROM personas
+               WHERE user_id = $1 AND id = $2
+               LIMIT 1`,
+              [auth.userId, requestedPersonaId]
+            )
+          : await pool.query<PersonaRow>(
+              `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, thinking_level, voice_fx, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
+               FROM personas
+               WHERE user_id = $1
+               ORDER BY pinned DESC, GREATEST(COALESCE(last_message_at, created_at), created_at) DESC, updated_at DESC, sort_order ASC, created_at ASC`,
+              [auth.userId]
+            );
+
+      if (personasRes.rows.length === 0) {
+        res.status(404).json({
+          error: scope === 'single' ? 'Persona not found.' : 'No personas found to export.',
+        });
+        return;
+      }
+
+      const personaFilterParams =
+        scope === 'single' ? [auth.userId, requestedPersonaId] : [auth.userId];
+      const personaFilterSql = scope === 'single' ? 'AND persona_id = $2' : '';
+      const pmFilterSql = scope === 'single' ? 'AND pm.persona_id = $2' : '';
+
+      const [messagesRes, memRes, summariesRes, arcRes, pinsRes, globalRes, settingsRes] =
+        await Promise.all([
+          pool.query<MessageRow>(
+            `SELECT id, persona_id, role, text, image_data_url, input_mode, has_image, meta_json, turn_metrics, created_at
+             FROM messages
+             WHERE user_id = $1 ${personaFilterSql}
+             ORDER BY created_at ASC, id ASC`,
+            personaFilterParams
+          ),
+          pool.query<{
+            persona_id: string;
+            content: string;
+            items_json: unknown;
+            memory_enabled: boolean;
+            auto_update: boolean;
+            use_global_memory: boolean;
+            inject_recaps: boolean;
+            updated_at: Date | string | null;
+          }>(
+            `SELECT persona_id, content, items_json, memory_enabled, auto_update, use_global_memory, inject_recaps, updated_at
+             FROM persona_memory
+             WHERE user_id = $1 ${personaFilterSql}`,
+            personaFilterParams
+          ),
+          pool.query<CallSummaryRow>(
+            `SELECT id, persona_id, mode, summary, duration_seconds, message_count, start_message_id, started_at, created_at
+             FROM call_summaries
+             WHERE user_id = $1 ${personaFilterSql}
+             ORDER BY created_at DESC`,
+            personaFilterParams
+          ),
+          pool.query<PersonaTodayArcRow>(
+            `SELECT persona_id, beats_json, waking_day_started_at, last_activity_at,
+                    last_summarized_message_id, last_summarized_created_at, updated_at
+             FROM persona_today_arc
+             WHERE user_id = $1 ${personaFilterSql}`,
+            personaFilterParams
+          ),
+          pool.query<PinnedMessageRow & { persona_id: string }>(
+            `SELECT
+               pm.persona_id,
+               pm.message_id,
+               pm.pinned_at,
+               m.role,
+               m.text,
+               (m.has_image OR m.image_data_url IS NOT NULL) AS has_image,
+               m.created_at
+             FROM pinned_messages pm
+             INNER JOIN messages m
+               ON m.user_id = pm.user_id
+              AND m.persona_id = pm.persona_id
+              AND m.id = pm.message_id
+             WHERE pm.user_id = $1
+               ${pmFilterSql}
+               AND m.role IN ('user', 'model')
+               AND COALESCE(m.meta_json->>'kind', 'message') <> 'divider'
+             ORDER BY pm.pinned_at DESC, pm.message_id DESC`,
+            personaFilterParams
+          ),
+          scope === 'all'
+            ? pool.query<{
+                content: string;
+                profile_json: Record<string, unknown> | null;
+                updated_at: Date | string | null;
+              }>(
+                `SELECT content, profile_json, updated_at
+                 FROM user_global_memory
+                 WHERE user_id = $1
+                 LIMIT 1`,
+                [auth.userId]
+              )
+            : Promise.resolve({
+                rows: [] as Array<{
+                  content: string;
+                  profile_json: Record<string, unknown> | null;
+                  updated_at: Date | string | null;
+                }>,
+              }),
+          scope === 'all'
+            ? pool.query<{ active_persona_id: string | null }>(
+                `SELECT settings_json->>'activePersonaId' AS active_persona_id
+                 FROM user_settings
+                 WHERE user_id = $1
+                 LIMIT 1`,
+                [auth.userId]
+              )
+            : Promise.resolve({ rows: [] as Array<{ active_persona_id: string | null }> }),
+        ]);
+
+      const captionsByPersona = new Map<string, CaptionEntry[]>();
+      for (const row of messagesRes.rows) {
+        const list = captionsByPersona.get(row.persona_id) ?? [];
+        list.push(mapMessageRowToCaption(row));
+        captionsByPersona.set(row.persona_id, list);
+      }
+
+      const memoryByPersona: NonNullable<BuildFullBackupOptions['memoryByPersona']> = {};
+      for (const row of memRes.rows) {
+        const updatedAtIso = toIsoOrNull(row.updated_at);
+        const resolvedItems = resolveMemoryItems(row.items_json, row.content, updatedAtIso);
+        const syncedContent =
+          resolvedItems.length > 0
+            ? serializeMemoryItemsToContent(resolvedItems, MAX_PERSONA_MEMORY_CHARS)
+            : row.content ?? '';
+        const mem: ExportedPersonaMemory = {
+          content: syncedContent,
+          items: resolvedItems,
+          memoryEnabled: row.memory_enabled !== false,
+          autoUpdate: Boolean(row.auto_update),
+          useGlobalMemory: Boolean(row.use_global_memory),
+          injectRecaps: Boolean(row.inject_recaps),
+          updatedAt: updatedAtIso,
+        };
+        memoryByPersona[row.persona_id] = {
+          ...(memoryByPersona[row.persona_id] ?? {}),
+          memory: mem,
+        };
+      }
+
+      for (const row of summariesRes.rows) {
+        const entry = mapCallSummaryRow(row);
+        const current = memoryByPersona[row.persona_id] ?? {};
+        const list = current.callSummaries ? [...current.callSummaries] : [];
+        list.push(entry);
+        memoryByPersona[row.persona_id] = {
+          ...current,
+          callSummaries: list,
+        };
+      }
+
+      for (const row of arcRes.rows) {
+        const current = memoryByPersona[row.persona_id] ?? {};
+        memoryByPersona[row.persona_id] = {
+          ...current,
+          todayArc: mapTodayArcRow(row, row.persona_id),
+        };
+      }
+
+      const pinsByPersona: Record<string, PinnedMessageEntry[]> = {};
+      for (const row of pinsRes.rows) {
+        const list = pinsByPersona[row.persona_id] ?? [];
+        list.push(mapPinnedMessageRow(row));
+        pinsByPersona[row.persona_id] = list;
+      }
+
+      const mapPersonaRow = (p: PersonaRow) => {
+        const avatarIcon = sanitizeAvatarIcon(p.avatar_icon);
+        const avatarImageUrl = sanitizeAvatarImageUrl(p.avatar_image_url);
+        const groupName = normalizePersonaGroupName(p.group_name);
+        const sidebarNote = normalizePersonaSidebarNote(p.sidebar_note);
+        const vibePrompt = normalizePersonaVibePrompt(p.vibe_prompt);
+        const thinkingLevel = toNullablePersonaThinkingLevel(p.thinking_level);
+        const voiceFx = toNullableVoiceFx(p.voice_fx);
+        const captions = captionsByPersona.get(p.id) ?? [];
+        return {
+          id: p.id,
+          name: p.name,
+          avatarColor: p.avatar_color,
+          ...(avatarIcon ? { avatarIcon } : {}),
+          ...(avatarImageUrl ? { avatarImageUrl } : {}),
+          ...(groupName ? { groupName } : {}),
+          ...(sidebarNote ? { sidebarNote } : {}),
+          ...(vibePrompt ? { vibePrompt } : {}),
+          isLocked: Boolean(p.is_locked),
+          ...(thinkingLevel ? { thinkingLevel } : {}),
+          ...(voiceFx ? { voiceFx } : {}),
+          voiceName: isValidVoiceName(p.voice_name) ? p.voice_name : ('Aoede' as const),
+          mode: p.mode === 'duplex' ? ('duplex' as const) : ('live' as const),
+          systemInstruction: p.system_instruction,
+          captions,
+          resumptionHandle: null,
+          pinned: Boolean(p.pinned),
+          createdAt: toIsoOrNull(p.created_at),
+          updatedAt: toIsoOrNull(p.updated_at),
+          sortOrder: p.sort_order,
+        };
+      };
+
+      const exportedAt = new Date();
+      let payloadJson: string;
+      let filename: string;
+
+      if (scope === 'single') {
+        const persona = mapPersonaRow(personasRes.rows[0]);
+        const bundle = memoryByPersona[persona.id];
+        const payload = buildSingleChatBackupPayload(persona, exportedAt, {
+          memory: bundle?.memory ?? null,
+          callSummaries: bundle?.callSummaries ?? null,
+          todayArc: bundle?.todayArc ?? null,
+          pinnedMessages: pinsByPersona[persona.id] ?? null,
+        });
+        payloadJson = JSON.stringify(payload, null, 2);
+        filename = buildBackupFilename('single', persona.name, exportedAt);
+      } else {
+        const personas = personasRes.rows.map(mapPersonaRow);
+        const savedActiveId = settingsRes.rows[0]?.active_persona_id;
+        const activePersonaId =
+          savedActiveId && personas.some((p) => p.id === savedActiveId)
+            ? savedActiveId
+            : personas[0].id;
+        const globalRow = globalRes.rows[0];
+        const globalMemory = globalRow
+          ? {
+              content: sanitizeMemoryText(globalRow.content, MAX_GLOBAL_MEMORY_CHARS),
+              profile: sanitizeAboutYouProfile(globalRow.profile_json),
+              updatedAt: toIsoOrNull(globalRow.updated_at),
+            }
+          : null;
+        const payload = buildFullBackupPayload(
+          { personas, activePersonaId },
+          exportedAt,
+          {
+            memoryByPersona,
+            globalMemory,
+            pinsByPersona,
+          }
+        );
+        payloadJson = JSON.stringify(payload, null, 2);
+        filename = buildBackupFilename('full', undefined, exportedAt);
+      }
+
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', buildContentDispositionAttachment(filename, '.json'));
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.status(200).send(payloadJson);
+    } catch {
+      res.status(500).json({ error: 'Failed to export backup.' });
+    }
+  });
+
+  // ---- 1-Click Bulk Import (Merges/Upserts personas, full messages, memory, recaps, Today's Arc, pins & global memory; NEVER imports raw API keys) ----
 
   router.post('/import', async (req: RequestWithAuth, res: Response) => {
     const auth = requireAuthedDbUser(req, res);
@@ -4569,12 +4891,23 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
       let importedPersonas = 0;
       let importedMessages = 0;
+      let importedMemories = 0;
+      let importedSummaries = 0;
+      let importedTodayArcs = 0;
+      let importedPins = 0;
+      let importedGlobalMemory = false;
       const createdAtById: Record<string, string> = {};
+
+      const MESSAGE_BATCH_SIZE = 200;
 
       for (let i = 0; i < rawPersonas.length; i += 1) {
         const rawPersona = rawPersonas[i];
         const cleanPersona = sanitizePersonaInput(rawPersona, i);
         if (!cleanPersona) continue;
+        const rawPersonaObj =
+          rawPersona && typeof rawPersona === 'object'
+            ? (rawPersona as Record<string, unknown>)
+            : {};
 
         // created_at and existing is_locked are preserved on conflict (never overwritten by re-imports)
         const upsertRes = await client.query<{ created_at: Date | string }>(
@@ -4624,18 +4957,48 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         }
         importedPersonas += 1;
 
-        const rawCaptions =
-          rawPersona && typeof rawPersona === 'object' && Array.isArray((rawPersona as Record<string, unknown>).captions)
-            ? ((rawPersona as Record<string, unknown>).captions as unknown[])
-            : [];
-
+        const rawCaptions = Array.isArray(rawPersonaObj.captions) ? rawPersonaObj.captions : [];
+        // Deduplicate by message id (last-wins) so multi-row INSERT ON CONFLICT never collides within one batch
+        const dedupedMessages = new Map<
+          string,
+          NonNullable<ReturnType<typeof sanitizeMessageInput>>
+        >();
         for (let j = 0; j < rawCaptions.length; j += 1) {
           const cleanMsg = sanitizeMessageInput(rawCaptions[j], j);
           if (!cleanMsg) continue;
+          dedupedMessages.set(cleanMsg.id, cleanMsg);
+        }
+        const messageBatchList = Array.from(dedupedMessages.values());
+
+        for (let start = 0; start < messageBatchList.length; start += MESSAGE_BATCH_SIZE) {
+          const chunk = messageBatchList.slice(start, start + MESSAGE_BATCH_SIZE);
+          const placeholders: string[] = [];
+          const params: unknown[] = [];
+          for (let k = 0; k < chunk.length; k += 1) {
+            const msg = chunk[k];
+            const base = k * 12;
+            placeholders.push(
+              `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7}, $${base + 8}, $${base + 9}, $${base + 10}::jsonb, $${base + 11}::jsonb, $${base + 12})`
+            );
+            params.push(
+              msg.id,
+              cleanPersona.id,
+              auth.userId,
+              msg.role,
+              msg.text,
+              msg.imageDataUrl,
+              msg.inputMode,
+              msg.hasImage,
+              msg.attachmentCount,
+              JSON.stringify(msg.metaJson),
+              msg.turnMetrics ? JSON.stringify(msg.turnMetrics) : null,
+              msg.createdAtDate
+            );
+          }
 
           await client.query(
             `INSERT INTO messages (id, persona_id, user_id, role, text, image_data_url, input_mode, has_image, attachment_count, meta_json, turn_metrics, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12)
+             VALUES ${placeholders.join(', ')}
              ON CONFLICT (user_id, persona_id, id) DO UPDATE SET
                text = EXCLUDED.text,
                image_data_url = COALESCE(EXCLUDED.image_data_url, messages.image_data_url),
@@ -4644,22 +5007,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
                attachment_count = GREATEST(messages.attachment_count, EXCLUDED.attachment_count),
                meta_json = EXCLUDED.meta_json,
                turn_metrics = COALESCE(EXCLUDED.turn_metrics, messages.turn_metrics)`,
-            [
-              cleanMsg.id,
-              cleanPersona.id,
-              auth.userId,
-              cleanMsg.role,
-              cleanMsg.text,
-              cleanMsg.imageDataUrl,
-              cleanMsg.inputMode,
-              cleanMsg.hasImage,
-              cleanMsg.attachmentCount,
-              JSON.stringify(cleanMsg.metaJson),
-              cleanMsg.turnMetrics ? JSON.stringify(cleanMsg.turnMetrics) : null,
-              cleanMsg.createdAtDate,
-            ]
+            params
           );
-          importedMessages += 1;
+          importedMessages += chunk.length;
         }
 
         await client.query(
@@ -4672,6 +5022,168 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
            WHERE user_id = $1 AND id = $2`,
           [auth.userId, cleanPersona.id]
         );
+
+        // Optional v2 Persona Memory
+        if (
+          rawPersonaObj.memory &&
+          typeof rawPersonaObj.memory === 'object' &&
+          !Array.isArray(rawPersonaObj.memory)
+        ) {
+          const memObj = rawPersonaObj.memory as Record<string, unknown>;
+          const updatedIso = toIsoOrNull(
+            typeof memObj.updatedAt === 'string' ? memObj.updatedAt : null
+          );
+          const rawContent = sanitizeMemoryText(memObj.content, MAX_PERSONA_MEMORY_CHARS);
+          const resolvedItems = resolveMemoryItems(memObj.items, rawContent, updatedIso);
+          const syncedContent =
+            resolvedItems.length > 0
+              ? serializeMemoryItemsToContent(resolvedItems, MAX_PERSONA_MEMORY_CHARS)
+              : rawContent;
+          await client.query(
+            `INSERT INTO persona_memory (
+               user_id, persona_id, content, items_json,
+               memory_enabled, auto_update, use_global_memory, inject_recaps, updated_at
+             )
+             VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, COALESCE($9::timestamptz, NOW()))
+             ON CONFLICT (user_id, persona_id) DO UPDATE SET
+               content = EXCLUDED.content,
+               items_json = EXCLUDED.items_json,
+               memory_enabled = EXCLUDED.memory_enabled,
+               auto_update = EXCLUDED.auto_update,
+               use_global_memory = EXCLUDED.use_global_memory,
+               inject_recaps = EXCLUDED.inject_recaps,
+               updated_at = EXCLUDED.updated_at`,
+            [
+              auth.userId,
+              cleanPersona.id,
+              syncedContent,
+              JSON.stringify(resolvedItems),
+              typeof memObj.memoryEnabled === 'boolean' ? memObj.memoryEnabled : true,
+              typeof memObj.autoUpdate === 'boolean' ? memObj.autoUpdate : true,
+              typeof memObj.useGlobalMemory === 'boolean' ? memObj.useGlobalMemory : true,
+              typeof memObj.injectRecaps === 'boolean' ? memObj.injectRecaps : false,
+              updatedIso,
+            ]
+          );
+          importedMemories += 1;
+        }
+
+        // Optional v2 Call Recaps / Summaries (deterministic UUID normalization + idempotent ON CONFLICT DO NOTHING)
+        const rawSummaries = Array.isArray(rawPersonaObj.callSummaries)
+          ? rawPersonaObj.callSummaries
+          : Array.isArray(rawPersonaObj.summaries)
+            ? rawPersonaObj.summaries
+            : [];
+        if (rawSummaries.length > 0) {
+          for (const rawSum of rawSummaries) {
+            const cleanSum = normalizeCallSummaryEntry(rawSum, cleanPersona.id);
+            if (!cleanSum) continue;
+            const summaryUuid = toDeterministicUuid(
+              cleanSum.id,
+              `vesper-summary|${auth.userId}|${cleanPersona.id}|${cleanSum.createdAt}|${cleanSum.summary}`
+            );
+            const sumRes = await client.query(
+              `INSERT INTO call_summaries (
+                 id, user_id, persona_id, mode, summary,
+                 duration_seconds, message_count, start_message_id, started_at, created_at
+               )
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::timestamptz, $10::timestamptz)
+               ON CONFLICT (id) DO NOTHING`,
+              [
+                summaryUuid,
+                auth.userId,
+                cleanPersona.id,
+                cleanSum.mode,
+                cleanSum.summary,
+                cleanSum.durationSeconds,
+                cleanSum.messageCount,
+                cleanSum.startMessageId ?? null,
+                cleanSum.startedAt ?? null,
+                cleanSum.createdAt,
+              ]
+            );
+            if ((sumRes.rowCount ?? 0) > 0) {
+              importedSummaries += 1;
+            }
+          }
+        }
+
+        // Optional v2 Today's Arc
+        if (
+          rawPersonaObj.todayArc &&
+          typeof rawPersonaObj.todayArc === 'object' &&
+          !Array.isArray(rawPersonaObj.todayArc)
+        ) {
+          const cleanArc = sanitizeTodayArcState(rawPersonaObj.todayArc, cleanPersona.id);
+          await client.query(
+            `INSERT INTO persona_today_arc (
+               user_id, persona_id, beats_json, waking_day_started_at,
+               last_activity_at, last_summarized_message_id, last_summarized_created_at, updated_at
+             )
+             VALUES ($1, $2, $3::jsonb, $4::timestamptz, $5::timestamptz, $6, $7::timestamptz, COALESCE($8::timestamptz, NOW()))
+             ON CONFLICT (user_id, persona_id) DO UPDATE SET
+               beats_json = EXCLUDED.beats_json,
+               waking_day_started_at = EXCLUDED.waking_day_started_at,
+               last_activity_at = EXCLUDED.last_activity_at,
+               last_summarized_message_id = EXCLUDED.last_summarized_message_id,
+               last_summarized_created_at = EXCLUDED.last_summarized_created_at,
+               updated_at = EXCLUDED.updated_at`,
+            [
+              auth.userId,
+              cleanPersona.id,
+              JSON.stringify(cleanArc.beats),
+              cleanArc.wakingDayStartedAt,
+              cleanArc.lastActivityAt,
+              cleanArc.lastSummarizedMessageId,
+              cleanArc.lastSummarizedCreatedAt,
+              cleanArc.updatedAt,
+            ]
+          );
+          importedTodayArcs += 1;
+        }
+
+        // Optional v2 Pinned Messages (FK-safe SELECT FROM messages so orphaned pins never abort the tx)
+        if (Array.isArray(rawPersonaObj.pinnedMessages) && rawPersonaObj.pinnedMessages.length > 0) {
+          for (const rawPin of rawPersonaObj.pinnedMessages) {
+            const cleanPin = sanitizePinnedMessageEntry(rawPin);
+            if (!cleanPin) continue;
+            const pinRes = await client.query(
+              `INSERT INTO pinned_messages (user_id, persona_id, message_id, pinned_at)
+               SELECT $1, $2, m.id, $4::timestamptz
+               FROM messages m
+               WHERE m.user_id = $1 AND m.persona_id = $2 AND m.id = $3
+               ON CONFLICT (user_id, persona_id, message_id) DO NOTHING`,
+              [auth.userId, cleanPersona.id, cleanPin.messageId, cleanPin.pinnedAt]
+            );
+            if ((pinRes.rowCount ?? 0) > 0) {
+              importedPins += 1;
+            }
+          }
+        }
+      }
+
+      // Optional v2 Global Memory & About You profile (full backup)
+      if (
+        body.globalMemory &&
+        typeof body.globalMemory === 'object' &&
+        !Array.isArray(body.globalMemory)
+      ) {
+        const globalObj = body.globalMemory as Record<string, unknown>;
+        const cleanContent = sanitizeMemoryText(globalObj.content, MAX_GLOBAL_MEMORY_CHARS);
+        const cleanProfile = sanitizeAboutYouProfile(globalObj.profile);
+        const updatedIso = toIsoOrNull(
+          typeof globalObj.updatedAt === 'string' ? globalObj.updatedAt : null
+        );
+        await client.query(
+          `INSERT INTO user_global_memory (user_id, content, profile_json, updated_at)
+           VALUES ($1, $2, $3::jsonb, COALESCE($4::timestamptz, NOW()))
+           ON CONFLICT (user_id) DO UPDATE SET
+             content = EXCLUDED.content,
+             profile_json = EXCLUDED.profile_json,
+             updated_at = EXCLUDED.updated_at`,
+          [auth.userId, cleanContent, JSON.stringify(cleanProfile), updatedIso]
+        );
+        importedGlobalMemory = true;
       }
 
       // Optionally merge safe non-secret preferences if provided
@@ -4696,6 +5208,11 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         ok: true,
         importedPersonas,
         importedMessages,
+        importedMemories,
+        importedSummaries,
+        importedTodayArcs,
+        importedPins,
+        importedGlobalMemory,
         createdAtById,
       });
     } catch {

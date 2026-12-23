@@ -19,6 +19,7 @@ export interface CaptionEntry {
   isFinal: boolean;
   interrupted?: boolean;
   grounded?: boolean;
+  hasImage?: boolean;
   imageThumbnail?: string;
   imageFullUrl?: string;
   linkPreview?: CaptionLinkPreview;

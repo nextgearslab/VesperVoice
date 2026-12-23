@@ -8,6 +8,9 @@ import {
   Clock,
   Copy,
   CornerDownRight,
+  Download,
+  FileJson,
+  FileText,
   Globe,
   History,
   Loader2,
@@ -24,7 +27,17 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
+import {
+  buildMemoryExportFilename,
+  buildMemoryExportPayload,
+  downloadBackupJson,
+  downloadBlobFile,
+} from '../utils/backupTransfer';
 import { splitTextByHighlightQuery } from '../utils/captions';
+import {
+  formatPersonaMemoryMarkdownExport,
+  sanitizeMemoryExportFilename,
+} from '../utils/markdownExport';
 import {
   addMemoryBulletItem,
   addMemoryItem,
@@ -143,6 +156,7 @@ interface MemoryDrawerProps {
   onConsolidateNow: () => Promise<void>;
   onRestoreSnapshot?: (snapshotId: string) => Promise<void>;
   onJumpToCallStart?: (personaId: string, startMessageId: string) => Promise<void> | void;
+  onNotifyToast?: (message: string) => void;
 }
 
 function renderHighlightedText(text: string, query: string): ReactNode {
@@ -203,6 +217,7 @@ export function MemoryDrawer({
   onConsolidateNow,
   onRestoreSnapshot,
   onJumpToCallStart,
+  onNotifyToast,
 }: MemoryDrawerProps) {
   const [activeTab, setActiveTab] = useState<MemoryTab>('persona');
   const [personaDraft, setPersonaDraft] = useState(personaMemory.content);
@@ -238,14 +253,18 @@ export function MemoryDrawer({
   const [editingTarget, setEditingTarget] = useState<InlineEditTarget | null>(null);
   const [editingDraft, setEditingDraft] = useState('');
   const [editingHint, setEditingHint] = useState<string | null>(null);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const backdropMouseDownRef = useRef(false);
   const birthdayDatePickerRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const inlineEditTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const searchQueryRef = useRef(searchQuery);
   searchQueryRef.current = searchQuery;
   const isInlineEditingRef = useRef(false);
   isInlineEditingRef.current = editingTarget !== null;
+  const isExportMenuOpenRef = useRef(false);
+  isExportMenuOpenRef.current = exportMenuOpen;
 
   const savedProfile = useMemo(
     () => sanitizeAboutYouProfile(globalMemory.profile),
@@ -272,7 +291,22 @@ export function MemoryDrawer({
     setEditingTarget(null);
     setEditingDraft('');
     setEditingHint(null);
+    setExportMenuOpen(false);
   }, [persona.id]);
+
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        exportMenuRef.current &&
+        !exportMenuRef.current.contains(event.target as Node)
+      ) {
+        setExportMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', handlePointerDown);
+    return () => window.removeEventListener('mousedown', handlePointerDown);
+  }, [exportMenuOpen]);
 
   useEffect(() => {
     setEditingTarget(null);
@@ -335,10 +369,16 @@ export function MemoryDrawer({
       setEditingTarget(null);
       setEditingDraft('');
       setEditingHint(null);
+      setExportMenuOpen(false);
       return;
     }
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (isExportMenuOpenRef.current) {
+          e.preventDefault();
+          setExportMenuOpen(false);
+          return;
+        }
         if (isInlineEditingRef.current) {
           e.preventDefault();
           setEditingTarget(null);
@@ -521,6 +561,62 @@ export function MemoryDrawer({
     window.setTimeout(() => {
       setInlineNotice((curr) => (curr === msg ? null : curr));
     }, 2400);
+  };
+
+  const handleExportMemoryMarkdown = () => {
+    const now = new Date();
+    const timeZone = resolveClientTimeZone();
+    const includeGlobal = personaMemory.useGlobalMemory || activeTab === 'global';
+    const markdown = formatPersonaMemoryMarkdownExport({
+      persona: {
+        id: persona.id,
+        name: persona.name,
+        voiceName: persona.voiceName,
+        mode: persona.mode,
+      },
+      exportedAt: now,
+      timeZone,
+      includeGlobalMemory: includeGlobal,
+      aboutYouProfile: includeGlobal ? globalMemory.profile : null,
+      globalMemoryContent: includeGlobal ? globalMemory.content : null,
+      personaMemory: {
+        content: personaMemory.content,
+        items: personaMemory.items,
+        updatedAt: personaMemory.updatedAt,
+      },
+      todayArc: effectiveTodayArc,
+      isInActiveCall: isActivePersonaInCall,
+      callSummaries: summaries,
+    });
+    const filename = sanitizeMemoryExportFilename(persona.name, now, timeZone);
+    downloadBlobFile(filename, new Blob([markdown], { type: 'text/markdown;charset=utf-8' }));
+    setExportMenuOpen(false);
+    flashNotice(`Exported ${filename}`);
+    onNotifyToast?.(`Exported ${persona.name}'s Living Memory to ${filename}`);
+  };
+
+  const handleExportMemoryJson = () => {
+    const now = new Date();
+    const includeGlobal = personaMemory.useGlobalMemory || activeTab === 'global';
+    const payload = buildMemoryExportPayload({
+      persona: {
+        id: persona.id,
+        name: persona.name,
+        voiceName: persona.voiceName,
+        mode: persona.mode,
+      },
+      personaMemory,
+      todayArc: effectiveTodayArc,
+      callSummaries: summaries,
+      includeGlobalMemory: includeGlobal,
+      globalMemory: includeGlobal ? globalMemory : null,
+      now,
+    });
+    const filename = buildMemoryExportFilename(persona.name, now);
+    downloadBackupJson(filename, payload);
+    setExportMenuOpen(false);
+    flashNotice(`Exported ${filename}`);
+    onNotifyToast?.(`Exported ${persona.name}'s Living Memory to ${filename}`);
   };
 
   const handleSavePersonaRawClick = async () => {
@@ -953,8 +1049,8 @@ export function MemoryDrawer({
         className="flex h-full w-full max-w-lg flex-col border-l border-hairline bg-sidebar text-[#F2F3F5] shadow-2xl"
       >
         {/* Header */}
-        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-hairline px-5 pt-[calc(1rem+env(safe-area-inset-top,0px))] pb-4">
-          <div className="flex min-w-0 items-center gap-2.5">
+        <div className="flex shrink-0 items-start justify-between gap-2 border-b border-hairline px-4 pt-[calc(1rem+env(safe-area-inset-top,0px))] pb-4 sm:items-center sm:gap-3 sm:px-5">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
             <Brain
               className={`h-4 w-4 shrink-0 ${memoryEnabled ? 'text-[#9BA6FA]' : 'text-[#F0B232]'}`}
               aria-hidden="true"
@@ -1030,14 +1126,87 @@ export function MemoryDrawer({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close Living Memory"
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-          >
-            <X className="h-4 w-4" aria-hidden="true" />
-          </button>
+          <div className="flex shrink-0 items-center gap-1">
+            <div ref={exportMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setExportMenuOpen((open) => !open)}
+                aria-haspopup="menu"
+                aria-expanded={exportMenuOpen}
+                aria-label={`Export ${persona.name} Living Memory`}
+                data-testid="memory-export-button"
+                title="Export Persona Memory, Today's Arc, and Call Recaps"
+                className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-[#5865F2] sm:px-2.5 ${
+                  exportMenuOpen
+                    ? 'border-[#5865F2]/60 bg-[#5865F2]/20 text-[#E0E4FF]'
+                    : 'border-hairline bg-elevated text-[#DBDEE1] hover:border-[#5865F2]/45 hover:bg-elevated-2 hover:text-white'
+                }`}
+              >
+                <Download className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                <span>Export</span>
+              </button>
+
+              {exportMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Export Living Memory"
+                  data-testid="memory-export-menu"
+                  className="absolute top-full right-0 z-40 mt-1.5 w-60 max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-[#2F323C] bg-[#14161B] p-1 shadow-[0_14px_36px_rgba(0,0,0,0.65)] backdrop-blur-md"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="memory-export-markdown"
+                    onClick={handleExportMemoryMarkdown}
+                    className="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-white/[0.07] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                  >
+                    <FileText
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#9BA6FA]"
+                      aria-hidden="true"
+                    />
+                    <span className="min-w-0">
+                      <span className="block text-xs font-medium text-[#F2F3F5]">
+                        Memory Dossier (.md)
+                      </span>
+                      <span className="mt-0.5 block text-[10.5px] leading-snug text-[#8B909A]">
+                        Memories, Today&apos;s Arc &amp; recaps
+                      </span>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="memory-export-json"
+                    onClick={handleExportMemoryJson}
+                    className="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-white/[0.07] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                  >
+                    <FileJson
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#9BA6FA]"
+                      aria-hidden="true"
+                    />
+                    <span className="min-w-0">
+                      <span className="block text-xs font-medium text-[#F2F3F5]">
+                        Memory Snapshot (.json)
+                      </span>
+                      <span className="mt-0.5 block text-[10.5px] leading-snug text-[#8B909A]">
+                        Structured items, Today&apos;s Arc &amp; recaps
+                      </span>
+                    </span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close Living Memory"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
         </div>
 
         {/* Tabs */}

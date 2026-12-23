@@ -49,6 +49,10 @@ import type {
 } from './semanticSearch';
 import type { PinnedMessageEntry, PinnedMessagesResponse } from './pinnedMessages';
 import {
+  buildBackupFilename,
+} from './backupTransfer';
+import type { ExportedPersonaExtras } from './backupTransfer';
+import {
   parseFilenameFromContentDisposition,
   sanitizeMarkdownExportFilename,
 } from './markdownExport';
@@ -947,20 +951,62 @@ export async function saveDbSettings(payload: {
   });
 }
 
+export async function exportDbBackupJson(options: {
+  scope: 'all' | 'single';
+  personaId?: string;
+  personaName?: string;
+}): Promise<{ blob: Blob; filename: string }> {
+  const params = new URLSearchParams();
+  params.set('scope', options.scope === 'single' ? 'single' : 'all');
+  if (options.scope === 'single' && options.personaId?.trim()) {
+    params.set('personaId', options.personaId.trim());
+  }
+  const res = await fetch(`/api/backup/export?${params.toString()}`, {
+    method: 'GET',
+    credentials: 'include',
+  });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const errMsg =
+      typeof data.error === 'string' && data.error.trim()
+        ? data.error
+        : `Backup export failed (${res.status})`;
+    throw new Error(errMsg);
+  }
+  const blob = await res.blob();
+  const filename =
+    parseFilenameFromContentDisposition(res.headers.get('content-disposition')) ??
+    buildBackupFilename(options.scope === 'single' ? 'single' : 'full', options.personaName);
+  return { blob, filename };
+}
+
+export type BulkImportPersonaPayload = Persona & Partial<ExportedPersonaExtras>;
+
 export async function bulkImportToDb(payload: {
-  personas: Persona[];
+  personas: BulkImportPersonaPayload[];
   activePersonaId?: string;
   settings?: Partial<SyncedUserSettings>;
+  globalMemory?: GlobalMemoryState;
 }): Promise<{
   ok: boolean;
   importedPersonas: number;
   importedMessages: number;
+  importedMemories?: number;
+  importedSummaries?: number;
+  importedTodayArcs?: number;
+  importedPins?: number;
+  importedGlobalMemory?: boolean;
   createdAtById?: Record<string, string>;
 }> {
   return apiJson<{
     ok: boolean;
     importedPersonas: number;
     importedMessages: number;
+    importedMemories?: number;
+    importedSummaries?: number;
+    importedTodayArcs?: number;
+    importedPins?: number;
+    importedGlobalMemory?: boolean;
     createdAtById?: Record<string, string>;
   }>(
     '/api/import',

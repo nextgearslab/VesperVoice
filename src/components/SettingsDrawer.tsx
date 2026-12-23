@@ -3,6 +3,7 @@ import {
   Check,
   CheckCircle2,
   Circle,
+  Database,
   Download,
   Eye,
   EyeOff,
@@ -52,6 +53,7 @@ import {
   parseAndValidateBackupJson,
 } from '../utils/backupTransfer';
 import type { MergeImportResult } from '../utils/backupTransfer';
+import { computeHonestMessageCounts, formatMessageCount } from '../utils/captions';
 import {
   createInitialMicTestMuteState,
   formatMicTestDuration,
@@ -81,7 +83,7 @@ import type { UserAvatarType, UserProfileAppearance } from '../utils/userProfile
 import { hexToRgba } from '../utils/visualizerMath';
 import { PERSONA_ICON_COMPONENTS, PersonaAvatar } from './PersonaAvatar';
 
-export type SettingsTab = 'profile' | 'account' | 'call' | 'voice';
+export type SettingsTab = 'profile' | 'account' | 'call' | 'voice' | 'backups';
 
 interface SettingsTabMeta {
   id: SettingsTab;
@@ -95,6 +97,7 @@ const SETTINGS_TABS: readonly SettingsTabMeta[] = [
   { id: 'account', label: 'Account', shortLabel: 'Account', icon: Shield },
   { id: 'call', label: 'Call & Engine', shortLabel: 'Call', icon: SlidersHorizontal },
   { id: 'voice', label: 'Voice & Audio', shortLabel: 'Audio', icon: Mic },
+  { id: 'backups', label: 'Data & Backups', shortLabel: 'Backups', icon: Database },
 ];
 
 const DEFAULT_PREVIEW_ACCENT = '#5865F2';
@@ -161,7 +164,9 @@ interface SettingsDrawerProps {
     snowfallEnabled?: boolean;
     muteKeepaliveEnabled?: boolean;
   }) => void;
-  onImportBackup: (result: MergeImportResult) => void;
+  onExportAllBackup?: () => Promise<void> | void;
+  onExportSingleBackup?: (persona: Persona) => Promise<void> | void;
+  onImportBackup: (result: MergeImportResult) => Promise<void> | void;
   onNotifyToast: (message: string) => void;
   onSave: (payload: {
     customApiKey: string;
@@ -204,6 +209,8 @@ export function SettingsDrawer({
   onChangeLiveModel,
   onChangeMicDeviceId,
   onChangeCallPreferences,
+  onExportAllBackup,
+  onExportSingleBackup,
   onImportBackup,
   onNotifyToast,
   onSave,
@@ -285,6 +292,9 @@ export function SettingsDrawer({
 
   // Backup & Transfer state
   const [importError, setImportError] = useState<string | null>(null);
+  const [isExportingAll, setIsExportingAll] = useState(false);
+  const [isExportingSingle, setIsExportingSingle] = useState(false);
+  const [isImportingBackup, setIsImportingBackup] = useState(false);
 
   hearMyselfRef.current = hearMyself;
 
@@ -978,31 +988,60 @@ export function SettingsDrawer({
 
   // ---- Backup & Transfer handlers ----
 
-  const handleExportAll = () => {
+  const handleExportAll = async () => {
+    if (isExportingAll) return;
     setImportError(null);
-    const payload = buildFullBackupPayload(personaStore);
-    const filename = buildBackupFilename('full');
-    downloadBackupJson(filename, payload);
-    const count = payload.personas.length;
-    onNotifyToast(
-      `Exported ${count} ${count === 1 ? 'persona' : 'personas'} (API key excluded).`
-    );
+    setIsExportingAll(true);
+    try {
+      if (onExportAllBackup) {
+        await onExportAllBackup();
+      } else {
+        const payload = buildFullBackupPayload(personaStore);
+        const filename = buildBackupFilename('full');
+        downloadBackupJson(filename, payload);
+        const count = payload.personas.length;
+        onNotifyToast(
+          `Exported ${count} ${count === 1 ? 'persona' : 'personas'} (API key excluded).`
+        );
+      }
+    } catch (err) {
+      setImportError(
+        err instanceof Error ? err.message : 'Could not export full account backup.'
+      );
+    } finally {
+      setIsExportingAll(false);
+    }
   };
 
-  const handleExportCurrentChat = () => {
+  const handleExportCurrentChat = async () => {
+    if (isExportingSingle) return;
     setImportError(null);
-    const payload = buildSingleChatBackupPayload(activePersona);
-    const filename = buildBackupFilename('single', activePersona.name);
-    downloadBackupJson(filename, payload);
-    onNotifyToast(`Exported ${activePersona.name}'s chat & persona (API key excluded).`);
+    setIsExportingSingle(true);
+    try {
+      if (onExportSingleBackup) {
+        await onExportSingleBackup(activePersona);
+      } else {
+        const payload = buildSingleChatBackupPayload(activePersona);
+        const filename = buildBackupFilename('single', activePersona.name);
+        downloadBackupJson(filename, payload);
+        onNotifyToast(`Exported ${activePersona.name}'s chat & persona (API key excluded).`);
+      }
+    } catch (err) {
+      setImportError(
+        err instanceof Error ? err.message : `Could not export ${activePersona.name} backup.`
+      );
+    } finally {
+      setIsExportingSingle(false);
+    }
   };
 
   const handleImportFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = '';
-    if (!file) return;
+    if (!file || isImportingBackup) return;
 
     setImportError(null);
+    setIsImportingBackup(true);
     try {
       const rawText = await file.text();
       const parsed = parseAndValidateBackupJson(rawText);
@@ -1011,9 +1050,13 @@ export function SettingsDrawer({
         return;
       }
       const merged = mergeImportedPersonas(personaStore, parsed);
-      onImportBackup(merged);
-    } catch {
-      setImportError('Could not read the selected file.');
+      await onImportBackup(merged);
+    } catch (err) {
+      setImportError(
+        err instanceof Error ? err.message : 'Could not read or import the selected file.'
+      );
+    } finally {
+      setIsImportingBackup(false);
     }
   };
 
@@ -2180,67 +2223,6 @@ export function SettingsDrawer({
                     </div>
                   </section>
 
-                  {/* Backup & Transfer */}
-                  <section
-                    aria-label="Backup & Transfer"
-                    className="space-y-3 rounded-xl border border-hairline bg-sidebar p-4"
-                  >
-                    <div className="flex flex-wrap items-baseline justify-between gap-2">
-                      <span className="text-sm font-medium text-[#F2F3F5]">
-                        Backup &amp; Transfer
-                      </span>
-                      <span className="text-[11px] text-[#80848E]">API key never exported</span>
-                    </div>
-
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      <button
-                        type="button"
-                        onClick={handleExportAll}
-                        className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-hairline bg-elevated px-3 text-xs font-medium whitespace-nowrap text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                      >
-                        <Download className="h-3.5 w-3.5 text-[#949BA4]" aria-hidden="true" />
-                        <span>Export All (.json)</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={handleExportCurrentChat}
-                        className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-hairline bg-elevated px-3 text-xs font-medium whitespace-nowrap text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                      >
-                        <FileDown className="h-3.5 w-3.5 text-[#949BA4]" aria-hidden="true" />
-                        <span>Export Current Chat (.json)</span>
-                      </button>
-                    </div>
-
-                    <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
-                      <input
-                        ref={importFileInputRef}
-                        type="file"
-                        accept=".json,application/json"
-                        onChange={(e) => void handleImportFileChange(e)}
-                        aria-label="Import backup JSON file"
-                        className="sr-only"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => importFileInputRef.current?.click()}
-                        className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[#5865F2]/45 bg-[#5865F2]/15 px-3 text-xs font-medium whitespace-nowrap text-[#D8DCFF] transition-colors hover:bg-[#5865F2]/25 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                      >
-                        <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Import (.json)</span>
-                      </button>
-                      <span className="text-[11px] leading-snug text-[#80848E]">
-                        Auto-detects Full Backup or Single Chat
-                      </span>
-                    </div>
-
-                    {importError && (
-                      <p role="alert" className="text-xs text-[#F2797D]">
-                        {importError}
-                      </p>
-                    )}
-                  </section>
-
                   {/* Active Persona Shortcut Card */}
                   <section
                     aria-label="Active Persona"
@@ -2590,6 +2572,165 @@ export function SettingsDrawer({
                   </section>
                 </div>
               )}
+              {/* ==================== TAB 5: DATA & BACKUPS ==================== */}
+              {activeTab === 'backups' && (() => {
+                const activeMsgCounts = computeHonestMessageCounts(activePersona);
+                const personaCount = personaStore.personas.length;
+                return (
+                  <div
+                    id="settings-panel-backups"
+                    role="tabpanel"
+                    aria-labelledby="settings-tab-backups"
+                    data-testid="settings-panel-backups"
+                    className="space-y-4"
+                  >
+                    {/* Full Account Backup */}
+                    <section
+                      aria-label="Full Account Backup"
+                      className="space-y-3 rounded-xl border border-hairline bg-sidebar p-4"
+                    >
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <span className="text-sm font-medium text-[#F2F3F5]">
+                          Full Account Backup
+                        </span>
+                        <span className="text-[11px] text-[#80848E]">API key never exported</span>
+                      </div>
+                      <p className="text-xs leading-relaxed text-[#949BA4]">
+                        Exports all {personaCount} {personaCount === 1 ? 'persona' : 'personas'}{' '}
+                        with complete chat history, prompts, Voice FX, Persona Memory, Today&apos;s
+                        Arc, Call Recaps, Pinned Messages, and Global Memory.
+                      </p>
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() => void handleExportAll()}
+                          disabled={isExportingAll || isImportingBackup}
+                          data-testid="backup-export-all-button"
+                          className="inline-flex h-9 w-full items-center justify-center gap-2 rounded-lg border border-hairline bg-elevated px-3.5 text-xs font-medium text-[#DBDEE1] transition-colors hover:border-[#5865F2]/45 hover:bg-elevated-2 hover:text-white disabled:cursor-not-allowed disabled:opacity-55 focus-visible:outline-2 focus-visible:outline-[#5865F2] sm:w-auto"
+                        >
+                          {isExportingAll ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#9BA6FA]" aria-hidden="true" />
+                          ) : (
+                            <Download className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
+                          )}
+                          <span>
+                            {isExportingAll
+                              ? 'Exporting Full Account...'
+                              : 'Export Full Account (.json)'}
+                          </span>
+                        </button>
+                      </div>
+                    </section>
+
+                    {/* Current Persona Backup */}
+                    <section
+                      aria-label="Current Persona Backup"
+                      className="space-y-3 rounded-xl border border-hairline bg-sidebar p-4"
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <PersonaAvatar
+                          name={activePersona.name}
+                          avatarColor={activePersona.avatarColor}
+                          avatarIcon={activePersona.avatarIcon}
+                          avatarImageUrl={activePersona.avatarImageUrl}
+                          size="sm"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-sm font-medium text-[#F2F3F5]">
+                            {activePersona.name}
+                          </div>
+                          <div className="truncate text-[11px] text-[#80848E]">
+                            {formatMessageCount(activeMsgCounts.totalCount)}{' '}
+                            {activeMsgCounts.totalCount === 1 ? 'message' : 'messages'} · Prompt, Voice
+                            FX, Memory, Today&apos;s Arc, Recaps &amp; Pins
+                          </div>
+                        </div>
+                      </div>
+                      <p className="text-xs leading-relaxed text-[#949BA4]">
+                        Exports a self-contained backup of{' '}
+                        <span className="font-medium text-[#DBDEE1]">{activePersona.name}</span>{' '}
+                        with its complete history and memories (works on locked personas without
+                        unlocking).
+                      </p>
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() => void handleExportCurrentChat()}
+                          disabled={isExportingSingle || isImportingBackup}
+                          data-testid="backup-export-single-button"
+                          className="inline-flex h-9 w-full items-center justify-center gap-2 rounded-lg border border-hairline bg-elevated px-3.5 text-xs font-medium text-[#DBDEE1] transition-colors hover:border-[#5865F2]/45 hover:bg-elevated-2 hover:text-white disabled:cursor-not-allowed disabled:opacity-55 focus-visible:outline-2 focus-visible:outline-[#5865F2] sm:w-auto"
+                        >
+                          {isExportingSingle ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#9BA6FA]" aria-hidden="true" />
+                          ) : (
+                            <FileDown className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
+                          )}
+                          <span className="truncate">
+                            {isExportingSingle
+                              ? `Exporting ${activePersona.name}...`
+                              : `Export "${activePersona.name}" (.json)`}
+                          </span>
+                        </button>
+                      </div>
+                    </section>
+
+                    {/* Import Backup */}
+                    <section
+                      aria-label="Import Backup"
+                      className="space-y-3 rounded-xl border border-hairline bg-sidebar p-4"
+                    >
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <span className="text-sm font-medium text-[#F2F3F5]">
+                          Import Backup (.json)
+                        </span>
+                        <span className="text-[11px] text-[#80848E]">v1 &amp; v2 · max 25 MB</span>
+                      </div>
+                      <p className="text-xs leading-relaxed text-[#949BA4]">
+                        Auto-detects Full Account or Single Persona backups. Restores full chat
+                        history, Persona Memory, Today&apos;s Arc, Call Recaps, Pinned Messages,
+                        and Global Memory safely without overwriting your API key.
+                      </p>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <input
+                          ref={importFileInputRef}
+                          type="file"
+                          accept=".json,application/json"
+                          onChange={(e) => void handleImportFileChange(e)}
+                          aria-label="Import backup JSON file"
+                          className="sr-only"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => importFileInputRef.current?.click()}
+                          disabled={isImportingBackup || isExportingAll || isExportingSingle}
+                          data-testid="backup-import-button"
+                          className="inline-flex h-9 w-full shrink-0 items-center justify-center gap-2 rounded-lg border border-[#5865F2]/45 bg-[#5865F2]/15 px-3.5 text-xs font-medium whitespace-nowrap text-[#D8DCFF] transition-colors hover:bg-[#5865F2]/25 hover:text-white disabled:cursor-not-allowed disabled:opacity-55 focus-visible:outline-2 focus-visible:outline-[#5865F2] sm:w-auto"
+                        >
+                          {isImportingBackup ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
+                          <span>
+                            {isImportingBackup ? 'Importing Backup...' : 'Import Backup (.json)'}
+                          </span>
+                        </button>
+                      </div>
+
+                      {importError && (
+                        <p
+                          role="alert"
+                          data-testid="backup-import-error"
+                          className="flex items-start gap-1.5 text-xs text-[#F2797D]"
+                        >
+                          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>{importError}</span>
+                        </p>
+                      )}
+                    </section>
+                  </div>
+                );
+              })()}
             </div>
 
             {/* Sticky Honest Footer */}
@@ -2601,7 +2742,9 @@ export function SettingsDrawer({
                     ? 'Save Settings applies avatar & accent color.'
                     : activeTab === 'voice'
                       ? 'Mic selection saves immediately · Save Settings closes.'
-                      : 'Toggles & key removal save immediately · Save Settings commits API key.'}
+                      : activeTab === 'backups'
+                        ? 'Exports download immediately · Imports merge into your account.'
+                        : 'Toggles & key removal save immediately · Save Settings commits API key.'}
               </p>
               <div className="flex shrink-0 items-center gap-2">
                 <button

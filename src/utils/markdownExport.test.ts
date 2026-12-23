@@ -3,8 +3,10 @@ import test from 'node:test';
 import {
   buildContentDispositionAttachment,
   formatPersonaMarkdownExport,
+  formatPersonaMemoryMarkdownExport,
   parseFilenameFromContentDisposition,
   sanitizeMarkdownExportFilename,
+  sanitizeMemoryExportFilename,
 } from './markdownExport.ts';
 import {
   updateMemoryBulletItem,
@@ -338,4 +340,141 @@ test('updateMemoryBulletItem updates Global Memory bullet by exact index with tr
     edited.content,
     '- Lives in Toronto\n- Works late nights on side projects\n- Loves coffee'
   );
+});
+
+test('formatPersonaMarkdownExport includes System Instructions, setup metadata, and Today Arc when provided', () => {
+  const md = formatPersonaMarkdownExport({
+    persona: {
+      id: 'persona-maya',
+      name: 'Maya',
+      voiceName: 'Callirrhoe',
+      mode: 'live',
+      groupName: 'Favorites',
+      sidebarNote: 'Main hangout buddy',
+      thinkingLevel: 'low',
+      voiceFx: {
+        enabled: true,
+        preset: 'custom',
+        warmth: 2,
+        analog: 15,
+        deHarsh: 25,
+        air: 1,
+        presence: 40,
+        room: 10,
+        micCharacter: 'broadcast',
+      },
+      systemInstruction: 'Role & Identity:\nSharp, quick-witted Discord friend.',
+    },
+    exportedAt: '2026-12-23T19:00:00.000Z',
+    timeZone: 'America/New_York',
+    todayArc: {
+      personaId: 'persona-maya',
+      wakingDayStartedAt: '2026-12-23T16:00:00.000Z',
+      lastActivityAt: '2026-12-23T18:30:00.000Z',
+      lastSummarizedMessageId: 'm-99',
+      lastSummarizedCreatedAt: '2026-12-23T18:30:00.000Z',
+      updatedAt: '2026-12-23T18:30:00.000Z',
+      beats: [
+        {
+          id: 'beat-1',
+          timeLabel: '11:00 AM–1:30 PM',
+          startedAt: '2026-12-23T16:00:00.000Z',
+          endedAt: '2026-12-23T18:30:00.000Z',
+          summary: 'Brainstormed backup integrity and tested Living Memory exports.',
+          turnCount: 24,
+          createdAt: '2026-12-23T18:30:00.000Z',
+        },
+      ],
+    },
+  });
+
+  assert.match(md, /\*\*Group:\*\* Favorites · \*\*Thinking:\*\* Low · \*\*Voice FX:\*\* Custom/);
+  assert.match(md, /- \*\*Note:\*\* Main hangout buddy/);
+  assert.match(md, /## System Instructions\n\nRole & Identity:\nSharp, quick-witted Discord friend\./);
+  assert.match(md, /## Today's Arc\n\n- \*\*\[11:00 AM–1:30 PM\]\*\* Brainstormed backup integrity/);
+});
+
+test('formatPersonaMemoryMarkdownExport and sanitizeMemoryExportFilename export Living Memory without chat transcript', () => {
+  const filename = sanitizeMemoryExportFilename(
+    'Maya / Main',
+    '2026-12-23T19:00:00.000Z',
+    'America/New_York'
+  );
+  assert.equal(filename, 'maya-main-memory-2026-12-23.md');
+
+  const jsonHeader = buildContentDispositionAttachment('vesper-backup-all-2026-12-23', '.json');
+  assert.match(jsonHeader, /^attachment; filename="vesper-backup-all-2026-12-23\.json"/);
+
+  const md = formatPersonaMemoryMarkdownExport({
+    persona: {
+      id: 'persona-maya',
+      name: 'Maya',
+      voiceName: 'Callirrhoe',
+      mode: 'live',
+    },
+    exportedAt: '2026-12-23T19:00:00.000Z',
+    timeZone: 'America/New_York',
+    includeGlobalMemory: true,
+    aboutYouProfile: {
+      name: 'Noah',
+      birthdayOrAge: '',
+      gender: '',
+      location: 'Toronto',
+    },
+    globalMemoryContent: '- Uses Windows 11',
+    personaMemory: {
+      content: '- Loves late-night banter',
+      items: [
+        {
+          id: 'pm-1',
+          text: 'Loves late-night banter',
+          createdAt: '2026-12-10T10:00:00.000Z',
+          lastReinforcedAt: '2026-12-23T15:00:00.000Z',
+          mentions: 3,
+          pinned: true,
+        },
+      ],
+      updatedAt: '2026-12-23T15:00:00.000Z',
+    },
+    todayArc: {
+      personaId: 'persona-maya',
+      wakingDayStartedAt: '2026-12-23T16:00:00.000Z',
+      lastActivityAt: '2026-12-23T18:30:00.000Z',
+      lastSummarizedMessageId: 'm-1',
+      lastSummarizedCreatedAt: '2026-12-23T18:30:00.000Z',
+      updatedAt: '2026-12-23T18:30:00.000Z',
+      beats: [
+        {
+          id: 'beat-1',
+          timeLabel: '1:00–1:30 PM',
+          startedAt: '2026-12-23T18:00:00.000Z',
+          endedAt: '2026-12-23T18:30:00.000Z',
+          summary: 'Checked memory export format.',
+          turnCount: 10,
+          createdAt: '2026-12-23T18:30:00.000Z',
+        },
+      ],
+    },
+    callSummaries: [
+      {
+        id: 'cs-1',
+        personaId: 'persona-maya',
+        mode: 'live',
+        summary: 'Discussed backup reliability.',
+        durationSeconds: 600,
+        messageCount: 14,
+        createdAt: '2026-12-22T20:00:00.000Z',
+      },
+    ],
+  });
+
+  assert.match(md, /^# Maya — Living Memory\n/);
+  assert.equal(md.includes('## Transcript'), false);
+  assert.equal(md.includes('Total Messages'), false);
+  assert.match(md, /## Persona Memory/);
+  assert.match(md, /\*\*\[PINNED\]\*\* Loves late-night banter/);
+  assert.match(md, /## Today's Arc/);
+  assert.match(md, /## Call Journal \/ Recaps/);
+  assert.match(md, /## About You/);
+  assert.match(md, /## Global Memory/);
 });

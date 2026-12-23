@@ -19,7 +19,21 @@ import type {
   CallSummaryEntry,
   MemoryItem,
 } from './memoryHelpers.ts';
+import {
+  formatThinkingLevelBadge,
+  normalizePersonaGroupName,
+  normalizePersonaSidebarNote,
+} from './personaStorage.ts';
+import type { PersonaThinkingLevel } from './personaStorage.ts';
 import type { PinnedMessageEntry } from './pinnedMessages.ts';
+import {
+  formatTodayArcTimeRange,
+  resolveActiveTodayArc,
+  sanitizeTodayArcState,
+} from './todayArc.ts';
+import type { PersonaTodayArcState } from './todayArc.ts';
+import { formatVoiceFxSummaryBadge, toNullableVoiceFx } from './voiceFx.ts';
+import type { VoiceFxConfig } from './voiceFx.ts';
 
 export interface PersonaMarkdownExportMessage {
   id?: string;
@@ -44,6 +58,11 @@ export interface PersonaMarkdownExportInput {
     name: string;
     voiceName?: string | null;
     mode?: 'live' | 'duplex' | string | null;
+    systemInstruction?: string | null;
+    groupName?: string | null;
+    sidebarNote?: string | null;
+    thinkingLevel?: PersonaThinkingLevel | null;
+    voiceFx?: VoiceFxConfig | null;
   };
   exportedAt?: Date | string | number | null;
   timeZone?: string;
@@ -56,9 +75,33 @@ export interface PersonaMarkdownExportInput {
     items?: MemoryItem[] | null;
     updatedAt?: string | null;
   } | null;
+  todayArc?: PersonaTodayArcState | null;
+  isInActiveCall?: boolean;
   pinnedMessages?: PinnedMessageEntry[] | null;
   callSummaries?: CallSummaryEntry[] | null;
   messages?: PersonaMarkdownExportMessage[] | null;
+}
+
+export interface PersonaMemoryMarkdownExportInput {
+  persona: {
+    id?: string;
+    name: string;
+    voiceName?: string | null;
+    mode?: 'live' | 'duplex' | string | null;
+  };
+  exportedAt?: Date | string | number | null;
+  timeZone?: string;
+  includeGlobalMemory?: boolean;
+  aboutYouProfile?: AboutYouProfile | null;
+  globalMemoryContent?: string | null;
+  personaMemory?: {
+    content?: string | null;
+    items?: MemoryItem[] | null;
+    updatedAt?: string | null;
+  } | null;
+  todayArc?: PersonaTodayArcState | null;
+  isInActiveCall?: boolean;
+  callSummaries?: CallSummaryEntry[] | null;
 }
 
 function resolveValidDate(input?: Date | string | number | null): Date | null {
@@ -208,6 +251,160 @@ function isExportableMessage(msg: PersonaMarkdownExportMessage): boolean {
   return hasText || hasImage;
 }
 
+function formatVoiceFxSummary(voiceFx: VoiceFxConfig | null | undefined): string | null {
+  const normalized = toNullableVoiceFx(voiceFx);
+  if (!normalized || !normalized.enabled) return null;
+  return formatVoiceFxSummaryBadge(normalized);
+}
+
+function buildAboutYouAndGlobalSections(
+  aboutYouProfile: AboutYouProfile | null | undefined,
+  globalMemoryContent: string | null | undefined,
+  exportedDate: Date,
+  safeZone?: string
+): string[] {
+  const result: string[] = [];
+  const cleanProfile = sanitizeAboutYouProfile(aboutYouProfile);
+  if (hasAboutYouProfileContent(cleanProfile)) {
+    const profileLines: string[] = ['## About You', ''];
+    if (cleanProfile.name) {
+      profileLines.push(`- **Name:** ${cleanProfile.name}`);
+    }
+    if (cleanProfile.birthdayOrAge) {
+      const bday = formatBirthdayFact(cleanProfile.birthdayOrAge, exportedDate, safeZone);
+      if (bday) {
+        profileLines.push(`- **${bday.label}:** ${bday.value}`);
+      } else {
+        profileLines.push(`- **Birthday:** ${cleanProfile.birthdayOrAge}`);
+      }
+    }
+    if (cleanProfile.gender) {
+      profileLines.push(`- **Gender:** ${cleanProfile.gender}`);
+    }
+    if (cleanProfile.location) {
+      profileLines.push(`- **Location:** ${cleanProfile.location}`);
+    }
+    result.push(profileLines.join('\n'));
+  }
+
+  const globalBullets = parseMemoryBulletItems(globalMemoryContent);
+  if (globalBullets.length > 0) {
+    result.push(['## Global Memory', '', ...globalBullets.map((item) => `- ${item}`)].join('\n'));
+  }
+  return result;
+}
+
+function buildPersonaMemorySection(
+  personaMemory: PersonaMarkdownExportInput['personaMemory'],
+  exportedDate: Date,
+  safeZone?: string
+): string | null {
+  const resolvedPersonaItems = personaMemory
+    ? sortMemoryItemsForDisplay(
+        resolveMemoryItems(
+          personaMemory.items,
+          personaMemory.content,
+          personaMemory.updatedAt
+        )
+      )
+    : [];
+
+  if (resolvedPersonaItems.length === 0) return null;
+
+  const memLines = ['## Persona Memory', ''];
+  for (const item of resolvedPersonaItems) {
+    const prefix = item.pinned ? '**[PINNED]** ' : '';
+    const meta = formatMemoryItemDisplayMeta(item, exportedDate, safeZone);
+    const metaParts: string[] = [];
+    if (item.mentions > 1) {
+      metaParts.push(`×${item.mentions}`);
+    }
+    if (meta.compactLabel) {
+      metaParts.push(meta.compactLabel);
+    }
+    const metaSuffix = metaParts.length > 0 ? ` *(${metaParts.join(' · ')})*` : '';
+    memLines.push(`- ${prefix}${item.text}${metaSuffix}`);
+  }
+  return memLines.join('\n');
+}
+
+function buildTodayArcSection(
+  todayArc: PersonaTodayArcState | null | undefined,
+  personaId: string,
+  exportedDate: Date,
+  safeZone?: string,
+  isInActiveCall?: boolean
+): string | null {
+  if (!todayArc) return null;
+  const sanitized = sanitizeTodayArcState(todayArc, personaId);
+  const active = resolveActiveTodayArc(sanitized, {
+    now: exportedDate,
+    isInActiveCall: Boolean(isInActiveCall),
+  });
+  if (active.beats.length === 0) return null;
+
+  const lines = ["## Today's Arc", ''];
+  for (const beat of active.beats) {
+    const timeLabel =
+      beat.timeLabel?.trim() || formatTodayArcTimeRange(beat.startedAt, beat.endedAt, safeZone);
+    const compactedTag = beat.compacted ? ' *(compacted)*' : '';
+    const turnTag =
+      beat.turnCount > 0
+        ? ` *(${formatMessageCount(beat.turnCount)} ${beat.turnCount === 1 ? 'turn' : 'turns'})*`
+        : '';
+    lines.push(
+      timeLabel
+        ? `- **[${timeLabel}]** ${beat.summary}${compactedTag}${turnTag}`
+        : `- ${beat.summary}${compactedTag}${turnTag}`
+    );
+  }
+  return lines.join('\n');
+}
+
+function buildCallSummariesSection(
+  callSummaries: CallSummaryEntry[] | null | undefined,
+  safeZone?: string
+): string | null {
+  const validSummaries = Array.isArray(callSummaries)
+    ? callSummaries.filter((entry) => entry && entry.summary.trim().length > 0)
+    : [];
+
+  if (validSummaries.length === 0) return null;
+
+  const recapLines = ['## Call Journal / Recaps', ''];
+  for (const summary of validSummaries) {
+    const recapDate = resolveValidDate(summary.startedAt ?? summary.createdAt);
+    const dateStr = recapDate ? formatFullDateTimeLabel(recapDate, safeZone) : 'Unknown date';
+    const recapMode = formatCallSummaryModeLabel(summary.mode);
+    const durationBadge = formatCallJournalDuration(summary.durationSeconds);
+    const metaParts = [`**${dateStr}**`, recapMode];
+    if (durationBadge) {
+      metaParts.push(`\`${durationBadge}\``);
+    }
+    if (summary.messageCount > 0) {
+      metaParts.push(
+        `${formatMessageCount(summary.messageCount)} ${summary.messageCount === 1 ? 'turn' : 'turns'}`
+      );
+    }
+    const cleanSummary = summary.summary.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+    recapLines.push(`- ${metaParts.join(' · ')} — ${cleanSummary}`);
+  }
+  return recapLines.join('\n');
+}
+
+function buildSlug(personaName: string): string {
+  const normalized = (typeof personaName === 'string' ? personaName : '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .replace(/[^a-zA-Z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .toLowerCase()
+    .slice(0, 60)
+    .replace(/-+$/g, '');
+  return normalized || 'persona';
+}
+
 /**
  * Produces a safe, cross-platform `.md` filename (e.g. `vesper-aoede-2026-12-18.md`),
  * stripping path separators, quotes, control chars, and reserved Windows characters.
@@ -218,31 +415,40 @@ export function sanitizeMarkdownExportFilename(
   timeZone?: string
 ): string {
   const refDate = resolveValidDate(now) ?? new Date();
-  const normalized = (typeof personaName === 'string' ? personaName : '')
-    .normalize('NFKD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[\x00-\x1f\x7f]/g, '')
-    .replace(/[^a-zA-Z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .toLowerCase()
-    .slice(0, 60)
-    .replace(/-+$/g, '');
-
-  const slug = normalized || 'persona';
+  const slug = buildSlug(personaName);
   const dateStamp = getDateStampYmd(refDate, timeZone);
   return `${slug}-${dateStamp}.md`;
 }
 
 /**
+ * Produces a safe, cross-platform `.md` filename for a Living Memory export
+ * (e.g. `maya-memory-2026-12-23.md`).
+ */
+export function sanitizeMemoryExportFilename(
+  personaName: string,
+  now?: Date | string | number | null,
+  timeZone?: string
+): string {
+  const refDate = resolveValidDate(now) ?? new Date();
+  const slug = buildSlug(personaName);
+  const dateStamp = getDateStampYmd(refDate, timeZone);
+  return `${slug}-memory-${dateStamp}.md`;
+}
+
+/**
  * Builds an injection-safe RFC 6266 `Content-Disposition: attachment` header value.
  */
-export function buildContentDispositionAttachment(filename: string): string {
+export function buildContentDispositionAttachment(
+  filename: string,
+  defaultExtension: '.md' | '.json' = '.md'
+): string {
   const cleaned = filename
     .replace(/[\r\n\x00-\x1f\x7f"/\\]+/g, '')
     .trim();
-  const safeName = cleaned.toLowerCase().endsWith('.md')
+  const ext = defaultExtension === '.json' ? '.json' : '.md';
+  const safeName = cleaned.toLowerCase().endsWith(ext)
     ? cleaned
-    : `${cleaned || 'persona-export'}.md`;
+    : `${cleaned || (ext === '.json' ? 'vesper-backup' : 'persona-export')}${ext}`;
   const asciiFallback = safeName.replace(/[^\x20-\x7e]/g, '_');
   return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(safeName)}`;
 }
@@ -272,7 +478,7 @@ export function parseFilenameFromContentDisposition(
 }
 
 /**
- * Compiles a clean, human-readable Markdown dossier for a single persona.
+ * Compiles a complete, human-readable Markdown dossier for a single persona.
  * Pure and DB-free so the Express backend and local-only client fallback share one formatter.
  */
 export function formatPersonaMarkdownExport(input: PersonaMarkdownExportInput): string {
@@ -281,6 +487,10 @@ export function formatPersonaMarkdownExport(input: PersonaMarkdownExportInput): 
   const modeLabel = input.persona?.mode === 'duplex' ? 'Duplex 1' : 'Live 1';
   const exportedDate = resolveValidDate(input.exportedAt) ?? new Date();
   const safeZone = resolveSafeZone(input.timeZone);
+  const groupName = normalizePersonaGroupName(input.persona?.groupName);
+  const sidebarNote = normalizePersonaSidebarNote(input.persona?.sidebarNote);
+  const thinkingBadge = formatThinkingLevelBadge(input.persona?.thinkingLevel);
+  const voiceFxLabel = formatVoiceFxSummary(input.persona?.voiceFx);
 
   const exportableMessages = Array.isArray(input.messages)
     ? input.messages.filter(isExportableMessage)
@@ -295,7 +505,7 @@ export function formatPersonaMarkdownExport(input: PersonaMarkdownExportInput): 
 
   const sections: string[] = [];
 
-  // 1. Header
+  // 1. Header & optional Persona Setup metadata
   const headerLines = [
     `# ${personaName}`,
     '',
@@ -303,70 +513,62 @@ export function formatPersonaMarkdownExport(input: PersonaMarkdownExportInput): 
     `- **Exported:** ${formatFullDateTimeLabel(exportedDate, safeZone)}`,
     `- **Total Messages:** ${formatMessageCount(totalCount)}`,
   ];
+  const setupMetaParts: string[] = [];
+  if (groupName) setupMetaParts.push(`**Group:** ${groupName}`);
+  if (thinkingBadge) setupMetaParts.push(`**Thinking:** ${thinkingBadge.short}`);
+  if (voiceFxLabel) setupMetaParts.push(`**Voice FX:** ${voiceFxLabel}`);
+  if (setupMetaParts.length > 0) {
+    headerLines.push(`- ${setupMetaParts.join(' · ')}`);
+  }
+  if (sidebarNote) {
+    headerLines.push(`- **Note:** ${sidebarNote}`);
+  }
   sections.push(headerLines.join('\n'));
+
+  // 1b. System Instructions (when provided)
+  const cleanInstruction =
+    typeof input.persona?.systemInstruction === 'string'
+      ? input.persona.systemInstruction.replace(/\r\n?/g, '\n').trim()
+      : '';
+  if (cleanInstruction) {
+    sections.push(`## System Instructions\n\n${cleanInstruction}`);
+  }
 
   // 2. Optional About You & Global Memory (only when explicitly requested)
   if (input.includeGlobalMemory === true) {
-    const cleanProfile = sanitizeAboutYouProfile(input.aboutYouProfile);
-    if (hasAboutYouProfileContent(cleanProfile)) {
-      const profileLines: string[] = ['## About You', ''];
-      if (cleanProfile.name) {
-        profileLines.push(`- **Name:** ${cleanProfile.name}`);
-      }
-      if (cleanProfile.birthdayOrAge) {
-        const bday = formatBirthdayFact(cleanProfile.birthdayOrAge, exportedDate, safeZone);
-        if (bday) {
-          profileLines.push(`- **${bday.label}:** ${bday.value}`);
-        } else {
-          profileLines.push(`- **Birthday:** ${cleanProfile.birthdayOrAge}`);
-        }
-      }
-      if (cleanProfile.gender) {
-        profileLines.push(`- **Gender:** ${cleanProfile.gender}`);
-      }
-      if (cleanProfile.location) {
-        profileLines.push(`- **Location:** ${cleanProfile.location}`);
-      }
-      sections.push(profileLines.join('\n'));
-    }
-
-    const globalBullets = parseMemoryBulletItems(input.globalMemoryContent);
-    if (globalBullets.length > 0) {
-      const globalLines = ['## Global Memory', '', ...globalBullets.map((item) => `- ${item}`)];
-      sections.push(globalLines.join('\n'));
-    }
+    sections.push(
+      ...buildAboutYouAndGlobalSections(
+        input.aboutYouProfile,
+        input.globalMemoryContent,
+        exportedDate,
+        safeZone
+      )
+    );
   }
 
   // 3. Persona Memory (structured items with [PINNED], ×N mentions, and timestamps)
-  const resolvedPersonaItems = input.personaMemory
-    ? sortMemoryItemsForDisplay(
-        resolveMemoryItems(
-          input.personaMemory.items,
-          input.personaMemory.content,
-          input.personaMemory.updatedAt
-        )
-      )
-    : [];
-
-  if (resolvedPersonaItems.length > 0) {
-    const memLines = ['## Persona Memory', ''];
-    for (const item of resolvedPersonaItems) {
-      const prefix = item.pinned ? '**[PINNED]** ' : '';
-      const meta = formatMemoryItemDisplayMeta(item, exportedDate, safeZone);
-      const metaParts: string[] = [];
-      if (item.mentions > 1) {
-        metaParts.push(`×${item.mentions}`);
-      }
-      if (meta.compactLabel) {
-        metaParts.push(meta.compactLabel);
-      }
-      const metaSuffix = metaParts.length > 0 ? ` *(${metaParts.join(' · ')})*` : '';
-      memLines.push(`- ${prefix}${item.text}${metaSuffix}`);
-    }
-    sections.push(memLines.join('\n'));
+  const personaMemorySection = buildPersonaMemorySection(
+    input.personaMemory,
+    exportedDate,
+    safeZone
+  );
+  if (personaMemorySection) {
+    sections.push(personaMemorySection);
   }
 
-  // 4. Pinned Messages
+  // 4. Today's Arc (active waking-day beats)
+  const todayArcSection = buildTodayArcSection(
+    input.todayArc,
+    input.persona?.id ?? 'persona',
+    exportedDate,
+    safeZone,
+    input.isInActiveCall
+  );
+  if (todayArcSection) {
+    sections.push(todayArcSection);
+  }
+
+  // 5. Pinned Messages
   const pinnedList = Array.isArray(input.pinnedMessages)
     ? input.pinnedMessages.filter(
         (pin) => pin && (pin.text.trim().length > 0 || pin.hasImage)
@@ -388,34 +590,13 @@ export function formatPersonaMarkdownExport(input: PersonaMarkdownExportInput): 
     sections.push(pinLines.join('\n'));
   }
 
-  // 5. Call Journal / Recaps
-  const validSummaries = Array.isArray(input.callSummaries)
-    ? input.callSummaries.filter((entry) => entry && entry.summary.trim().length > 0)
-    : [];
-
-  if (validSummaries.length > 0) {
-    const recapLines = ['## Call Journal / Recaps', ''];
-    for (const summary of validSummaries) {
-      const recapDate = resolveValidDate(summary.startedAt ?? summary.createdAt);
-      const dateStr = recapDate ? formatFullDateTimeLabel(recapDate, safeZone) : 'Unknown date';
-      const recapMode = formatCallSummaryModeLabel(summary.mode);
-      const durationBadge = formatCallJournalDuration(summary.durationSeconds);
-      const metaParts = [`**${dateStr}**`, recapMode];
-      if (durationBadge) {
-        metaParts.push(`\`${durationBadge}\``);
-      }
-      if (summary.messageCount > 0) {
-        metaParts.push(
-          `${formatMessageCount(summary.messageCount)} ${summary.messageCount === 1 ? 'turn' : 'turns'}`
-        );
-      }
-      const cleanSummary = summary.summary.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
-      recapLines.push(`- ${metaParts.join(' · ')} — ${cleanSummary}`);
-    }
-    sections.push(recapLines.join('\n'));
+  // 6. Call Journal / Recaps
+  const callSummariesSection = buildCallSummariesSection(input.callSummaries, safeZone);
+  if (callSummariesSection) {
+    sections.push(callSummariesSection);
   }
 
-  // 6. Full Transcript grouped chronologically by local date heading
+  // 7. Full Transcript grouped chronologically by local date heading
   if (exportableMessages.length > 0) {
     const transcriptLines = ['## Transcript'];
     let currentDayKey: string | null = null;
@@ -457,6 +638,71 @@ export function formatPersonaMarkdownExport(input: PersonaMarkdownExportInput): 
     }
 
     sections.push(transcriptLines.join('\n'));
+  }
+
+  return `${sections.join('\n\n')}\n`;
+}
+
+/**
+ * Compiles a focused Living Memory Markdown export (Persona Memory, Today's Arc,
+ * Call Journal / Recaps, and optional About You & Global Memory) without dumping chat transcripts.
+ */
+export function formatPersonaMemoryMarkdownExport(
+  input: PersonaMemoryMarkdownExportInput
+): string {
+  const personaName = sanitizeInlineHeadingText(input.persona?.name ?? '', 'Persona');
+  const voiceName = sanitizeInlineHeadingText(input.persona?.voiceName ?? '', 'Default');
+  const modeLabel = input.persona?.mode === 'duplex' ? 'Duplex 1' : 'Live 1';
+  const exportedDate = resolveValidDate(input.exportedAt) ?? new Date();
+  const safeZone = resolveSafeZone(input.timeZone);
+
+  const sections: string[] = [
+    [
+      `# ${personaName} — Living Memory`,
+      '',
+      `- **Voice:** ${voiceName} · **Mode:** ${modeLabel}`,
+      `- **Exported:** ${formatFullDateTimeLabel(exportedDate, safeZone)}`,
+    ].join('\n'),
+  ];
+
+  const personaMemorySection = buildPersonaMemorySection(
+    input.personaMemory,
+    exportedDate,
+    safeZone
+  );
+  if (personaMemorySection) {
+    sections.push(personaMemorySection);
+  }
+
+  const todayArcSection = buildTodayArcSection(
+    input.todayArc,
+    input.persona?.id ?? 'persona',
+    exportedDate,
+    safeZone,
+    input.isInActiveCall
+  );
+  if (todayArcSection) {
+    sections.push(todayArcSection);
+  }
+
+  const callSummariesSection = buildCallSummariesSection(input.callSummaries, safeZone);
+  if (callSummariesSection) {
+    sections.push(callSummariesSection);
+  }
+
+  if (input.includeGlobalMemory === true) {
+    sections.push(
+      ...buildAboutYouAndGlobalSections(
+        input.aboutYouProfile,
+        input.globalMemoryContent,
+        exportedDate,
+        safeZone
+      )
+    );
+  }
+
+  if (sections.length === 1) {
+    sections.push('_No saved memories, Today\'s Arc beats, or call recaps yet._');
   }
 
   return `${sections.join('\n\n')}\n`;

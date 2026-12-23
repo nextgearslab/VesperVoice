@@ -89,7 +89,15 @@ import { useDuplexVoiceCall } from './hooks/useDuplexVoiceCall';
 import { useLiveVoiceCall } from './hooks/useLiveVoiceCall';
 import type { CallNotice, CallStatus, LiveContextCompressedEvent } from './hooks/useLiveVoiceCall';
 import { useUsageSessionTracker } from './hooks/useUsageSessionTracker';
-import { formatImportToastMessage } from './utils/backupTransfer';
+import {
+  buildBackupFilename,
+  buildFullBackupPayload,
+  buildSingleChatBackupPayload,
+  downloadBackupJson,
+  downloadBlobFile,
+  formatImportToastMessage,
+  mergeImportedMemoryAndPins,
+} from './utils/backupTransfer';
 import type { MergeImportResult } from './utils/backupTransfer';
 import {
   appendRecalledMomentDivider,
@@ -305,6 +313,7 @@ import {
   deleteDbPersona,
   deleteDbTodayArcBeat,
   detectLegacyLocalData,
+  exportDbBackupJson,
   exportDbPersonaMarkdown,
   fetchAiCapabilities,
   fetchAuthMe,
@@ -343,7 +352,11 @@ import {
 } from './utils/workspaceBoot';
 import type { DbHydrationState } from './utils/workspaceBoot';
 import type { SemanticSearchStatusResponse } from './utils/semanticSearch';
-import type { AuthUser, LegacyLocalDataSummary } from './utils/syncClient';
+import type {
+  AuthUser,
+  BulkImportPersonaPayload,
+  LegacyLocalDataSummary,
+} from './utils/syncClient';
 import { buildTurnMetricsFingerprint } from './utils/turnMetrics';
 import {
   buildSilentMidCallArcRefreshText,
@@ -3805,6 +3818,11 @@ export default function App() {
               name: target.name,
               voiceName: target.voiceName,
               mode: target.mode,
+              systemInstruction: target.systemInstruction,
+              groupName: target.groupName ?? null,
+              sidebarNote: target.sidebarNote ?? null,
+              thinkingLevel: target.thinkingLevel ?? null,
+              voiceFx: target.voiceFx ?? null,
             },
             exportedAt: now,
             timeZone,
@@ -3815,6 +3833,8 @@ export default function App() {
               items: memBundle.memory.items,
               updatedAt: memBundle.memory.updatedAt,
             },
+            todayArc: memBundle.todayArc ?? null,
+            isInActiveCall: Boolean(isCallActive && activeCallPersonaId === target.id),
             pinnedMessages: localPins,
             callSummaries: memBundle.summaries,
             messages: target.captions,
@@ -3841,7 +3861,7 @@ export default function App() {
         });
       }
     },
-    [authEnabled, authUser, dbHydrated, pushToast, showToast]
+    [activeCallPersonaId, authEnabled, authUser, dbHydrated, isCallActive, pushToast, showToast]
   );
 
   const handleClonePersona = useCallback(
@@ -4647,8 +4667,78 @@ export default function App() {
     ]
   );
 
+  const handleExportAllBackup = useCallback(async (): Promise<void> => {
+    if (authEnabled && authUser && dbHydrated) {
+      const { blob, filename } = await exportDbBackupJson({ scope: 'all' });
+      downloadBlobFile(filename, blob);
+      const count = personaStoreRef.current.personas.length;
+      showToast(
+        `Exported full account backup (${count} ${count === 1 ? 'persona' : 'personas'}) to ${filename} — API key excluded.`
+      );
+      return;
+    }
+
+    const now = new Date();
+    const store = personaStoreRef.current;
+    const mem = memoryStoreRef.current;
+    const pinsByPersona: PinnedMessagesByPersona = {};
+    for (const p of store.personas) {
+      pinsByPersona[p.id] = pruneOrphanedLocalPins(
+        pinnedMessagesByPersonaRef.current[p.id] ?? [],
+        p.captions
+      );
+    }
+    const payload = buildFullBackupPayload(store, now, {
+      memoryByPersona: mem.byPersona,
+      globalMemory: mem.global,
+      pinsByPersona,
+    });
+    const filename = buildBackupFilename('full', undefined, now);
+    downloadBackupJson(filename, payload);
+    const count = payload.personas.length;
+    showToast(
+      `Exported full account backup (${count} ${count === 1 ? 'persona' : 'personas'}) to ${filename} — API key excluded.`
+    );
+  }, [authEnabled, authUser, dbHydrated, showToast]);
+
+  const handleExportSingleBackup = useCallback(
+    async (persona: Persona): Promise<void> => {
+      const target =
+        personaStoreRef.current.personas.find((p) => p.id === persona.id) ?? persona;
+      if (authEnabled && authUser && dbHydrated) {
+        const { blob, filename } = await exportDbBackupJson({
+          scope: 'single',
+          personaId: target.id,
+          personaName: target.name,
+        });
+        downloadBlobFile(filename, blob);
+        showToast(
+          `Exported ${target.name} backup to ${filename} (API key excluded).`
+        );
+        return;
+      }
+
+      const now = new Date();
+      const memBundle = getPersonaMemoryBundle(memoryStoreRef.current, target.id);
+      const localPins = pruneOrphanedLocalPins(
+        pinnedMessagesByPersonaRef.current[target.id] ?? [],
+        target.captions
+      );
+      const payload = buildSingleChatBackupPayload(target, now, {
+        memory: memBundle.memory,
+        callSummaries: memBundle.summaries,
+        todayArc: memBundle.todayArc ?? null,
+        pinnedMessages: localPins,
+      });
+      const filename = buildBackupFilename('single', target.name, now);
+      downloadBackupJson(filename, payload);
+      showToast(`Exported ${target.name} backup to ${filename} (API key excluded).`);
+    },
+    [authEnabled, authUser, dbHydrated, showToast]
+  );
+
   const handleImportBackup = useCallback(
-    (result: MergeImportResult) => {
+    async (result: MergeImportResult): Promise<void> => {
       if (
         shouldEndCallOnPersonaMutation(isCallActive, activeCallPersonaId, {
           type: 'import_backup',
@@ -4658,30 +4748,99 @@ export default function App() {
       ) {
         endCall();
       }
-      setPersonaStore(result.nextState);
+
       if (authEnabled && authUser && dbHydrated) {
-        const importedPersonas = result.nextState.personas.filter((p) =>
-          result.importedPersonaIds.includes(p.id)
-        );
-        void bulkImportToDb({
+        const importedPersonas: BulkImportPersonaPayload[] = result.nextState.personas
+          .filter((p) => result.importedPersonaIds.includes(p.id))
+          .map((p) => {
+            const extras = result.extrasByPersona[p.id];
+            return extras ? { ...p, ...extras } : p;
+          });
+
+        await bulkImportToDb({
           personas: importedPersonas,
           activePersonaId: result.nextState.activePersonaId,
-        })
-          .then((res) => {
-            const createdMap = res?.createdAtById;
-            if (!createdMap || Object.keys(createdMap).length === 0) return;
-            setPersonaStore((prev) => ({
-              ...prev,
-              personas: prev.personas.map((p) =>
-                !p.createdAt && createdMap[p.id] ? { ...p, createdAt: createdMap[p.id] } : p
-              ),
-            }));
-          })
-          .catch(() => {});
+          ...(result.kind === 'full' && result.globalMemory
+            ? { globalMemory: result.globalMemory }
+            : {}),
+        });
+
+        const refreshed = await fetchDbPersonas();
+        if (refreshed.personas.length > 0) {
+          seedSyncedFingerprints(refreshed.personas);
+          const preferredActive = refreshed.personas.some(
+            (p) => p.id === result.nextState.activePersonaId
+          )
+            ? result.nextState.activePersonaId
+            : refreshed.personas[0].id;
+          setPersonaStore({
+            personas: refreshed.personas,
+            activePersonaId: preferredActive,
+          });
+
+          const [nextGlobal, nextActiveBundle, nextActivePins] = await Promise.all([
+            fetchDbGlobalMemory().catch(() => null),
+            fetchDbPersonaMemory(preferredActive).catch(() => null),
+            fetchDbPinnedMessages(preferredActive).catch(() => null),
+          ]);
+
+          setMemoryStore((prev) => {
+            const nextByPersona = { ...prev.byPersona };
+            for (const importedId of result.importedPersonaIds) {
+              if (importedId !== preferredActive) {
+                delete nextByPersona[importedId];
+              }
+            }
+            if (nextActiveBundle) {
+              nextByPersona[preferredActive] = nextActiveBundle;
+            }
+            return {
+              global: nextGlobal ?? prev.global,
+              byPersona: nextByPersona,
+            };
+          });
+
+          if (nextActivePins) {
+            setPinnedMessagesByPersona((prev) => {
+              const nextMap = { ...prev };
+              for (const importedId of result.importedPersonaIds) {
+                if (importedId !== preferredActive) {
+                  delete nextMap[importedId];
+                }
+              }
+              nextMap[preferredActive] = nextActivePins.pins;
+              return nextMap;
+            });
+          }
+        } else {
+          setPersonaStore(result.nextState);
+        }
+
+        showToast(formatImportToastMessage(result));
+        return;
       }
+
+      // Local-only mode: merge personas, memory layers, and pins cleanly
+      setPersonaStore(result.nextState);
+      const { nextMemory, nextPinsByPersona } = mergeImportedMemoryAndPins(
+        memoryStoreRef.current,
+        pinnedMessagesByPersonaRef.current,
+        result
+      );
+      setMemoryStore(nextMemory);
+      setPinnedMessagesByPersona(nextPinsByPersona);
       showToast(formatImportToastMessage(result));
     },
-    [activeCallPersonaId, authEnabled, authUser, dbHydrated, endCall, isCallActive, showToast]
+    [
+      activeCallPersonaId,
+      authEnabled,
+      authUser,
+      dbHydrated,
+      endCall,
+      isCallActive,
+      seedSyncedFingerprints,
+      showToast,
+    ]
   );
 
   const handleSaveSettings = useCallback(
@@ -7724,6 +7883,8 @@ export default function App() {
             onChangeLiveModel={handleChangeLiveModel}
             onChangeMicDeviceId={handleChangeMicDeviceId}
             onChangeCallPreferences={handleChangeCallPreferences}
+            onExportAllBackup={handleExportAllBackup}
+            onExportSingleBackup={handleExportSingleBackup}
             onImportBackup={handleImportBackup}
             onNotifyToast={showToast}
             onSave={handleSaveSettings}
@@ -7890,6 +8051,7 @@ export default function App() {
             onJumpToCallStart={(personaId, startMessageId) => {
               void handleJumpToMessage(personaId, startMessageId, { source: 'call_journal' });
             }}
+            onNotifyToast={showToast}
           />
         </Suspense>
       )}

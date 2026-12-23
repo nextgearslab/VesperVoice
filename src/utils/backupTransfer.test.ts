@@ -1,13 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BACKUP_SCHEMA_VERSION,
   buildBackupFilename,
   buildFullBackupPayload,
+  buildMemoryExportFilename,
+  buildMemoryExportPayload,
   buildSingleChatBackupPayload,
   formatImportToastMessage,
+  mergeImportedMemoryAndPins,
   mergeImportedPersonas,
   parseAndValidateBackupJson,
 } from './backupTransfer';
+import { createEmptyAboutYouProfile } from './memoryHelpers';
+import { loadLocalMemoryStore } from './memoryStorage';
+import { createEmptyTodayArcState } from './todayArc';
 import { appendCaptionDelta } from './captions';
 import {
   createPersonaInStore,
@@ -173,4 +180,257 @@ test('mergeImportedPersonas clears old resumptionHandle for memory handoff and s
   const vex = mergedNew.nextState.personas.find((p) => p.id === 'persona-custom-imported')!;
   assert.equal(vex.resumptionHandle, null);
   assert.equal(vex.voiceName, 'Fenrir');
+});
+
+test('v2 full and single backups round-trip >300 messages, Persona Memory, Today Arc, Call Recaps, Pinned Messages, Global Memory, and message metadata', () => {
+  const storage = createMemoryStorage();
+  let store = loadPersonaStore(storage);
+  const longCaptions = Array.from({ length: 420 }, (_, i) => ({
+    id: `msg-${i + 1}`,
+    speaker: (i % 2 === 0 ? 'user' : 'model') as 'user' | 'model',
+    text: `Turn number ${i + 1} with context.`,
+    timestamp: 1_766_000_000_000 + i * 1000,
+    createdAt: new Date(1_766_000_000_000 + i * 1000).toISOString(),
+    isFinal: true,
+    inputMode: (i % 3 === 0 ? 'text' : 'voice') as 'text' | 'voice',
+    ...(i === 1 ? { model: 'gemini-3.8-flash', fallback: 'ollama' as const } : {}),
+    ...(i === 2
+      ? {
+          recalledMoment: {
+            messageId: 'msg-1',
+            whenLabel: 'earlier today',
+            preview: 'Turn number 1',
+          },
+        }
+      : {}),
+    kind: 'message' as const,
+  }));
+
+  store = updatePersonaInStore(store, 'persona-aoede', {
+    groupName: 'Favorites',
+    sidebarNote: 'Daily driver',
+    thinkingLevel: 'medium',
+    voiceFx: {
+      enabled: true,
+      preset: 'warm',
+      warmth: 2.5,
+      analog: 10,
+      deHarsh: 35,
+      air: 1,
+      presence: 40,
+      room: 15,
+      micCharacter: 'broadcast',
+    },
+    captions: longCaptions,
+  });
+
+  const aoedeMemory = {
+    personaId: 'persona-aoede',
+    content: '- Builds Vesper Voice on Windows 11\n- Loves late-night Discord calls',
+    items: [
+      {
+        id: 'mem-1',
+        text: 'Builds Vesper Voice on Windows 11',
+        createdAt: '2026-12-10T10:00:00.000Z',
+        lastReinforcedAt: '2026-12-22T20:00:00.000Z',
+        mentions: 4,
+        pinned: true,
+      },
+    ],
+    memoryEnabled: true,
+    autoUpdate: true,
+    useGlobalMemory: true,
+    injectRecaps: true,
+    updatedAt: '2026-12-22T20:00:00.000Z',
+  };
+
+  const aoedeSummaries = [
+    {
+      id: 'sum-local-1',
+      personaId: 'persona-aoede',
+      mode: 'live' as const,
+      summary: 'Planned backup architecture and verified Today Arc persistence.',
+      durationSeconds: 1840,
+      messageCount: 42,
+      startMessageId: 'msg-1',
+      startedAt: '2026-12-22T18:00:00.000Z',
+      createdAt: '2026-12-22T18:30:40.000Z',
+    },
+  ];
+
+  const aoedeTodayArc = {
+    ...createEmptyTodayArcState('persona-aoede'),
+    wakingDayStartedAt: '2026-12-23T14:00:00.000Z',
+    lastActivityAt: '2026-12-23T15:00:00.000Z',
+    lastSummarizedMessageId: 'msg-420',
+    lastSummarizedCreatedAt: '2026-12-23T15:00:00.000Z',
+    updatedAt: '2026-12-23T15:00:00.000Z',
+    beats: [
+      {
+        id: 'arc-beat-1',
+        timeLabel: '2:00–3:00 PM',
+        startedAt: '2026-12-23T14:00:00.000Z',
+        endedAt: '2026-12-23T15:00:00.000Z',
+        summary: 'Audited export paths and designed full-fidelity v2 backups.',
+        turnCount: 30,
+        createdAt: '2026-12-23T15:00:00.000Z',
+      },
+    ],
+  };
+
+  const aoedePins = [
+    {
+      id: 'msg-1',
+      messageId: 'msg-1',
+      role: 'user' as const,
+      text: 'Turn number 1 with context.',
+      hasImage: false,
+      createdAt: longCaptions[0].createdAt,
+      pinnedAt: '2026-12-23T15:05:00.000Z',
+    },
+  ];
+
+  const globalMemory = {
+    content: '- Uses Windows 11 and S25 Ultra',
+    profile: {
+      ...createEmptyAboutYouProfile(),
+      name: 'Noah',
+      location: 'Toronto',
+    },
+    updatedAt: '2026-12-20T12:00:00.000Z',
+  };
+
+  const fullPayload = buildFullBackupPayload(store, new Date('2026-12-23T15:10:00.000Z'), {
+    memoryByPersona: {
+      'persona-aoede': {
+        memory: aoedeMemory,
+        summaries: aoedeSummaries,
+        todayArc: aoedeTodayArc,
+      },
+    },
+    globalMemory,
+    pinsByPersona: {
+      'persona-aoede': aoedePins,
+    },
+  });
+
+  assert.equal(fullPayload.version, BACKUP_SCHEMA_VERSION);
+  assert.equal(fullPayload.globalMemory?.profile?.name, 'Noah');
+  const exportedAoede = fullPayload.personas.find((p) => p.id === 'persona-aoede')!;
+  assert.equal(exportedAoede.captions.length, 420);
+  assert.equal(exportedAoede.memory?.items.length, 1);
+  assert.equal(exportedAoede.callSummaries?.length, 1);
+  assert.equal(exportedAoede.todayArc?.beats.length, 1);
+  assert.equal(exportedAoede.pinnedMessages?.length, 1);
+
+  const parsed = parseAndValidateBackupJson(JSON.stringify(fullPayload));
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+
+  assert.equal(parsed.version, 2);
+  assert.equal(parsed.globalMemory?.profile?.name, 'Noah');
+  const importedAoede = parsed.personas.find((p) => p.id === 'persona-aoede')!;
+  assert.equal(importedAoede.captions.length, 420);
+  assert.equal(importedAoede.captions[0].inputMode, 'text');
+  assert.equal(importedAoede.captions[1].model, 'gemini-3.8-flash');
+  assert.equal(importedAoede.captions[1].fallback, 'ollama');
+  assert.equal(importedAoede.captions[2].recalledMoment?.messageId, 'msg-1');
+  assert.equal(importedAoede.groupName, 'Favorites');
+  assert.equal(importedAoede.voiceFx?.enabled, true);
+  assert.equal(importedAoede.voiceFx?.warmth, 2.5);
+  assert.equal(importedAoede.voiceFx?.micCharacter, 'broadcast');
+
+  const extras = parsed.extrasByPersona['persona-aoede'];
+  assert.equal(extras?.memory?.items[0].pinned, true);
+  assert.equal(extras?.callSummaries?.length, 1);
+  assert.equal(extras?.todayArc?.beats.length, 1);
+  assert.equal(extras?.pinnedMessages?.length, 1);
+
+  const merged = mergeImportedPersonas(loadPersonaStore(createMemoryStorage()), parsed);
+  assert.equal(merged.totalSpokenMessages, 420);
+  assert.equal(merged.importedLayers.memoryCount, 1);
+  assert.equal(merged.importedLayers.todayArcCount, 1);
+  assert.equal(merged.importedLayers.summaryCount, 1);
+  assert.equal(merged.importedLayers.pinCount, 1);
+  assert.equal(merged.importedLayers.hasGlobalMemory, true);
+  assert.match(formatImportToastMessage(merged), /420 msgs.*memory.*Today's Arc.*recaps.*pins.*Global Memory/);
+
+  // Local-mode merge preserves unaffected personas and merges all layers cleanly
+  const localMem = loadLocalMemoryStore(createMemoryStorage());
+  const { nextMemory, nextPinsByPersona } = mergeImportedMemoryAndPins(localMem, {}, merged);
+  assert.equal(nextMemory.global.profile?.name, 'Noah');
+  assert.equal(nextMemory.byPersona['persona-aoede']?.memory.items?.[0]?.text, 'Builds Vesper Voice on Windows 11');
+  assert.equal(nextMemory.byPersona['persona-aoede']?.todayArc?.beats.length, 1);
+  assert.equal(nextMemory.byPersona['persona-aoede']?.summaries.length, 1);
+  assert.equal(nextPinsByPersona['persona-aoede']?.length, 1);
+});
+
+test('export imageByteBudget caps inline image payloads while preserving hasImage: true and all message text', () => {
+  const storage = createMemoryStorage();
+  let store = loadPersonaStore(storage);
+  const tinyImg = `data:image/jpeg;base64,${'A'.repeat(200)}`;
+  store = updatePersonaInStore(store, 'persona-aoede', {
+    captions: [
+      {
+        id: 'img-1',
+        speaker: 'user',
+        text: 'First photo',
+        timestamp: 1000,
+        isFinal: true,
+        imageThumbnail: tinyImg,
+        kind: 'message',
+      },
+      {
+        id: 'img-2',
+        speaker: 'user',
+        text: 'Second photo',
+        timestamp: 2000,
+        isFinal: true,
+        imageThumbnail: tinyImg,
+        kind: 'message',
+      },
+    ],
+  });
+
+  const aoede = store.personas.find((p) => p.id === 'persona-aoede')!;
+  const single = buildSingleChatBackupPayload(aoede, new Date('2026-12-23T15:00:00Z'), {
+    imageByteBudget: 250,
+  });
+  assert.equal(single.omittedImageCount, 1);
+  assert.equal(single.persona.captions[0].hasImage, true);
+  assert.ok(single.persona.captions[0].imageThumbnail);
+  assert.equal(single.persona.captions[1].hasImage, true);
+  assert.equal(single.persona.captions[1].imageThumbnail, undefined);
+  assert.equal(single.persona.captions[1].text, 'Second photo');
+});
+
+test('buildMemoryExportPayload produces clean Living Memory JSON and parseAndValidateBackupJson rejects it with a clear hint', () => {
+  const payload = buildMemoryExportPayload({
+    persona: { id: 'persona-maya', name: 'Maya', voiceName: 'Callirrhoe', mode: 'live' },
+    personaMemory: {
+      personaId: 'persona-maya',
+      content: '- Prefers dark mode',
+      items: [],
+      memoryEnabled: true,
+      autoUpdate: true,
+      useGlobalMemory: true,
+      injectRecaps: false,
+      updatedAt: '2026-12-23T12:00:00.000Z',
+    },
+    todayArc: createEmptyTodayArcState('persona-maya'),
+    callSummaries: [],
+    now: new Date('2026-12-23T12:00:00.000Z'),
+  });
+  assert.equal(payload.format, 'vesper-memory-export');
+  assert.equal(payload.persona.name, 'Maya');
+  assert.equal(
+    buildMemoryExportFilename('Maya / Night Owl', new Date(2026, 11, 23)),
+    'maya-night-owl-memory-2026-12-23.json'
+  );
+
+  const rejected = parseAndValidateBackupJson(JSON.stringify(payload));
+  assert.equal(rejected.ok, false);
+  if (!rejected.ok) {
+    assert.match(rejected.error, /Living Memory snapshot/i);
+  }
 });

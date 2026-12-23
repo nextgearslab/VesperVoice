@@ -3627,7 +3627,8 @@ export function PersonaModal({
                                   }}
                                   disabled={isExportingMarkdown}
                                   data-testid="persona-export-markdown-button"
-                                  aria-label={`Export ${editingPersona.name} dossier as Markdown`}
+                                  aria-label={`Export ${editingPersona.name} complete dossier as Markdown`}
+                                  title={`Download complete ${editingPersona.name} dossier (.md): System Instructions, Persona Memory, Today's Arc, Pinned Messages, Call Recaps & full transcript`}
                                   className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-[#DBDEE1] transition-colors hover:bg-white/[0.07] hover:text-white disabled:cursor-not-allowed disabled:opacity-55"
                                 >
                                   {isExportingMarkdown ? (
@@ -3716,8 +3717,8 @@ export function PersonaModal({
                             onClick={() => void handleExportMarkdownClick()}
                             disabled={isExportingMarkdown}
                             data-testid="persona-export-markdown-button"
-                            aria-label={`Export ${editingPersona.name} dossier as Markdown`}
-                            title={`Download complete ${editingPersona.name} memory, pins, recaps, and full transcript as .md`}
+                            aria-label={`Export ${editingPersona.name} complete dossier as Markdown`}
+                            title={`Download complete ${editingPersona.name} dossier (.md): System Instructions, Persona Memory, Today's Arc, Pinned Messages, Call Recaps & full transcript`}
                             className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-elevated px-3 py-2 text-xs font-medium text-[#DBDEE1] transition-colors hover:border-[#5865F2]/45 hover:bg-elevated-2 hover:text-white disabled:cursor-not-allowed disabled:opacity-55 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
                           >
                             {isExportingMarkdown ? (

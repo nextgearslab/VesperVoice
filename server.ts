@@ -1234,9 +1234,9 @@ async function startServer(): Promise<void> {
   app.set('trust proxy', 1);
 
   // Route-specific body limits BEFORE global 64kb JSON parser:
-  // - POST /api/import supports up to 15mb for bulk backup/localStorage imports
+  // - POST /api/import supports up to 25mb for full-history multi-persona backups
   // - /api/personas routes (including POST /api/personas/:id/messages) allow up to 2mb for base64 JPEG thumbnails
-  app.use('/api/import', express.json({ limit: '15mb' }));
+  app.use('/api/import', express.json({ limit: '25mb' }));
   app.use('/api/transcribe-audio', express.json({ limit: '4mb' }));
   app.use('/api/personas', express.json({ limit: '2mb' }));
   app.use('/api/settings', express.json({ limit: '256kb' }));
