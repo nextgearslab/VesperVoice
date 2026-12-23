@@ -1209,3 +1209,23 @@ export function extractActivePersonaStats(
     totalRankedPersonas: activeRows.length,
   };
 }
+
+/**
+ * Builds a persona-scoped cache key for `PersonaStatsModal` so switching personas
+ * never briefly displays or overwrites another persona's cached timeframe response.
+ */
+export function buildPersonaStatsCacheKey(personaId: string, timeframe: StatsTimeframe): string {
+  return `${personaId}:${timeframe}`;
+}
+
+/**
+ * Returns true only when an async `PersonaStatsModal` fetch belongs to the latest
+ * active request and has not been aborted.
+ */
+export function shouldCommitPersonaStatsResponse(input: {
+  expectedSeq: number;
+  currentSeq: number;
+  aborted: boolean;
+}): boolean {
+  return !input.aborted && input.expectedSeq === input.currentSeq;
+}

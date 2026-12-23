@@ -21,10 +21,12 @@ import type { LocalMemoryStoreState } from '../utils/memoryStorage';
 import { formatThinkingLevelBadge } from '../utils/personaStorage';
 import type { Persona } from '../utils/personaStorage';
 import {
+  buildPersonaStatsCacheKey,
   computeClientFallbackStats,
   extractActivePersonaStats,
   formatCallTimeRange,
   formatTalkDuration,
+  shouldCommitPersonaStatsResponse,
 } from '../utils/statsHelpers';
 import type { StatsTimeframe, UserStatsResponse } from '../utils/statsHelpers';
 import { fetchDbStats } from '../utils/syncClient';
@@ -70,22 +72,24 @@ export function PersonaStatsModal({
   onClose,
 }: PersonaStatsModalProps) {
   const [timeframe, setTimeframe] = useState<StatsTimeframe>('all');
-  const [statsByRange, setStatsByRange] = useState<Partial<Record<StatsTimeframe, UserStatsResponse>>>(
-    () => (cachedAllTimeStats ? { all: cachedAllTimeStats } : {})
-  );
+  const [statsByKey, setStatsByKey] = useState<Record<string, UserStatsResponse>>({});
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const modalTitleId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const backdropPressedOutsideRef = useRef(false);
+  const statsRequestSeqRef = useRef(0);
+  const statsAbortRef = useRef<AbortController | null>(null);
   const browserTimeZone = useMemo(() => resolveBrowserTimeZone(), []);
 
   useEffect(() => {
-    if (cachedAllTimeStats) {
-      setStatsByRange((prev) => ({ ...prev, all: cachedAllTimeStats }));
-    }
-  }, [cachedAllTimeStats]);
+    return () => {
+      statsRequestSeqRef.current += 1;
+      statsAbortRef.current?.abort();
+      statsAbortRef.current = null;
+    };
+  }, []);
 
   // Sync native top-layer <dialog>
   useEffect(() => {
@@ -100,47 +104,93 @@ export function PersonaStatsModal({
           // Ignore if already open
         }
       }
-    } else if (dialog.open) {
-      try {
-        dialog.close();
-      } catch {
-        // Ignore close errors
+    } else {
+      statsRequestSeqRef.current += 1;
+      statsAbortRef.current?.abort();
+      statsAbortRef.current = null;
+      setLoading(false);
+      setError(null);
+      if (dialog.open) {
+        try {
+          dialog.close();
+        } catch {
+          // Ignore close errors
+        }
       }
     }
   }, [isOpen]);
 
   const loadRangeStats = useCallback(
     async (targetRange: StatsTimeframe) => {
+      const targetPersonaId = persona.id;
+      const cacheKey = buildPersonaStatsCacheKey(targetPersonaId, targetRange);
+      statsAbortRef.current?.abort();
+      statsAbortRef.current = null;
+      const requestSeq = statsRequestSeqRef.current + 1;
+      statsRequestSeqRef.current = requestSeq;
+
       if (!isSyncedMode) {
         const local = computeClientFallbackStats(personas, memoryStore, new Date(), {
           timeframe: targetRange,
           timeZone: browserTimeZone,
         });
-        setStatsByRange((prev) => ({ ...prev, [targetRange]: local }));
+        setStatsByKey((prev) => ({ ...prev, [cacheKey]: local }));
         setError(null);
         setLoading(false);
         return;
       }
 
+      const controller = new AbortController();
+      statsAbortRef.current = controller;
       setLoading(true);
       setError(null);
       try {
         const data = await fetchDbStats({
           range: targetRange,
           timeZone: browserTimeZone,
-          personaId: persona.id,
+          personaId: targetPersonaId,
+          signal: controller.signal,
         });
-        setStatsByRange((prev) => ({ ...prev, [targetRange]: data }));
+        if (
+          !shouldCommitPersonaStatsResponse({
+            expectedSeq: requestSeq,
+            currentSeq: statsRequestSeqRef.current,
+            aborted: controller.signal.aborted,
+          })
+        ) {
+          return;
+        }
+        setStatsByKey((prev) => ({ ...prev, [cacheKey]: data }));
         onStatsLoaded?.(data);
       } catch (err) {
+        if (
+          !shouldCommitPersonaStatsResponse({
+            expectedSeq: requestSeq,
+            currentSeq: statsRequestSeqRef.current,
+            aborted: controller.signal.aborted,
+          })
+        ) {
+          return;
+        }
         setError(err instanceof Error ? err.message : 'Could not load persona stats.');
         const fallback = computeClientFallbackStats(personas, memoryStore, new Date(), {
           timeframe: targetRange,
           timeZone: browserTimeZone,
         });
-        setStatsByRange((prev) => ({ ...prev, [targetRange]: fallback }));
+        setStatsByKey((prev) => ({ ...prev, [cacheKey]: fallback }));
       } finally {
-        setLoading(false);
+        if (statsAbortRef.current === controller) {
+          statsAbortRef.current = null;
+        }
+        if (
+          shouldCommitPersonaStatsResponse({
+            expectedSeq: requestSeq,
+            currentSeq: statsRequestSeqRef.current,
+            aborted: controller.signal.aborted,
+          })
+        ) {
+          setLoading(false);
+        }
       }
     },
     [browserTimeZone, isSyncedMode, memoryStore, onStatsLoaded, persona.id, personas]
@@ -199,7 +249,10 @@ export function PersonaStatsModal({
     [browserTimeZone, memoryStore, personas, timeframe]
   );
 
-  const activeStats = statsByRange[timeframe] ?? localFallback;
+  const activeCacheKey = buildPersonaStatsCacheKey(persona.id, timeframe);
+  const activeStats =
+    statsByKey[activeCacheKey] ??
+    (timeframe === 'all' && cachedAllTimeStats ? cachedAllTimeStats : localFallback);
   const snapshot = useMemo(
     () => extractActivePersonaStats(activeStats, persona),
     [activeStats, persona]

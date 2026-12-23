@@ -5,6 +5,7 @@ import {
   areVoiceFxEqual,
   clampFreqForSampleRate,
   clearVoiceFxClipboardForTests,
+  computePopoverTopPosition,
   computeVoiceFxDspParams,
   computeVoiceFxMakeupDb,
   createAnalogPreampCurve,
@@ -366,4 +367,45 @@ test('custom preset CRUD, sanitization, max limit, bypass highlight, and clipboa
   assert.equal(loadVoiceFxClipboard(mem)?.preset, 'latenight');
   assert.equal(loadVoiceFxClipboard(null)?.preset, 'latenight');
   clearVoiceFxClipboardForTests();
+});
+
+test('computePopoverTopPosition opens above when room exists and clamps >= margin on short viewports', () => {
+  // Plenty of room above a bottom dock button
+  assert.equal(
+    computePopoverTopPosition({
+      anchorTop: 720,
+      anchorBottom: 756,
+      popoverHeight: 400,
+      viewportHeight: 800,
+      margin: 12,
+      gap: 10,
+    }),
+    310
+  );
+
+  // Near top of viewport -> opens below anchor
+  assert.equal(
+    computePopoverTopPosition({
+      anchorTop: 40,
+      anchorBottom: 76,
+      popoverHeight: 300,
+      viewportHeight: 800,
+      margin: 12,
+      gap: 10,
+    }),
+    86
+  );
+
+  // Short landscape viewport where popover is taller than viewport -> stays clamped >= margin (never negative)
+  assert.equal(
+    computePopoverTopPosition({
+      anchorTop: 280,
+      anchorBottom: 316,
+      popoverHeight: 440,
+      viewportHeight: 360,
+      margin: 12,
+      gap: 10,
+    }),
+    12
+  );
 });

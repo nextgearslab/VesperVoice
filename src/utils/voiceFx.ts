@@ -924,3 +924,38 @@ export function loadVoiceFxClipboard(storage?: StorageLike | null): VoiceFxConfi
 export function clearVoiceFxClipboardForTests(): void {
   inMemoryVoiceFxClipboard = null;
 }
+
+/**
+ * Computes a viewport-clamped `top` coordinate for floating Voice FX popovers.
+ * Prefers opening above the anchor, falls back below, and strictly enforces
+ * `top >= margin` even on short viewports where `popoverHeight > viewportHeight - margin * 2`.
+ */
+export function computePopoverTopPosition(input: {
+  anchorTop: number;
+  anchorBottom: number;
+  popoverHeight: number;
+  viewportHeight: number;
+  margin?: number;
+  gap?: number;
+}): number {
+  const margin =
+    typeof input.margin === 'number' && Number.isFinite(input.margin) && input.margin >= 0
+      ? input.margin
+      : 12;
+  const gap =
+    typeof input.gap === 'number' && Number.isFinite(input.gap) && input.gap >= 0
+      ? input.gap
+      : 10;
+  const vh = Number.isFinite(input.viewportHeight) ? input.viewportHeight : 0;
+  const height = Number.isFinite(input.popoverHeight) && input.popoverHeight > 0 ? input.popoverHeight : 0;
+
+  const preferredAbove = input.anchorTop - height - gap;
+  if (preferredAbove >= margin) {
+    return Math.round(preferredAbove);
+  }
+  const fallbackBelow = Math.min(
+    vh - height - margin,
+    Math.max(margin, input.anchorBottom + gap)
+  );
+  return Math.round(Math.max(margin, fallbackBelow));
+}

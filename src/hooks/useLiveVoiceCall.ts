@@ -103,8 +103,8 @@ import {
 } from '../utils/turnMetrics';
 import type { TurnMetrics } from '../utils/turnMetrics';
 import {
-  detectTokenCompressionDrop,
   evaluateLastServerPacketState,
+  evaluateTokenCompressionPeak,
   evaluateWaitingOnGoogleState,
   formatCompactTokenCount,
   formatPlainEnglishError,
@@ -526,6 +526,7 @@ export function useLiveVoiceCall({
   const micTrackSyncMuteRef = useRef<(() => void) | null>(null);
   const hasActiveUserTurnTranscriptRef = useRef(false);
   const lastTokenCountRef = useRef<number | null>(null);
+  const tokenPeakSinceCompressionRef = useRef<number | null>(null);
   const activeThinkingLevelRef = useRef<PersonaThinkingLevel>(
     normalizePersonaThinkingLevel(activePersona.thinkingLevel)
   );
@@ -1331,6 +1332,7 @@ export function useLiveVoiceCall({
       hasActiveUserTurnTranscriptRef.current = false;
       hasSeenMicSignalRef.current = false;
       lastTokenCountRef.current = null;
+      tokenPeakSinceCompressionRef.current = null;
       modelLevelRef.current = 0;
       isSearchingWebRef.current = false;
       modelTurnOpenRef.current = false;
@@ -1562,6 +1564,7 @@ export function useLiveVoiceCall({
               // token count baseline so the first usage packet isn't mislogged as compression.
               if (!msg.resumed) {
                 lastTokenCountRef.current = null;
+                tokenPeakSinceCompressionRef.current = null;
                 const seededCount = typeof msg.seededLines === 'number' ? msg.seededLines : 0;
                 updateLiveContextState(
                   createLiveContextOnConnect(
@@ -1814,17 +1817,25 @@ export function useLiveVoiceCall({
               }
             }
             if (typeof msg.totalTokenCount === 'number' && Number.isFinite(msg.totalTokenCount)) {
-              const prev = lastTokenCountRef.current;
               const next = msg.totalTokenCount;
-              if (detectTokenCompressionDrop(prev, next)) {
+              const compressionEval = evaluateTokenCompressionPeak(
+                {
+                  previousTokens: lastTokenCountRef.current,
+                  peakTokens: tokenPeakSinceCompressionRef.current,
+                },
+                next
+              );
+              tokenPeakSinceCompressionRef.current = compressionEval.nextState.peakTokens;
+              if (compressionEval.compressed) {
+                const droppedFrom = compressionEval.droppedFromTokens ?? lastTokenCountRef.current;
                 setRecentlyCompressed(true);
                 screenWatchRef.current?.forceNextFrame();
-                if (prev !== null) {
+                if (droppedFrom !== null) {
                   updateLiveContextState(
                     advanceLiveContextOnCompression(
                       liveContextStateRef.current,
                       activePersonaRef.current.captions,
-                      prev,
+                      droppedFrom,
                       next,
                       Date.now()
                     )
@@ -1832,7 +1843,7 @@ export function useLiveVoiceCall({
                 }
                 logActivityEvent(
                   'compression',
-                  `Context compressed: ${formatCompactTokenCount(prev ?? 0)} → ${formatCompactTokenCount(next)} tokens`,
+                  `Context compressed: ${formatCompactTokenCount(droppedFrom ?? 0)} → ${formatCompactTokenCount(next)} tokens`,
                   'Sliding window compression (14k trigger → 8k target)'
                 );
                 if (compressedTimerRef.current !== null) {
@@ -2284,6 +2295,7 @@ export function useLiveVoiceCall({
     hasSeenMicSignalRef.current = false;
     hasActiveUserTurnTranscriptRef.current = false;
     lastTokenCountRef.current = null;
+    tokenPeakSinceCompressionRef.current = null;
     pendingGroundedRef.current = false;
     modelLevelRef.current = 0;
     isSearchingWebRef.current = false;

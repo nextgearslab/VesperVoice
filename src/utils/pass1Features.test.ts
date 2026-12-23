@@ -17,9 +17,11 @@ import {
 } from './settingsStorage.ts';
 import type { StorageLike } from './settingsStorage.ts';
 import {
+  buildPersonaStatsCacheKey,
   computeClientFallbackStats,
   extractActivePersonaStats,
   formatHeaderPersonaStatsLabel,
+  shouldCommitPersonaStatsResponse,
 } from './statsHelpers.ts';
 import type { Persona } from './personaStorage.ts';
 import type { LocalMemoryStoreState } from './memoryStorage.ts';
@@ -398,4 +400,29 @@ test('snowfallEnabled defaults ON and persists cleanly across partial settings s
   const afterPartial = loadVoiceSettings(legacyStorage);
   assert.equal(afterPartial.callChimesEnabled, false);
   assert.equal(afterPartial.snowfallEnabled, false);
+});
+
+test('persona stats cache key isolates personas and rejects stale/aborted responses', () => {
+  assert.notEqual(
+    buildPersonaStatsCacheKey('maya', 'all'),
+    buildPersonaStatsCacheKey('kai', 'all')
+  );
+  assert.notEqual(
+    buildPersonaStatsCacheKey('maya', '7d'),
+    buildPersonaStatsCacheKey('maya', '30d')
+  );
+  assert.equal(buildPersonaStatsCacheKey('maya', 'today'), 'maya:today');
+
+  assert.equal(
+    shouldCommitPersonaStatsResponse({ expectedSeq: 3, currentSeq: 3, aborted: false }),
+    true
+  );
+  assert.equal(
+    shouldCommitPersonaStatsResponse({ expectedSeq: 2, currentSeq: 3, aborted: false }),
+    false
+  );
+  assert.equal(
+    shouldCommitPersonaStatsResponse({ expectedSeq: 3, currentSeq: 3, aborted: true }),
+    false
+  );
 });

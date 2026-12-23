@@ -350,6 +350,45 @@ export interface VisionFrameContextOptions {
   lastCompressionAtMs?: number | null;
 }
 
+export interface ResolveVisionFrameContextInput {
+  isCallActive: boolean;
+  isDuplexMode: boolean;
+  callPersonaId?: string | null;
+  targetPersonaId: string;
+  liveContextPersonaId?: string | null;
+  sessionStartedAtMs?: number | null;
+  lastCompressionAtMs?: number | null;
+}
+
+/**
+ * Resolves safe `VisionFrameContextOptions` for Live 1 vs Duplex 1 calls.
+ * Duplex 1 does not expose Live 1's sliding-window compression tracker, so prior Live 1
+ * RAM frames are strictly reported as `prior_call` rather than falsely labeled `in_context`.
+ */
+export function resolveVisionFrameContextOptions(
+  input: ResolveVisionFrameContextInput
+): VisionFrameContextOptions {
+  const isMatchingLive1Call = Boolean(
+    input.isCallActive &&
+      !input.isDuplexMode &&
+      input.targetPersonaId &&
+      (input.callPersonaId == null || input.callPersonaId === input.targetPersonaId)
+  );
+  if (!isMatchingLive1Call) {
+    return {
+      isCallActive: false,
+      sessionStartedAtMs: null,
+      lastCompressionAtMs: null,
+    };
+  }
+  const hasLiveContextForTarget = input.liveContextPersonaId === input.targetPersonaId;
+  return {
+    isCallActive: true,
+    sessionStartedAtMs: hasLiveContextForTarget ? (input.sessionStartedAtMs ?? null) : null,
+    lastCompressionAtMs: hasLiveContextForTarget ? (input.lastCompressionAtMs ?? null) : null,
+  };
+}
+
 export interface VisionHistoryContextCounts {
   inContext: number;
   likelyTrimmed: number;

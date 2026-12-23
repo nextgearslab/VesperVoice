@@ -19,6 +19,7 @@ import {
   isFilmstripNearEnd,
   MAX_VISION_HISTORY,
   resolveSelectedVisionFrame,
+  resolveVisionFrameContextOptions,
   shouldAutoScrollFilmstripOnNewFrame,
   stepVisionFrameScrub,
   VISION_CONTEXT_TOOLTIP_LIKELY_TRIMMED,
@@ -537,4 +538,57 @@ test('buildVisionFrameFilename and buildStagedImageFromVisionFrame sanitize fram
     }),
     null
   );
+});
+
+test('resolveVisionFrameContextOptions marks prior Live 1 frames as prior_call during Duplex 1 calls', () => {
+  const sessionStart = 1_700_000_010_000;
+  const compressionAt = 1_700_000_060_000;
+
+  // Duplex 1 active on same persona: must NOT classify prior Live 1 frames as in_context
+  const duplexOpts = resolveVisionFrameContextOptions({
+    isCallActive: true,
+    isDuplexMode: true,
+    callPersonaId: 'p-1',
+    targetPersonaId: 'p-1',
+    liveContextPersonaId: null,
+    sessionStartedAtMs: null,
+    lastCompressionAtMs: null,
+  });
+  assert.deepEqual(duplexOpts, {
+    isCallActive: false,
+    sessionStartedAtMs: null,
+    lastCompressionAtMs: null,
+  });
+  assert.equal(classifyVisionFrameContextState(sessionStart + 5_000, duplexOpts), 'prior_call');
+
+  // Active Live 1 call matching target persona forwards sessionStart + compression timestamp
+  const liveOpts = resolveVisionFrameContextOptions({
+    isCallActive: true,
+    isDuplexMode: false,
+    callPersonaId: 'p-1',
+    targetPersonaId: 'p-1',
+    liveContextPersonaId: 'p-1',
+    sessionStartedAtMs: sessionStart,
+    lastCompressionAtMs: compressionAt,
+  });
+  assert.deepEqual(liveOpts, {
+    isCallActive: true,
+    sessionStartedAtMs: sessionStart,
+    lastCompressionAtMs: compressionAt,
+  });
+  assert.equal(classifyVisionFrameContextState(sessionStart + 5_000, liveOpts), 'likely_trimmed');
+  assert.equal(classifyVisionFrameContextState(compressionAt + 1_000, liveOpts), 'in_context');
+
+  // Browsing another persona while Live 1 is active on p-1 marks p-2 frames as prior_call
+  const otherOpts = resolveVisionFrameContextOptions({
+    isCallActive: true,
+    isDuplexMode: false,
+    callPersonaId: 'p-1',
+    targetPersonaId: 'p-2',
+    liveContextPersonaId: 'p-1',
+    sessionStartedAtMs: sessionStart,
+    lastCompressionAtMs: compressionAt,
+  });
+  assert.equal(otherOpts.isCallActive, false);
+  assert.equal(classifyVisionFrameContextState(compressionAt + 5_000, otherOpts), 'prior_call');
 });

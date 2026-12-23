@@ -623,3 +623,20 @@ export function findLocalDateAnchorMessageId(
   const match = candidates.find((item) => item.ts >= localStartMs);
   return match ? match.id : null;
 }
+
+/**
+ * Returns true only when an async date-anchor lookup still matches both the latest
+ * request sequence number and the currently viewed persona room.
+ */
+export function isCurrentDateAnchorRequest(input: {
+  expectedSeq: number;
+  currentSeq: number;
+  expectedPersonaId: string;
+  currentPersonaId: string;
+}): boolean {
+  return (
+    input.expectedSeq === input.currentSeq &&
+    Boolean(input.expectedPersonaId) &&
+    input.expectedPersonaId === input.currentPersonaId
+  );
+}

@@ -260,6 +260,71 @@ export function detectTokenCompressionDrop(
   return previousTokens >= 2000 && nextTokens > 0 && previousTokens - nextTokens >= 1000;
 }
 
+export interface TokenCompressionPeakState {
+  previousTokens: number | null;
+  peakTokens: number | null;
+}
+
+export interface TokenCompressionEvaluation {
+  compressed: boolean;
+  droppedFromTokens: number | null;
+  nextState: TokenCompressionPeakState;
+}
+
+/**
+ * Evaluates incoming Live 1 token usage against the highest token count observed since the
+ * last compression (or session start), catching both single-step 14k→8k drops and stepped
+ * multi-packet reductions where each individual drop is < 1000 tokens.
+ * Resets the peak to `nextTokens` whenever compression fires.
+ */
+export function evaluateTokenCompressionPeak(
+  state: TokenCompressionPeakState,
+  nextTokens: number
+): TokenCompressionEvaluation {
+  if (!Number.isFinite(nextTokens) || nextTokens <= 0) {
+    return {
+      compressed: false,
+      droppedFromTokens: null,
+      nextState: {
+        previousTokens: state.previousTokens,
+        peakTokens: state.peakTokens,
+      },
+    };
+  }
+
+  const prev =
+    state.previousTokens !== null && Number.isFinite(state.previousTokens) && state.previousTokens > 0
+      ? state.previousTokens
+      : null;
+  const peak =
+    state.peakTokens !== null && Number.isFinite(state.peakTokens) && state.peakTokens > 0
+      ? state.peakTokens
+      : null;
+  const baseline =
+    prev === null && peak === null ? null : Math.max(prev ?? 0, peak ?? 0);
+
+  if (detectTokenCompressionDrop(baseline, nextTokens)) {
+    return {
+      compressed: true,
+      droppedFromTokens: baseline,
+      nextState: {
+        previousTokens: nextTokens,
+        peakTokens: nextTokens,
+      },
+    };
+  }
+
+  const nextPeak = peak === null ? nextTokens : Math.max(peak, nextTokens);
+  return {
+    compressed: false,
+    droppedFromTokens: null,
+    nextState: {
+      previousTokens: nextTokens,
+      peakTokens: nextPeak,
+    },
+  };
+}
+
 /**
  * Formats Time-to-First-Audio latency compactly (e.g. "410ms", "1.4s").
  */

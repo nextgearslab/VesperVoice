@@ -74,6 +74,17 @@ export function useDocumentPip(options?: UseDocumentPipOptions): UseDocumentPipR
   const [pipContainer, setPipContainer] = useState<HTMLElement | null>(null);
   const pipWindowRef = useRef<Window | null>(null);
   const visionDebugExpandedRef = useRef<boolean>(false);
+  const isActiveRef = useRef<boolean>(isActive);
+  isActiveRef.current = isActive;
+  const isMountedRef = useRef<boolean>(true);
+  const requestInFlightRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const cleanupPipState = useCallback(() => {
     pipWindowRef.current = null;
@@ -131,6 +142,9 @@ export function useDocumentPip(options?: UseDocumentPipOptions): UseDocumentPipR
       }
       return { ok: true };
     }
+    if (requestInFlightRef.current) {
+      return { ok: false };
+    }
 
     const api = (window as unknown as WindowWithDocumentPip).documentPictureInPicture;
     if (!api || typeof api.requestWindow !== 'function') {
@@ -141,6 +155,7 @@ export function useDocumentPip(options?: UseDocumentPipOptions): UseDocumentPipR
     }
 
     let pipWindow: Window | null = null;
+    requestInFlightRef.current = true;
     try {
       const dims = buildPipWindowOptions({
         hasMicHealthAlert,
@@ -149,6 +164,18 @@ export function useDocumentPip(options?: UseDocumentPipOptions): UseDocumentPipR
       });
       const openedWindow = await api.requestWindow(dims);
       pipWindow = openedWindow;
+
+      if (!isActiveRef.current || !isMountedRef.current) {
+        try {
+          if (!openedWindow.closed) {
+            openedWindow.close();
+          }
+        } catch {
+          // Ignore close errors if dismissed while awaiting requestWindow
+        }
+        return { ok: false };
+      }
+
       pipWindowRef.current = openedWindow;
       visionDebugExpandedRef.current = false;
       openedWindow.document.title = title;
@@ -187,6 +214,8 @@ export function useDocumentPip(options?: UseDocumentPipOptions): UseDocumentPipR
         ok: false,
         error: formatPipOpenError(err),
       };
+    } finally {
+      requestInFlightRef.current = false;
     }
   }, [cleanupPipState, customHeight, customWidth, hasMicHealthAlert, isSupported, title]);
 

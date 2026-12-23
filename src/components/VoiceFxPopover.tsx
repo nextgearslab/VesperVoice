@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { computePopoverTopPosition } from '../utils/voiceFx';
 import type { VoiceFxConfig, VoiceFxCustomPreset } from '../utils/voiceFx';
 import { VoiceFxControls } from './VoiceFxControls';
 
@@ -56,16 +57,17 @@ export function VoiceFxPopover({
     let left = anchorRect.right - width;
     left = Math.max(VIEWPORT_MARGIN_PX, Math.min(left, vw - width - VIEWPORT_MARGIN_PX));
 
-    // Prefer opening above the bottom call dock; fall back below if anchor is near top
-    let top = anchorRect.top - height - ANCHOR_GAP_PX;
-    if (top < VIEWPORT_MARGIN_PX) {
-      top = Math.min(
-        vh - height - VIEWPORT_MARGIN_PX,
-        Math.max(VIEWPORT_MARGIN_PX, anchorRect.bottom + ANCHOR_GAP_PX)
-      );
-    }
+    // Prefer opening above the bottom call dock; fall back below while clamping >= margin
+    const top = computePopoverTopPosition({
+      anchorTop: anchorRect.top,
+      anchorBottom: anchorRect.bottom,
+      popoverHeight: height,
+      viewportHeight: vh,
+      margin: VIEWPORT_MARGIN_PX,
+      gap: ANCHOR_GAP_PX,
+    });
 
-    setCoords({ top: Math.round(top), left: Math.round(left) });
+    setCoords({ top, left: Math.round(left) });
   }, [anchorEl]);
 
   useEffect(() => {

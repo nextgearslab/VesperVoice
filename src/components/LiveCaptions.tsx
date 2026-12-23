@@ -88,6 +88,7 @@ import {
   formatLocalDateInputValue,
   formatSearchResultTimestamp,
   getPresetAnchorDateValue,
+  isCurrentDateAnchorRequest,
   MIN_SEARCH_QUERY_LENGTH,
   parseStrictCalendarDate,
 } from '../utils/messageSearch';
@@ -763,6 +764,9 @@ export const LiveCaptions = memo(function LiveCaptions({
   const resetMenuContainerRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const codeCopyTimerRef = useRef<number | null>(null);
+  const dateJumpRequestIdRef = useRef(0);
+  const currentPersonaIdRef = useRef(persona.id);
+  currentPersonaIdRef.current = persona.id;
   const scrollRafRef = useRef<number | null>(null);
   const lastScrollTopRef = useRef<number>(0);
   const programmaticScrollUntilRef = useRef<number>(0);
@@ -1086,10 +1090,22 @@ export const LiveCaptions = memo(function LiveCaptions({
         setDateJumpStatus('Enter a valid date (YYYY-MM-DD).');
         return;
       }
+      const targetPersonaId = persona.id;
+      const requestId = dateJumpRequestIdRef.current + 1;
+      dateJumpRequestIdRef.current = requestId;
+      const isCurrent = () =>
+        isCurrentDateAnchorRequest({
+          expectedSeq: requestId,
+          currentSeq: dateJumpRequestIdRef.current,
+          expectedPersonaId: targetPersonaId,
+          currentPersonaId: currentPersonaIdRef.current,
+        });
+
       setDateJumpBusy(true);
       setDateJumpStatus(null);
       try {
-        const result = await onJumpToDateAnchor(persona.id, anchor);
+        const result = await onJumpToDateAnchor(targetPersonaId, anchor);
+        if (!isCurrent()) return;
         if (result && result.found === false) {
           setDateJumpStatus(
             result.message ??
@@ -1105,11 +1121,14 @@ export const LiveCaptions = memo(function LiveCaptions({
           closeSearch();
         }
       } catch (err) {
+        if (!isCurrent()) return;
         setDateJumpStatus(
           err instanceof Error ? err.message : 'Could not jump to that date.'
         );
       } finally {
-        setDateJumpBusy(false);
+        if (isCurrent()) {
+          setDateJumpBusy(false);
+        }
       }
     },
     [closeSearch, dateJumpBusy, onJumpToDateAnchor, persona.id]
@@ -1252,6 +1271,8 @@ export const LiveCaptions = memo(function LiveCaptions({
   }, [resetMenuOpen]);
 
   useEffect(() => {
+    dateJumpRequestIdRef.current += 1;
+    setDateJumpBusy(false);
     setSearchOpen(false);
     setSearchQuery('');
     setDatePopoverOpen(false);
@@ -1450,6 +1471,7 @@ export const LiveCaptions = memo(function LiveCaptions({
       if (pulseTimerRef.current !== null) {
         window.clearTimeout(pulseTimerRef.current);
       }
+      dateJumpRequestIdRef.current += 1;
       remoteSearchAbortRef.current?.abort();
     };
   }, []);

@@ -1008,7 +1008,12 @@ export async function heartbeatDbUsageSession(
 // ---- Stats & Admin API ----
 
 export async function fetchDbStats(
-  options: { range?: StatsTimeframe; timeZone?: string; personaId?: string } = {}
+  options: {
+    range?: StatsTimeframe;
+    timeZone?: string;
+    personaId?: string;
+    signal?: AbortSignal;
+  } = {}
 ): Promise<UserStatsResponse> {
   const params = new URLSearchParams();
   if (options.range) {
@@ -1021,7 +1026,10 @@ export async function fetchDbStats(
     params.set('personaId', options.personaId.trim());
   }
   const qs = params.toString();
-  return apiJson<UserStatsResponse>(qs ? `/api/stats?${qs}` : '/api/stats', { method: 'GET' });
+  return apiJson<UserStatsResponse>(qs ? `/api/stats?${qs}` : '/api/stats', {
+    method: 'GET',
+    signal: options.signal,
+  });
 }
 
 export async function fetchAdminOverview(

@@ -25,6 +25,7 @@ import {
   classifyMicMeterZone,
   detectTokenCompressionDrop,
   evaluateLastServerPacketState,
+  evaluateTokenCompressionPeak,
   evaluateWaitingOnGoogleState,
   formatCompactVisionDedupLabel,
   formatCompactVisionFrameMeta,
@@ -670,4 +671,34 @@ test('TTFA latency guards prevent mid-turn transcript clobbering and bogus <25ms
     shouldAcceptLiveTtfaSample({ elapsedMs: -5, modelTurnAlreadyOpen: false }),
     false
   );
+});
+
+test('evaluateTokenCompressionPeak catches single-step and stepped drops and resets peak cleanly', () => {
+  // Initial ramp
+  const s1 = evaluateTokenCompressionPeak({ previousTokens: null, peakTokens: null }, 14_500);
+  assert.equal(s1.compressed, false);
+  assert.deepEqual(s1.nextState, { previousTokens: 14_500, peakTokens: 14_500 });
+
+  // Stepped drop < 1000 does not trigger yet, but preserves peak
+  const s2 = evaluateTokenCompressionPeak(s1.nextState, 13_800);
+  assert.equal(s2.compressed, false);
+  assert.equal(s2.droppedFromTokens, null);
+  assert.deepEqual(s2.nextState, { previousTokens: 13_800, peakTokens: 14_500 });
+
+  // Second stepped drop pushes cumulative drop from peak past 1000 -> fires & resets peak
+  const s3 = evaluateTokenCompressionPeak(s2.nextState, 13_100);
+  assert.equal(s3.compressed, true);
+  assert.equal(s3.droppedFromTokens, 14_500);
+  assert.deepEqual(s3.nextState, { previousTokens: 13_100, peakTokens: 13_100 });
+
+  // Single-step 14k -> 8k drop triggers immediately and resets peak to 8k
+  const s4 = evaluateTokenCompressionPeak({ previousTokens: 14_200, peakTokens: 14_200 }, 8_100);
+  assert.equal(s4.compressed, true);
+  assert.equal(s4.droppedFromTokens, 14_200);
+  assert.deepEqual(s4.nextState, { previousTokens: 8_100, peakTokens: 8_100 });
+
+  // Non-positive / invalid readings preserve baseline without firing compression
+  const s5 = evaluateTokenCompressionPeak(s4.nextState, 0);
+  assert.equal(s5.compressed, false);
+  assert.deepEqual(s5.nextState, { previousTokens: 8_100, peakTokens: 8_100 });
 });

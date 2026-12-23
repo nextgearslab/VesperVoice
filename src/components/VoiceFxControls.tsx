@@ -99,10 +99,16 @@ export function VoiceFxControls({
   }, []);
 
   useEffect(() => {
+    let focusTimerId: number | null = null;
     if (saveOpen) {
-      window.setTimeout(() => presetInputRef.current?.focus(), 10);
+      focusTimerId = window.setTimeout(() => presetInputRef.current?.focus(), 10);
     }
     onLayoutChange?.();
+    return () => {
+      if (focusTimerId !== null) {
+        window.clearTimeout(focusTimerId);
+      }
+    };
   }, [saveOpen, confirmApplyAll, customPresets.length, onLayoutChange]);
 
   const handleToggleEnabled = () => {

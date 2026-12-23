@@ -110,6 +110,7 @@ import {
   buildStagedImageFromVisionFrame,
   clearVisionHistoryForPersona,
   getVisionHistoryForPersona,
+  resolveVisionFrameContextOptions,
 } from './utils/visionHistory';
 import type {
   VisionFrameActionTarget,
@@ -174,6 +175,7 @@ import type { LocalMemoryStoreState } from './utils/memoryStorage';
 import {
   enterHistoricalJumpView,
   findLocalDateAnchorMessageId,
+  isCurrentDateAnchorRequest,
   resolveJumpTargetMode,
   shouldExitHistoricalJumpViewOnEvent,
 } from './utils/messageSearch';
@@ -571,6 +573,7 @@ export default function App() {
     seq: number;
   } | null>(null);
   const draftClearSeqRef = useRef(0);
+  const dateAnchorSeqRef = useRef(0);
   const notifyClearComposerDraft = useCallback((personaId: string) => {
     removeComposerDraft(personaId);
     draftClearSeqRef.current += 1;
@@ -2559,6 +2562,16 @@ export default function App() {
       targetPersonaId: string,
       anchor: { edge: 'oldest' } | { date: string }
     ): Promise<{ found: boolean; message?: string }> => {
+      const requestSeq = dateAnchorSeqRef.current + 1;
+      dateAnchorSeqRef.current = requestSeq;
+      const isStillCurrent = () =>
+        isCurrentDateAnchorRequest({
+          expectedSeq: requestSeq,
+          currentSeq: dateAnchorSeqRef.current,
+          expectedPersonaId: targetPersonaId,
+          currentPersonaId: personaStoreRef.current.activePersonaId,
+        });
+
       const timeZone = resolveBrowserTimeZone();
       let messageId: string | null = null;
 
@@ -2577,9 +2590,16 @@ export default function App() {
           messageId = target ? findLocalDateAnchorMessageId(target.captions, anchor) : null;
         }
       } catch (err) {
+        if (!isStillCurrent()) {
+          return { found: false };
+        }
         const msg = err instanceof Error ? err.message : 'Could not resolve that date anchor.';
         pushToast({ title: msg, severity: 'error' });
         return { found: false, message: msg };
+      }
+
+      if (!isStillCurrent()) {
+        return { found: false };
       }
 
       if (!messageId) {
@@ -5808,6 +5828,47 @@ export default function App() {
     () => getVisionHistoryForPersona(visionHistoryByPersona, resolvedCallPersona.id),
     [resolvedCallPersona.id, visionHistoryByPersona]
   );
+  const callVisionContextOptions = useMemo(
+    () =>
+      resolveVisionFrameContextOptions({
+        isCallActive,
+        isDuplexMode,
+        callPersonaId: resolvedCallPersona.id,
+        targetPersonaId: resolvedCallPersona.id,
+        liveContextPersonaId: liveCall.liveContextState.personaId,
+        sessionStartedAtMs: liveCall.liveContextState.sessionStartedAtMs,
+        lastCompressionAtMs: liveCall.liveContextState.lastCompression?.atMs ?? null,
+      }),
+    [
+      isCallActive,
+      isDuplexMode,
+      liveCall.liveContextState.lastCompression?.atMs,
+      liveCall.liveContextState.personaId,
+      liveCall.liveContextState.sessionStartedAtMs,
+      resolvedCallPersona.id,
+    ]
+  );
+  const activeVisionContextOptions = useMemo(
+    () =>
+      resolveVisionFrameContextOptions({
+        isCallActive,
+        isDuplexMode,
+        callPersonaId: activeCallPersonaId,
+        targetPersonaId: activePersona.id,
+        liveContextPersonaId: liveCall.liveContextState.personaId,
+        sessionStartedAtMs: liveCall.liveContextState.sessionStartedAtMs,
+        lastCompressionAtMs: liveCall.liveContextState.lastCompression?.atMs ?? null,
+      }),
+    [
+      activeCallPersonaId,
+      activePersona.id,
+      isCallActive,
+      isDuplexMode,
+      liveCall.liveContextState.lastCompression?.atMs,
+      liveCall.liveContextState.personaId,
+      liveCall.liveContextState.sessionStartedAtMs,
+    ]
+  );
   const activeContextBoundary = useMemo(
     () =>
       computeContextWindowBoundary({
@@ -6591,17 +6652,9 @@ export default function App() {
                   voiceMode={voiceMode}
                   watchNextFrameSeconds={watchNextFrameSeconds}
                   visionCadenceSec={liveCall.visionCadenceSec}
-                  isCallActive={isCallActive}
-                  sessionStartedAtMs={
-                    liveCall.liveContextState.personaId === resolvedCallPersona.id
-                      ? liveCall.liveContextState.sessionStartedAtMs
-                      : null
-                  }
-                  lastCompressionAtMs={
-                    liveCall.liveContextState.personaId === resolvedCallPersona.id
-                      ? (liveCall.liveContextState.lastCompression?.atMs ?? null)
-                      : null
-                  }
+                  isCallActive={callVisionContextOptions.isCallActive}
+                  sessionStartedAtMs={callVisionContextOptions.sessionStartedAtMs}
+                  lastCompressionAtMs={callVisionContextOptions.lastCompressionAtMs}
                   onChangeVisionCadence={liveCall.setVisionCadenceSec}
                   visionCropRect={isDuplexMode ? null : liveCall.visionCropRect}
                   onChangeVisionCropRect={isDuplexMode ? undefined : liveCall.setVisionCropRect}
@@ -7213,21 +7266,9 @@ export default function App() {
             isOpen={visionTimelineOpen}
             personaName={activePersona.name}
             frames={activePersonaVisionFrames}
-            isCallActive={Boolean(isCallActive && activeCallPersonaId === activePersona.id)}
-            sessionStartedAtMs={
-              isCallActive &&
-              activeCallPersonaId === activePersona.id &&
-              liveCall.liveContextState.personaId === activePersona.id
-                ? liveCall.liveContextState.sessionStartedAtMs
-                : null
-            }
-            lastCompressionAtMs={
-              isCallActive &&
-              activeCallPersonaId === activePersona.id &&
-              liveCall.liveContextState.personaId === activePersona.id
-                ? (liveCall.liveContextState.lastCompression?.atMs ?? null)
-                : null
-            }
+            isCallActive={activeVisionContextOptions.isCallActive}
+            sessionStartedAtMs={activeVisionContextOptions.sessionStartedAtMs}
+            lastCompressionAtMs={activeVisionContextOptions.lastCompressionAtMs}
             onAttachFrame={isActivePersonaDuplexLocked ? undefined : handleAttachVisionFrame}
             onNotifyToast={showToast}
             onClearHistory={() => handleClearVisionHistory(activePersona.id, activePersona.name)}

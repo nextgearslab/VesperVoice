@@ -11,6 +11,7 @@ import {
   formatLocalDateInputValue,
   formatSearchResultTimestamp,
   getPresetAnchorDateValue,
+  isCurrentDateAnchorRequest,
   normalizeMessageSearchQuery,
   normalizeSearchRoleFilter,
   parseSearchBooleanParam,
@@ -375,4 +376,45 @@ test('findLocalDateAnchorMessageId skips dividers, honors edge=oldest, and retur
   // Future date after latest message returns null (never silently jumps to today/latest)
   assert.equal(findLocalDateAnchorMessageId(captions, { date: '2026-12-25' }), null);
   assert.equal(findLocalDateAnchorMessageId(captions, { date: '2026-02-30' }), null);
+});
+
+test('isCurrentDateAnchorRequest rejects stale sequences and switched personas', () => {
+  assert.equal(
+    isCurrentDateAnchorRequest({
+      expectedSeq: 2,
+      currentSeq: 2,
+      expectedPersonaId: 'maya',
+      currentPersonaId: 'maya',
+    }),
+    true
+  );
+  // Stale request superseded by newer date-anchor call
+  assert.equal(
+    isCurrentDateAnchorRequest({
+      expectedSeq: 1,
+      currentSeq: 2,
+      expectedPersonaId: 'maya',
+      currentPersonaId: 'maya',
+    }),
+    false
+  );
+  // User switched rooms while request was in flight
+  assert.equal(
+    isCurrentDateAnchorRequest({
+      expectedSeq: 2,
+      currentSeq: 2,
+      expectedPersonaId: 'maya',
+      currentPersonaId: 'kai',
+    }),
+    false
+  );
+  assert.equal(
+    isCurrentDateAnchorRequest({
+      expectedSeq: 1,
+      currentSeq: 1,
+      expectedPersonaId: '',
+      currentPersonaId: '',
+    }),
+    false
+  );
 });

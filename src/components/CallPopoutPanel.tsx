@@ -503,6 +503,7 @@ export const CallPopoutPanel = memo(function CallPopoutPanel({
           onPointerDown={pushToTalkEnabled ? () => onSetPttHolding(true) : undefined}
           onPointerUp={pushToTalkEnabled ? () => onSetPttHolding(false) : undefined}
           onPointerLeave={pushToTalkEnabled ? () => onSetPttHolding(false) : undefined}
+          onPointerCancel={pushToTalkEnabled ? () => onSetPttHolding(false) : undefined}
           aria-pressed={pushToTalkEnabled ? isPttHolding : isMuted}
           aria-label={muteTitle}
           title={muteTitle}
