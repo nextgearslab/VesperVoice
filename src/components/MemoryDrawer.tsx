@@ -28,11 +28,12 @@ import { splitTextByHighlightQuery } from '../utils/captions';
 import {
   addMemoryBulletItem,
   addMemoryItem,
+  buildMemoryInjectionPreview,
   countWords,
   DEFAULT_MAX_INJECTED_SUMMARIES,
+  filterAndSortPersonaMemoryItems,
   filterCallSummaries,
   filterGlobalMemoryItems,
-  filterPersonaMemoryItems,
   findMatchingAboutYouFields,
   formatBirthdayFact,
   formatCallJournalDuration,
@@ -48,9 +49,9 @@ import {
   removeMemoryBulletItem,
   removeMemoryItemById,
   resolveCallSummaryJumpState,
+  resolveClientTimeZone,
   resolveMemoryItems,
   sanitizeAboutYouProfile,
-  sortMemoryItemsForDisplay,
   syncAboutYouToGlobalMemory,
   togglePinMemoryItemById,
   updateMemoryBulletItem,
@@ -61,6 +62,8 @@ import type {
   CallSummaryEntry,
   GlobalMemoryState,
   MemoryItem,
+  PersonaMemoryFilterMode,
+  PersonaMemorySortMode,
   PersonaMemoryState,
 } from '../utils/memoryHelpers';
 import {
@@ -200,6 +203,9 @@ export function MemoryDrawer({
   const [inlineError, setInlineError] = useState<string | null>(null);
   const [inlineNotice, setInlineNotice] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [personaFilterMode, setPersonaFilterMode] = useState<PersonaMemoryFilterMode>('all');
+  const [personaSortMode, setPersonaSortMode] = useState<PersonaMemorySortMode>('default');
+  const [isInjectionPreviewOpen, setIsInjectionPreviewOpen] = useState(false);
   const [editingTarget, setEditingTarget] = useState<InlineEditTarget | null>(null);
   const [editingDraft, setEditingDraft] = useState('');
   const [editingHint, setEditingHint] = useState<string | null>(null);
@@ -226,6 +232,9 @@ export function MemoryDrawer({
 
   useEffect(() => {
     setSearchQuery('');
+    setPersonaFilterMode('all');
+    setPersonaSortMode('default');
+    setIsInjectionPreviewOpen(false);
     setShowPersonaHistory(false);
     setExpandedSnapshotIds({});
     setPreviewSnapshotIds({});
@@ -277,6 +286,9 @@ export function MemoryDrawer({
       setInlineNotice(null);
       setProfileFeedback(null);
       setSearchQuery('');
+      setPersonaFilterMode('all');
+      setPersonaSortMode('default');
+      setIsInjectionPreviewOpen(false);
       setShowPersonaHistory(false);
       setExpandedSnapshotIds({});
       setPreviewSnapshotIds({});
@@ -315,17 +327,53 @@ export function MemoryDrawer({
       resolveMemoryItems(personaMemory.items, personaMemory.content, personaMemory.updatedAt),
     [personaMemory.items, personaMemory.content, personaMemory.updatedAt]
   );
-  const displayedPersonaItems = useMemo(
-    () => sortMemoryItemsForDisplay(personaItems),
+  const showPersonaCurationChips = personaItems.length >= 6;
+  const effectiveFilterMode: PersonaMemoryFilterMode = showPersonaCurationChips
+    ? personaFilterMode
+    : 'all';
+  const effectiveSortMode: PersonaMemorySortMode = showPersonaCurationChips
+    ? personaSortMode
+    : 'default';
+  const pinnedPersonaItemCount = useMemo(
+    () => personaItems.reduce((count, item) => count + (item.pinned ? 1 : 0), 0),
     [personaItems]
   );
+  const unpinnedPersonaItemCount = personaItems.length - pinnedPersonaItemCount;
   const globalItems = useMemo(
     () => parseMemoryBulletItems(globalMemory.content),
     [globalMemory.content]
   );
   const filteredPersonaItems = useMemo(
-    () => filterPersonaMemoryItems(displayedPersonaItems, searchQuery),
-    [displayedPersonaItems, searchQuery]
+    () =>
+      filterAndSortPersonaMemoryItems(personaItems, {
+        query: searchQuery,
+        filterMode: effectiveFilterMode,
+        sortMode: effectiveSortMode,
+      }),
+    [personaItems, searchQuery, effectiveFilterMode, effectiveSortMode]
+  );
+  const injectionPreview = useMemo(
+    () =>
+      buildMemoryInjectionPreview({
+        now: new Date(),
+        timeZone: resolveClientTimeZone(),
+        memoryEnabled: personaMemory.memoryEnabled !== false,
+        globalMemory: globalMemory.content,
+        aboutYouProfile: globalMemory.profile,
+        personaMemory: personaMemory.content,
+        useGlobalMemory: personaMemory.useGlobalMemory,
+        injectRecaps: personaMemory.injectRecaps,
+        recentSummaries: summaries,
+      }),
+    [
+      personaMemory.memoryEnabled,
+      personaMemory.content,
+      personaMemory.useGlobalMemory,
+      personaMemory.injectRecaps,
+      globalMemory.content,
+      globalMemory.profile,
+      summaries,
+    ]
   );
   const filteredGlobalItems = useMemo(
     () => filterGlobalMemoryItems(globalItems, searchQuery),
@@ -388,7 +436,7 @@ export function MemoryDrawer({
 
   const activeSearchCountLabel =
     activeTab === 'persona'
-      ? `${filteredPersonaItems.length} of ${displayedPersonaItems.length}`
+      ? `${filteredPersonaItems.length} of ${personaItems.length}`
       : activeTab === 'global'
         ? `${filteredGlobalItems.length} of ${globalItems.length}${
             matchedAboutYouFields.length > 0 ? ' + Profile' : ''
@@ -1497,27 +1545,114 @@ export function MemoryDrawer({
                   </div>
                 ) : (
                   <div className="space-y-2">
+                    {showPersonaCurationChips && (
+                      <div
+                        data-testid="persona-memory-curation-bar"
+                        className="flex items-center justify-between gap-2 overflow-x-auto pb-0.5"
+                      >
+                        <div
+                          role="group"
+                          aria-label="Filter persona memories"
+                          className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-hairline bg-canvas p-0.5 text-[10px] font-medium"
+                        >
+                          {(
+                            [
+                              { id: 'all', label: `All (${personaItems.length})` },
+                              { id: 'pinned', label: `Pinned (${pinnedPersonaItemCount})` },
+                              { id: 'unpinned', label: `Unpinned (${unpinnedPersonaItemCount})` },
+                            ] as const
+                          ).map((chip) => {
+                            const active = effectiveFilterMode === chip.id;
+                            return (
+                              <button
+                                key={chip.id}
+                                type="button"
+                                aria-pressed={active}
+                                data-testid={`persona-memory-filter-${chip.id}`}
+                                onClick={() => setPersonaFilterMode(chip.id)}
+                                className={`rounded-md px-2 py-0.5 transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
+                                  active
+                                    ? 'bg-[#23263A] text-[#E0E4FF] shadow-xs'
+                                    : 'text-[#8B909A] hover:text-[#F2F3F5]'
+                                }`}
+                              >
+                                {chip.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        <div
+                          role="group"
+                          aria-label="Sort persona memories"
+                          className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-hairline bg-canvas p-0.5 text-[10px] font-medium"
+                        >
+                          {(
+                            [
+                              { id: 'default', label: 'Default' },
+                              { id: 'mentions', label: '×N' },
+                              { id: 'oldest', label: 'Oldest' },
+                            ] as const
+                          ).map((chip) => {
+                            const active = effectiveSortMode === chip.id;
+                            return (
+                              <button
+                                key={chip.id}
+                                type="button"
+                                aria-pressed={active}
+                                data-testid={`persona-memory-sort-${chip.id}`}
+                                onClick={() => setPersonaSortMode(chip.id)}
+                                title={
+                                  chip.id === 'mentions'
+                                    ? 'Sort by most reinforced (×N)'
+                                    : chip.id === 'oldest'
+                                      ? 'Sort oldest first (easy pruning)'
+                                      : 'Default order (pinned first)'
+                                }
+                                className={`rounded-md px-2 py-0.5 transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
+                                  active
+                                    ? 'bg-[#23263A] text-[#E0E4FF] shadow-xs'
+                                    : 'text-[#8B909A] hover:text-[#F2F3F5]'
+                                }`}
+                              >
+                                {chip.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
                     {personaItems.length === 0 && !isFiltering ? (
                       <div className="rounded-xl border border-dashed border-hairline bg-[#131417] px-4 py-5 text-center text-xs text-[#80848E]">
                         No durable facts saved for {persona.name} yet. Add one below or finish a
                         call to distill notes.
                       </div>
-                    ) : isFiltering && filteredPersonaItems.length === 0 ? (
+                    ) : (isFiltering || effectiveFilterMode !== 'all') &&
+                      filteredPersonaItems.length === 0 ? (
                       <div
                         data-testid="persona-memory-no-matches"
                         className="flex flex-col items-center justify-center rounded-xl border border-dashed border-hairline bg-[#131417] px-4 py-6 text-center"
                       >
                         <Search className="h-4 w-4 text-[#6D717A]" aria-hidden="true" />
                         <p className="mt-2 text-xs font-medium text-[#B5BAC1]">
-                          No matches for &ldquo;{trimmedSearch}&rdquo;
+                          {isFiltering
+                            ? `No matches for "${trimmedSearch}"`
+                            : effectiveFilterMode === 'pinned'
+                              ? 'No pinned memory items yet'
+                              : 'No unpinned memory items'}
                         </p>
                         <button
                           type="button"
-                          onClick={handleClearSearch}
+                          onClick={() => {
+                            setSearchQuery('');
+                            setPersonaFilterMode('all');
+                            searchInputRef.current?.focus();
+                          }}
                           className="mt-2.5 inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2.5 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
                         >
                           <X className="h-3 w-3" aria-hidden="true" />
-                          <span>Clear search</span>
+                          <span>{isFiltering && effectiveFilterMode !== 'all' ? 'Clear filters' : isFiltering ? 'Clear search' : 'Show all'}</span>
                         </button>
                       </div>
                     ) : (
@@ -1763,6 +1898,62 @@ export function MemoryDrawer({
                   </div>
                 )}
               </div>
+
+              {/* Inline Read-Only Injected Context Budget Preview (collapsed by default) */}
+              {!showPersonaHistory && (
+                <div
+                  data-testid="memory-injection-preview"
+                  className="overflow-hidden rounded-xl border border-hairline bg-[#131417]"
+                >
+                  <button
+                    type="button"
+                    aria-expanded={isInjectionPreviewOpen}
+                    data-testid="memory-injection-preview-toggle"
+                    onClick={() => setIsInjectionPreviewOpen((open) => !open)}
+                    className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left transition-colors hover:bg-white/[0.03] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-[#DBDEE1]">
+                        {injectionPreview.memoryBlock
+                          ? `Injected at Start Call · ~${injectionPreview.estimatedTokens} tok`
+                          : 'Nothing injected at Start Call · 0 tok'}
+                      </p>
+                      <p className="mt-0.5 font-mono text-[10px] leading-snug tabular-nums text-[#80848E]">
+                        {injectionPreview.memoryEnabled
+                          ? `Persona ${injectionPreview.personaWords}w · Global ${injectionPreview.globalWords}w · ${injectionPreview.recapCount} ${injectionPreview.recapCount === 1 ? 'recap' : 'recaps'}`
+                          : 'Memory: Off (persona prompt & local clock only)'}
+                      </p>
+                    </div>
+                    {isInjectionPreviewOpen ? (
+                      <ChevronUp className="h-3.5 w-3.5 shrink-0 text-[#8B909A]" aria-hidden="true" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#8B909A]" aria-hidden="true" />
+                    )}
+                  </button>
+
+                  {isInjectionPreviewOpen && (
+                    <div className="border-t border-hairline px-3.5 py-3">
+                      {injectionPreview.memoryBlock ? (
+                        <pre
+                          data-testid="memory-injection-preview-text"
+                          className="max-h-56 overflow-auto rounded-lg border border-hairline bg-canvas p-3 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words text-[#C5C9D0]"
+                        >
+                          {injectionPreview.memoryBlock}
+                        </pre>
+                      ) : (
+                        <p
+                          data-testid="memory-injection-preview-empty"
+                          className="text-xs leading-relaxed text-[#80848E]"
+                        >
+                          {injectionPreview.memoryEnabled
+                            ? 'No enabled memory layers have content yet.'
+                            : `Memory is disabled for ${persona.name}, so no saved facts, profile, or recaps will be injected.`}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Unambiguous Memory Controls */}
               {!showPersonaHistory && (

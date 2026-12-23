@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { splitTextByHighlightQuery } from './captions.ts';
 import {
+  buildMemoryInjectionPreview,
+  composeSystemInstructionWithMemory,
   DEFAULT_MAX_INJECTED_SUMMARIES,
+  filterAndSortPersonaMemoryItems,
   filterCallSummaries,
   filterGlobalMemoryItems,
   filterPersonaMemoryItems,
@@ -236,4 +239,144 @@ test('splitTextByHighlightQuery highlights literal case-insensitive substrings s
     { text: '($0)', matched: true },
     { text: ' on Free Tier', matched: false },
   ]);
+});
+
+test('buildMemoryInjectionPreview matches composeSystemInstructionWithMemory byte-for-byte across toggles', () => {
+  const profile: AboutYouProfile = {
+    name: 'Alex',
+    birthdayOrAge: 'Jan 1, 1999',
+    gender: '',
+    location: 'Toronto, EST',
+    syncToGlobalMemory: true,
+  };
+  const summaries: CallSummaryEntry[] = [
+    {
+      id: 's1',
+      personaId: 'p1',
+      mode: 'live',
+      summary: 'Oldest recap about synth routing.',
+      durationSeconds: 600,
+      messageCount: 12,
+      createdAt: '2026-12-10T18:00:00.000Z',
+    },
+    {
+      id: 's2',
+      personaId: 'p1',
+      mode: 'live',
+      summary: 'Newest recap about microphone testing.',
+      durationSeconds: 1200,
+      messageCount: 24,
+      createdAt: '2026-12-18T18:00:00.000Z',
+    },
+  ];
+  const now = new Date('2026-12-20T18:00:00.000Z');
+  const baseInstruction = 'You are Maya.';
+
+  const fullPreview = buildMemoryInjectionPreview({
+    now,
+    timeZone: 'America/New_York',
+    memoryEnabled: true,
+    globalMemory: '- Loves dark mode workbenches',
+    aboutYouProfile: profile,
+    personaMemory: '- Plays Armagetron with bots\n- Enjoys dry humor',
+    useGlobalMemory: true,
+    injectRecaps: true,
+    recentSummaries: summaries,
+  });
+  const fullComposed = composeSystemInstructionWithMemory({
+    baseInstruction,
+    personaName: 'Maya',
+    now,
+    timeZone: 'America/New_York',
+    memoryEnabled: true,
+    globalMemory: '- Loves dark mode workbenches',
+    aboutYouProfile: profile,
+    personaMemory: '- Plays Armagetron with bots\n- Enjoys dry humor',
+    useGlobalMemory: true,
+    injectRecaps: true,
+    recentSummaries: summaries,
+  });
+
+  assert.ok(fullPreview.memoryBlock.length > 0);
+  assert.ok(fullComposed.endsWith(`\n\n${fullPreview.memoryBlock}`));
+  assert.equal(fullPreview.recapCount, 2);
+  assert.equal(fullPreview.estimatedTokens, Math.ceil(fullPreview.memoryBlock.length / 4));
+  assert.match(fullPreview.memoryBlock, /\(Most recent\).*microphone testing/);
+
+  // Master toggle OFF returns empty block and 0 tok
+  const offPreview = buildMemoryInjectionPreview({
+    now,
+    timeZone: 'America/New_York',
+    memoryEnabled: false,
+    globalMemory: '- Loves dark mode workbenches',
+    aboutYouProfile: profile,
+    personaMemory: '- Plays Armagetron with bots',
+    useGlobalMemory: true,
+    injectRecaps: true,
+    recentSummaries: summaries,
+  });
+  assert.equal(offPreview.memoryBlock, '');
+  assert.equal(offPreview.estimatedTokens, 0);
+  assert.equal(offPreview.totalWords, 0);
+
+  // useGlobalMemory OFF & injectRecaps OFF omit both layers
+  const personaOnly = buildMemoryInjectionPreview({
+    now,
+    timeZone: 'America/New_York',
+    memoryEnabled: true,
+    globalMemory: '- Loves dark mode workbenches',
+    aboutYouProfile: profile,
+    personaMemory: '- Plays Armagetron with bots',
+    useGlobalMemory: false,
+    injectRecaps: false,
+    recentSummaries: summaries,
+  });
+  assert.equal(personaOnly.globalWords, 0);
+  assert.equal(personaOnly.recapCount, 0);
+  assert.doesNotMatch(personaOnly.memoryBlock, /About the user/);
+  assert.doesNotMatch(personaOnly.memoryBlock, /Recent call recaps/);
+  assert.match(personaOnly.memoryBlock, /Armagetron/);
+});
+
+test('filterAndSortPersonaMemoryItems supports pinned/unpinned filters and mentions/oldest sorts without mutating', () => {
+  const snapshotIds = SAMPLE_PERSONA_ITEMS.map((item) => item.id);
+
+  assert.deepEqual(
+    filterAndSortPersonaMemoryItems(SAMPLE_PERSONA_ITEMS, { filterMode: 'pinned' }).map(
+      (i) => i.id
+    ),
+    ['m_banter']
+  );
+  assert.deepEqual(
+    filterAndSortPersonaMemoryItems(SAMPLE_PERSONA_ITEMS, { filterMode: 'unpinned' }).map(
+      (i) => i.id
+    ),
+    ['m_armagetron', 'm_flstudio']
+  );
+  assert.deepEqual(
+    filterAndSortPersonaMemoryItems(SAMPLE_PERSONA_ITEMS, { sortMode: 'mentions' }).map(
+      (i) => i.id
+    ),
+    ['m_banter', 'm_flstudio', 'm_armagetron']
+  );
+  assert.deepEqual(
+    filterAndSortPersonaMemoryItems(SAMPLE_PERSONA_ITEMS, { sortMode: 'oldest' }).map(
+      (i) => i.id
+    ),
+    ['m_armagetron', 'm_flstudio', 'm_banter']
+  );
+  assert.deepEqual(
+    filterAndSortPersonaMemoryItems(SAMPLE_PERSONA_ITEMS, {
+      query: 'studio',
+      filterMode: 'unpinned',
+      sortMode: 'oldest',
+    }).map((i) => i.id),
+    ['m_flstudio']
+  );
+
+  // Original input array untouched
+  assert.deepEqual(
+    SAMPLE_PERSONA_ITEMS.map((item) => item.id),
+    snapshotIds
+  );
 });

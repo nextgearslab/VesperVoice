@@ -11,6 +11,7 @@ const SHORTCUT_ITEMS: readonly { keys: readonly string[]; label: string; note?: 
   { keys: ['M'], label: 'Toggle microphone mute', note: 'When Push-to-Talk is off' },
   { keys: ['Space'], label: 'Hold to talk', note: 'Push-to-Talk mode only' },
   { keys: ['F'], label: 'Toggle Voice FX On / Bypass', note: 'Active call only' },
+  { keys: ['Alt', 'P'], label: 'Pin / unpin latest reply', note: 'Active call only' },
   { keys: ['Alt', 'M'], label: 'Toggle Living Memory drawer' },
   { keys: ['Shift', '?'], label: 'Show / hide keyboard shortcuts' },
 ];

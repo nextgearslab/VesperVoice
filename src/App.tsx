@@ -262,6 +262,8 @@ import type {
 import {
   createPinnedMessageFromCaption,
   dedupeAndSortPinnedMessages,
+  findLatestPinnableModelCaption,
+  formatPinToastPreview,
   isPinnableCaption,
   loadLocalPinnedMessages,
   pruneOrphanedLocalPins,
@@ -2536,10 +2538,13 @@ export default function App() {
   );
 
   const handleTogglePinMessage = useCallback(
-    async (personaId: string, entry: CaptionEntry) => {
-      if (!isPinnableCaption(entry)) return;
+    async (
+      personaId: string,
+      entry: CaptionEntry
+    ): Promise<{ ok: boolean; pinned: boolean } | null> => {
+      if (!isPinnableCaption(entry)) return null;
       const busyKey = `${personaId}::${entry.id}`;
-      if (pinningIdsRef.current.has(busyKey)) return;
+      if (pinningIdsRef.current.has(busyKey)) return null;
 
       const currentPins = pinnedMessagesByPersonaRef.current[personaId] ?? [];
       const wasPinned = currentPins.some((item) => item.messageId === entry.id);
@@ -2556,7 +2561,7 @@ export default function App() {
               })();
           return { ...prev, [personaId]: nextList };
         });
-        return;
+        return { ok: true, pinned: !wasPinned };
       }
 
       const prevPinsSnapshot = currentPins;
@@ -2597,7 +2602,7 @@ export default function App() {
             }
           }
           if ((resetGenerationByPersonaRef.current.get(personaId) ?? 0) !== startResetGen) {
-            return;
+            return null;
           }
           if (pinRes?.pin) {
             setPinnedMessagesByPersona((prev) => ({
@@ -2606,6 +2611,7 @@ export default function App() {
             }));
           }
         }
+        return { ok: true, pinned: !wasPinned };
       } catch (err) {
         if ((resetGenerationByPersonaRef.current.get(personaId) ?? 0) === startResetGen) {
           setPinnedMessagesByPersona((prev) => ({
@@ -2618,6 +2624,7 @@ export default function App() {
           detail: err instanceof Error ? err.message : 'Please try again.',
           severity: 'error',
         });
+        return { ok: false, pinned: wasPinned };
       } finally {
         pinningIdsRef.current.delete(busyKey);
         setPinningMessageIds((prev) => prev.filter((id) => id !== entry.id));
@@ -2625,6 +2632,45 @@ export default function App() {
     },
     [authEnabled, authUser, dbHydrated, pushToast]
   );
+
+  const latestCallPinnableCaption = useMemo(
+    () => (isCallActive ? findLatestPinnableModelCaption(resolvedCallPersona.captions) : null),
+    [isCallActive, resolvedCallPersona.captions]
+  );
+
+  const isLatestCallCaptionPinned = useMemo(() => {
+    if (!latestCallPinnableCaption) return false;
+    return (pinnedMessagesByPersona[resolvedCallPersona.id] ?? []).some(
+      (item) => item.messageId === latestCallPinnableCaption.id
+    );
+  }, [latestCallPinnableCaption, pinnedMessagesByPersona, resolvedCallPersona.id]);
+
+  const isPinningLatestCallCaption = Boolean(
+    latestCallPinnableCaption && pinningMessageIds.includes(latestCallPinnableCaption.id)
+  );
+
+  const handlePinLatestCallCaption = useCallback(async () => {
+    if (!isCallActive) return;
+    const targetPersonaId = resolvedCallPersona.id;
+    const targetCaption = findLatestPinnableModelCaption(resolvedCallPersona.captions);
+    if (!targetCaption) {
+      showToast('No finalized reply to pin yet.');
+      return;
+    }
+    const result = await handleTogglePinMessage(targetPersonaId, targetCaption);
+    if (!result?.ok) return;
+    if (result.pinned) {
+      showToast(`Pinned: "${formatPinToastPreview(targetCaption)}"`);
+    } else {
+      showToast('Unpinned latest reply.');
+    }
+  }, [
+    handleTogglePinMessage,
+    isCallActive,
+    resolvedCallPersona.captions,
+    resolvedCallPersona.id,
+    showToast,
+  ]);
 
   const handleUnpinMessage = useCallback(
     async (personaId: string, messageId: string) => {
@@ -5355,6 +5401,21 @@ export default function App() {
         return;
       }
 
+      // Alt+P: Pin/Unpin active call persona's latest finalized reply (active call only)
+      if (
+        isCallActive &&
+        event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === 'p'
+      ) {
+        if (event.repeat) return;
+        event.preventDefault();
+        void handlePinLatestCallCaption();
+        return;
+      }
+
       // F: Toggle active call Voice FX On/Bypass (active call only)
       if (
         isCallActive &&
@@ -5406,6 +5467,7 @@ export default function App() {
     activityLogOpen,
     adminOpen,
     globalSearchOpen,
+    handlePinLatestCallCaption,
     handleToggleActiveCallVoiceFxBypass,
     isCallActive,
     memoryDrawerOpen,
@@ -7254,6 +7316,12 @@ export default function App() {
             isSnappingScreen={isSnappingScreen}
             micHealth={micHealth}
             isReconnectingMic={isReconnectingMic}
+            voiceFxEnabled={effectiveCallVoiceFx.enabled}
+            onToggleVoiceFxBypass={handleToggleActiveCallVoiceFxBypass}
+            canPinLatest={Boolean(latestCallPinnableCaption)}
+            isLatestPinned={isLatestCallCaptionPinned}
+            isPinningLatest={isPinningLatestCallCaption}
+            onPinLatest={() => void handlePinLatestCallCaption()}
             onReconnectMic={() => void reconnectMic()}
             onResizeForVisionDebug={documentPip.resizePipForVisionDebug}
             onToggleMute={toggleMute}

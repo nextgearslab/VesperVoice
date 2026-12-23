@@ -64,6 +64,46 @@ export function isPinnableCaption(entry: CaptionEntry | null | undefined): boole
   );
 }
 
+const TRANSIENT_CAPTION_ID_PATTERN = /^(temp|pending|draft|streaming)-/i;
+
+/**
+ * Finds the active persona's latest finalized, non-cameo, non-transient
+ * pinnable `model` caption. Reuses `isPinnableCaption()` so streaming deltas,
+ * dividers, user rows, and empty entries are strictly excluded.
+ */
+export function findLatestPinnableModelCaption(
+  captions: readonly CaptionEntry[] | null | undefined
+): CaptionEntry | null {
+  if (!Array.isArray(captions) || captions.length === 0) {
+    return null;
+  }
+  for (let i = captions.length - 1; i >= 0; i -= 1) {
+    const entry = captions[i];
+    if (!entry || entry.speaker !== 'model') continue;
+    if (entry.cameoSpeaker) continue;
+    const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+    if (!id || TRANSIENT_CAPTION_ID_PATTERN.test(id)) continue;
+    if (!isPinnableCaption(entry)) continue;
+    return entry;
+  }
+  return null;
+}
+
+/**
+ * Formats a concise single-line preview for quick-pin toast confirmations.
+ */
+export function formatPinToastPreview(
+  entry: CaptionEntry,
+  maxChars = 48
+): string {
+  const collapsed = entry.text.replace(/\s+/g, ' ').trim();
+  if (!collapsed) {
+    return entry.imageThumbnail || entry.imageFullUrl ? 'Image attachment' : 'Message';
+  }
+  if (collapsed.length <= maxChars) return collapsed;
+  return `${collapsed.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
+
 /**
  * Creates a normalized `PinnedMessageEntry` snapshot from an existing `CaptionEntry`.
  */

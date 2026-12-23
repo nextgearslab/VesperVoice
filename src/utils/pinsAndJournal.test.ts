@@ -16,6 +16,8 @@ import {
 import {
   createPinnedMessageFromCaption,
   dedupeAndSortPinnedMessages,
+  findLatestPinnableModelCaption,
+  formatPinToastPreview,
   isPinnableCaption,
   loadLocalPinnedMessages,
   PINNED_MESSAGES_STORAGE_KEY,
@@ -52,6 +54,7 @@ function makeCaption(overrides: Partial<CaptionEntry> = {}): CaptionEntry {
     createdAt: overrides.createdAt ?? '2026-12-18T15:00:00.000Z',
     isFinal: overrides.isFinal ?? true,
     kind: overrides.kind ?? 'message',
+    ...(overrides.cameoSpeaker ? { cameoSpeaker: overrides.cameoSpeaker } : {}),
     ...(overrides.imageThumbnail ? { imageThumbnail: overrides.imageThumbnail } : {}),
     ...(overrides.imageFullUrl ? { imageFullUrl: overrides.imageFullUrl } : {}),
   };
@@ -387,4 +390,55 @@ test('local memoryStorage persists Call Journal startMessageId and startedAt and
   const filtered = filterCallSummaries([reloadedSummary], '2h 28m', { timeZone: 'UTC' });
   assert.equal(filtered.length, 1);
   assert.equal(filtered[0].summary.id, 'sum-local-1');
+});
+
+test('findLatestPinnableModelCaption skips streaming, transient, cameo, divider, and user entries', () => {
+  const captions: CaptionEntry[] = [
+    makeCaption({ id: 'model-1', speaker: 'model', text: 'First solid quote' }),
+    makeCaption({ id: 'model-2', speaker: 'model', text: 'Second finalized quote' }),
+    makeCaption({
+      id: 'model-cameo-3',
+      speaker: 'model',
+      text: 'Cameo line',
+      cameoSpeaker: { personaId: 'p2', name: 'Troll', color: '#ff0000' },
+    }),
+    makeCaption({ id: 'user-4', speaker: 'user', text: 'User reply after model' }),
+    makeCaption({ id: 'sys-5', speaker: 'system', kind: 'divider', text: 'Divider' }),
+    makeCaption({ id: 'model-6', speaker: 'model', text: '   ' }),
+    makeCaption({ id: 'temp-model-7', speaker: 'model', text: 'Temp optimistic' }),
+    makeCaption({ id: 'pending-8', speaker: 'model', text: 'Pending optimistic' }),
+    makeCaption({ id: 'streaming-9', speaker: 'model', text: 'Streaming draft' }),
+    makeCaption({ id: 'model-10', speaker: 'model', isFinal: false, text: 'Half-streamed...' }),
+  ];
+
+  const picked = findLatestPinnableModelCaption(captions);
+  assert.ok(picked);
+  assert.equal(picked.id, 'model-2');
+
+  assert.equal(findLatestPinnableModelCaption([]), null);
+  assert.equal(findLatestPinnableModelCaption(null), null);
+  assert.equal(
+    findLatestPinnableModelCaption([makeCaption({ id: 'user-1', speaker: 'user', text: 'Only user' })]),
+    null
+  );
+});
+
+test('formatPinToastPreview collapses whitespace, truncates cleanly, and labels image-only entries', () => {
+  assert.equal(
+    formatPinToastPreview(makeCaption({ text: '  Hello\n  world   from Maya  ' }), 48),
+    'Hello world from Maya'
+  );
+  assert.equal(
+    formatPinToastPreview(
+      makeCaption({ text: 'This is a very long quote that definitely exceeds our compact toast limit.' }),
+      24
+    ),
+    'This is a very long quo…'
+  );
+  assert.equal(
+    formatPinToastPreview(
+      makeCaption({ text: '   ', imageThumbnail: 'data:image/jpeg;base64,abc' })
+    ),
+    'Image attachment'
+  );
 });

@@ -7,6 +7,7 @@ import {
   FolderMinus,
   FolderPlus,
   Layers,
+  ListFilter,
   Lock,
   LockOpen,
   LogOut,
@@ -130,6 +131,7 @@ export const PersonaSidebar = memo(function PersonaSidebar({
 }: PersonaSidebarProps) {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [personaFilterOpen, setPersonaFilterOpen] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() =>
     loadCollapsedGroups()
   );
@@ -148,8 +150,10 @@ export const PersonaSidebar = memo(function PersonaSidebar({
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const navRef = useRef<HTMLElement | null>(null);
   const inlineInputRef = useRef<HTMLInputElement | null>(null);
+  const personaFilterInputRef = useRef<HTMLInputElement | null>(null);
   const canDelete = personas.length > 1;
   const showSearch = personas.length > 1;
+  const showPersonaFilterInput = showSearch && (personaFilterOpen || searchQuery.length > 0);
 
   const closeContextMenu = useCallback(() => {
     setContextMenu(null);
@@ -255,6 +259,26 @@ export const PersonaSidebar = memo(function PersonaSidebar({
       return () => window.clearTimeout(timer);
     }
   }, [inlineNewGroupOpen, inlineRenameOpen]);
+
+  useEffect(() => {
+    if (personaFilterOpen) {
+      const rafId = window.requestAnimationFrame(() => {
+        personaFilterInputRef.current?.focus();
+      });
+      return () => window.cancelAnimationFrame(rafId);
+    }
+  }, [personaFilterOpen]);
+
+  const handleTogglePersonaFilter = useCallback(() => {
+    if (showPersonaFilterInput) {
+      if (searchQuery) {
+        setSearchQuery('');
+      }
+      setPersonaFilterOpen(false);
+    } else {
+      setPersonaFilterOpen(true);
+    }
+  }, [searchQuery, showPersonaFilterInput]);
 
   const activePersona = useMemo(
     () => personas.find((p) => p.id === activePersonaId) ?? personas[0] ?? null,
@@ -680,7 +704,7 @@ export const PersonaSidebar = memo(function PersonaSidebar({
   const sidebarContent = (
     <div className="flex h-full w-64 flex-col border-r border-hairline bg-sidebar">
       {/* Header with Vesper brand home link and "+ Persona" split button */}
-      <div className="flex h-14 shrink-0 items-center justify-between gap-2 px-3.5">
+      <div className="flex h-[calc(3.5rem+env(safe-area-inset-top,0px))] shrink-0 items-center justify-between gap-2 px-3.5 pt-[env(safe-area-inset-top,0px)] lg:h-14 lg:pt-0">
         <a
           href="/"
           onClick={(e) => {
@@ -829,73 +853,108 @@ export const PersonaSidebar = memo(function PersonaSidebar({
         </div>
       </div>
 
-      {/* Discord-style Global Message Search trigger (Ctrl+K) */}
-      {onOpenGlobalSearch && (
+      {/* Single-row Discord-style Global Search (Ctrl+K) + collapsible persona filter toggle */}
+      {(onOpenGlobalSearch || showSearch) && (
         <div className="shrink-0 px-3 pb-2">
-          <button
-            type="button"
-            onClick={() => {
-              onCloseMobile();
-              onOpenGlobalSearch();
-            }}
-            data-testid="sidebar-global-search-button"
-            aria-label={showSemanticUnindexedDot ? `Search all chats (Ctrl+K). ${searchButtonTooltip}` : 'Search all chats (Ctrl+K)'}
-            title={searchButtonTooltip}
-            className="flex h-8 w-full items-center justify-between gap-2 rounded-xl border border-hairline bg-elevated/85 px-2.5 text-xs text-[#949BA4] transition-colors hover:border-[#5865F2]/45 hover:bg-elevated hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
-          >
-            <span className="flex min-w-0 items-center gap-2">
-              <Search className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
-              <span className="truncate font-medium">Search chats</span>
-            </span>
-            <span className="flex shrink-0 items-center gap-1.5">
-              {showSemanticUnindexedDot && (
-                <span
-                  data-testid="sidebar-semantic-unindexed-dot"
-                  aria-hidden="true"
-                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#9BA6FA] shadow-[0_0_6px_rgba(155,166,250,0.75)]"
-                />
-              )}
-              <kbd className="hidden shrink-0 rounded border border-white/10 bg-canvas/90 px-1.5 py-0.5 font-mono text-[10px] leading-none text-[#8B909A] sm:inline-block">
-                Ctrl+K
-              </kbd>
-            </span>
-          </button>
-        </div>
-      )}
-
-      {showSearch && (
-        <div className="shrink-0 px-3 pb-2">
-          <div className="relative flex items-center">
-            <Search
-              className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[#6E737E]"
-              aria-hidden="true"
-            />
-            <input
-              type="search"
-              name="persona-filter"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search personas..."
-              aria-label="Search personas"
-              autoComplete="off"
-              spellCheck={false}
-              data-lpignore="true"
-              data-1p-ignore
-              data-bwignore
-              data-form-type="other"
-              className="h-8 w-full rounded-xl border border-hairline bg-elevated/80 pr-7 pl-8 text-xs text-[#F2F3F5] placeholder-[#6E737E] transition-colors focus:border-[#5865F2]/60 focus:bg-elevated focus:outline-none"
-            />
-            {searchQuery && (
+          <div className="flex items-center gap-1.5">
+            {onOpenGlobalSearch && (
               <button
                 type="button"
-                onClick={() => setSearchQuery('')}
-                aria-label="Clear persona search"
-                className="absolute right-1.5 flex h-5 w-5 items-center justify-center rounded-full text-[#8B909A] hover:bg-white/[0.08] hover:text-white"
+                onClick={() => {
+                  onCloseMobile();
+                  onOpenGlobalSearch();
+                }}
+                data-testid="sidebar-global-search-button"
+                aria-label={showSemanticUnindexedDot ? `Search all chats (Ctrl+K). ${searchButtonTooltip}` : 'Search all chats (Ctrl+K)'}
+                title={searchButtonTooltip}
+                className="flex h-8 min-w-0 flex-1 items-center justify-between gap-2 rounded-xl border border-hairline bg-elevated/85 px-2.5 text-xs text-[#949BA4] transition-colors hover:border-[#5865F2]/45 hover:bg-elevated hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
               >
-                <X className="h-3 w-3" aria-hidden="true" />
+                <span className="flex min-w-0 items-center gap-2">
+                  <Search className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                  <span className="truncate font-medium">Search chats</span>
+                </span>
+                <span className="flex shrink-0 items-center gap-1.5">
+                  {showSemanticUnindexedDot && (
+                    <span
+                      data-testid="sidebar-semantic-unindexed-dot"
+                      aria-hidden="true"
+                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#9BA6FA] shadow-[0_0_6px_rgba(155,166,250,0.75)]"
+                    />
+                  )}
+                  <kbd className="hidden shrink-0 rounded border border-white/10 bg-canvas/90 px-1.5 py-0.5 font-mono text-[10px] leading-none text-[#8B909A] sm:inline-block">
+                    Ctrl+K
+                  </kbd>
+                </span>
+              </button>
+            )}
+
+            {showSearch && (
+              <button
+                type="button"
+                onClick={handleTogglePersonaFilter}
+                aria-expanded={showPersonaFilterInput}
+                aria-label={showPersonaFilterInput ? 'Hide persona filter' : 'Filter personas'}
+                title={showPersonaFilterInput ? 'Clear & hide persona filter' : 'Filter personas by name, group, note, or voice'}
+                data-testid="sidebar-persona-filter-toggle"
+                className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2] ${
+                  showPersonaFilterInput
+                    ? 'border-[#5865F2]/55 bg-[#5865F2]/20 text-[#C5CCFF] hover:bg-[#5865F2]/30'
+                    : 'border-hairline bg-elevated/85 text-[#8B909A] hover:border-[#5865F2]/40 hover:bg-elevated hover:text-[#F2F3F5]'
+                }`}
+              >
+                <ListFilter className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
             )}
           </div>
+
+          {showPersonaFilterInput && (
+            <div className="relative mt-1.5 flex items-center">
+              <Search
+                className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[#6E737E]"
+                aria-hidden="true"
+              />
+              <input
+                ref={personaFilterInputRef}
+                type="search"
+                name="persona-filter"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.stopPropagation();
+                    if (searchQuery.length > 0) {
+                      setSearchQuery('');
+                    } else {
+                      setPersonaFilterOpen(false);
+                    }
+                  }
+                }}
+                placeholder="Search personas..."
+                aria-label="Search personas"
+                autoComplete="off"
+                spellCheck={false}
+                data-lpignore="true"
+                data-1p-ignore
+                data-bwignore
+                data-form-type="other"
+                data-testid="sidebar-persona-filter-input"
+                className="h-8 w-full rounded-xl border border-hairline bg-elevated/80 pr-7 pl-8 text-xs text-[#F2F3F5] placeholder-[#6E737E] transition-colors focus:border-[#5865F2]/60 focus:bg-elevated focus:outline-none"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    personaFilterInputRef.current?.focus();
+                  }}
+                  aria-label="Clear persona search"
+                  className="absolute right-1.5 flex h-5 w-5 items-center justify-center rounded-full text-[#8B909A] hover:bg-white/[0.08] hover:text-white"
+                >
+                  <X className="h-3 w-3" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -1030,7 +1089,7 @@ export const PersonaSidebar = memo(function PersonaSidebar({
       </nav>
 
       {/* Polished bottom User / Stats / Admin footer */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-t border-hairline bg-canvas/45 px-3 py-2.5">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-t border-hairline bg-canvas/45 px-3 pt-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom,0px))] lg:pb-2.5">
         {authUser ? (
           (() => {
             const hasCustomUser = hasCustomUserProfileAppearance(userProfile);

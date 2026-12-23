@@ -2448,37 +2448,47 @@ export function ensurePersonaNameInInstruction(
   return base ? `${identityLine}\n\n${base}` : identityLine;
 }
 
-/**
- * Pure helper used at Start Call for BOTH Live 1 and Duplex 1 to enrich a persona's
- * system instruction with persona self-identity and optional 3-layer Living Memory
- * without touching any WS schema.
- */
-export function composeSystemInstructionWithMemory(
-  input: ComposeMemoryInstructionInput
-): string {
-  const baseWithIdentity = ensurePersonaNameInInstruction(
-    input.baseInstruction ?? '',
-    input.personaName
-  );
-  const baseWithIdentityAndTime =
-    input.now !== undefined && input.now !== null
-      ? ensureCurrentLocalDateTimeInInstruction(baseWithIdentity, input.now, input.timeZone)
-      : baseWithIdentity;
-  const lastConversationLine =
-    input.now !== undefined &&
-    input.now !== null &&
-    input.lastMessageAt !== undefined &&
-    input.lastMessageAt !== null
-      ? buildLastConversationEndedLine(input.lastMessageAt, input.now, input.timeZone)
-      : '';
-  const baseWithHeader = lastConversationLine
-    ? injectLineAfterCurrentTime(baseWithIdentityAndTime, lastConversationLine)
-    : baseWithIdentityAndTime;
+export interface MemoryInjectionPreviewResult {
+  memoryEnabled: boolean;
+  includeGlobal: boolean;
+  injectRecaps: boolean;
+  globalText: string;
+  personaText: string;
+  recapLines: string[];
+  recapCount: number;
+  memoryBlock: string;
+  personaWords: number;
+  globalWords: number;
+  recapWords: number;
+  totalWords: number;
+  estimatedTokens: number;
+}
 
-  // Master Read & Learn toggle: when OFF, skip ALL memory, profile, and recap injection
-  // (persona self-identity, current local date & time, and passive conversation gap still apply)
+/**
+ * Single source of truth for composing the `[LIVING MEMORY — BACKGROUND CONTEXT]`
+ * injection block and computing its exact word / ~token footprint. Reused by both
+ * `composeSystemInstructionWithMemory()` (Start Call) and the inline preview in
+ * `MemoryDrawer` so they can never drift.
+ */
+export function buildMemoryInjectionPreview(
+  input: Omit<ComposeMemoryInstructionInput, 'baseInstruction' | 'personaName' | 'lastMessageAt'>
+): MemoryInjectionPreviewResult {
   if (input.memoryEnabled === false) {
-    return baseWithHeader;
+    return {
+      memoryEnabled: false,
+      includeGlobal: false,
+      injectRecaps: false,
+      globalText: '',
+      personaText: '',
+      recapLines: [],
+      recapCount: 0,
+      memoryBlock: '',
+      personaWords: 0,
+      globalWords: 0,
+      recapWords: 0,
+      totalWords: 0,
+      estimatedTokens: 0,
+    };
   }
 
   const includeGlobal = input.useGlobalMemory !== false;
@@ -2527,8 +2537,32 @@ export function composeSystemInstructionWithMemory(
 
   const summariesForPrompt = hasTimestamps ? [...cappedNewest].reverse() : cappedNewest;
 
-  if (!globalText && !personaText && summariesForPrompt.length === 0) {
-    return baseWithHeader;
+  const recapLines =
+    summariesForPrompt.length > 0
+      ? summariesForPrompt.map((item, idx) => {
+          const newestIndex = hasTimestamps ? summariesForPrompt.length - 1 : 0;
+          const dateTag = formatSummaryDateTag(item.createdAt);
+          const newestTag = idx === newestIndex ? '(Most recent) ' : '';
+          return dateTag ? `- ${newestTag}[${dateTag}] ${item.summary}` : `- ${newestTag}${item.summary}`;
+        })
+      : [];
+
+  if (!globalText && !personaText && recapLines.length === 0) {
+    return {
+      memoryEnabled: true,
+      includeGlobal,
+      injectRecaps: shouldInjectRecaps,
+      globalText,
+      personaText,
+      recapLines: [],
+      recapCount: 0,
+      memoryBlock: '',
+      personaWords: 0,
+      globalWords: 0,
+      recapWords: 0,
+      totalWords: 0,
+      estimatedTokens: 0,
+    };
   }
 
   const sections: string[] = [
@@ -2544,17 +2578,66 @@ export function composeSystemInstructionWithMemory(
     sections.push(`What you remember with this user:\n${personaText}`);
   }
 
-  if (summariesForPrompt.length > 0) {
-    const newestIndex = hasTimestamps ? summariesForPrompt.length - 1 : 0;
-    const bulletLines = summariesForPrompt.map((item, idx) => {
-      const dateTag = formatSummaryDateTag(item.createdAt);
-      const newestTag = idx === newestIndex ? '(Most recent) ' : '';
-      return dateTag ? `- ${newestTag}[${dateTag}] ${item.summary}` : `- ${newestTag}${item.summary}`;
-    });
-    sections.push(`Recent call recaps:\n${bulletLines.join('\n')}`);
+  if (recapLines.length > 0) {
+    sections.push(`Recent call recaps:\n${recapLines.join('\n')}`);
   }
 
   const memoryBlock = sections.join('\n\n');
+  const personaWords = countWords(personaText);
+  const globalWords = countWords(globalText);
+  const recapWords = countWords(recapLines.join('\n'));
+  const totalWords = countWords(memoryBlock);
+  const estimatedTokens = memoryBlock ? Math.ceil(memoryBlock.length / 4) : 0;
+
+  return {
+    memoryEnabled: true,
+    includeGlobal,
+    injectRecaps: shouldInjectRecaps,
+    globalText,
+    personaText,
+    recapLines,
+    recapCount: recapLines.length,
+    memoryBlock,
+    personaWords,
+    globalWords,
+    recapWords,
+    totalWords,
+    estimatedTokens,
+  };
+}
+
+/**
+ * Pure helper used at Start Call for BOTH Live 1 and Duplex 1 to enrich a persona's
+ * system instruction with persona self-identity and optional 3-layer Living Memory
+ * without touching any WS schema.
+ */
+export function composeSystemInstructionWithMemory(
+  input: ComposeMemoryInstructionInput
+): string {
+  const baseWithIdentity = ensurePersonaNameInInstruction(
+    input.baseInstruction ?? '',
+    input.personaName
+  );
+  const baseWithIdentityAndTime =
+    input.now !== undefined && input.now !== null
+      ? ensureCurrentLocalDateTimeInInstruction(baseWithIdentity, input.now, input.timeZone)
+      : baseWithIdentity;
+  const lastConversationLine =
+    input.now !== undefined &&
+    input.now !== null &&
+    input.lastMessageAt !== undefined &&
+    input.lastMessageAt !== null
+      ? buildLastConversationEndedLine(input.lastMessageAt, input.now, input.timeZone)
+      : '';
+  const baseWithHeader = lastConversationLine
+    ? injectLineAfterCurrentTime(baseWithIdentityAndTime, lastConversationLine)
+    : baseWithIdentityAndTime;
+
+  const { memoryBlock } = buildMemoryInjectionPreview(input);
+  if (!memoryBlock) {
+    return baseWithHeader;
+  }
+
   return baseWithHeader ? `${baseWithHeader}\n\n${memoryBlock}` : memoryBlock;
 }
 
@@ -2967,6 +3050,81 @@ export function filterPersonaMemoryItems(
     if (meta.compactLabel && meta.compactLabel.toLowerCase().includes(needle)) return true;
     return false;
   });
+}
+
+export type PersonaMemoryFilterMode = 'all' | 'pinned' | 'unpinned';
+export type PersonaMemorySortMode = 'default' | 'mentions' | 'oldest';
+
+function parseMemoryItemTimestampMs(item: MemoryItem, preferCreated: boolean): number {
+  const primary = preferCreated ? item.createdAt : item.lastReinforcedAt || item.createdAt;
+  const fallback = preferCreated ? item.lastReinforcedAt : item.createdAt;
+  const primaryMs = primary ? Date.parse(primary) : NaN;
+  if (Number.isFinite(primaryMs)) return primaryMs;
+  const fallbackMs = fallback ? Date.parse(fallback) : NaN;
+  return Number.isFinite(fallbackMs) ? fallbackMs : NaN;
+}
+
+/**
+ * Combines text search, pinned/unpinned filtering, and non-mutating sorting while
+ * preserving exact `MemoryItem` objects and `id` references for safe mutations.
+ */
+export function filterAndSortPersonaMemoryItems(
+  items: MemoryItem[],
+  options: {
+    query?: string;
+    filterMode?: PersonaMemoryFilterMode;
+    sortMode?: PersonaMemorySortMode;
+    now?: Date | number | string | null;
+    timeZone?: string;
+  } = {}
+): MemoryItem[] {
+  const { query = '', filterMode = 'all', sortMode = 'default', now, timeZone } = options;
+
+  let next = filterPersonaMemoryItems(items, query, { now, timeZone });
+  if (filterMode === 'pinned') {
+    next = next.filter((item) => item.pinned);
+  } else if (filterMode === 'unpinned') {
+    next = next.filter((item) => !item.pinned);
+  }
+
+  if (sortMode === 'default') {
+    return sortMemoryItemsForDisplay(next);
+  }
+
+  const indexed = next.map((item, idx) => ({ item, idx }));
+  if (sortMode === 'mentions') {
+    indexed.sort((a, b) => {
+      const mentionDiff = (b.item.mentions || 1) - (a.item.mentions || 1);
+      if (mentionDiff !== 0) return mentionDiff;
+      if (Boolean(a.item.pinned) !== Boolean(b.item.pinned)) {
+        return a.item.pinned ? -1 : 1;
+      }
+      const aMs = parseMemoryItemTimestampMs(a.item, false);
+      const bMs = parseMemoryItemTimestampMs(b.item, false);
+      if (Number.isFinite(aMs) && Number.isFinite(bMs) && bMs !== aMs) {
+        return bMs - aMs;
+      }
+      if (Number.isFinite(bMs) && !Number.isFinite(aMs)) return 1;
+      if (Number.isFinite(aMs) && !Number.isFinite(bMs)) return -1;
+      return a.idx - b.idx;
+    });
+    return indexed.map((entry) => entry.item);
+  }
+
+  // sortMode === 'oldest'
+  indexed.sort((a, b) => {
+    const aMs = parseMemoryItemTimestampMs(a.item, true);
+    const bMs = parseMemoryItemTimestampMs(b.item, true);
+    const aValid = Number.isFinite(aMs);
+    const bValid = Number.isFinite(bMs);
+    if (aValid && bValid && aMs !== bMs) {
+      return aMs - bMs;
+    }
+    if (aValid && !bValid) return -1;
+    if (!aValid && bValid) return 1;
+    return a.idx - b.idx;
+  });
+  return indexed.map((entry) => entry.item);
 }
 
 /**

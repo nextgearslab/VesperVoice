@@ -17,6 +17,7 @@ import {
   LockOpen,
   Mic,
   MicOff,
+  MoreHorizontal,
   Pencil,
   Play,
   Plus,
@@ -358,7 +359,15 @@ export function PersonaModal({
   const [cloneCopyMemory, setCloneCopyMemory] = useState(true);
   const [isCloning, setIsCloning] = useState(false);
   const [cloneError, setCloneError] = useState<string | null>(null);
+  const [footerMoreMenuOpen, setFooterMoreMenuOpen] = useState(false);
+  const [isCompactFooter, setIsCompactFooter] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return false;
+    }
+    return window.matchMedia('(max-width: 639px)').matches;
+  });
 
+  const footerMoreMenuRef = useRef<HTMLDivElement | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const templateTitleInputRef = useRef<HTMLInputElement | null>(null);
   const avatarFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -638,9 +647,48 @@ export function PersonaModal({
   }, [isOpen]);
 
   useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 639px)');
+    const handleChange = () => setIsCompactFooter(mq.matches);
+    handleChange();
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', handleChange);
+      return () => mq.removeEventListener('change', handleChange);
+    }
+    mq.addListener(handleChange);
+    return () => mq.removeListener(handleChange);
+  }, []);
+
+  useEffect(() => {
+    if (!isCompactFooter || !isOpen || clonePanelOpen || saveTemplateOpen) {
+      setFooterMoreMenuOpen(false);
+    }
+  }, [clonePanelOpen, isCompactFooter, isOpen, saveTemplateOpen]);
+
+  useEffect(() => {
+    if (!footerMoreMenuOpen) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (
+        footerMoreMenuRef.current &&
+        !footerMoreMenuRef.current.contains(event.target as Node)
+      ) {
+        setFooterMoreMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    return () => document.removeEventListener('pointerdown', handlePointerDown);
+  }, [footerMoreMenuOpen]);
+
+  useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (footerMoreMenuOpen) {
+          event.preventDefault();
+          event.stopPropagation();
+          setFooterMoreMenuOpen(false);
+          return;
+        }
         if (clonePanelOpen) {
           if (!isCloning) {
             setClonePanelOpen(false);
@@ -667,7 +715,7 @@ export function PersonaModal({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeCallInfo?.personaId, clonePanelOpen, editingPersona, editingTemplate, isCloning, isOpen, onClose, onPreviewVoiceFx, saveTemplateOpen]);
+  }, [activeCallInfo?.personaId, clonePanelOpen, editingPersona, editingTemplate, footerMoreMenuOpen, isCloning, isOpen, onClose, onPreviewVoiceFx, saveTemplateOpen]);
 
   if (!isOpen) return null;
 
@@ -1334,7 +1382,7 @@ export function PersonaModal({
         aria-modal="true"
         aria-labelledby="persona-modal-title"
         data-testid="persona-modal"
-        className="flex max-h-[92vh] w-full max-w-[820px] flex-col overflow-hidden rounded-2xl border border-[#2A2C33] bg-elevated text-[#F2F3F5] shadow-2xl"
+        className="flex max-h-[92dvh] w-full max-w-[820px] flex-col overflow-hidden rounded-2xl border border-[#2A2C33] bg-elevated text-[#F2F3F5] shadow-2xl"
       >
         {/* Sleek Live Profile Card Header with Ambient Accent Glow */}
         <div
@@ -3083,142 +3131,291 @@ export function PersonaModal({
               </div>
             )}
 
-            <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-hairline bg-sidebar px-5 py-3.5 sm:px-6">
-              <div className="flex flex-wrap items-center gap-2">
-                {!isEditingCustomTemplate && onSaveCustomTemplate && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      saveTemplateOpen ? setSaveTemplateOpen(false) : handleOpenSaveAsTemplate()
-                    }
-                    data-testid="save-as-template-button"
-                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap ${
-                      saveTemplateOpen
-                        ? 'border-[#5865F2]/60 bg-[#5865F2]/20 text-[#E0E4FF]'
-                        : 'border-hairline bg-elevated text-[#DBDEE1] hover:bg-elevated-2 hover:text-white'
-                    }`}
-                  >
-                    <BookmarkPlus className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
-                    <span>Save as Template</span>
-                  </button>
-                )}
+            {(() => {
+              const showSaveTemplateAction = !isEditingCustomTemplate && Boolean(onSaveCustomTemplate);
+              const showExportAction = Boolean(editingPersona && !isEditingCustomTemplate && onExportMarkdown);
+              const showCloneAction = Boolean(editingPersona && !isEditingCustomTemplate && onClonePersona);
+              const showLockAction = Boolean(editingPersona && !isEditingCustomTemplate && onToggleLockPersona);
+              const hasAnySecondaryAction =
+                showSaveTemplateAction || showExportAction || showCloneAction || showLockAction;
 
-                {editingPersona && !isEditingCustomTemplate && onExportMarkdown && (
-                  <button
-                    type="button"
-                    onClick={() => void handleExportMarkdownClick()}
-                    disabled={isExportingMarkdown}
-                    data-testid="persona-export-markdown-button"
-                    aria-label={`Export ${editingPersona.name} dossier as Markdown`}
-                    title={`Download complete ${editingPersona.name} memory, pins, recaps, and full transcript as .md`}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-elevated px-3 py-2 text-xs font-medium text-[#DBDEE1] transition-colors hover:border-[#5865F2]/45 hover:bg-elevated-2 hover:text-white disabled:cursor-not-allowed disabled:opacity-55 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
-                  >
-                    {isExportingMarkdown ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#9BA6FA]" aria-hidden="true" />
-                    ) : (
-                      <Download className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
-                    )}
-                    <span>{isExportingMarkdown ? 'Exporting...' : 'Export .md'}</span>
-                  </button>
-                )}
+              const handleTriggerSaveTemplate = () => {
+                setFooterMoreMenuOpen(false);
+                if (saveTemplateOpen) {
+                  setSaveTemplateOpen(false);
+                } else {
+                  handleOpenSaveAsTemplate();
+                }
+              };
 
-                {editingPersona && !isEditingCustomTemplate && onClonePersona && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (clonePanelOpen) {
-                        if (!isCloning) {
-                          setClonePanelOpen(false);
-                          setCloneError(null);
-                        }
-                      } else {
-                        setSaveTemplateOpen(false);
-                        setTemplateError(null);
-                        setCloneError(null);
-                        setCloneCopyMemory(true);
-                        setClonePanelOpen(true);
-                      }
-                    }}
-                    disabled={isCloning}
-                    data-testid="persona-clone-button"
-                    aria-expanded={clonePanelOpen}
-                    aria-label={`Clone ${editingPersona.name}`}
-                    title={`Clone ${editingPersona.name} to safely test prompt, voice, or Duplex tweaks`}
-                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] disabled:cursor-not-allowed disabled:opacity-55 whitespace-nowrap ${
-                      clonePanelOpen
-                        ? 'border-[#5865F2]/60 bg-[#5865F2]/20 text-[#E0E4FF]'
-                        : 'border-hairline bg-elevated text-[#DBDEE1] hover:border-[#5865F2]/45 hover:bg-elevated-2 hover:text-white'
-                    }`}
-                  >
-                    <Copy className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
-                    <span>Clone</span>
-                  </button>
-                )}
-
-                {editingPersona && !isEditingCustomTemplate && onToggleLockPersona && (
-                  <button
-                    type="button"
-                    onClick={() => onToggleLockPersona(editingPersona, !editingPersona.isLocked)}
-                    data-testid="persona-lock-toggle-button"
-                    aria-pressed={Boolean(editingPersona.isLocked)}
-                    title={
-                      editingPersona.isLocked
-                        ? 'Unlock persona (requires your password)'
-                        : 'Lock persona to protect against accidental delete or reset'
-                    }
-                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap ${
-                      editingPersona.isLocked
-                        ? 'border-[#5865F2]/60 bg-[#5865F2]/20 text-[#E0E4FF] hover:bg-[#5865F2]/30'
-                        : 'border-hairline bg-elevated text-[#DBDEE1] hover:border-[#5865F2]/45 hover:bg-elevated-2 hover:text-white'
-                    }`}
-                  >
-                    {editingPersona.isLocked ? (
-                      <>
-                        <LockOpen className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
-                        <span>Unlock</span>
-                      </>
-                    ) : (
-                      <>
-                        <Lock className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
-                        <span>Lock</span>
-                      </>
-                    )}
-                  </button>
-                )}
-              </div>
-
-              <div className="flex items-center gap-3">
-                <button
-                  type="button"
-                  onClick={
-                    isEditingCustomTemplate
-                      ? handleCancelEditCustomTemplate
-                      : handleCancelAndRevert
+              const handleTriggerClone = () => {
+                setFooterMoreMenuOpen(false);
+                if (clonePanelOpen) {
+                  if (!isCloning) {
+                    setClonePanelOpen(false);
+                    setCloneError(null);
                   }
-                  className="rounded-lg px-4 py-2 text-sm font-medium text-[#B5BAC1] transition-colors hover:bg-elevated-2 hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
-                >
-                  {isEditingCustomTemplate ? 'Back to Templates' : 'Cancel'}
-                </button>
-                <button
-                  type="submit"
-                  disabled={isSavingTemplate || isCloning}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#5865F2] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#4752C4] disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0"
-                >
-                  {isSavingTemplate && (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                  )}
-                  <span>
-                    {isEditingCustomTemplate
-                      ? isSavingTemplate
-                        ? 'Saving...'
-                        : 'Save Template'
-                      : editingPersona
-                        ? 'Save Persona'
-                        : 'Create Persona'}
-                  </span>
-                </button>
-              </div>
-            </div>
+                } else {
+                  setSaveTemplateOpen(false);
+                  setTemplateError(null);
+                  setCloneError(null);
+                  setCloneCopyMemory(true);
+                  setClonePanelOpen(true);
+                }
+              };
+
+              return (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline bg-sidebar px-4 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] sm:gap-2.5 sm:px-6 sm:py-3.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {isCompactFooter ? (
+                      hasAnySecondaryAction && (
+                        <div ref={footerMoreMenuRef} className="relative shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setFooterMoreMenuOpen((open) => !open)}
+                            aria-haspopup="menu"
+                            aria-expanded={footerMoreMenuOpen}
+                            data-testid="persona-footer-more-button"
+                            className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap ${
+                              footerMoreMenuOpen
+                                ? 'border-[#5865F2]/60 bg-[#5865F2]/20 text-[#E0E4FF]'
+                                : 'border-hairline bg-elevated text-[#DBDEE1] hover:bg-elevated-2 hover:text-white'
+                            }`}
+                          >
+                            <MoreHorizontal className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
+                            <span>More</span>
+                            <ChevronUp
+                              className={`h-3 w-3 text-[#8B909A] transition-transform ${
+                                footerMoreMenuOpen ? 'rotate-180' : ''
+                              }`}
+                              aria-hidden="true"
+                            />
+                          </button>
+
+                          {footerMoreMenuOpen && (
+                            <div
+                              role="menu"
+                              aria-label="More persona actions"
+                              data-testid="persona-footer-more-menu"
+                              className="absolute bottom-full left-0 z-30 mb-2 w-52 overflow-hidden rounded-xl border border-[#2F323C] bg-[#14161B] p-1 shadow-[0_14px_36px_rgba(0,0,0,0.65)] backdrop-blur-md"
+                            >
+                              {showSaveTemplateAction && (
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={handleTriggerSaveTemplate}
+                                  data-testid="save-as-template-button"
+                                  className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition-colors ${
+                                    saveTemplateOpen
+                                      ? 'bg-[#5865F2]/20 text-[#E0E4FF]'
+                                      : 'text-[#DBDEE1] hover:bg-white/[0.07] hover:text-white'
+                                  }`}
+                                >
+                                  <BookmarkPlus className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                                  <span>Save as Template</span>
+                                </button>
+                              )}
+
+                              {showExportAction && editingPersona && (
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    setFooterMoreMenuOpen(false);
+                                    void handleExportMarkdownClick();
+                                  }}
+                                  disabled={isExportingMarkdown}
+                                  data-testid="persona-export-markdown-button"
+                                  aria-label={`Export ${editingPersona.name} dossier as Markdown`}
+                                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-[#DBDEE1] transition-colors hover:bg-white/[0.07] hover:text-white disabled:cursor-not-allowed disabled:opacity-55"
+                                >
+                                  {isExportingMarkdown ? (
+                                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#9BA6FA]" aria-hidden="true" />
+                                  ) : (
+                                    <Download className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                                  )}
+                                  <span>{isExportingMarkdown ? 'Exporting...' : 'Export .md'}</span>
+                                </button>
+                              )}
+
+                              {showCloneAction && editingPersona && (
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={handleTriggerClone}
+                                  disabled={isCloning}
+                                  data-testid="persona-clone-button"
+                                  aria-expanded={clonePanelOpen}
+                                  aria-label={`Clone ${editingPersona.name}`}
+                                  className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-55 ${
+                                    clonePanelOpen
+                                      ? 'bg-[#5865F2]/20 text-[#E0E4FF]'
+                                      : 'text-[#DBDEE1] hover:bg-white/[0.07] hover:text-white'
+                                  }`}
+                                >
+                                  <Copy className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                                  <span>Clone</span>
+                                </button>
+                              )}
+
+                              {showLockAction && editingPersona && onToggleLockPersona && (
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    setFooterMoreMenuOpen(false);
+                                    onToggleLockPersona(editingPersona, !editingPersona.isLocked);
+                                  }}
+                                  data-testid="persona-lock-toggle-button"
+                                  aria-pressed={Boolean(editingPersona.isLocked)}
+                                  className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition-colors ${
+                                    editingPersona.isLocked
+                                      ? 'bg-[#5865F2]/20 text-[#E0E4FF] hover:bg-[#5865F2]/30'
+                                      : 'text-[#DBDEE1] hover:bg-white/[0.07] hover:text-white'
+                                  }`}
+                                >
+                                  {editingPersona.isLocked ? (
+                                    <>
+                                      <LockOpen className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                                      <span>Unlock</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Lock className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                                      <span>Lock</span>
+                                    </>
+                                  )}
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )
+                    ) : (
+                      <>
+                        {showSaveTemplateAction && (
+                          <button
+                            type="button"
+                            onClick={handleTriggerSaveTemplate}
+                            data-testid="save-as-template-button"
+                            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap ${
+                              saveTemplateOpen
+                                ? 'border-[#5865F2]/60 bg-[#5865F2]/20 text-[#E0E4FF]'
+                                : 'border-hairline bg-elevated text-[#DBDEE1] hover:bg-elevated-2 hover:text-white'
+                            }`}
+                          >
+                            <BookmarkPlus className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
+                            <span>Save as Template</span>
+                          </button>
+                        )}
+
+                        {showExportAction && editingPersona && (
+                          <button
+                            type="button"
+                            onClick={() => void handleExportMarkdownClick()}
+                            disabled={isExportingMarkdown}
+                            data-testid="persona-export-markdown-button"
+                            aria-label={`Export ${editingPersona.name} dossier as Markdown`}
+                            title={`Download complete ${editingPersona.name} memory, pins, recaps, and full transcript as .md`}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-elevated px-3 py-2 text-xs font-medium text-[#DBDEE1] transition-colors hover:border-[#5865F2]/45 hover:bg-elevated-2 hover:text-white disabled:cursor-not-allowed disabled:opacity-55 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
+                          >
+                            {isExportingMarkdown ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#9BA6FA]" aria-hidden="true" />
+                            ) : (
+                              <Download className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
+                            )}
+                            <span>{isExportingMarkdown ? 'Exporting...' : 'Export .md'}</span>
+                          </button>
+                        )}
+
+                        {showCloneAction && editingPersona && (
+                          <button
+                            type="button"
+                            onClick={handleTriggerClone}
+                            disabled={isCloning}
+                            data-testid="persona-clone-button"
+                            aria-expanded={clonePanelOpen}
+                            aria-label={`Clone ${editingPersona.name}`}
+                            title={`Clone ${editingPersona.name} to safely test prompt, voice, or Duplex tweaks`}
+                            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] disabled:cursor-not-allowed disabled:opacity-55 whitespace-nowrap ${
+                              clonePanelOpen
+                                ? 'border-[#5865F2]/60 bg-[#5865F2]/20 text-[#E0E4FF]'
+                                : 'border-hairline bg-elevated text-[#DBDEE1] hover:border-[#5865F2]/45 hover:bg-elevated-2 hover:text-white'
+                            }`}
+                          >
+                            <Copy className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
+                            <span>Clone</span>
+                          </button>
+                        )}
+
+                        {showLockAction && editingPersona && onToggleLockPersona && (
+                          <button
+                            type="button"
+                            onClick={() => onToggleLockPersona(editingPersona, !editingPersona.isLocked)}
+                            data-testid="persona-lock-toggle-button"
+                            aria-pressed={Boolean(editingPersona.isLocked)}
+                            title={
+                              editingPersona.isLocked
+                                ? 'Unlock persona (requires your password)'
+                                : 'Lock persona to protect against accidental delete or reset'
+                            }
+                            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap ${
+                              editingPersona.isLocked
+                                ? 'border-[#5865F2]/60 bg-[#5865F2]/20 text-[#E0E4FF] hover:bg-[#5865F2]/30'
+                                : 'border-hairline bg-elevated text-[#DBDEE1] hover:border-[#5865F2]/45 hover:bg-elevated-2 hover:text-white'
+                            }`}
+                          >
+                            {editingPersona.isLocked ? (
+                              <>
+                                <LockOpen className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
+                                <span>Unlock</span>
+                              </>
+                            ) : (
+                              <>
+                                <Lock className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
+                                <span>Lock</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2 sm:gap-3">
+                    <button
+                      type="button"
+                      onClick={
+                        isEditingCustomTemplate
+                          ? handleCancelEditCustomTemplate
+                          : handleCancelAndRevert
+                      }
+                      className="h-9 rounded-lg px-3 text-sm font-medium text-[#B5BAC1] transition-colors hover:bg-elevated-2 hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:h-auto sm:px-4 sm:py-2"
+                    >
+                      {isEditingCustomTemplate ? 'Back to Templates' : 'Cancel'}
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={isSavingTemplate || isCloning}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#5865F2] px-3.5 text-sm font-medium text-white transition-colors hover:bg-[#4752C4] disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:h-auto sm:px-4 sm:py-2"
+                    >
+                      {isSavingTemplate && (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      )}
+                      <span>
+                        {isEditingCustomTemplate
+                          ? isSavingTemplate
+                            ? 'Saving...'
+                            : 'Save Template'
+                          : editingPersona
+                            ? 'Save Persona'
+                            : 'Create Persona'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
           </form>
         )}
       </div>

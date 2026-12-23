@@ -12,6 +12,7 @@ import {
   Monitor,
   MonitorOff,
   PhoneOff,
+  Pin,
   RefreshCw,
   Video,
   VideoOff,
@@ -55,6 +56,12 @@ export interface CallPopoutPanelProps {
   isSnappingScreen: boolean;
   micHealth?: MicHealthWarning | null;
   isReconnectingMic?: boolean;
+  voiceFxEnabled?: boolean;
+  onToggleVoiceFxBypass?: () => void;
+  canPinLatest?: boolean;
+  isLatestPinned?: boolean;
+  isPinningLatest?: boolean;
+  onPinLatest?: () => void;
   onReconnectMic?: () => void;
   onResizeForVisionDebug?: (expanded: boolean, hasVisionPreview: boolean) => void;
   onToggleMute: () => void;
@@ -136,9 +143,21 @@ const PopoutStatusLabel = memo(function PopoutStatusLabel({
 const PopoutAudioLevelStrip = memo(function PopoutAudioLevelStrip({
   isMuted,
   personaColor,
+  voiceFxEnabled = false,
+  onToggleVoiceFxBypass,
+  canPinLatest = false,
+  isLatestPinned = false,
+  isPinningLatest = false,
+  onPinLatest,
 }: {
   isMuted: boolean;
   personaColor: string;
+  voiceFxEnabled?: boolean;
+  onToggleVoiceFxBypass?: () => void;
+  canPinLatest?: boolean;
+  isLatestPinned?: boolean;
+  isPinningLatest?: boolean;
+  onPinLatest?: () => void;
 }) {
   const { userLevel, userClipping, modelLevel } = useAudioLevels();
   const personaTalking = modelLevel > MODEL_AUDIBLE_THRESHOLD;
@@ -155,8 +174,8 @@ const PopoutAudioLevelStrip = memo(function PopoutAudioLevelStrip({
           : 'bg-[#353840]';
 
   return (
-    <div className="grid shrink-0 grid-cols-2 gap-2 rounded-xl border border-white/[0.06] bg-[#1E1F22]/90 px-2.5 py-1.5">
-      <div className="flex items-center gap-1.5">
+    <div className="flex shrink-0 items-center gap-2 rounded-xl border border-white/[0.06] bg-[#1E1F22]/90 px-2.5 py-1.5">
+      <div className="flex min-w-0 flex-1 items-center gap-1.5">
         <span className="shrink-0 text-[10px] font-medium text-[#8B909A]">AI</span>
         <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#2B2D31]">
           <div
@@ -169,7 +188,7 @@ const PopoutAudioLevelStrip = memo(function PopoutAudioLevelStrip({
         </div>
       </div>
 
-      <div className="flex items-center gap-1.5">
+      <div className="flex min-w-0 flex-1 items-center gap-1.5">
         <span className="shrink-0 text-[10px] font-medium text-[#8B909A]">Mic</span>
         <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#2B2D31]">
           <div
@@ -178,6 +197,56 @@ const PopoutAudioLevelStrip = memo(function PopoutAudioLevelStrip({
           />
         </div>
       </div>
+
+      {(onToggleVoiceFxBypass || onPinLatest) && (
+        <div className="flex shrink-0 items-center gap-1 border-l border-white/[0.08] pl-1.5">
+          {onToggleVoiceFxBypass && (
+            <button
+              type="button"
+              onClick={onToggleVoiceFxBypass}
+              aria-pressed={voiceFxEnabled}
+              aria-label={voiceFxEnabled ? 'Bypass Voice FX' : 'Enable Voice FX'}
+              title={voiceFxEnabled ? 'Voice FX On — click to bypass (F)' : 'Voice FX Bypassed — click to enable (F)'}
+              data-testid="popout-voice-fx-toggle"
+              className={`inline-flex h-5 shrink-0 items-center justify-center rounded-md border px-1.5 text-[10px] font-semibold leading-none transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
+                voiceFxEnabled
+                  ? 'border-[#5865F2]/55 bg-[#5865F2]/20 text-[#C5CCFF] hover:bg-[#5865F2]/30'
+                  : 'border-white/[0.08] bg-[#2B2D31] text-[#8B909A] hover:bg-[#353840] hover:text-[#F2F3F5]'
+              }`}
+            >
+              FX
+            </button>
+          )}
+          {onPinLatest && (
+            <button
+              type="button"
+              onClick={onPinLatest}
+              disabled={!canPinLatest || isPinningLatest}
+              aria-pressed={isLatestPinned}
+              aria-label={isLatestPinned ? 'Unpin latest reply' : 'Pin latest reply'}
+              title={
+                !canPinLatest
+                  ? 'No finalized reply to pin yet'
+                  : isLatestPinned
+                    ? 'Unpin latest reply (Alt+P)'
+                    : 'Pin latest reply (Alt+P)'
+              }
+              data-testid="popout-pin-latest-button"
+              className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md border transition-colors disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
+                isLatestPinned
+                  ? 'border-[#F0B232]/50 bg-[#262014] text-[#F0B232] hover:bg-[#332917]'
+                  : 'border-white/[0.08] bg-[#2B2D31] text-[#949BA4] hover:bg-[#353840] hover:text-[#FCE4B3]'
+              }`}
+            >
+              {isPinningLatest ? (
+                <Loader2 className="h-2.5 w-2.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Pin className="h-2.5 w-2.5" aria-hidden="true" />
+              )}
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 });
@@ -206,6 +275,12 @@ export const CallPopoutPanel = memo(function CallPopoutPanel({
   isSnappingScreen,
   micHealth = null,
   isReconnectingMic = false,
+  voiceFxEnabled = false,
+  onToggleVoiceFxBypass,
+  canPinLatest = false,
+  isLatestPinned = false,
+  isPinningLatest = false,
+  onPinLatest,
   onReconnectMic,
   onResizeForVisionDebug,
   onToggleMute,
@@ -361,8 +436,17 @@ export const CallPopoutPanel = memo(function CallPopoutPanel({
         </div>
       </div>
 
-      {/* Subtle Live Audio Level Strip (AI Output + Mic Input) */}
-      <PopoutAudioLevelStrip isMuted={isMuted} personaColor={persona.avatarColor} />
+      {/* Subtle Live Audio Level Strip (AI Output + Mic Input + FX/Pin Quick Pills) */}
+      <PopoutAudioLevelStrip
+        isMuted={isMuted}
+        personaColor={persona.avatarColor}
+        voiceFxEnabled={voiceFxEnabled}
+        onToggleVoiceFxBypass={onToggleVoiceFxBypass}
+        canPinLatest={canPinLatest}
+        isLatestPinned={isLatestPinned}
+        isPinningLatest={isPinningLatest}
+        onPinLatest={onPinLatest}
+      />
 
       {/* Conditional Inline Amber Hardware Mic Health Recovery */}
       {micHealth !== null && onReconnectMic && (

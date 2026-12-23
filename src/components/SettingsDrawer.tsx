@@ -2593,7 +2593,7 @@ export function SettingsDrawer({
             </div>
 
             {/* Sticky Honest Footer */}
-            <footer className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-t border-hairline bg-elevated px-4 py-3 md:px-6 md:py-3.5">
+            <footer className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-t border-hairline bg-elevated px-4 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] md:px-6 md:py-3.5">
               <p className="min-w-0 text-[11px] leading-snug text-[#80848E]">
                 {activeTab === 'account'
                   ? 'Password updates save immediately.'

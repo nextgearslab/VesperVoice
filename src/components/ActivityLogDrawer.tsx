@@ -84,7 +84,7 @@ export function ActivityLogDrawer({
         data-testid="activity-log-drawer"
         className="flex h-full w-full max-w-md flex-col border-l border-hairline bg-sidebar text-[#F2F3F5] shadow-2xl"
       >
-        <div className="flex items-center justify-between gap-3 border-b border-hairline px-5 py-4">
+        <div className="flex items-center justify-between gap-3 border-b border-hairline px-5 pt-[calc(1rem+env(safe-area-inset-top,0px))] pb-4">
           <div className="flex min-w-0 items-center gap-2">
             <Activity className="h-4 w-4 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
             <h2 className="truncate text-sm font-semibold text-[#F2F3F5]">Live Activity Log</h2>
@@ -152,7 +152,7 @@ export function ActivityLogDrawer({
           </div>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3 safe-area-bottom">
           {events.length === 0 ? (
             <div className="flex h-full min-h-[220px] flex-col items-center justify-center px-4 text-center">
               <p className="text-sm font-medium text-[#B5BAC1]">No session events yet</p>
