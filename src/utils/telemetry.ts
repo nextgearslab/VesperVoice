@@ -6,6 +6,8 @@ export const MIC_CLIPPING_THRESHOLD = 0.95;
 export const MODEL_AUDIBLE_THRESHOLD = 0.015;
 export const WAITING_MID_TURN_SILENCE_MS = 600;
 export const WAITING_AFTER_SPEECH_MS = 1500;
+export const RECENT_LOCAL_SPEECH_MUTE_WINDOW_MS = 4000;
+export const MIN_VALID_LIVE_TTFA_MS = 25;
 export const SERVER_PACKET_DIM_SEC = 3;
 export const SERVER_PACKET_AMBER_SEC = 8;
 
@@ -19,6 +21,8 @@ export interface WaitingOnGoogleInput {
   lastModelAudibleAtMs: number | null;
   modelTurnOpenedAtMs: number | null;
   pendingReplySinceMs: number | null;
+  isMuted?: boolean;
+  hasPendingExplicitTurn?: boolean;
 }
 
 export interface WaitingOnGoogleState {
@@ -90,9 +94,9 @@ export const TELEMETRY_TOOLTIPS: Record<TelemetryTooltipKey, string> = {
   wakelock:
     'Keeps your screen awake so the call and mic stay active without your device sleeping.',
   watch_live:
-    'Sends one 768px screen frame to the AI every 8 seconds; the timer shows seconds until the next frame.',
+    'Sends one 768px screen frame to the AI on the selected cadence; the timer shows seconds until the next frame.',
   camera_live:
-    'Sends one 768px camera frame to the AI every 8 seconds; the timer shows seconds until the next frame.',
+    'Sends one 768px camera frame to the AI on the selected cadence; the timer shows seconds until the next frame.',
   watch_duplex:
     'Streams your shared screen to Duplex 1 continuously at 1 frame per second.',
   camera_duplex:
@@ -108,16 +112,38 @@ export interface TelemetryVisionBadgeInfo {
 }
 
 /**
+ * Returns the cadence-accurate tooltip text for Live 1 and Duplex 1 vision badges.
+ */
+export function getTelemetryVisionTooltip(
+  tooltipKey: TelemetryTooltipKey,
+  visionCadenceSec?: number | null
+): string {
+  if (tooltipKey === 'watch_live' || tooltipKey === 'camera_live') {
+    const safeSec =
+      typeof visionCadenceSec === 'number' &&
+      Number.isFinite(visionCadenceSec) &&
+      visionCadenceSec >= 1
+        ? Math.round(visionCadenceSec)
+        : 8;
+    const sourceWord = tooltipKey === 'camera_live' ? 'camera' : 'screen';
+    return `Sends one 768px ${sourceWord} frame to the AI every ${safeSec} seconds; the timer shows seconds until the next frame.`;
+  }
+  return TELEMETRY_TOOLTIPS[tooltipKey];
+}
+
+/**
  * Formats an unambiguous vision cadence badge for the expanded TelemetryStrip
- * (e.g., "Camera · Next 2s", "Watch · Next 8s", "Screen · 1 FPS", "Camera · 1 FPS").
+ * (e.g., "Camera · Next 2s", "Watch · Next 4s", "Watch · 1f/2s", "Screen · 1 FPS").
  */
 export function formatTelemetryVisionLabel(options: {
   isDuplex: boolean;
   isWatchingScreen: boolean;
   watchSource: 'screen' | 'camera' | null;
   watchNextFrameSeconds: number | null;
+  visionCadenceSec?: number | null;
 }): TelemetryVisionBadgeInfo | null {
-  const { isDuplex, isWatchingScreen, watchSource, watchNextFrameSeconds } = options;
+  const { isDuplex, isWatchingScreen, watchSource, watchNextFrameSeconds, visionCadenceSec } =
+    options;
   const isCamera = watchSource === 'camera';
   const isScreen = !isCamera && (isWatchingScreen || watchSource === 'screen');
   if (!isCamera && !isScreen) {
@@ -133,18 +159,24 @@ export function formatTelemetryVisionLabel(options: {
   const hasCountdown =
     watchNextFrameSeconds !== null && Number.isFinite(watchNextFrameSeconds);
   const secs = hasCountdown ? Math.max(0, Math.round(watchNextFrameSeconds)) : null;
+  const safeCadenceSec =
+    typeof visionCadenceSec === 'number' &&
+    Number.isFinite(visionCadenceSec) &&
+    visionCadenceSec >= 1
+      ? Math.round(visionCadenceSec)
+      : 8;
 
   if (isCamera) {
     return {
       kind: 'camera',
-      label: secs !== null ? `Camera · Next ${secs}s` : 'Camera · 1f/8s',
+      label: secs !== null ? `Camera · Next ${secs}s` : `Camera · 1f/${safeCadenceSec}s`,
       tooltipKey: 'camera_live',
     };
   }
 
   return {
     kind: 'screen',
-    label: secs !== null ? `Watch · Next ${secs}s` : 'Watch · 1f/8s',
+    label: secs !== null ? `Watch · Next ${secs}s` : `Watch · 1f/${safeCadenceSec}s`,
     tooltipKey: 'watch_live',
   };
 }
@@ -264,15 +296,76 @@ export function classifyMicMeterZone(
 }
 
 /**
+ * Decides whether engaging Mute or releasing PTT should start the Thinking / Waiting-on-Google
+ * timer. Returns false for silent auto-mute (e.g. mid-call mic test) or when there was no recent
+ * unmuted speech/transcript activity, preventing fake stall banners while muted and idle.
+ */
+export function shouldArmThinkingOnMuteRelease(input: {
+  silent?: boolean;
+  hasActiveUserTranscript: boolean;
+  lastLocalSpeechAtPerfMs: number | null;
+  nowPerfMs: number;
+  recentSpeechWindowMs?: number;
+}): boolean {
+  if (input.silent) return false;
+  if (input.hasActiveUserTranscript) return true;
+  if (
+    input.lastLocalSpeechAtPerfMs === null ||
+    !Number.isFinite(input.lastLocalSpeechAtPerfMs) ||
+    !Number.isFinite(input.nowPerfMs)
+  ) {
+    return false;
+  }
+  const windowMs = input.recentSpeechWindowMs ?? RECENT_LOCAL_SPEECH_MUTE_WINDOW_MS;
+  const elapsed = input.nowPerfMs - input.lastLocalSpeechAtPerfMs;
+  return elapsed >= 0 && elapsed <= windowMs;
+}
+
+/**
+ * Guards Live 1 TTFA anchor resets from late/bleed `interim_input_transcript` or non-final
+ * `input_transcript` events arriving while a model turn is already open and streaming audio.
+ */
+export function shouldReanchorTurnFromInputTranscript(input: {
+  isFinal: boolean;
+  modelTurnOpen: boolean;
+  isModelAudible: boolean;
+}): boolean {
+  if (input.isFinal) return true;
+  if (input.modelTurnOpen || input.isModelAudible) return false;
+  return true;
+}
+
+/**
+ * Rejects bogus sub-25ms Live 1 audio latency samples caused by mid-turn transcript echoes
+ * clobbering the turn start timestamp right before an already-streaming PCM chunk arrives.
+ */
+export function shouldAcceptLiveTtfaSample(input: {
+  elapsedMs: number;
+  modelTurnAlreadyOpen: boolean;
+  minValidMs?: number;
+}): boolean {
+  if (!Number.isFinite(input.elapsedMs) || input.elapsedMs < 0) return false;
+  if (input.modelTurnAlreadyOpen && input.elapsedMs < (input.minValidMs ?? MIN_VALID_LIVE_TTFA_MS)) {
+    return false;
+  }
+  return true;
+}
+
+/**
  * Evaluates whether the AI Persona should transition from Speaking/Thinking/Listening
  * into "Waiting on Google... (Xs)" so the UI never freezes on a fake solid green bar:
  * 1. Audio playback went silent / finished for >600ms while turnComplete still hasn't arrived.
  * 2. User finished speaking (or sent input) and no model audio arrived for >1.5s.
+ * Muted idle sessions with no explicit pending turn never falsely trigger Waiting on Google.
  */
 export function evaluateWaitingOnGoogleState(
   input: WaitingOnGoogleInput
 ): WaitingOnGoogleState {
   if (!input.isConnected || input.isModelAudible) {
+    return { isWaiting: false, waitSeconds: 0, reason: null };
+  }
+
+  if (input.isMuted && !input.modelTurnOpen && !input.hasPendingExplicitTurn) {
     return { isWaiting: false, waitSeconds: 0, reason: null };
   }
 

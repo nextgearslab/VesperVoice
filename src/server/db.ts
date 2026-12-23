@@ -97,8 +97,7 @@ CREATE TABLE IF NOT EXISTS messages (
   FOREIGN KEY (user_id, persona_id) REFERENCES personas(user_id, id) ON DELETE CASCADE
 );
 
-CREATE INDEX IF NOT EXISTS idx_messages_user_persona_created
-  ON messages(user_id, persona_id, created_at DESC);
+DROP INDEX IF EXISTS idx_messages_user_persona_created;
 
 CREATE INDEX IF NOT EXISTS idx_messages_user_persona_created_id
   ON messages(user_id, persona_id, created_at DESC, id DESC);

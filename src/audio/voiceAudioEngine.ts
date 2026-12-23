@@ -118,6 +118,8 @@ export class VoiceAudioEngine {
   setMuted(muted: boolean): void {
     this.isMuted = muted;
     if (muted) {
+      this.lastEmittedUserLevel = 0;
+      this.lastEmittedUserClipping = false;
       this.callbacks.onUserLevel(0, false);
     }
   }
@@ -462,6 +464,7 @@ export class VoiceAudioEngine {
       this.isModelSpeaking = false;
       this.callbacks.onModelSpeakingChange(false);
     }
+    this.lastEmittedModelLevel = 0;
     this.callbacks.onModelLevel(0);
   }
 

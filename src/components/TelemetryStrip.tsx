@@ -26,6 +26,7 @@ import {
   formatLatencyMs,
   formatTelemetryVisionLabel,
   getContextUsagePercent,
+  getTelemetryVisionTooltip,
   isContextNearCompression,
   TELEMETRY_TOOLTIPS,
 } from '../utils/telemetry';
@@ -50,6 +51,7 @@ interface TelemetryStripProps {
   isWatchingScreen: boolean;
   watchSource?: VisionWatchSource | null;
   watchNextFrameSeconds: number | null;
+  visionCadenceSec?: number | null;
   alwaysShowTelemetry?: boolean;
 }
 
@@ -374,6 +376,7 @@ export function TelemetryStrip({
   isWatchingScreen,
   watchSource = null,
   watchNextFrameSeconds,
+  visionCadenceSec = null,
   alwaysShowTelemetry = false,
 }: TelemetryStripProps) {
   const [expanded, setExpanded] = useState(alwaysShowTelemetry);
@@ -410,6 +413,7 @@ export function TelemetryStrip({
     isWatchingScreen,
     watchSource,
     watchNextFrameSeconds,
+    visionCadenceSec,
   });
 
   const visionBadgeTestId = visionBadge
@@ -819,7 +823,7 @@ export function TelemetryStrip({
                 <span>{visionBadge.label}</span>
                 <TelemetryInfoTip
                   label={visionBadge.kind === 'camera' ? 'Camera Frame Cadence' : 'Screen Watch Cadence'}
-                  text={TELEMETRY_TOOLTIPS[visionBadge.tooltipKey]}
+                  text={getTelemetryVisionTooltip(visionBadge.tooltipKey, visionCadenceSec)}
                   testId="tip-vision"
                 />
               </span>

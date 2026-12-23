@@ -10,6 +10,7 @@ import {
   LIVE_VISION_CADENCE_STORAGE_KEY,
   loadLiveVisionCadence,
   MAX_CONSECUTIVE_VISION_SKIPS,
+  resetVisionDedupState,
   rgbaToLuma,
   sanitizeLiveVisionCadence,
   saveLiveVisionCadence,
@@ -398,4 +399,22 @@ test('shouldSendVisionFrame honors custom maxConsecutiveSkips for 4s (15) and 2s
   });
   assert.equal(keepalive2s.shouldSend, true);
   assert.equal(keepalive2s.reason, 'keepalive');
+});
+
+test('resetVisionDedupState clears baseline and skip count so next frame sends fresh', () => {
+  const staticFrame = makeUniformLuma(110);
+  const reset = resetVisionDedupState();
+  assert.equal(reset.prevLuma, null);
+  assert.equal(reset.consecutiveSkips, 0);
+  assert.equal(reset.forceNextFrame, true);
+
+  const nextDecision = shouldSendVisionFrame({
+    source: 'screen',
+    prevLuma: reset.prevLuma,
+    nextLuma: staticFrame,
+    consecutiveSkips: reset.consecutiveSkips,
+    forceSend: reset.forceNextFrame,
+  });
+  assert.equal(nextDecision.shouldSend, true);
+  assert.equal(nextDecision.reason, 'initial');
 });

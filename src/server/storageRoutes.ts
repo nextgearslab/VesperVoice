@@ -2433,31 +2433,41 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         const isNonDivider =
           (msg.role === 'user' || msg.role === 'model') &&
           msg.metaJson.kind !== 'divider';
-        // Drop any semantic embedding whose source text is about to change so re-index stays honest
-        const deletedEmbedding = await pool.query(
-          `DELETE FROM message_embeddings e
-           USING messages m
-           WHERE e.user_id = $1 AND e.persona_id = $2 AND e.message_id = $3
-             AND m.user_id = e.user_id AND m.persona_id = e.persona_id AND m.id = e.message_id
-             AND m.text IS DISTINCT FROM $4`,
-          [auth.userId, personaId, msg.id, msg.text]
-        );
-        const upsertRes = await pool.query<{ inserted: boolean }>(
-          `INSERT INTO messages (id, persona_id, user_id, role, text, image_data_url, input_mode, has_image, attachment_count, meta_json, turn_metrics, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12)
-           ON CONFLICT (user_id, persona_id, id) DO UPDATE SET
-             text = EXCLUDED.text,
-             image_data_url = COALESCE(EXCLUDED.image_data_url, messages.image_data_url),
-             input_mode = COALESCE(EXCLUDED.input_mode, messages.input_mode),
-             has_image = messages.has_image OR EXCLUDED.has_image,
-             attachment_count = GREATEST(messages.attachment_count, EXCLUDED.attachment_count),
-             meta_json = COALESCE(messages.meta_json, '{}'::jsonb) || EXCLUDED.meta_json,
-             turn_metrics = CASE
-               WHEN EXCLUDED.turn_metrics IS NULL THEN messages.turn_metrics
-               WHEN messages.turn_metrics IS NULL THEN EXCLUDED.turn_metrics
-               ELSE messages.turn_metrics || EXCLUDED.turn_metrics
-             END
-           RETURNING (xmax = 0) AS inserted`,
+        // Single atomic CTE upsert: skips deleting message_embeddings on brand-new inserts
+        // or unchanged text, only invalidating stale vectors when an existing row's text changes.
+        const upsertRes = await pool.query<{ inserted: boolean; deleted_embedding_count: number }>(
+          `WITH prev AS (
+             SELECT id, text
+             FROM messages
+             WHERE user_id = $3 AND persona_id = $2 AND id = $1
+           ),
+           upserted AS (
+             INSERT INTO messages (id, persona_id, user_id, role, text, image_data_url, input_mode, has_image, attachment_count, meta_json, turn_metrics, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12)
+             ON CONFLICT (user_id, persona_id, id) DO UPDATE SET
+               text = EXCLUDED.text,
+               image_data_url = COALESCE(EXCLUDED.image_data_url, messages.image_data_url),
+               input_mode = COALESCE(EXCLUDED.input_mode, messages.input_mode),
+               has_image = messages.has_image OR EXCLUDED.has_image,
+               attachment_count = GREATEST(messages.attachment_count, EXCLUDED.attachment_count),
+               meta_json = COALESCE(messages.meta_json, '{}'::jsonb) || EXCLUDED.meta_json,
+               turn_metrics = CASE
+                 WHEN EXCLUDED.turn_metrics IS NULL THEN messages.turn_metrics
+                 WHEN messages.turn_metrics IS NULL THEN EXCLUDED.turn_metrics
+                 ELSE messages.turn_metrics || EXCLUDED.turn_metrics
+               END
+             RETURNING (xmax = 0) AS inserted
+           ),
+           deleted_embedding AS (
+             DELETE FROM message_embeddings e
+             USING prev
+             WHERE e.user_id = $3 AND e.persona_id = $2 AND e.message_id = prev.id
+               AND prev.text IS DISTINCT FROM $5
+             RETURNING 1
+           )
+           SELECT
+             COALESCE((SELECT inserted FROM upserted LIMIT 1), false) AS inserted,
+             (SELECT COUNT(*)::int FROM deleted_embedding) AS deleted_embedding_count`,
           [
             msg.id,
             personaId,
@@ -2473,7 +2483,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             msg.createdAtDate,
           ]
         );
-        if (isNonDivider && (upsertRes.rows[0]?.inserted || (deletedEmbedding.rowCount ?? 0) > 0)) {
+        if (
+          isNonDivider &&
+          (upsertRes.rows[0]?.inserted || (Number(upsertRes.rows[0]?.deleted_embedding_count) || 0) > 0)
+        ) {
           shouldScheduleSemantic = true;
         }
         if (
@@ -5742,413 +5755,506 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         '$2'
       );
       const tokenRangeSql = buildTimeframePredicateSql('created_at', timeframe, '$2');
-      const rangeParams = timeframe === 'all' ? [auth.userId] : [auth.userId, timeZone];
+      const sessionInRangeExpr = sessionRangeSql
+        ? `(${sessionRangeSql.replace(/^AND\s+/, '')})`
+        : 'TRUE';
+      const messageInRangeExpr = messageRangeSql
+        ? `(${messageRangeSql.replace(/^AND\s+/, '')})`
+        : 'TRUE';
       const recentSessionRangeSql = buildTimeframePredicateSql('us.started_at', timeframe, '$2');
-      const recentSessionParams: unknown[] = [...rangeParams];
+      const recentSessionParams: unknown[] = [auth.userId, timeZone];
       let recentPersonaSql = '';
       if (recentPersonaId) {
         recentSessionParams.push(recentPersonaId);
         recentPersonaSql = `AND us.persona_id = $${recentSessionParams.length}`;
       }
 
-      const [
-        usageTotalsRes,
-        msgBreakdownRes,
-        tokenUsageRes,
-        modelBreakdownRes,
-        deviceBreakdownRes,
-        dailyUsageRes,
-        dailyMessagesRes,
-        weeklyUsageRes,
-        weeklyMessagesRes,
-        monthlyUsageRes,
-        monthlyMessagesRes,
-        hourlyUsageRes,
-        hourlyMessagesRes,
-        activeDaysRes,
-        personasRes,
-        usageByPersonaRes,
-        messagesByPersonaRes,
-        summariesFallbackRes,
-        recentSessionsRes,
-      ] = await Promise.all([
+      type UsageTotalsRow = {
+        total_duration: string | number;
+        total_calls: string | number;
+        longest_call: string | number;
+        live_calls: string | number;
+        duplex_calls: string | number;
+        live_duration: string | number;
+        duplex_duration: string | number;
+        live_vision_duration: string | number;
+        duplex_audio_duration: string | number;
+        duplex_vision_duration: string | number;
+        live_user_turns: string | number;
+        live_ai_turns: string | number;
+        live_images_sent: string | number;
+        session_images_sent: string | number;
+        screen_watch_calls: string | number;
+        camera_calls: string | number;
+        total_reconnects: string | number;
+        live_thoughts_tokens: string | number;
+      };
+      type MsgBreakdownRow = {
+        user_messages: string | number;
+        ai_messages: string | number;
+        voice_messages: string | number;
+        typed_messages: string | number;
+        msg_images_sent: string | number;
+        call_user_messages: string | number;
+        call_ai_messages: string | number;
+        call_images_sent: string | number;
+      };
+      type TokenUsageRow = {
+        runs: string | number;
+        input_tokens: string | number;
+        output_tokens: string | number;
+        total_tokens: string | number;
+        memory_runs: string | number;
+        text_chat_runs: string | number;
+        memory_tokens: string | number;
+        text_chat_tokens: string | number;
+        text_chat_input_tokens: string | number;
+        text_chat_output_tokens: string | number;
+      };
+
+      // Consolidated into 3 concurrent CTE queries (well below pg.Pool max=10)
+      const [usageRollupRes, messageAndAuxRes, metaRes] = await Promise.all([
         pool.query<{
-          total_duration: string | number;
-          total_calls: string | number;
-          longest_call: string | number;
-          live_calls: string | number;
-          duplex_calls: string | number;
-          live_duration: string | number;
-          duplex_duration: string | number;
-          live_vision_duration: string | number;
-          duplex_audio_duration: string | number;
-          duplex_vision_duration: string | number;
-          live_user_turns: string | number;
-          live_ai_turns: string | number;
-          live_images_sent: string | number;
-          session_images_sent: string | number;
-          screen_watch_calls: string | number;
-          camera_calls: string | number;
-          total_reconnects: string | number;
-          live_thoughts_tokens: string | number;
+          totals: UsageTotalsRow;
+          model_breakdown: Array<{
+            engine: string;
+            model: string | null;
+            calls: string | number;
+            duration_seconds: string | number;
+          }>;
+          device_breakdown: Array<{
+            device_type: string | null;
+            calls: string | number;
+            duration_seconds: string | number;
+          }>;
+          daily_usage: Array<{
+            date_key: string;
+            duration_seconds: string | number;
+            calls: string | number;
+          }>;
+          weekly_usage: Array<{
+            bucket_key: string;
+            duration_seconds: string | number;
+            calls: string | number;
+          }>;
+          monthly_usage: Array<{
+            bucket_key: string;
+            duration_seconds: string | number;
+            calls: string | number;
+          }>;
+          hourly_usage: Array<{
+            hour: string | number;
+            duration_seconds: string | number;
+            calls: string | number;
+          }>;
+          persona_usage: Array<{
+            persona_id: string;
+            latest_name_snapshot: string | null;
+            latest_mode: string | null;
+            total_duration: string | number;
+            call_count: string | number;
+            user_turns: string | number;
+            ai_turns: string | number;
+            images_sent: string | number;
+          }>;
+          active_days: string[];
         }>(
-          `SELECT
-             COALESCE(SUM(${USAGE_EFFECTIVE_SECONDS_SQL}), 0)::int AS total_duration,
-             COUNT(*)::int AS total_calls,
-             COALESCE(MAX(${USAGE_EFFECTIVE_SECONDS_SQL}), 0)::int AS longest_call,
-             COUNT(*) FILTER (WHERE engine = 'live1' OR (engine IS NULL AND mode = 'live'))::int AS live_calls,
-             COUNT(*) FILTER (WHERE engine = 'duplex1' OR mode = 'duplex')::int AS duplex_calls,
-             COALESCE(SUM(CASE WHEN engine = 'live1' OR (engine IS NULL AND mode = 'live') THEN ${USAGE_EFFECTIVE_SECONDS_SQL} ELSE 0 END), 0)::int AS live_duration,
-             COALESCE(SUM(CASE WHEN engine = 'duplex1' OR mode = 'duplex' THEN ${USAGE_EFFECTIVE_SECONDS_SQL} ELSE 0 END), 0)::int AS duplex_duration,
-             COALESCE(SUM(CASE WHEN (engine = 'live1' OR (engine IS NULL AND mode = 'live')) AND (screen_watch_used = true OR camera_used = true) THEN ${USAGE_EFFECTIVE_SECONDS_SQL} ELSE 0 END), 0)::int AS live_vision_duration,
-             COALESCE(SUM(CASE WHEN (engine = 'duplex1' OR mode = 'duplex') AND NOT (screen_watch_used = true OR camera_used = true) THEN ${USAGE_EFFECTIVE_SECONDS_SQL} ELSE 0 END), 0)::int AS duplex_audio_duration,
-             COALESCE(SUM(CASE WHEN (engine = 'duplex1' OR mode = 'duplex') AND (screen_watch_used = true OR camera_used = true) THEN ${USAGE_EFFECTIVE_SECONDS_SQL} ELSE 0 END), 0)::int AS duplex_vision_duration,
-             COALESCE(SUM(CASE WHEN engine = 'live1' OR (engine IS NULL AND mode = 'live') THEN GREATEST(user_turns, 0) ELSE 0 END), 0)::int AS live_user_turns,
-             COALESCE(SUM(CASE WHEN engine = 'live1' OR (engine IS NULL AND mode = 'live') THEN GREATEST(ai_turns, 0) ELSE 0 END), 0)::int AS live_ai_turns,
-             COALESCE(SUM(CASE WHEN engine = 'live1' OR (engine IS NULL AND mode = 'live') THEN GREATEST(images_sent, 0) ELSE 0 END), 0)::int AS live_images_sent,
-             COALESCE(SUM(GREATEST(images_sent, 0)), 0)::int AS session_images_sent,
-             COUNT(*) FILTER (WHERE screen_watch_used = true)::int AS screen_watch_calls,
-             COUNT(*) FILTER (WHERE camera_used = true)::int AS camera_calls,
-             COALESCE(SUM(GREATEST(reconnect_count, 0)), 0)::int AS total_reconnects,
-             COALESCE(SUM(CASE WHEN engine = 'live1' OR (engine IS NULL AND mode = 'live') THEN GREATEST(thoughts_tokens_total, 0) ELSE 0 END), 0)::bigint AS live_thoughts_tokens
-           FROM usage_sessions
-           WHERE user_id = $1 ${sessionRangeSql}`,
-          rangeParams
-        ),
-        pool.query<{
-          user_messages: string | number;
-          ai_messages: string | number;
-          voice_messages: string | number;
-          typed_messages: string | number;
-          msg_images_sent: string | number;
-          call_user_messages: string | number;
-          call_ai_messages: string | number;
-          call_images_sent: string | number;
-        }>(
-          `SELECT
-             COUNT(*) FILTER (WHERE role = 'user')::int AS user_messages,
-             COUNT(*) FILTER (WHERE role = 'model')::int AS ai_messages,
-             COUNT(*) FILTER (WHERE role = 'user' AND input_mode = 'voice')::int AS voice_messages,
-             COUNT(*) FILTER (WHERE role = 'user' AND input_mode = 'text')::int AS typed_messages,
-             COALESCE(SUM(CASE WHEN role = 'user' AND has_image = true THEN GREATEST(attachment_count, 1) ELSE 0 END), 0)::int AS msg_images_sent,
-             COUNT(*) FILTER (WHERE role = 'user' AND COALESCE(meta_json->>'channel', '') <> 'text_dm')::int AS call_user_messages,
-             COUNT(*) FILTER (WHERE role = 'model' AND COALESCE(meta_json->>'channel', '') <> 'text_dm')::int AS call_ai_messages,
-             COALESCE(SUM(CASE WHEN role = 'user' AND has_image = true AND COALESCE(meta_json->>'channel', '') <> 'text_dm' THEN GREATEST(attachment_count, 1) ELSE 0 END), 0)::int AS call_images_sent
-           FROM messages
-           WHERE user_id = $1 AND role IN ('user', 'model') ${messageRangeSql}`,
-          rangeParams
-        ),
-        pool.query<{
-          runs: string | number;
-          input_tokens: string | number;
-          output_tokens: string | number;
-          total_tokens: string | number;
-          memory_runs: string | number;
-          text_chat_runs: string | number;
-          memory_tokens: string | number;
-          text_chat_tokens: string | number;
-          text_chat_input_tokens: string | number;
-          text_chat_output_tokens: string | number;
-        }>(
-          `SELECT
-             COUNT(*)::int AS runs,
-             COALESCE(SUM(GREATEST(input_tokens, 0)), 0)::bigint AS input_tokens,
-             COALESCE(SUM(GREATEST(output_tokens, 0)), 0)::bigint AS output_tokens,
-             COALESCE(SUM(GREATEST(total_tokens, 0)), 0)::bigint AS total_tokens,
-             COUNT(*) FILTER (WHERE operation <> 'text_chat')::int AS memory_runs,
-             COUNT(*) FILTER (WHERE operation = 'text_chat')::int AS text_chat_runs,
-             COALESCE(SUM(GREATEST(total_tokens, 0)) FILTER (WHERE operation <> 'text_chat'), 0)::bigint AS memory_tokens,
-             COALESCE(SUM(GREATEST(total_tokens, 0)) FILTER (WHERE operation = 'text_chat'), 0)::bigint AS text_chat_tokens,
-             COALESCE(SUM(GREATEST(input_tokens, 0)) FILTER (WHERE operation = 'text_chat'), 0)::bigint AS text_chat_input_tokens,
-             COALESCE(SUM(GREATEST(output_tokens, 0)) FILTER (WHERE operation = 'text_chat'), 0)::bigint AS text_chat_output_tokens
-           FROM ai_token_events
-           WHERE user_id = $1 ${tokenRangeSql}`,
-          rangeParams
-        ),
-        pool.query<{
-          engine: string;
-          model: string | null;
-          calls: string | number;
-          duration_seconds: string | number;
-        }>(
-          `SELECT
-             COALESCE(NULLIF(engine, ''), CASE WHEN mode = 'duplex' THEN 'duplex1' ELSE 'live1' END) AS engine,
-             NULLIF(TRIM(COALESCE(model, '')), '') AS model,
-             COUNT(*)::int AS calls,
-             COALESCE(SUM(${USAGE_EFFECTIVE_SECONDS_SQL}), 0)::int AS duration_seconds
-           FROM usage_sessions
-           WHERE user_id = $1 ${sessionRangeSql}
-           GROUP BY 1, 2
-           ORDER BY duration_seconds DESC, calls DESC`,
-          rangeParams
-        ),
-        pool.query<{
-          device_type: string | null;
-          calls: string | number;
-          duration_seconds: string | number;
-        }>(
-          `SELECT
-             COALESCE(NULLIF(TRIM(device_type), ''), 'desktop') AS device_type,
-             COUNT(*)::int AS calls,
-             COALESCE(SUM(${USAGE_EFFECTIVE_SECONDS_SQL}), 0)::int AS duration_seconds
-           FROM usage_sessions
-           WHERE user_id = $1 ${sessionRangeSql}
-           GROUP BY 1
-           ORDER BY duration_seconds DESC, calls DESC`,
-          rangeParams
-        ),
-        pool.query<{
-          date_key: string;
-          duration_seconds: string | number;
-          calls: string | number;
-        }>(
-          `SELECT
-             TO_CHAR(started_at AT TIME ZONE $2, 'YYYY-MM-DD') AS date_key,
-             COALESCE(SUM(${USAGE_EFFECTIVE_SECONDS_SQL}), 0)::int AS duration_seconds,
-             COUNT(*)::int AS calls
-           FROM usage_sessions
-           WHERE user_id = $1
-             AND started_at >= ((DATE_TRUNC('day', NOW() AT TIME ZONE $2) - make_interval(days => $3)) AT TIME ZONE $2)
-           GROUP BY 1`,
-          [auth.userId, timeZone, dailyWindowDays]
-        ),
-        pool.query<{
-          date_key: string;
-          user_messages: string | number;
-          ai_messages: string | number;
-        }>(
-          `SELECT
-             TO_CHAR(created_at AT TIME ZONE $2, 'YYYY-MM-DD') AS date_key,
-             COUNT(*) FILTER (WHERE role = 'user')::int AS user_messages,
-             COUNT(*) FILTER (WHERE role = 'model')::int AS ai_messages
-           FROM messages
-           WHERE user_id = $1
-             AND role IN ('user', 'model')
-             AND created_at >= ((DATE_TRUNC('day', NOW() AT TIME ZONE $2) - make_interval(days => $3)) AT TIME ZONE $2)
-           GROUP BY 1`,
-          [auth.userId, timeZone, dailyWindowDays]
-        ),
-        pool.query<{
-          bucket_key: string;
-          duration_seconds: string | number;
-          calls: string | number;
-        }>(
-          `SELECT
-             TO_CHAR(DATE_TRUNC('week', started_at AT TIME ZONE $2), 'YYYY-MM-DD') AS bucket_key,
-             COALESCE(SUM(${USAGE_EFFECTIVE_SECONDS_SQL}), 0)::int AS duration_seconds,
-             COUNT(*)::int AS calls
-           FROM usage_sessions
-           WHERE user_id = $1
-             AND started_at >= ((DATE_TRUNC('week', NOW() AT TIME ZONE $2) - INTERVAL '12 weeks') AT TIME ZONE $2)
-           GROUP BY 1`,
-          [auth.userId, timeZone]
-        ),
-        pool.query<{
-          bucket_key: string;
-          user_messages: string | number;
-          ai_messages: string | number;
-        }>(
-          `SELECT
-             TO_CHAR(DATE_TRUNC('week', created_at AT TIME ZONE $2), 'YYYY-MM-DD') AS bucket_key,
-             COUNT(*) FILTER (WHERE role = 'user')::int AS user_messages,
-             COUNT(*) FILTER (WHERE role = 'model')::int AS ai_messages
-           FROM messages
-           WHERE user_id = $1
-             AND role IN ('user', 'model')
-             AND created_at >= ((DATE_TRUNC('week', NOW() AT TIME ZONE $2) - INTERVAL '12 weeks') AT TIME ZONE $2)
-           GROUP BY 1`,
-          [auth.userId, timeZone]
-        ),
-        pool.query<{
-          bucket_key: string;
-          duration_seconds: string | number;
-          calls: string | number;
-        }>(
-          `SELECT
-             TO_CHAR(DATE_TRUNC('month', started_at AT TIME ZONE $2), 'YYYY-MM') AS bucket_key,
-             COALESCE(SUM(${USAGE_EFFECTIVE_SECONDS_SQL}), 0)::int AS duration_seconds,
-             COUNT(*)::int AS calls
-           FROM usage_sessions
-           WHERE user_id = $1
-             AND started_at >= ((DATE_TRUNC('month', NOW() AT TIME ZONE $2) - INTERVAL '12 months') AT TIME ZONE $2)
-           GROUP BY 1`,
-          [auth.userId, timeZone]
-        ),
-        pool.query<{
-          bucket_key: string;
-          user_messages: string | number;
-          ai_messages: string | number;
-        }>(
-          `SELECT
-             TO_CHAR(DATE_TRUNC('month', created_at AT TIME ZONE $2), 'YYYY-MM') AS bucket_key,
-             COUNT(*) FILTER (WHERE role = 'user')::int AS user_messages,
-             COUNT(*) FILTER (WHERE role = 'model')::int AS ai_messages
-           FROM messages
-           WHERE user_id = $1
-             AND role IN ('user', 'model')
-             AND created_at >= ((DATE_TRUNC('month', NOW() AT TIME ZONE $2) - INTERVAL '12 months') AT TIME ZONE $2)
-           GROUP BY 1`,
-          [auth.userId, timeZone]
-        ),
-        pool.query<{
-          hour: string | number;
-          duration_seconds: string | number;
-          calls: string | number;
-        }>(
-          `SELECT
-             EXTRACT(HOUR FROM started_at AT TIME ZONE $2)::int AS hour,
-             COALESCE(SUM(${USAGE_EFFECTIVE_SECONDS_SQL}), 0)::int AS duration_seconds,
-             COUNT(*)::int AS calls
-           FROM usage_sessions
-           WHERE user_id = $1 ${sessionRangeSql}
-           GROUP BY 1`,
-          [auth.userId, timeZone]
-        ),
-        pool.query<{
-          hour: string | number;
-          messages: string | number;
-        }>(
-          `SELECT
-             EXTRACT(HOUR FROM created_at AT TIME ZONE $2)::int AS hour,
-             COUNT(*)::int AS messages
-           FROM messages
-           WHERE user_id = $1 AND role IN ('user', 'model') ${messageRangeSql}
-           GROUP BY 1`,
-          [auth.userId, timeZone]
-        ),
-        pool.query<{ date_key: string }>(
-          `SELECT DISTINCT date_key FROM (
-             SELECT TO_CHAR(started_at AT TIME ZONE $2, 'YYYY-MM-DD') AS date_key
+          `WITH base_sessions AS (
+             SELECT
+               persona_id,
+               persona_name_snapshot,
+               mode,
+               engine,
+               model,
+               device_type,
+               started_at,
+               user_turns,
+               ai_turns,
+               images_sent,
+               screen_watch_used,
+               camera_used,
+               reconnect_count,
+               thoughts_tokens_total,
+               ${USAGE_EFFECTIVE_SECONDS_SQL} AS eff_sec,
+               started_at AT TIME ZONE $2 AS local_ts,
+               ${sessionInRangeExpr} AS in_range
              FROM usage_sessions
              WHERE user_id = $1
-             UNION
-             SELECT TO_CHAR(created_at AT TIME ZONE $2, 'YYYY-MM-DD') AS date_key
+           ),
+           totals AS (
+             SELECT
+               COALESCE(SUM(eff_sec), 0)::int AS total_duration,
+               COUNT(*)::int AS total_calls,
+               COALESCE(MAX(eff_sec), 0)::int AS longest_call,
+               COUNT(*) FILTER (WHERE engine = 'live1' OR (engine IS NULL AND mode = 'live'))::int AS live_calls,
+               COUNT(*) FILTER (WHERE engine = 'duplex1' OR mode = 'duplex')::int AS duplex_calls,
+               COALESCE(SUM(CASE WHEN engine = 'live1' OR (engine IS NULL AND mode = 'live') THEN eff_sec ELSE 0 END), 0)::int AS live_duration,
+               COALESCE(SUM(CASE WHEN engine = 'duplex1' OR mode = 'duplex' THEN eff_sec ELSE 0 END), 0)::int AS duplex_duration,
+               COALESCE(SUM(CASE WHEN (engine = 'live1' OR (engine IS NULL AND mode = 'live')) AND (screen_watch_used = true OR camera_used = true) THEN eff_sec ELSE 0 END), 0)::int AS live_vision_duration,
+               COALESCE(SUM(CASE WHEN (engine = 'duplex1' OR mode = 'duplex') AND NOT (screen_watch_used = true OR camera_used = true) THEN eff_sec ELSE 0 END), 0)::int AS duplex_audio_duration,
+               COALESCE(SUM(CASE WHEN (engine = 'duplex1' OR mode = 'duplex') AND (screen_watch_used = true OR camera_used = true) THEN eff_sec ELSE 0 END), 0)::int AS duplex_vision_duration,
+               COALESCE(SUM(CASE WHEN engine = 'live1' OR (engine IS NULL AND mode = 'live') THEN GREATEST(user_turns, 0) ELSE 0 END), 0)::int AS live_user_turns,
+               COALESCE(SUM(CASE WHEN engine = 'live1' OR (engine IS NULL AND mode = 'live') THEN GREATEST(ai_turns, 0) ELSE 0 END), 0)::int AS live_ai_turns,
+               COALESCE(SUM(CASE WHEN engine = 'live1' OR (engine IS NULL AND mode = 'live') THEN GREATEST(images_sent, 0) ELSE 0 END), 0)::int AS live_images_sent,
+               COALESCE(SUM(GREATEST(images_sent, 0)), 0)::int AS session_images_sent,
+               COUNT(*) FILTER (WHERE screen_watch_used = true)::int AS screen_watch_calls,
+               COUNT(*) FILTER (WHERE camera_used = true)::int AS camera_calls,
+               COALESCE(SUM(GREATEST(reconnect_count, 0)), 0)::int AS total_reconnects,
+               COALESCE(SUM(CASE WHEN engine = 'live1' OR (engine IS NULL AND mode = 'live') THEN GREATEST(thoughts_tokens_total, 0) ELSE 0 END), 0)::bigint AS live_thoughts_tokens
+             FROM base_sessions
+             WHERE in_range
+           ),
+           model_breakdown AS (
+             SELECT
+               COALESCE(NULLIF(engine, ''), CASE WHEN mode = 'duplex' THEN 'duplex1' ELSE 'live1' END) AS engine,
+               NULLIF(TRIM(COALESCE(model, '')), '') AS model,
+               COUNT(*)::int AS calls,
+               COALESCE(SUM(eff_sec), 0)::int AS duration_seconds
+             FROM base_sessions
+             WHERE in_range
+             GROUP BY 1, 2
+             ORDER BY duration_seconds DESC, calls DESC
+           ),
+           device_breakdown AS (
+             SELECT
+               COALESCE(NULLIF(TRIM(device_type), ''), 'desktop') AS device_type,
+               COUNT(*)::int AS calls,
+               COALESCE(SUM(eff_sec), 0)::int AS duration_seconds
+             FROM base_sessions
+             WHERE in_range
+             GROUP BY 1
+             ORDER BY duration_seconds DESC, calls DESC
+           ),
+           daily_usage AS (
+             SELECT
+               TO_CHAR(local_ts, 'YYYY-MM-DD') AS date_key,
+               COALESCE(SUM(eff_sec), 0)::int AS duration_seconds,
+               COUNT(*)::int AS calls
+             FROM base_sessions
+             WHERE started_at >= ((DATE_TRUNC('day', NOW() AT TIME ZONE $2) - make_interval(days => $3)) AT TIME ZONE $2)
+             GROUP BY 1
+           ),
+           weekly_usage AS (
+             SELECT
+               TO_CHAR(DATE_TRUNC('week', local_ts), 'YYYY-MM-DD') AS bucket_key,
+               COALESCE(SUM(eff_sec), 0)::int AS duration_seconds,
+               COUNT(*)::int AS calls
+             FROM base_sessions
+             WHERE started_at >= ((DATE_TRUNC('week', NOW() AT TIME ZONE $2) - INTERVAL '12 weeks') AT TIME ZONE $2)
+             GROUP BY 1
+           ),
+           monthly_usage AS (
+             SELECT
+               TO_CHAR(DATE_TRUNC('month', local_ts), 'YYYY-MM') AS bucket_key,
+               COALESCE(SUM(eff_sec), 0)::int AS duration_seconds,
+               COUNT(*)::int AS calls
+             FROM base_sessions
+             WHERE started_at >= ((DATE_TRUNC('month', NOW() AT TIME ZONE $2) - INTERVAL '12 months') AT TIME ZONE $2)
+             GROUP BY 1
+           ),
+           hourly_usage AS (
+             SELECT
+               EXTRACT(HOUR FROM local_ts)::int AS hour,
+               COALESCE(SUM(eff_sec), 0)::int AS duration_seconds,
+               COUNT(*)::int AS calls
+             FROM base_sessions
+             WHERE in_range
+             GROUP BY 1
+           ),
+           persona_usage AS (
+             SELECT
+               persona_id,
+               (ARRAY_AGG(persona_name_snapshot ORDER BY started_at DESC) FILTER (WHERE persona_name_snapshot IS NOT NULL))[1] AS latest_name_snapshot,
+               (ARRAY_AGG(mode ORDER BY started_at DESC))[1] AS latest_mode,
+               COALESCE(SUM(eff_sec), 0)::int AS total_duration,
+               COUNT(*)::int AS call_count,
+               COALESCE(SUM(GREATEST(user_turns, 0)), 0)::int AS user_turns,
+               COALESCE(SUM(GREATEST(ai_turns, 0)), 0)::int AS ai_turns,
+               COALESCE(SUM(GREATEST(images_sent, 0)), 0)::int AS images_sent
+             FROM base_sessions
+             WHERE in_range
+             GROUP BY persona_id
+           ),
+           active_days AS (
+             SELECT DISTINCT TO_CHAR(local_ts, 'YYYY-MM-DD') AS date_key
+             FROM base_sessions
+           )
+           SELECT
+             (SELECT row_to_json(t) FROM totals t) AS totals,
+             COALESCE((SELECT json_agg(m) FROM model_breakdown m), '[]'::json) AS model_breakdown,
+             COALESCE((SELECT json_agg(d) FROM device_breakdown d), '[]'::json) AS device_breakdown,
+             COALESCE((SELECT json_agg(du) FROM daily_usage du), '[]'::json) AS daily_usage,
+             COALESCE((SELECT json_agg(wu) FROM weekly_usage wu), '[]'::json) AS weekly_usage,
+             COALESCE((SELECT json_agg(mu) FROM monthly_usage mu), '[]'::json) AS monthly_usage,
+             COALESCE((SELECT json_agg(hu) FROM hourly_usage hu), '[]'::json) AS hourly_usage,
+             COALESCE((SELECT json_agg(pu) FROM persona_usage pu), '[]'::json) AS persona_usage,
+             COALESCE((SELECT json_agg(ad.date_key) FROM active_days ad), '[]'::json) AS active_days`,
+          [auth.userId, timeZone, dailyWindowDays]
+        ),
+        pool.query<{
+          msg_totals: MsgBreakdownRow;
+          token_totals: TokenUsageRow;
+          daily_msgs: Array<{
+            date_key: string;
+            user_messages: string | number;
+            ai_messages: string | number;
+          }>;
+          weekly_msgs: Array<{
+            bucket_key: string;
+            user_messages: string | number;
+            ai_messages: string | number;
+          }>;
+          monthly_msgs: Array<{
+            bucket_key: string;
+            user_messages: string | number;
+            ai_messages: string | number;
+          }>;
+          hourly_msgs: Array<{
+            hour: string | number;
+            messages: string | number;
+          }>;
+          persona_msgs: Array<{
+            persona_id: string;
+            user_messages: string | number;
+            ai_messages: string | number;
+            images_sent: string | number;
+          }>;
+          active_days: string[];
+        }>(
+          `WITH base_msgs AS (
+             SELECT
+               persona_id,
+               role,
+               input_mode,
+               has_image,
+               attachment_count,
+               COALESCE(meta_json->>'channel', '') AS channel,
+               created_at,
+               created_at AT TIME ZONE $2 AS local_ts,
+               ${messageInRangeExpr} AS in_range
              FROM messages
              WHERE user_id = $1 AND role IN ('user', 'model')
-             UNION
-             SELECT TO_CHAR(created_at AT TIME ZONE $2, 'YYYY-MM-DD') AS date_key
-             FROM call_summaries
-             WHERE user_id = $1
-             UNION
-             SELECT TO_CHAR(created_at AT TIME ZONE $2, 'YYYY-MM-DD') AS date_key
+           ),
+           msg_totals AS (
+             SELECT
+               COUNT(*) FILTER (WHERE role = 'user')::int AS user_messages,
+               COUNT(*) FILTER (WHERE role = 'model')::int AS ai_messages,
+               COUNT(*) FILTER (WHERE role = 'user' AND input_mode = 'voice')::int AS voice_messages,
+               COUNT(*) FILTER (WHERE role = 'user' AND input_mode = 'text')::int AS typed_messages,
+               COALESCE(SUM(CASE WHEN role = 'user' AND has_image = true THEN GREATEST(attachment_count, 1) ELSE 0 END), 0)::int AS msg_images_sent,
+               COUNT(*) FILTER (WHERE role = 'user' AND channel <> 'text_dm')::int AS call_user_messages,
+               COUNT(*) FILTER (WHERE role = 'model' AND channel <> 'text_dm')::int AS call_ai_messages,
+               COALESCE(SUM(CASE WHEN role = 'user' AND has_image = true AND channel <> 'text_dm' THEN GREATEST(attachment_count, 1) ELSE 0 END), 0)::int AS call_images_sent
+             FROM base_msgs
+             WHERE in_range
+           ),
+           daily_msgs AS (
+             SELECT
+               TO_CHAR(local_ts, 'YYYY-MM-DD') AS date_key,
+               COUNT(*) FILTER (WHERE role = 'user')::int AS user_messages,
+               COUNT(*) FILTER (WHERE role = 'model')::int AS ai_messages
+             FROM base_msgs
+             WHERE created_at >= ((DATE_TRUNC('day', NOW() AT TIME ZONE $2) - make_interval(days => $3)) AT TIME ZONE $2)
+             GROUP BY 1
+           ),
+           weekly_msgs AS (
+             SELECT
+               TO_CHAR(DATE_TRUNC('week', local_ts), 'YYYY-MM-DD') AS bucket_key,
+               COUNT(*) FILTER (WHERE role = 'user')::int AS user_messages,
+               COUNT(*) FILTER (WHERE role = 'model')::int AS ai_messages
+             FROM base_msgs
+             WHERE created_at >= ((DATE_TRUNC('week', NOW() AT TIME ZONE $2) - INTERVAL '12 weeks') AT TIME ZONE $2)
+             GROUP BY 1
+           ),
+           monthly_msgs AS (
+             SELECT
+               TO_CHAR(DATE_TRUNC('month', local_ts), 'YYYY-MM') AS bucket_key,
+               COUNT(*) FILTER (WHERE role = 'user')::int AS user_messages,
+               COUNT(*) FILTER (WHERE role = 'model')::int AS ai_messages
+             FROM base_msgs
+             WHERE created_at >= ((DATE_TRUNC('month', NOW() AT TIME ZONE $2) - INTERVAL '12 months') AT TIME ZONE $2)
+             GROUP BY 1
+           ),
+           hourly_msgs AS (
+             SELECT
+               EXTRACT(HOUR FROM local_ts)::int AS hour,
+               COUNT(*)::int AS messages
+             FROM base_msgs
+             WHERE in_range
+             GROUP BY 1
+           ),
+           persona_msgs AS (
+             SELECT
+               persona_id,
+               COUNT(*) FILTER (WHERE role = 'user')::int AS user_messages,
+               COUNT(*) FILTER (WHERE role = 'model')::int AS ai_messages,
+               COALESCE(SUM(CASE WHEN role = 'user' AND has_image = true THEN GREATEST(attachment_count, 1) ELSE 0 END), 0)::int AS images_sent
+             FROM base_msgs
+             WHERE in_range
+             GROUP BY persona_id
+           ),
+           token_totals AS (
+             SELECT
+               COUNT(*)::int AS runs,
+               COALESCE(SUM(GREATEST(input_tokens, 0)), 0)::bigint AS input_tokens,
+               COALESCE(SUM(GREATEST(output_tokens, 0)), 0)::bigint AS output_tokens,
+               COALESCE(SUM(GREATEST(total_tokens, 0)), 0)::bigint AS total_tokens,
+               COUNT(*) FILTER (WHERE operation <> 'text_chat')::int AS memory_runs,
+               COUNT(*) FILTER (WHERE operation = 'text_chat')::int AS text_chat_runs,
+               COALESCE(SUM(GREATEST(total_tokens, 0)) FILTER (WHERE operation <> 'text_chat'), 0)::bigint AS memory_tokens,
+               COALESCE(SUM(GREATEST(total_tokens, 0)) FILTER (WHERE operation = 'text_chat'), 0)::bigint AS text_chat_tokens,
+               COALESCE(SUM(GREATEST(input_tokens, 0)) FILTER (WHERE operation = 'text_chat'), 0)::bigint AS text_chat_input_tokens,
+               COALESCE(SUM(GREATEST(output_tokens, 0)) FILTER (WHERE operation = 'text_chat'), 0)::bigint AS text_chat_output_tokens
              FROM ai_token_events
+             WHERE user_id = $1 ${tokenRangeSql}
+           ),
+           active_days AS (
+             SELECT DISTINCT date_key FROM (
+               SELECT TO_CHAR(local_ts, 'YYYY-MM-DD') AS date_key FROM base_msgs
+               UNION
+               SELECT TO_CHAR(created_at AT TIME ZONE $2, 'YYYY-MM-DD') AS date_key
+               FROM call_summaries
+               WHERE user_id = $1
+               UNION
+               SELECT TO_CHAR(created_at AT TIME ZONE $2, 'YYYY-MM-DD') AS date_key
+               FROM ai_token_events
+               WHERE user_id = $1
+             ) d
+           )
+           SELECT
+             (SELECT row_to_json(mt) FROM msg_totals mt) AS msg_totals,
+             (SELECT row_to_json(tt) FROM token_totals tt) AS token_totals,
+             COALESCE((SELECT json_agg(dm) FROM daily_msgs dm), '[]'::json) AS daily_msgs,
+             COALESCE((SELECT json_agg(wm) FROM weekly_msgs wm), '[]'::json) AS weekly_msgs,
+             COALESCE((SELECT json_agg(mm) FROM monthly_msgs mm), '[]'::json) AS monthly_msgs,
+             COALESCE((SELECT json_agg(hm) FROM hourly_msgs hm), '[]'::json) AS hourly_msgs,
+             COALESCE((SELECT json_agg(pm) FROM persona_msgs pm), '[]'::json) AS persona_msgs,
+             COALESCE((SELECT json_agg(ad.date_key) FROM active_days ad), '[]'::json) AS active_days`,
+          [auth.userId, timeZone, dailyWindowDays]
+        ),
+        pool.query<{
+          personas: Array<{
+            id: string;
+            name: string;
+            avatar_color: string;
+            avatar_icon: string | null;
+            avatar_image_url: string | null;
+            mode: string;
+          }>;
+          summaries_fallback: Array<{
+            persona_id: string;
+            total_duration: string | number;
+            call_count: string | number;
+          }>;
+          recent_sessions: Array<{
+            id: string;
+            persona_id: string;
+            persona_name_snapshot: string | null;
+            persona_name: string | null;
+            avatar_color: string | null;
+            avatar_icon: string | null;
+            avatar_image_url: string | null;
+            mode: string | null;
+            engine: string | null;
+            model: string | null;
+            device_type: string | null;
+            thinking_level: string | null;
+            thoughts_tokens_total: string | number | null;
+            started_at: Date | string;
+            ended_at: Date | string | null;
+            duration_seconds: string | number;
+          }>;
+        }>(
+          `WITH p_rows AS (
+             SELECT id, name, avatar_color, avatar_icon, avatar_image_url, mode
+             FROM personas
              WHERE user_id = $1
-           ) all_days`,
-          [auth.userId, timeZone]
-        ),
-        pool.query<{
-          id: string;
-          name: string;
-          avatar_color: string;
-          avatar_icon: string | null;
-          avatar_image_url: string | null;
-          mode: string;
-        }>(
-          `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, mode
-           FROM personas
-           WHERE user_id = $1`,
-          [auth.userId]
-        ),
-        pool.query<{
-          persona_id: string;
-          latest_name_snapshot: string | null;
-          latest_mode: string | null;
-          total_duration: string | number;
-          call_count: string | number;
-          user_turns: string | number;
-          ai_turns: string | number;
-          images_sent: string | number;
-        }>(
-          `SELECT
-             persona_id,
-             (ARRAY_AGG(persona_name_snapshot ORDER BY started_at DESC) FILTER (WHERE persona_name_snapshot IS NOT NULL))[1] AS latest_name_snapshot,
-             (ARRAY_AGG(mode ORDER BY started_at DESC))[1] AS latest_mode,
-             COALESCE(SUM(${USAGE_EFFECTIVE_SECONDS_SQL}), 0)::int AS total_duration,
-             COUNT(*)::int AS call_count,
-             COALESCE(SUM(GREATEST(user_turns, 0)), 0)::int AS user_turns,
-             COALESCE(SUM(GREATEST(ai_turns, 0)), 0)::int AS ai_turns,
-             COALESCE(SUM(GREATEST(images_sent, 0)), 0)::int AS images_sent
-           FROM usage_sessions
-           WHERE user_id = $1 ${sessionRangeSql}
-           GROUP BY persona_id`,
-          rangeParams
-        ),
-        pool.query<{
-          persona_id: string;
-          user_messages: string | number;
-          ai_messages: string | number;
-          images_sent: string | number;
-        }>(
-          `SELECT
-             persona_id,
-             COUNT(*) FILTER (WHERE role = 'user')::int AS user_messages,
-             COUNT(*) FILTER (WHERE role = 'model')::int AS ai_messages,
-             COALESCE(SUM(CASE WHEN role = 'user' AND has_image = true THEN GREATEST(attachment_count, 1) ELSE 0 END), 0)::int AS images_sent
-           FROM messages
-           WHERE user_id = $1 AND role IN ('user', 'model') ${messageRangeSql}
-           GROUP BY persona_id`,
-          rangeParams
-        ),
-        pool.query<{
-          persona_id: string;
-          total_duration: string | number;
-          call_count: string | number;
-        }>(
-          `SELECT
-             persona_id,
-             COALESCE(SUM(GREATEST(duration_seconds, 0)), 0)::int AS total_duration,
-             COUNT(*)::int AS call_count
-           FROM call_summaries
-           WHERE user_id = $1 ${summaryRangeSql}
-           GROUP BY persona_id`,
-          rangeParams
-        ),
-        pool.query<{
-          id: string;
-          persona_id: string;
-          persona_name_snapshot: string | null;
-          persona_name: string | null;
-          avatar_color: string | null;
-          avatar_icon: string | null;
-          avatar_image_url: string | null;
-          mode: string | null;
-          engine: string | null;
-          model: string | null;
-          device_type: string | null;
-          thinking_level: string | null;
-          thoughts_tokens_total: string | number | null;
-          started_at: Date | string;
-          ended_at: Date | string | null;
-          duration_seconds: string | number;
-        }>(
-          `SELECT
-             us.id,
-             us.persona_id,
-             us.persona_name_snapshot,
-             p.name AS persona_name,
-             p.avatar_color,
-             p.avatar_icon,
-             p.avatar_image_url,
-             COALESCE(p.mode, us.mode) AS mode,
-             COALESCE(NULLIF(us.engine, ''), CASE WHEN us.mode = 'duplex' THEN 'duplex1' ELSE 'live1' END) AS engine,
-             NULLIF(TRIM(COALESCE(us.model, '')), '') AS model,
-             COALESCE(NULLIF(TRIM(us.device_type), ''), 'desktop') AS device_type,
-             us.thinking_level,
-             COALESCE(us.thoughts_tokens_total, 0)::int AS thoughts_tokens_total,
-             us.started_at,
-             us.ended_at,
-             ${USAGE_EFFECTIVE_SECONDS_SQL.replace(/started_at/g, 'us.started_at').replace(/ended_at/g, 'us.ended_at').replace(/duration_seconds/g, 'us.duration_seconds')} AS duration_seconds
-           FROM usage_sessions us
-           LEFT JOIN personas p
-             ON p.user_id = us.user_id AND p.id = us.persona_id
-           WHERE us.user_id = $1 ${recentSessionRangeSql} ${recentPersonaSql}
-           ORDER BY us.started_at DESC
-           LIMIT 10`,
+           ),
+           s_rows AS (
+             SELECT
+               persona_id,
+               COALESCE(SUM(GREATEST(duration_seconds, 0)), 0)::int AS total_duration,
+               COUNT(*)::int AS call_count
+             FROM call_summaries
+             WHERE user_id = $1 ${summaryRangeSql}
+             GROUP BY persona_id
+           ),
+           r_rows AS (
+             SELECT
+               us.id,
+               us.persona_id,
+               us.persona_name_snapshot,
+               p.name AS persona_name,
+               p.avatar_color,
+               p.avatar_icon,
+               p.avatar_image_url,
+               COALESCE(p.mode, us.mode) AS mode,
+               COALESCE(NULLIF(us.engine, ''), CASE WHEN us.mode = 'duplex' THEN 'duplex1' ELSE 'live1' END) AS engine,
+               NULLIF(TRIM(COALESCE(us.model, '')), '') AS model,
+               COALESCE(NULLIF(TRIM(us.device_type), ''), 'desktop') AS device_type,
+               us.thinking_level,
+               COALESCE(us.thoughts_tokens_total, 0)::int AS thoughts_tokens_total,
+               us.started_at,
+               us.ended_at,
+               ${USAGE_EFFECTIVE_SECONDS_SQL.replace(/started_at/g, 'us.started_at').replace(/ended_at/g, 'us.ended_at').replace(/duration_seconds/g, 'us.duration_seconds')} AS duration_seconds
+             FROM usage_sessions us
+             LEFT JOIN personas p
+               ON p.user_id = us.user_id AND p.id = us.persona_id
+             WHERE us.user_id = $1 ${recentSessionRangeSql} ${recentPersonaSql}
+             ORDER BY us.started_at DESC
+             LIMIT 10
+           )
+           SELECT
+             COALESCE((SELECT json_agg(p_rows) FROM p_rows), '[]'::json) AS personas,
+             COALESCE((SELECT json_agg(s_rows) FROM s_rows), '[]'::json) AS summaries_fallback,
+             COALESCE((SELECT json_agg(r_rows) FROM r_rows), '[]'::json) AS recent_sessions`,
           recentSessionParams
         ),
       ]);
 
-      const usageTotals = usageTotalsRes.rows[0];
+      const usageRollup = usageRollupRes.rows[0];
+      const msgAux = messageAndAuxRes.rows[0];
+      const meta = metaRes.rows[0];
+
+      const usageTotals = usageRollup?.totals;
+      const msgRow = msgAux?.msg_totals;
+      const tokenRow = msgAux?.token_totals;
+      const modelBreakdownRows = Array.isArray(usageRollup?.model_breakdown)
+        ? usageRollup.model_breakdown
+        : [];
+      const deviceBreakdownRows = Array.isArray(usageRollup?.device_breakdown)
+        ? usageRollup.device_breakdown
+        : [];
+      const dailyUsageRows = Array.isArray(usageRollup?.daily_usage)
+        ? usageRollup.daily_usage
+        : [];
+      const weeklyUsageRows = Array.isArray(usageRollup?.weekly_usage)
+        ? usageRollup.weekly_usage
+        : [];
+      const monthlyUsageRows = Array.isArray(usageRollup?.monthly_usage)
+        ? usageRollup.monthly_usage
+        : [];
+      const hourlyUsageRows = Array.isArray(usageRollup?.hourly_usage)
+        ? usageRollup.hourly_usage
+        : [];
+      const personaUsageRows = Array.isArray(usageRollup?.persona_usage)
+        ? usageRollup.persona_usage
+        : [];
+      const dailyMsgRows = Array.isArray(msgAux?.daily_msgs) ? msgAux.daily_msgs : [];
+      const weeklyMsgRows = Array.isArray(msgAux?.weekly_msgs) ? msgAux.weekly_msgs : [];
+      const monthlyMsgRows = Array.isArray(msgAux?.monthly_msgs) ? msgAux.monthly_msgs : [];
+      const hourlyMsgRows = Array.isArray(msgAux?.hourly_msgs) ? msgAux.hourly_msgs : [];
+      const personaMsgRows = Array.isArray(msgAux?.persona_msgs) ? msgAux.persona_msgs : [];
+      const personaRows = Array.isArray(meta?.personas) ? meta.personas : [];
+      const summaryFallbackRows = Array.isArray(meta?.summaries_fallback)
+        ? meta.summaries_fallback
+        : [];
+      const recentSessionRows = Array.isArray(meta?.recent_sessions) ? meta.recent_sessions : [];
+      const rawActiveDays = [
+        ...(Array.isArray(usageRollup?.active_days) ? usageRollup.active_days : []),
+        ...(Array.isArray(msgAux?.active_days) ? msgAux.active_days : []),
+      ];
+
       const totalCalls = Math.max(0, Number(usageTotals?.total_calls) || 0);
       const totalDurationSeconds = Math.max(0, Number(usageTotals?.total_duration) || 0);
       const averageCallSeconds = totalCalls > 0 ? Math.round(totalDurationSeconds / totalCalls) : 0;
@@ -6163,7 +6269,6 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const totalReconnects = Math.max(0, Number(usageTotals?.total_reconnects) || 0);
       const live1ThoughtsTokens = Math.max(0, Number(usageTotals?.live_thoughts_tokens) || 0);
 
-      const msgRow = msgBreakdownRes.rows[0];
       const userMessages = Math.max(0, Number(msgRow?.user_messages) || 0);
       const aiMessages = Math.max(0, Number(msgRow?.ai_messages) || 0);
       const totalMessages = userMessages + aiMessages;
@@ -6173,7 +6278,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const imagesSent = Math.max(sessionImagesSent, msgImagesSent);
 
       const modelShareDenom = totalDurationSeconds > 0 ? totalDurationSeconds : totalCalls;
-      const modelBreakdown: ModelStatBreakdown[] = modelBreakdownRes.rows.map((r) => {
+      const modelBreakdown: ModelStatBreakdown[] = modelBreakdownRows.map((r) => {
         const engine = normalizeUsageEngine(r.engine);
         const rawModel = r.model ?? '';
         const calls = Math.max(0, Number(r.calls) || 0);
@@ -6191,7 +6296,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         };
       });
 
-      const deviceBreakdown: DeviceStatBreakdown[] = deviceBreakdownRes.rows.map((r) => {
+      const deviceBreakdown: DeviceStatBreakdown[] = deviceBreakdownRows.map((r) => {
         const deviceType = normalizeDeviceType(r.device_type);
         const calls = Math.max(0, Number(r.calls) || 0);
         const durationSeconds = Math.max(0, Number(r.duration_seconds) || 0);
@@ -6208,12 +6313,12 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       });
 
       const dailyInputs: DailyActivityInput[] = [
-        ...dailyUsageRes.rows.map((r) => ({
+        ...dailyUsageRows.map((r) => ({
           dateKey: r.date_key,
           durationSeconds: Math.max(0, Number(r.duration_seconds) || 0),
           calls: Math.max(0, Number(r.calls) || 0),
         })),
-        ...dailyMessagesRes.rows.map((r) => ({
+        ...dailyMsgRows.map((r) => ({
           dateKey: r.date_key,
           userMessages: Math.max(0, Number(r.user_messages) || 0),
           aiMessages: Math.max(0, Number(r.ai_messages) || 0),
@@ -6221,12 +6326,12 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       ];
 
       const weeklyInputs: RollupActivityInput[] = [
-        ...weeklyUsageRes.rows.map((r) => ({
+        ...weeklyUsageRows.map((r) => ({
           bucketKey: r.bucket_key,
           durationSeconds: Math.max(0, Number(r.duration_seconds) || 0),
           calls: Math.max(0, Number(r.calls) || 0),
         })),
-        ...weeklyMessagesRes.rows.map((r) => ({
+        ...weeklyMsgRows.map((r) => ({
           bucketKey: r.bucket_key,
           userMessages: Math.max(0, Number(r.user_messages) || 0),
           aiMessages: Math.max(0, Number(r.ai_messages) || 0),
@@ -6234,12 +6339,12 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       ];
 
       const monthlyInputs: RollupActivityInput[] = [
-        ...monthlyUsageRes.rows.map((r) => ({
+        ...monthlyUsageRows.map((r) => ({
           bucketKey: r.bucket_key,
           durationSeconds: Math.max(0, Number(r.duration_seconds) || 0),
           calls: Math.max(0, Number(r.calls) || 0),
         })),
-        ...monthlyMessagesRes.rows.map((r) => ({
+        ...monthlyMsgRows.map((r) => ({
           bucketKey: r.bucket_key,
           userMessages: Math.max(0, Number(r.user_messages) || 0),
           aiMessages: Math.max(0, Number(r.ai_messages) || 0),
@@ -6247,12 +6352,12 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       ];
 
       const hourlyInputs: HourlyActivityInput[] = [
-        ...hourlyUsageRes.rows.map((r) => ({
+        ...hourlyUsageRows.map((r) => ({
           hour: Number(r.hour),
           durationSeconds: Math.max(0, Number(r.duration_seconds) || 0),
           calls: Math.max(0, Number(r.calls) || 0),
         })),
-        ...hourlyMessagesRes.rows.map((r) => ({
+        ...hourlyMsgRows.map((r) => ({
           hour: Number(r.hour),
           messages: Math.max(0, Number(r.messages) || 0),
         })),
@@ -6270,7 +6375,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           imagesSent: number;
         }
       >();
-      for (const row of usageByPersonaRes.rows) {
+      for (const row of personaUsageRows) {
         usageMap.set(row.persona_id, {
           latestNameSnapshot: row.latest_name_snapshot?.trim() || null,
           latestMode: row.latest_mode === 'duplex' ? 'duplex' : 'live',
@@ -6282,7 +6387,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         });
       }
       const summaryMap = new Map<string, { duration: number; calls: number }>();
-      for (const row of summariesFallbackRes.rows) {
+      for (const row of summaryFallbackRows) {
         summaryMap.set(row.persona_id, {
           duration: Math.max(0, Number(row.total_duration) || 0),
           calls: Math.max(0, Number(row.call_count) || 0),
@@ -6292,7 +6397,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         string,
         { userMessages: number; aiMessages: number; imagesSent: number }
       >();
-      for (const row of messagesByPersonaRes.rows) {
+      for (const row of personaMsgRows) {
         msgMap.set(row.persona_id, {
           userMessages: Math.max(0, Number(row.user_messages) || 0),
           aiMessages: Math.max(0, Number(row.ai_messages) || 0),
@@ -6300,12 +6405,12 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         });
       }
 
-      const activePersonaIds = new Set(personasRes.rows.map((p) => p.id));
+      const activePersonaIds = new Set(personaRows.map((p) => p.id));
       // Single source of truth: `usage_sessions` (keyed by `started_at`) drives BOTH
-      // top-level totals (`usageTotalsRes`) and `personaBreakdown` across every timeframe.
+      // top-level totals (`usageTotals`) and `personaBreakdown` across every timeframe.
       // Only fall back to legacy `call_summaries` in `all`-time mode for personas with zero
       // recorded `usage_sessions` rows so `Today` / `7D` / `30D` never contradict `Stats & Insights`.
-      const rawPersonaBreakdown: PersonaStatBreakdown[] = personasRes.rows.map((p) => {
+      const rawPersonaBreakdown: PersonaStatBreakdown[] = personaRows.map((p) => {
         const u = usageMap.get(p.id);
         const s = timeframe === 'all' && !u ? summaryMap.get(p.id) : undefined;
         const m = msgMap.get(p.id);
@@ -6372,7 +6477,6 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const now = new Date();
       const anchorDateKey = toTimeZoneDateKey(now, timeZone);
 
-      const tokenRow = tokenUsageRes.rows[0];
       const flashLiteRuns = Math.max(0, Number(tokenRow?.runs) || 0);
       const flashLiteInputTokens = Math.max(0, Number(tokenRow?.input_tokens) || 0);
       const flashLiteOutputTokens = Math.max(0, Number(tokenRow?.output_tokens) || 0);
@@ -6393,9 +6497,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         Number(tokenRow?.text_chat_output_tokens) || 0
       );
 
-      const activeDateKeys = activeDaysRes.rows
-        .map((r) => r.date_key)
-        .filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k));
+      const activeDateKeys = Array.from(
+        new Set(rawActiveDays.filter((k): k is string => typeof k === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(k)))
+      );
       let observedSpanDays = 1;
       if (activeDateKeys.length > 0 && /^\d{4}-\d{2}-\d{2}$/.test(anchorDateKey)) {
         const earliestKey = [...activeDateKeys].sort()[0];
@@ -6452,7 +6556,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         duplex1VisionSeconds: duplexVisionDuration,
       });
 
-      const recentSessions: RecentCallSession[] = recentSessionsRes.rows.map((r) => {
+      const recentSessions: RecentCallSession[] = recentSessionRows.map((r) => {
         const engine = normalizeUsageEngine(r.engine, r.mode);
         const isDeleted = !r.persona_name;
         return {

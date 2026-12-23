@@ -125,7 +125,7 @@ export interface UseDuplexVoiceCallResult {
   startCall: (personaOverride?: Persona) => Promise<void>;
   endCall: () => void;
   reconnectCall: () => void;
-  reconnectMic: () => Promise<boolean>;
+  reconnectMic: (deviceIdOverride?: string) => Promise<boolean>;
   setMuted: (muted: boolean, options?: { silent?: boolean }) => void;
   toggleMute: () => void;
   setPttHolding: (holding: boolean) => void;
@@ -1174,7 +1174,7 @@ export function useDuplexVoiceCall({
     teardownCall,
   ]);
 
-  const reconnectMic = useCallback(async (): Promise<boolean> => {
+  const reconnectMic = useCallback(async (deviceIdOverride?: string): Promise<boolean> => {
     if (!callActiveRef.current || userEndedRef.current || isReconnectingMicRef.current) {
       return false;
     }
@@ -1190,13 +1190,15 @@ export function useDuplexVoiceCall({
     clearMicWatchdog();
 
     try {
-      let preferredDeviceId: string | undefined = micDeviceIdRef.current.trim() || undefined;
+      const requestedDeviceId =
+        deviceIdOverride !== undefined ? deviceIdOverride : micDeviceIdRef.current;
+      let preferredDeviceId: string | undefined = requestedDeviceId.trim() || undefined;
       if (navigator.mediaDevices?.enumerateDevices) {
         try {
           const devices = await navigator.mediaDevices.enumerateDevices();
-          preferredDeviceId = resolvePreferredReconnectDeviceId(micDeviceIdRef.current, devices);
+          preferredDeviceId = resolvePreferredReconnectDeviceId(requestedDeviceId, devices);
         } catch {
-          preferredDeviceId = micDeviceIdRef.current.trim() || undefined;
+          preferredDeviceId = requestedDeviceId.trim() || undefined;
         }
       }
 

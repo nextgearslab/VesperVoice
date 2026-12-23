@@ -142,6 +142,8 @@ interface SettingsDrawerProps {
   isCallActive: boolean;
   isCallMuted?: boolean;
   onSetCallMuted?: (muted: boolean, options?: { silent?: boolean }) => void;
+  isSwitchingMic?: boolean;
+  onSwitchMicNow?: (deviceId: string) => Promise<boolean>;
   authEnabled?: boolean;
   hasSavedServerApiKey?: boolean;
   savedApiKeyPreview?: string | null;
@@ -190,6 +192,8 @@ export function SettingsDrawer({
   isCallActive,
   isCallMuted = false,
   onSetCallMuted,
+  isSwitchingMic = false,
+  onSwitchMicNow,
   authEnabled = false,
   hasSavedServerApiKey = false,
   savedApiKeyPreview = null,
@@ -900,6 +904,25 @@ export function SettingsDrawer({
     }
     if (isTestingMic) {
       void startMicTestForDevice(nextDeviceId, hearMyselfRef.current);
+    }
+  };
+
+  const handleSwitchMicNowClick = async () => {
+    if (!onSwitchMicNow || !isCallActive || isSwitchingMic) return;
+    // Cleanly stop any in-progress mic test/recording before hot-swapping the live call mic
+    if (isTestingMic || isRecordingMic || isPlayingRecording) {
+      micTestOpSeqRef.current += 1;
+      stopPlayback();
+      audioCheckRef.current?.stopAll();
+      setIsTestingMic(false);
+      setIsRecordingMic(false);
+      setMicLevel(0);
+      setRecordingElapsedMs(0);
+      applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
+    }
+    const ok = await onSwitchMicNow(draftMicDeviceId);
+    if (ok) {
+      onNotifyToast('Switched microphone live without dropping the call.');
     }
   };
 
@@ -2353,12 +2376,30 @@ export function SettingsDrawer({
                         ))}
                       </select>
                       {isCallActive && (
-                        <p
-                          data-testid="mic-device-next-call-note"
-                          className="text-[11px] text-[#8B909A]"
-                        >
-                          Microphone device changes apply on your next call.
-                        </p>
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                          <p
+                            data-testid="mic-device-live-swap-note"
+                            className="text-[11px] text-[#8B909A]"
+                          >
+                            Live call active — hot-swap your mic without dropping the call.
+                          </p>
+                          {onSwitchMicNow && (
+                            <button
+                              type="button"
+                              onClick={() => void handleSwitchMicNowClick()}
+                              disabled={isSwitchingMic}
+                              data-testid="switch-mic-now-button"
+                              className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border border-[#5865F2]/45 bg-[#5865F2]/18 px-2.5 text-[11px] font-semibold text-[#D8DCFF] transition-colors hover:bg-[#5865F2]/28 hover:text-white disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap"
+                            >
+                              {isSwitchingMic ? (
+                                <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <Mic className="h-3 w-3" aria-hidden="true" />
+                              )}
+                              <span>{isSwitchingMic ? 'Switching...' : 'Switch mic now'}</span>
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
 

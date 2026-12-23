@@ -283,6 +283,24 @@ export function computeVisionFrameDiff(
   };
 }
 
+export interface VisionDedupState {
+  prevLuma: Uint8Array | null;
+  consecutiveSkips: number;
+  forceNextFrame: boolean;
+}
+
+/**
+ * Resets the unchanged-frame deduplication baseline so the very next cadence tick
+ * always sends 1 fresh frame (e.g. after Live 1 context compression, rollover, or reconnect).
+ */
+export function resetVisionDedupState(): VisionDedupState {
+  return {
+    prevLuma: null,
+    consecutiveSkips: 0,
+    forceNextFrame: true,
+  };
+}
+
 /**
  * Decides whether a Watch Screen / Camera tick should be encoded and sent to the AI
  * based on source-specific perceptual diff thresholds, keepalive ceiling, and force-send flags.
@@ -918,11 +936,14 @@ export class ScreenWatchController {
   }
 
   /**
-   * Forces the next capture tick to bypass perceptual deduplication and send a fresh frame
-   * (e.g. after a Live 1 reconnect/rollover or 14k -> 8k context compression drop).
+   * Resets the perceptual deduplication baseline and forces the next capture tick to
+   * send a fresh frame (e.g. after a Live 1 reconnect/rollover or 14k -> 8k context compression drop).
    */
   forceNextFrame(): void {
-    this.forceNextFrameFlag = true;
+    const reset = resetVisionDedupState();
+    this.lastSentLuma = reset.prevLuma;
+    this.consecutiveSkips = reset.consecutiveSkips;
+    this.forceNextFrameFlag = reset.forceNextFrame;
   }
 
   /**

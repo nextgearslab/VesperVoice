@@ -98,6 +98,9 @@ import {
   formatPlainEnglishError,
   MIC_SPEECH_THRESHOLD,
   MODEL_AUDIBLE_THRESHOLD,
+  shouldAcceptLiveTtfaSample,
+  shouldArmThinkingOnMuteRelease,
+  shouldReanchorTurnFromInputTranscript,
 } from '../utils/telemetry';
 
 export type CallStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'rolling_over';
@@ -258,7 +261,7 @@ export interface UseLiveVoiceCallResult {
   startCall: (personaOverride?: Persona) => Promise<void>;
   endCall: () => void;
   reconnectCall: () => void;
-  reconnectMic: () => Promise<boolean>;
+  reconnectMic: (deviceIdOverride?: string) => Promise<boolean>;
   setMuted: (muted: boolean, options?: { silent?: boolean }) => void;
   toggleMute: () => void;
   setPttHolding: (holding: boolean) => void;
@@ -563,6 +566,7 @@ export function useLiveVoiceCall({
   const modelTurnOpenedAtRef = useRef<number | null>(null);
   const lastModelAudibleAtRef = useRef<number | null>(null);
   const pendingReplySinceRef = useRef<number | null>(null);
+  const hasExplicitPendingTurnRef = useRef(false);
   const turnRequestStartedAtRef = useRef<number | null>(null);
   const hasMeasuredAudioForCurrentTurnRef = useRef(false);
   const userWasSpeakingLocallyRef = useRef(false);
@@ -730,7 +734,14 @@ export function useLiveVoiceCall({
       const originPerf = turnRequestStartedAtRef.current ?? thinkingStartedAtRef.current;
       if (originPerf !== null) {
         const elapsedMs = Math.max(1, Math.round(performance.now() - originPerf));
-        setLastResponseLatencyMs(elapsedMs);
+        if (
+          shouldAcceptLiveTtfaSample({
+            elapsedMs,
+            modelTurnAlreadyOpen: modelTurnOpenRef.current,
+          })
+        ) {
+          setLastResponseLatencyMs(elapsedMs);
+        }
         hasMeasuredAudioForCurrentTurnRef.current = true;
         turnRequestStartedAtRef.current = null;
       }
@@ -1321,6 +1332,7 @@ export function useLiveVoiceCall({
       modelTurnOpenedAtRef.current = null;
       lastModelAudibleAtRef.current = null;
       pendingReplySinceRef.current = null;
+      hasExplicitPendingTurnRef.current = false;
       turnRequestStartedAtRef.current = null;
       hasMeasuredAudioForCurrentTurnRef.current = false;
       userWasSpeakingLocallyRef.current = false;
@@ -1593,10 +1605,12 @@ export function useLiveVoiceCall({
               modelTurnOpenRef.current = false;
               modelTurnOpenedAtRef.current = null;
               pendingReplySinceRef.current = null;
+              hasExplicitPendingTurnRef.current = false;
               setWaitingOnGoogleSec(null);
               stopThinkingTimer(false);
               isSearchingWebRef.current = false;
               setIsSearchingWeb(false);
+              screenWatchRef.current?.forceNextFrame();
             } else if (msg.status === 'reconnecting') {
               setStatus('reconnecting');
               setIsLoadingMemory(false);
@@ -1605,10 +1619,12 @@ export function useLiveVoiceCall({
               modelTurnOpenRef.current = false;
               modelTurnOpenedAtRef.current = null;
               pendingReplySinceRef.current = null;
+              hasExplicitPendingTurnRef.current = false;
               setWaitingOnGoogleSec(null);
               stopThinkingTimer(false);
               isSearchingWebRef.current = false;
               setIsSearchingWeb(false);
+              screenWatchRef.current?.forceNextFrame();
             } else if (msg.status === 'connecting') {
               setStatus('connecting');
             } else if (msg.status === 'disconnected') {
@@ -1846,14 +1862,24 @@ export function useLiveVoiceCall({
             // Keep `reasoningStartedAtPerfMsRef` alive while filler audio plays so Talker+Thinker
             // finalizes `thinkTimeMs` strictly on `IDLE`.
             clearModelReasoning({ keepTimer: true });
+            const wasModelTurnAlreadyOpen = modelTurnOpenRef.current;
             const originPerf = turnRequestStartedAtRef.current ?? thinkingStartedAtRef.current;
             const turn = ensureActiveTurnMetrics();
             turn.hasModelActivity = true;
             if (!hasMeasuredAudioForCurrentTurnRef.current && originPerf !== null && turn.latencyMs === null) {
-              turn.latencyMs = Math.max(1, Math.round(performance.now() - originPerf));
+              const elapsedMs = Math.max(1, Math.round(performance.now() - originPerf));
+              if (
+                shouldAcceptLiveTtfaSample({
+                  elapsedMs,
+                  modelTurnAlreadyOpen: wasModelTurnAlreadyOpen,
+                })
+              ) {
+                turn.latencyMs = elapsedMs;
+              }
             }
             stopThinkingTimer(originPerf !== null);
             pendingReplySinceRef.current = null;
+            hasExplicitPendingTurnRef.current = false;
             const nowMs = Date.now();
             if (!modelTurnOpenRef.current) {
               modelTurnOpenRef.current = true;
@@ -1887,6 +1913,7 @@ export function useLiveVoiceCall({
             modelTurnOpenRef.current = false;
             modelTurnOpenedAtRef.current = null;
             pendingReplySinceRef.current = null;
+            hasExplicitPendingTurnRef.current = false;
             hasMeasuredAudioForCurrentTurnRef.current = false;
             setWaitingOnGoogleSec(null);
             stopThinkingTimer(false);
@@ -1945,6 +1972,7 @@ export function useLiveVoiceCall({
             modelTurnOpenRef.current = false;
             modelTurnOpenedAtRef.current = null;
             pendingReplySinceRef.current = null;
+            hasExplicitPendingTurnRef.current = false;
             turnRequestStartedAtRef.current = null;
             hasMeasuredAudioForCurrentTurnRef.current = false;
             setWaitingOnGoogleSec(null);
@@ -2000,8 +2028,16 @@ export function useLiveVoiceCall({
             if (msg.text) {
               pendingGroundedRef.current = false;
               hasActiveUserTurnTranscriptRef.current = true;
-              reasoningStartedAtPerfMsRef.current = null;
-              markUserTurnRequested({ startVisualThinking: false });
+              if (
+                shouldReanchorTurnFromInputTranscript({
+                  isFinal: false,
+                  modelTurnOpen: modelTurnOpenRef.current,
+                  isModelAudible: modelLevelRef.current > MODEL_AUDIBLE_THRESHOLD,
+                })
+              ) {
+                reasoningStartedAtPerfMsRef.current = null;
+                markUserTurnRequested({ startVisualThinking: false });
+              }
               onUpdateCaptionsRef.current(targetPersonaId, (prev) =>
                 setInterimUserCaption(prev, msg.text!)
               );
@@ -2011,15 +2047,22 @@ export function useLiveVoiceCall({
           case 'input_transcript': {
             pendingGroundedRef.current = false;
             hasActiveUserTurnTranscriptRef.current = !msg.finished;
-            reasoningStartedAtPerfMsRef.current = null;
-            if (lastFinalizedTurnRef.current?.awaitingIdle) {
-              lastFinalizedTurnRef.current.awaitingIdle = false;
+            const shouldReanchor = shouldReanchorTurnFromInputTranscript({
+              isFinal: Boolean(msg.finished),
+              modelTurnOpen: modelTurnOpenRef.current,
+              isModelAudible: modelLevelRef.current > MODEL_AUDIBLE_THRESHOLD,
+            });
+            if (shouldReanchor) {
+              reasoningStartedAtPerfMsRef.current = null;
+              if (lastFinalizedTurnRef.current?.awaitingIdle) {
+                lastFinalizedTurnRef.current.awaitingIdle = false;
+              }
+              markUserTurnRequested({ startVisualThinking: Boolean(msg.finished) });
             }
-            markUserTurnRequested({ startVisualThinking: Boolean(msg.finished) });
             onUpdateCaptionsRef.current(targetPersonaId, (prev) =>
               appendCaptionDelta(prev, 'user', msg.text ?? '', Boolean(msg.finished))
             );
-            if (!msg.finished) {
+            if (!msg.finished && shouldReanchor) {
               // Arm a brief 550ms speech-pause debounce for visual Thinking feedback
               if (speechEndDebounceRef.current !== null) {
                 window.clearTimeout(speechEndDebounceRef.current);
@@ -2447,6 +2490,8 @@ export function useLiveVoiceCall({
           lastModelAudibleAtMs: lastModelAudibleAtRef.current,
           modelTurnOpenedAtMs: modelTurnOpenedAtRef.current,
           pendingReplySinceMs: pendingReplySinceRef.current,
+          isMuted: isMutedRef.current,
+          hasPendingExplicitTurn: hasExplicitPendingTurnRef.current,
         });
         setWaitingOnGoogleSec(waitState.isWaiting ? waitState.waitSeconds : null);
       }
@@ -2454,7 +2499,8 @@ export function useLiveVoiceCall({
       const isTurnOpen =
         isModelReasoningRef.current ||
         modelTurnOpenRef.current ||
-        pendingReplySinceRef.current !== null ||
+        (!isMutedRef.current && pendingReplySinceRef.current !== null) ||
+        hasExplicitPendingTurnRef.current ||
         isSearchingWebRef.current;
       const packetState = evaluateLastServerPacketState(
         lastServerPacketAtRef.current,
@@ -2509,7 +2555,7 @@ export function useLiveVoiceCall({
     updateLiveContextState,
   ]);
 
-  const reconnectMic = useCallback(async (): Promise<boolean> => {
+  const reconnectMic = useCallback(async (deviceIdOverride?: string): Promise<boolean> => {
     if (!callActiveRef.current || userEndedRef.current || isReconnectingMicRef.current) {
       return false;
     }
@@ -2525,13 +2571,15 @@ export function useLiveVoiceCall({
     clearMicWatchdog();
 
     try {
-      let preferredDeviceId: string | undefined = micDeviceIdRef.current.trim() || undefined;
+      const requestedDeviceId =
+        deviceIdOverride !== undefined ? deviceIdOverride : micDeviceIdRef.current;
+      let preferredDeviceId: string | undefined = requestedDeviceId.trim() || undefined;
       if (navigator.mediaDevices?.enumerateDevices) {
         try {
           const devices = await navigator.mediaDevices.enumerateDevices();
-          preferredDeviceId = resolvePreferredReconnectDeviceId(micDeviceIdRef.current, devices);
+          preferredDeviceId = resolvePreferredReconnectDeviceId(requestedDeviceId, devices);
         } catch {
-          preferredDeviceId = micDeviceIdRef.current.trim() || undefined;
+          preferredDeviceId = requestedDeviceId.trim() || undefined;
         }
       }
 
@@ -2625,7 +2673,22 @@ export function useLiveVoiceCall({
         // Flush on Mute: send audioStreamEnd: true ONLY when Mute is engaged
         if (callActiveRef.current && statusRef.current === 'connected') {
           sendAudioStreamEnd();
-          startThinkingTimer();
+          if (
+            shouldArmThinkingOnMuteRelease({
+              silent: options?.silent,
+              hasActiveUserTranscript: hasActiveUserTurnTranscriptRef.current,
+              lastLocalSpeechAtPerfMs: lastLocalSpeechAtRef.current,
+              nowPerfMs: performance.now(),
+            })
+          ) {
+            hasExplicitPendingTurnRef.current = true;
+            startThinkingTimer();
+          } else if (options?.silent) {
+            pendingReplySinceRef.current = null;
+            hasExplicitPendingTurnRef.current = false;
+            setWaitingOnGoogleSec(null);
+            stopThinkingTimer(false);
+          }
           logActivityEvent('info', options?.silent ? 'Mic muted during mic test' : 'Mic muted — flushed audio turn');
         }
       } else if (callActiveRef.current && statusRef.current === 'connected') {
@@ -2633,7 +2696,14 @@ export function useLiveVoiceCall({
       }
       micTrackSyncMuteRef.current?.();
     },
-    [armNoMicSignalCheck, clearNoMicSignalTimer, logActivityEvent, sendAudioStreamEnd, startThinkingTimer]
+    [
+      armNoMicSignalCheck,
+      clearNoMicSignalTimer,
+      logActivityEvent,
+      sendAudioStreamEnd,
+      startThinkingTimer,
+      stopThinkingTimer,
+    ]
   );
 
   const toggleMute = useCallback(() => {
@@ -2658,9 +2728,19 @@ export function useLiveVoiceCall({
       } else {
         clearNoMicSignalTimer();
         // Releasing Space immediately flushes buffered audio cleanly & starts thinking timer
+        // only when there was actual speech or transcript activity.
         if (statusRef.current === 'connected') {
           sendAudioStreamEnd();
-          startThinkingTimer();
+          if (
+            shouldArmThinkingOnMuteRelease({
+              hasActiveUserTranscript: hasActiveUserTurnTranscriptRef.current,
+              lastLocalSpeechAtPerfMs: lastLocalSpeechAtRef.current,
+              nowPerfMs: performance.now(),
+            })
+          ) {
+            hasExplicitPendingTurnRef.current = true;
+            startThinkingTimer();
+          }
         }
       }
       micTrackSyncMuteRef.current?.();
@@ -2710,6 +2790,7 @@ export function useLiveVoiceCall({
               ...(recalledMoment ? { recalledMoment } : {}),
             })
           );
+          hasExplicitPendingTurnRef.current = true;
           startThinkingTimer();
           logActivityEvent(
             'info',
@@ -2733,6 +2814,7 @@ export function useLiveVoiceCall({
           ...(recalledMoment ? { recalledMoment } : {}),
         })
       );
+      hasExplicitPendingTurnRef.current = true;
       startThinkingTimer();
       logActivityEvent('info', 'Reading shared link...', detectedUrl);
 
@@ -2863,6 +2945,7 @@ export function useLiveVoiceCall({
           })
         );
         reasoningStartedAtPerfMsRef.current = null;
+        hasExplicitPendingTurnRef.current = true;
         startThinkingTimer();
         logActivityEvent(
           'info',

@@ -33,8 +33,14 @@ import {
   formatPlainEnglishError,
   formatTelemetryVisionLabel,
   getContextUsagePercent,
+  getTelemetryVisionTooltip,
   isContextNearCompression,
   isInactivityCloseError,
+  MIN_VALID_LIVE_TTFA_MS,
+  RECENT_LOCAL_SPEECH_MUTE_WINDOW_MS,
+  shouldAcceptLiveTtfaSample,
+  shouldArmThinkingOnMuteRelease,
+  shouldReanchorTurnFromInputTranscript,
   TELEMETRY_TOOLTIPS,
 } from './telemetry';
 
@@ -371,6 +377,35 @@ test('formatTelemetryVisionLabel produces unambiguous Live 1 and Duplex 1 cadenc
     { kind: 'camera', label: 'Camera · 1 FPS', tooltipKey: 'camera_duplex' }
   );
 
+  assert.deepEqual(
+    formatTelemetryVisionLabel({
+      isDuplex: false,
+      isWatchingScreen: true,
+      watchSource: 'screen',
+      watchNextFrameSeconds: null,
+      visionCadenceSec: 4,
+    }),
+    { kind: 'screen', label: 'Watch · 1f/4s', tooltipKey: 'watch_live' }
+  );
+
+  assert.deepEqual(
+    formatTelemetryVisionLabel({
+      isDuplex: false,
+      isWatchingScreen: false,
+      watchSource: 'camera',
+      watchNextFrameSeconds: null,
+      visionCadenceSec: 2,
+    }),
+    { kind: 'camera', label: 'Camera · 1f/2s', tooltipKey: 'camera_live' }
+  );
+
+  assert.match(getTelemetryVisionTooltip('watch_live', 4), /every 4 seconds/);
+  assert.match(getTelemetryVisionTooltip('camera_live', 2), /every 2 seconds/);
+  assert.equal(
+    getTelemetryVisionTooltip('watch_duplex', 4),
+    TELEMETRY_TOOLTIPS.watch_duplex
+  );
+
   // Every telemetry tooltip is a non-empty plain-English sentence
   for (const [key, copy] of Object.entries(TELEMETRY_TOOLTIPS)) {
     assert.ok(copy.trim().length >= 25, `Tooltip "${key}" should be descriptive`);
@@ -490,5 +525,149 @@ test('compact call debug summary & vision frame meta format engine, latency, res
       packetTone: 'dim',
       visionDedupLabel: 'Skipped 0 · ~0 tok saved',
     }
+  );
+});
+
+test('mute stall guard prevents fake Thinking and Waiting on Google while muted or silent', () => {
+  // Silent auto-mute (e.g. mid-call mic test) NEVER arms Thinking even after speech
+  assert.equal(
+    shouldArmThinkingOnMuteRelease({
+      silent: true,
+      hasActiveUserTranscript: true,
+      lastLocalSpeechAtPerfMs: 9_500,
+      nowPerfMs: 10_000,
+    }),
+    false
+  );
+
+  // Normal mute with no transcript and no recent speech does NOT arm Thinking
+  assert.equal(
+    shouldArmThinkingOnMuteRelease({
+      silent: false,
+      hasActiveUserTranscript: false,
+      lastLocalSpeechAtPerfMs: null,
+      nowPerfMs: 10_000,
+    }),
+    false
+  );
+  assert.equal(
+    shouldArmThinkingOnMuteRelease({
+      silent: false,
+      hasActiveUserTranscript: false,
+      lastLocalSpeechAtPerfMs: 10_000 - RECENT_LOCAL_SPEECH_MUTE_WINDOW_MS - 1,
+      nowPerfMs: 10_000,
+    }),
+    false
+  );
+
+  // Normal mute right after speech or with active transcript DOES arm Thinking
+  assert.equal(
+    shouldArmThinkingOnMuteRelease({
+      silent: false,
+      hasActiveUserTranscript: true,
+      lastLocalSpeechAtPerfMs: null,
+      nowPerfMs: 10_000,
+    }),
+    true
+  );
+  assert.equal(
+    shouldArmThinkingOnMuteRelease({
+      silent: false,
+      hasActiveUserTranscript: false,
+      lastLocalSpeechAtPerfMs: 8_000,
+      nowPerfMs: 10_000,
+    }),
+    true
+  );
+
+  // Muted idle call with no explicit pending turn NEVER shows Waiting on Google
+  assert.deepEqual(
+    evaluateWaitingOnGoogleState({
+      nowMs: 12_000,
+      isConnected: true,
+      isModelAudible: false,
+      modelTurnOpen: false,
+      lastModelAudibleAtMs: null,
+      modelTurnOpenedAtMs: null,
+      pendingReplySinceMs: 1_000,
+      isMuted: true,
+      hasPendingExplicitTurn: false,
+    }),
+    { isWaiting: false, waitSeconds: 0, reason: null }
+  );
+
+  // Explicit typed turn while muted still surfaces Waiting on Google
+  assert.deepEqual(
+    evaluateWaitingOnGoogleState({
+      nowMs: 5_000,
+      isConnected: true,
+      isModelAudible: false,
+      modelTurnOpen: false,
+      lastModelAudibleAtMs: null,
+      modelTurnOpenedAtMs: null,
+      pendingReplySinceMs: 1_000,
+      isMuted: true,
+      hasPendingExplicitTurn: true,
+    }),
+    { isWaiting: true, waitSeconds: 4, reason: 'awaiting_reply' }
+  );
+});
+
+test('TTFA latency guards prevent mid-turn transcript clobbering and bogus <25ms samples', () => {
+  // Non-final / interim transcript while model turn is open or audible must NOT re-anchor TTFA
+  assert.equal(
+    shouldReanchorTurnFromInputTranscript({
+      isFinal: false,
+      modelTurnOpen: true,
+      isModelAudible: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldReanchorTurnFromInputTranscript({
+      isFinal: false,
+      modelTurnOpen: false,
+      isModelAudible: true,
+    }),
+    false
+  );
+  assert.equal(
+    shouldReanchorTurnFromInputTranscript({
+      isFinal: false,
+      modelTurnOpen: false,
+      isModelAudible: false,
+    }),
+    true
+  );
+  assert.equal(
+    shouldReanchorTurnFromInputTranscript({
+      isFinal: true,
+      modelTurnOpen: true,
+      isModelAudible: true,
+    }),
+    true
+  );
+
+  // Bogus 1ms..24ms deltas during an already-open model turn are rejected
+  assert.equal(MIN_VALID_LIVE_TTFA_MS, 25);
+  assert.equal(
+    shouldAcceptLiveTtfaSample({ elapsedMs: 1, modelTurnAlreadyOpen: true }),
+    false
+  );
+  assert.equal(
+    shouldAcceptLiveTtfaSample({ elapsedMs: 24, modelTurnAlreadyOpen: true }),
+    false
+  );
+  assert.equal(
+    shouldAcceptLiveTtfaSample({ elapsedMs: 25, modelTurnAlreadyOpen: true }),
+    true
+  );
+  assert.equal(
+    shouldAcceptLiveTtfaSample({ elapsedMs: 410, modelTurnAlreadyOpen: false }),
+    true
+  );
+  assert.equal(
+    shouldAcceptLiveTtfaSample({ elapsedMs: -5, modelTurnAlreadyOpen: false }),
+    false
   );
 });

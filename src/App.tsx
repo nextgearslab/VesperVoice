@@ -3718,6 +3718,16 @@ export default function App() {
     [persistPrefs]
   );
 
+  const handleSwitchMicNow = useCallback(
+    async (nextDeviceId: string): Promise<boolean> => {
+      const saved = persistPrefs({ micDeviceId: nextDeviceId });
+      const resolvedId = saved.micDeviceId ?? '';
+      setMicDeviceId(resolvedId);
+      return reconnectMic(resolvedId);
+    },
+    [persistPrefs, reconnectMic]
+  );
+
   const handleChangeCallPreferences = useCallback(
     (patch: {
       googleSearchEnabled?: boolean;
@@ -6036,6 +6046,7 @@ export default function App() {
                   isWatchingScreen={isWatchingScreen}
                   watchSource={watchSource}
                   watchNextFrameSeconds={watchNextFrameSeconds}
+                  visionCadenceSec={isDuplexMode ? null : liveCall.visionCadenceSec}
                   alwaysShowTelemetry={alwaysShowTelemetry}
                 />
               </div>
@@ -6612,6 +6623,8 @@ export default function App() {
         isCallActive={isCallActive}
         isCallMuted={isMuted}
         onSetCallMuted={setCallMuted}
+        isSwitchingMic={isReconnectingMic}
+        onSwitchMicNow={handleSwitchMicNow}
         authEnabled={authEnabled}
         hasSavedServerApiKey={hasSavedServerApiKey}
         savedApiKeyPreview={savedApiKeyPreview}
