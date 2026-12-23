@@ -204,3 +204,77 @@ test('insertClonedPersonaInStore inserts clone right after source and selects it
   );
   assert.equal(initialState.activePersonaId, 'p1');
 });
+
+test('buildClonedPersona unlocks locked sources, honors custom name override, and preserves Voice FX, thinking level, group, avatar, and prompt', () => {
+  const lockedMaya: Persona = {
+    id: 'persona-maya',
+    name: 'Maya',
+    avatarColor: '#EC4899',
+    avatarIcon: 'sparkles',
+    avatarImageUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/',
+    groupName: 'Favorites',
+    sidebarNote: 'Main hangout buddy',
+    vibePrompt: 'Sharp, quick-witted Discord friend.',
+    isLocked: true,
+    voiceName: 'Callirrhoe',
+    mode: 'live',
+    thinkingLevel: 'medium',
+    voiceFx: {
+      enabled: true,
+      preset: 'custom',
+      warmth: 2.5,
+      analog: 15,
+      deHarsh: 30,
+      air: 1,
+      presence: 45,
+      room: 12,
+      micCharacter: 'broadcast',
+    },
+    systemInstruction: 'Role & Identity:\nYou are Maya.',
+    captions: [
+      {
+        id: 'm1',
+        speaker: 'user',
+        text: 'Yo Maya',
+        timestamp: 1_766_000_000_000,
+        isFinal: true,
+        kind: 'message',
+      },
+    ],
+    totalMessageCount: 13_412,
+    hasOlderMessages: true,
+    resumptionHandle: 'live-handle',
+    pinned: true,
+    lastMessageAt: '2026-12-23T12:00:00.000Z',
+  };
+
+  const clone = buildClonedPersona(lockedMaya, {
+    name: '  Maya   Lab  ',
+    existingNames: ['Maya'],
+  });
+
+  // Source stays strictly locked & untouched
+  assert.equal(lockedMaya.isLocked, true);
+  assert.equal(lockedMaya.totalMessageCount, 13_412);
+
+  // Clone starts unlocked with custom name, empty chat, and all config fields preserved
+  assert.equal(clone.name, 'Maya Lab');
+  assert.equal(clone.isLocked, false);
+  assert.equal(clone.captions.length, 0);
+  assert.equal(clone.totalMessageCount, 0);
+  assert.equal(clone.hasOlderMessages, false);
+  assert.equal(clone.resumptionHandle, null);
+  assert.equal(clone.pinned, false);
+  assert.equal(clone.systemInstruction, lockedMaya.systemInstruction);
+  assert.equal(clone.voiceName, 'Callirrhoe');
+  assert.equal(clone.thinkingLevel, 'medium');
+  assert.equal(clone.groupName, 'Favorites');
+  assert.equal(clone.sidebarNote, 'Main hangout buddy');
+  assert.equal(clone.vibePrompt, 'Sharp, quick-witted Discord friend.');
+  assert.equal(clone.avatarColor, '#EC4899');
+  assert.equal(clone.avatarIcon, 'sparkles');
+  assert.equal(clone.avatarImageUrl, lockedMaya.avatarImageUrl);
+  assert.equal(clone.voiceFx?.enabled, true);
+  assert.equal(clone.voiceFx?.warmth, 2.5);
+  assert.equal(clone.voiceFx?.micCharacter, 'broadcast');
+});

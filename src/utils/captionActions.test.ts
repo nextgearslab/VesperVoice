@@ -14,6 +14,7 @@ import {
   isCaptionActionsRevealed,
   isDividerEntry,
   requestCaptionDeleteConfirm,
+  resolveCaptionDeleteClick,
   shouldToggleCaptionActionsOnBubbleTap,
   splitCaptionBlocks,
   splitTextByHighlightQuery,
@@ -344,4 +345,34 @@ test('splitCaptionBlocks handles plain fast path, fenced code blocks, CRLF, nest
     { type: 'text', text: 'Wait:' },
     { type: 'code', language: 'js', code: '', isClosed: false },
   ]);
+});
+
+test('resolveCaptionDeleteClick supports Discord-style Shift+Click instant delete while keeping 2-step confirm for normal clicks and ineligible messages', () => {
+  // Normal click arms 2-step confirmation without deleting
+  const normal = resolveCaptionDeleteClick(INITIAL_CAPTION_ACTION_STATE, 'msg-1', {
+    shiftKey: false,
+    canInstantDelete: true,
+  });
+  assert.equal(normal.shouldDelete, false);
+  assert.deepEqual(normal.nextState, {
+    activeActionCaptionId: null,
+    confirmingDeleteCaptionId: 'msg-1',
+  });
+
+  // Shift+Click on an eligible message skips confirmation, deletes immediately, and clears any open confirm state
+  const armedOther = requestCaptionDeleteConfirm(INITIAL_CAPTION_ACTION_STATE, 'msg-other');
+  const instant = resolveCaptionDeleteClick(armedOther, 'msg-1', {
+    shiftKey: true,
+    canInstantDelete: true,
+  });
+  assert.equal(instant.shouldDelete, true);
+  assert.deepEqual(instant.nextState, INITIAL_CAPTION_ACTION_STATE);
+
+  // Shift+Click when not eligible (e.g. streaming or read-only) NEVER instant-deletes
+  const blocked = resolveCaptionDeleteClick(INITIAL_CAPTION_ACTION_STATE, 'msg-stream', {
+    shiftKey: true,
+    canInstantDelete: false,
+  });
+  assert.equal(blocked.shouldDelete, false);
+  assert.equal(blocked.nextState.confirmingDeleteCaptionId, 'msg-stream');
 });

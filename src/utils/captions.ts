@@ -1484,6 +1484,31 @@ export function confirmCaptionDelete(
 }
 
 /**
+ * Discord-style Shift+Click instant-delete decision for individual transcript messages:
+ * skips the 2-step inline confirmation strictly when Shift is held AND the message is
+ * currently eligible to be deleted (e.g. not read-only historical view and not streaming).
+ */
+export function resolveCaptionDeleteClick(
+  state: CaptionActionState,
+  captionId: string,
+  options: { shiftKey?: boolean; canInstantDelete?: boolean } = {}
+): { nextState: CaptionActionState; shouldDelete: boolean } {
+  if (!captionId) {
+    return { nextState: state, shouldDelete: false };
+  }
+  if (options.shiftKey === true && options.canInstantDelete !== false) {
+    return {
+      nextState: INITIAL_CAPTION_ACTION_STATE,
+      shouldDelete: true,
+    };
+  }
+  return {
+    nextState: requestCaptionDeleteConfirm(state, captionId),
+    shouldDelete: false,
+  };
+}
+
+/**
  * Cancels pending inline delete confirmation (on cancel button, 4s timeout, copy click, or
  * desktop mouse-leave) while preserving touch-revealed Copy/Delete controls if active.
  */

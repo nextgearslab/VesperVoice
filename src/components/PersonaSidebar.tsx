@@ -83,7 +83,7 @@ interface PersonaSidebarProps {
   onCreatePersona: () => void;
   onCreateFromTemplate?: () => void;
   onEditPersona: (persona: Persona) => void;
-  onDuplicatePersona: (id: string) => void;
+  onRequestClonePersona: (persona: Persona) => void;
   onDeletePersona: (id: string) => void;
   onTogglePinPersona: (id: string) => void;
   onToggleLockPersona?: (persona: Persona, nextLocked: boolean) => void;
@@ -121,7 +121,7 @@ export const PersonaSidebar = memo(function PersonaSidebar({
   onCreatePersona,
   onCreateFromTemplate,
   onEditPersona,
-  onDuplicatePersona,
+  onRequestClonePersona,
   onDeletePersona,
   onTogglePinPersona,
   onToggleLockPersona,
@@ -664,10 +664,10 @@ export const PersonaSidebar = memo(function PersonaSidebar({
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
-                onDuplicatePersona(persona.id);
+                onRequestClonePersona(persona);
               }}
-              aria-label={`Duplicate ${persona.name}`}
-              title={`Duplicate ${persona.name}`}
+              aria-label={`Clone ${persona.name}`}
+              title={`Clone ${persona.name}`}
               className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[#8B909A] transition-colors hover:bg-white/[0.09] hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-[#5865F2]"
             >
               <Copy className="h-3.5 w-3.5" aria-hidden="true" />
@@ -807,13 +807,13 @@ export const PersonaSidebar = memo(function PersonaSidebar({
                     role="menuitem"
                     onClick={() => {
                       setNewMenuOpen(false);
-                      onDuplicatePersona(activePersona.id);
+                      onRequestClonePersona(activePersona);
                       onCloseMobile();
                     }}
                     className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-[#E3E5E8] transition-colors hover:bg-white/[0.07] hover:text-white"
                   >
                     <Copy className="h-3.5 w-3.5 shrink-0 text-[#8B909A]" aria-hidden="true" />
-                    <span className="truncate">Duplicate &ldquo;{activePersona.name}&rdquo;</span>
+                    <span className="truncate">Clone &ldquo;{activePersona.name}&rdquo;...</span>
                   </button>
                 )}
                 {onOpenGroupOrganizer && (
@@ -1459,15 +1459,16 @@ export const PersonaSidebar = memo(function PersonaSidebar({
                     <button
                       type="button"
                       role="menuitem"
+                      data-testid="persona-context-clone"
                       onClick={() => {
                         closeContextMenu();
-                        onDuplicatePersona(contextPersona.id);
+                        onRequestClonePersona(contextPersona);
                         onCloseMobile();
                       }}
                       className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[#E3E5E8] transition-colors hover:bg-white/[0.07] hover:text-white"
                     >
                       <Copy className="h-3.5 w-3.5 shrink-0 text-[#8B909A]" aria-hidden="true" />
-                      <span>Clone</span>
+                      <span>Clone...</span>
                     </button>
                   </div>
 

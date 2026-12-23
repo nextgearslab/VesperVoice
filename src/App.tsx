@@ -39,6 +39,7 @@ import { ActivityLogDrawer } from './components/ActivityLogDrawer';
 import { AuthScreen } from './components/AuthScreen';
 import { CallDurationLabel } from './components/CallDurationLabel';
 import { CallPopoutPanel } from './components/CallPopoutPanel';
+import { ClonePersonaModal } from './components/ClonePersonaModal';
 import { GroupOrganizerModal } from './components/GroupOrganizerModal';
 import type { MessageSearchResultItem } from './utils/messageSearch';
 import { LiveCaptions } from './components/LiveCaptions';
@@ -239,7 +240,6 @@ import {
   createPersonaInStore,
   createStarterPersonas,
   deletePersonaInStore,
-  duplicatePersonaInStore,
   formatThinkingLevelBadge,
   getActivePersona,
   insertClonedPersonaInStore,
@@ -658,6 +658,7 @@ export default function App() {
     editing: Persona | null;
     initialTab?: 'custom' | 'templates';
   }>({ open: false, editing: null });
+  const [cloneTargetPersona, setCloneTargetPersona] = useState<Persona | null>(null);
   const [groupOrganizerState, setGroupOrganizerState] = useState<{
     open: boolean;
     initialGroupName: string | null;
@@ -3509,19 +3510,12 @@ export default function App() {
     ]
   );
 
-  const handleDuplicatePersona = useCallback(
-    (id: string) => {
-      const next = duplicatePersonaInStore(personaStoreRef.current, id);
-      const duplicatedIndex = next.personas.findIndex((p) => p.id === next.activePersonaId);
-      const duplicatedPersona = next.personas[duplicatedIndex] ?? null;
-      setPersonaStore(next);
-      if (authEnabled && authUser && dbHydrated && duplicatedPersona) {
-        void createDbPersona(duplicatedPersona, Math.max(0, duplicatedIndex)).catch(() => {});
-        void saveDbSettings({ settings: { activePersonaId: duplicatedPersona.id } }).catch(() => {});
-      }
-    },
-    [authEnabled, authUser, dbHydrated]
-  );
+  const handleRequestClonePersona = useCallback((persona: Persona) => {
+    const latest =
+      personaStoreRef.current.personas.find((p) => p.id === persona.id) ?? persona;
+    setPersonaModalState({ open: false, editing: null });
+    setCloneTargetPersona(latest);
+  }, []);
 
   const performLocalPersonaDeletion = useCallback(
     (id: string) => {
@@ -3867,13 +3861,16 @@ export default function App() {
   const handleClonePersona = useCallback(
     async (
       sourcePersona: Persona,
-      options: { copyMemory: boolean }
+      options: { name?: string; copyMemory: boolean }
     ): Promise<void> => {
       const currentStore = personaStoreRef.current;
       const source =
         currentStore.personas.find((p) => p.id === sourcePersona.id) ?? sourcePersona;
       const existingNames = currentStore.personas.map((p) => p.name);
-      const suggestedName = buildUniqueCloneName(source.name, existingNames);
+      const requestedName =
+        typeof options.name === 'string' ? options.name.trim().replace(/\s+/g, ' ') : '';
+      const resolvedCloneName =
+        requestedName || buildUniqueCloneName(source.name, existingNames);
       const isDbMode = Boolean(authEnabled && authUser && dbHydrated);
 
       let clonedPersona: Persona;
@@ -3881,7 +3878,7 @@ export default function App() {
 
       if (isDbMode) {
         const res = await cloneDbPersona(source.id, {
-          name: suggestedName,
+          name: resolvedCloneName,
           copyMemory: options.copyMemory,
         });
         clonedPersona = {
@@ -3914,6 +3911,7 @@ export default function App() {
               [clonedPersona.id]: {
                 memory: createDefaultPersonaMemory(clonedPersona.id),
                 summaries: [],
+                todayArc: createEmptyTodayArcState(clonedPersona.id),
               },
             },
           }));
@@ -3922,7 +3920,7 @@ export default function App() {
         void saveDbSettings({ settings: { activePersonaId: clonedPersona.id } }).catch(() => {});
       } else {
         clonedPersona = buildClonedPersona(source, {
-          name: suggestedName,
+          name: resolvedCloneName,
           existingNames,
         });
 
@@ -3964,6 +3962,7 @@ export default function App() {
                 },
                 summaries: [],
                 snapshots: [],
+                todayArc: createEmptyTodayArcState(clonedPersona.id),
               },
             },
           }));
@@ -3976,6 +3975,7 @@ export default function App() {
                 memory: createDefaultPersonaMemory(clonedPersona.id),
                 summaries: [],
                 snapshots: [],
+                todayArc: createEmptyTodayArcState(clonedPersona.id),
               },
             },
           }));
@@ -4000,11 +4000,12 @@ export default function App() {
       // Insert clone and switch viewed activePersonaId without disrupting any active voice call
       setPersonaStore((prev) => insertClonedPersonaInStore(prev, clonedPersona, source.id));
       setPersonaModalState({ open: false, editing: null });
+      setCloneTargetPersona(null);
 
       showToast(
         memoryCopied
-          ? `Cloned "${source.name}" as "${clonedPersona.name}" (Living Memory copied, fresh chat).`
-          : `Cloned "${source.name}" as "${clonedPersona.name}" (fresh chat).`
+          ? `Cloned "${source.name}" as "${clonedPersona.name}" (Config + Living Memory, fresh chat).`
+          : `Cloned "${source.name}" as "${clonedPersona.name}" (Config Only, fresh chat).`
       );
     },
     [authEnabled, authUser, dbHydrated, exitHistoricalJumpView, showToast]
@@ -6899,7 +6900,7 @@ export default function App() {
         onCreatePersona={handleCreatePersona}
         onCreateFromTemplate={handleCreatePersonaFromTemplate}
         onEditPersona={handleEditPersona}
-        onDuplicatePersona={handleDuplicatePersona}
+        onRequestClonePersona={handleRequestClonePersona}
         onDeletePersona={handleDeletePersona}
         onTogglePinPersona={handleTogglePinPersona}
         onToggleLockPersona={handleToggleLockPersona}
@@ -8100,11 +8101,18 @@ export default function App() {
             onSaveCustomTemplate={handleSaveCustomTemplate}
             onDeleteCustomTemplate={handleDeleteCustomTemplate}
             onExportMarkdown={handleExportPersonaMarkdown}
-            onClonePersona={handleClonePersona}
+            onRequestClonePersona={handleRequestClonePersona}
             onNotifyToast={showToast}
           />
         </Suspense>
       )}
+
+      <ClonePersonaModal
+        persona={cloneTargetPersona}
+        existingPersonaNames={personaStore.personas.map((p) => p.name)}
+        onConfirm={handleClonePersona}
+        onClose={() => setCloneTargetPersona(null)}
+      />
 
       <GroupOrganizerModal
         isOpen={groupOrganizerState.open}

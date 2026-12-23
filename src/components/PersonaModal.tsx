@@ -70,7 +70,6 @@ import {
 } from '../utils/personaAvatar';
 import type { PersonaAvatarIconId } from '../utils/personaAvatar';
 import {
-  buildUniqueCloneName,
   DEFAULT_PERSONA_THINKING_LEVEL,
   MAX_PERSONA_GROUP_CHARS,
   MAX_PERSONA_NOTE_CHARS,
@@ -166,7 +165,7 @@ interface PersonaModalProps {
   ) => Promise<CustomPersonaTemplate>;
   onDeleteCustomTemplate?: (templateId: string) => Promise<void>;
   onExportMarkdown?: (persona: Persona) => Promise<void>;
-  onClonePersona?: (persona: Persona, options: { copyMemory: boolean }) => Promise<void>;
+  onRequestClonePersona?: (persona: Persona) => void;
   onNotifyToast?: (message: string) => void;
 }
 
@@ -283,7 +282,7 @@ export function PersonaModal({
   onSaveCustomTemplate,
   onDeleteCustomTemplate,
   onExportMarkdown,
-  onClonePersona,
+  onRequestClonePersona,
   onNotifyToast,
 }: PersonaModalProps) {
   const [activeTab, setActiveTab] = useState<ModalTab>('custom');
@@ -341,10 +340,6 @@ export function PersonaModal({
     () => new Set()
   );
   const [isExportingMarkdown, setIsExportingMarkdown] = useState(false);
-  const [clonePanelOpen, setClonePanelOpen] = useState(false);
-  const [cloneCopyMemory, setCloneCopyMemory] = useState(true);
-  const [isCloning, setIsCloning] = useState(false);
-  const [cloneError, setCloneError] = useState<string | null>(null);
   const [footerMoreMenuOpen, setFooterMoreMenuOpen] = useState(false);
   const [isCompactFooter, setIsCompactFooter] = useState<boolean>(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
@@ -582,10 +577,6 @@ export function PersonaModal({
     setConfirmDeleteTemplateId(null);
     setDeletingTemplateId(null);
     setIsExportingMarkdown(false);
-    setClonePanelOpen(false);
-    setCloneCopyMemory(true);
-    setIsCloning(false);
-    setCloneError(null);
     stopVoicePreview();
 
     if (editingPersona) {
@@ -737,10 +728,10 @@ export function PersonaModal({
   }, []);
 
   useEffect(() => {
-    if (!isCompactFooter || !isOpen || clonePanelOpen || saveTemplateOpen) {
+    if (!isCompactFooter || !isOpen || saveTemplateOpen) {
       setFooterMoreMenuOpen(false);
     }
-  }, [clonePanelOpen, isCompactFooter, isOpen, saveTemplateOpen]);
+  }, [isCompactFooter, isOpen, saveTemplateOpen]);
 
   useEffect(() => {
     if (!footerMoreMenuOpen) return;
@@ -766,13 +757,6 @@ export function PersonaModal({
           setFooterMoreMenuOpen(false);
           return;
         }
-        if (clonePanelOpen) {
-          if (!isCloning) {
-            setClonePanelOpen(false);
-            setCloneError(null);
-          }
-          return;
-        }
         if (saveTemplateOpen) {
           setSaveTemplateOpen(false);
           setTemplateError(null);
@@ -792,7 +776,7 @@ export function PersonaModal({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeCallInfo?.personaId, clonePanelOpen, editingPersona, editingTemplate, footerMoreMenuOpen, isCloning, isOpen, onClose, onPreviewVoiceFx, saveTemplateOpen]);
+  }, [activeCallInfo?.personaId, editingPersona, editingTemplate, footerMoreMenuOpen, isOpen, onClose, onPreviewVoiceFx, saveTemplateOpen]);
 
   if (!isOpen) return null;
 
@@ -1582,8 +1566,6 @@ export function PersonaModal({
   };
 
   const handleOpenSaveAsTemplate = () => {
-    setClonePanelOpen(false);
-    setCloneError(null);
     setTemplateError(null);
     setTemplateTitle((prev) => prev.trim() || name.trim() || editingPersona?.name || '');
     setTemplateTagline('');
@@ -1667,21 +1649,6 @@ export function PersonaModal({
       await onExportMarkdown(editingPersona);
     } finally {
       setIsExportingMarkdown(false);
-    }
-  };
-
-  const handleConfirmCloneClick = async () => {
-    if (!editingPersona || !onClonePersona || isCloning) return;
-    setIsCloning(true);
-    setCloneError(null);
-    try {
-      await onClonePersona(editingPersona, { copyMemory: cloneCopyMemory });
-    } catch (err) {
-      setCloneError(
-        err instanceof Error ? err.message : 'Could not clone persona right now.'
-      );
-    } finally {
-      setIsCloning(false);
     }
   };
 
@@ -3467,75 +3434,10 @@ export function PersonaModal({
               </div>
             )}
 
-            {/* Inline "Clone Persona" Confirm / Options Row */}
-            {editingPersona && !isEditingCustomTemplate && clonePanelOpen && onClonePersona && (
-              <div
-                data-testid="clone-persona-panel"
-                className="border-t border-[#32364C] bg-[#161824] px-5 py-3 sm:px-6"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2.5">
-                  <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2">
-                    <span className="truncate text-xs text-[#DBDEE1]">
-                      Clone as{' '}
-                      <span className="font-semibold text-white">
-                        {buildUniqueCloneName(editingPersona.name, existingPersonaNames)}
-                      </span>
-                      <span className="text-[#80848E]"> · empty chat</span>
-                    </span>
-                    <label className="inline-flex cursor-pointer select-none items-center gap-2 text-xs text-[#DBDEE1]">
-                      <input
-                        type="checkbox"
-                        checked={cloneCopyMemory}
-                        onChange={(e) => setCloneCopyMemory(e.target.checked)}
-                        disabled={isCloning}
-                        data-testid="clone-copy-memory-checkbox"
-                        className="h-3.5 w-3.5 rounded border-[#3A3D45] bg-canvas accent-[#5865F2] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
-                      />
-                      <span>Copy memory</span>
-                    </label>
-                  </div>
-
-                  <div className="flex shrink-0 items-center justify-end gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setClonePanelOpen(false);
-                        setCloneError(null);
-                      }}
-                      disabled={isCloning}
-                      className="h-8 rounded-lg px-2.5 text-xs font-medium text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-white disabled:opacity-50"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleConfirmCloneClick()}
-                      disabled={isCloning}
-                      data-testid="confirm-clone-persona-button"
-                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#5865F2] px-3 text-xs font-semibold text-white transition-colors hover:bg-[#4752C4] disabled:opacity-50 whitespace-nowrap"
-                    >
-                      {isCloning ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                      )}
-                      <span>{isCloning ? 'Cloning...' : 'Create Clone'}</span>
-                    </button>
-                  </div>
-                </div>
-                {cloneError && (
-                  <p role="alert" className="mt-2 flex items-start gap-1.5 text-xs text-[#F2797D]">
-                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span>{cloneError}</span>
-                  </p>
-                )}
-              </div>
-            )}
-
             {(() => {
               const showSaveTemplateAction = !isEditingCustomTemplate && Boolean(onSaveCustomTemplate);
               const showExportAction = Boolean(editingPersona && !isEditingCustomTemplate && onExportMarkdown);
-              const showCloneAction = Boolean(editingPersona && !isEditingCustomTemplate && onClonePersona);
+              const showCloneAction = Boolean(editingPersona && !isEditingCustomTemplate && onRequestClonePersona);
               const showLockAction = Boolean(editingPersona && !isEditingCustomTemplate && onToggleLockPersona);
               const hasAnySecondaryAction =
                 showSaveTemplateAction || showExportAction || showCloneAction || showLockAction;
@@ -3551,18 +3453,11 @@ export function PersonaModal({
 
               const handleTriggerClone = () => {
                 setFooterMoreMenuOpen(false);
-                if (clonePanelOpen) {
-                  if (!isCloning) {
-                    setClonePanelOpen(false);
-                    setCloneError(null);
-                  }
-                } else {
-                  setSaveTemplateOpen(false);
-                  setTemplateError(null);
-                  setCloneError(null);
-                  setCloneCopyMemory(true);
-                  setClonePanelOpen(true);
+                if (!editingPersona || !onRequestClonePersona) return;
+                if (activeCallInfo?.personaId === editingPersona.id) {
+                  onPreviewVoiceFx?.(editingPersona.id, null);
                 }
+                onRequestClonePersona(editingPersona);
               };
 
               return (
@@ -3645,18 +3540,12 @@ export function PersonaModal({
                                   type="button"
                                   role="menuitem"
                                   onClick={handleTriggerClone}
-                                  disabled={isCloning}
                                   data-testid="persona-clone-button"
-                                  aria-expanded={clonePanelOpen}
                                   aria-label={`Clone ${editingPersona.name}`}
-                                  className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-55 ${
-                                    clonePanelOpen
-                                      ? 'bg-[#5865F2]/20 text-[#E0E4FF]'
-                                      : 'text-[#DBDEE1] hover:bg-white/[0.07] hover:text-white'
-                                  }`}
+                                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-[#DBDEE1] transition-colors hover:bg-white/[0.07] hover:text-white"
                                 >
                                   <Copy className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
-                                  <span>Clone</span>
+                                  <span>Clone...</span>
                                 </button>
                               )}
 
@@ -3734,16 +3623,10 @@ export function PersonaModal({
                           <button
                             type="button"
                             onClick={handleTriggerClone}
-                            disabled={isCloning}
                             data-testid="persona-clone-button"
-                            aria-expanded={clonePanelOpen}
                             aria-label={`Clone ${editingPersona.name}`}
-                            title={`Clone ${editingPersona.name} to safely test prompt, voice, or Duplex tweaks`}
-                            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] disabled:cursor-not-allowed disabled:opacity-55 whitespace-nowrap ${
-                              clonePanelOpen
-                                ? 'border-[#5865F2]/60 bg-[#5865F2]/20 text-[#E0E4FF]'
-                                : 'border-hairline bg-elevated text-[#DBDEE1] hover:border-[#5865F2]/45 hover:bg-elevated-2 hover:text-white'
-                            }`}
+                            title={`Clone ${editingPersona.name} (choose Config + Memory or Config Only)`}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-elevated px-3 py-2 text-xs font-medium text-[#DBDEE1] transition-colors hover:border-[#5865F2]/45 hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
                           >
                             <Copy className="h-3.5 w-3.5 text-[#9BA6FA]" aria-hidden="true" />
                             <span>Clone</span>
@@ -3798,7 +3681,7 @@ export function PersonaModal({
                     </button>
                     <button
                       type="submit"
-                      disabled={isSavingTemplate || isCloning}
+                      disabled={isSavingTemplate}
                       className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#5865F2] px-3.5 text-sm font-medium text-white transition-colors hover:bg-[#4752C4] disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:h-auto sm:px-4 sm:py-2"
                     >
                       {isSavingTemplate && (

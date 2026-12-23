@@ -56,7 +56,7 @@ import {
   INITIAL_CAPTION_ACTION_STATE,
   isCaptionActionsRevealed,
   isDividerEntry,
-  requestCaptionDeleteConfirm,
+  resolveCaptionDeleteClick,
   resolveCaptionTimestamp,
   shouldPauseAutoScrollOnScroll,
   shouldResumeAutoScrollOnScroll,
@@ -1589,9 +1589,23 @@ export const LiveCaptions = memo(function LiveCaptions({
     []
   );
 
-  const handleRequestDeleteCaption = useCallback((captionId: string) => {
-    setCaptionActionState((prev) => requestCaptionDeleteConfirm(prev, captionId));
-  }, []);
+  const handleRequestDeleteCaption = useCallback(
+    (
+      captionId: string,
+      options: { shiftKey?: boolean; canInstantDelete?: boolean } = {}
+    ) => {
+      const result = resolveCaptionDeleteClick(
+        captionActionStateRef.current,
+        captionId,
+        options
+      );
+      setCaptionActionState(result.nextState);
+      if (result.shouldDelete) {
+        onDeleteCaption(captionId);
+      }
+    },
+    [onDeleteCaption]
+  );
 
   const handleConfirmDeleteCaption = useCallback(
     (captionId: string) => {
@@ -3727,11 +3741,14 @@ export const LiveCaptions = memo(function LiveCaptions({
                             type="button"
                             onClick={(event) => {
                               event.stopPropagation();
-                              handleRequestDeleteCaption(entry.id);
+                              handleRequestDeleteCaption(entry.id, {
+                                shiftKey: event.shiftKey,
+                                canInstantDelete: hasDeleteAction && entry.isFinal !== false,
+                              });
                             }}
                             data-testid={`delete-caption-${entry.id}`}
                             aria-label={`Delete caption from ${speakerLabel}: ${entry.text.slice(0, 40)}`}
-                            title="Delete this caption line from saved memory"
+                            title="Delete message (hold Shift to skip confirm)"
                             className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-all hover:bg-[#2E1A1C] hover:text-[#F2797D] focus-visible:pointer-events-auto focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
                               isActionsRevealed
                                 ? 'pointer-events-auto text-[#8B909A] opacity-100'
