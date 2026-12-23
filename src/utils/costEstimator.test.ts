@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { extractGeminiUsageMetadata } from '../server/memoryEngine.ts';
 import {
+  aggregateTokenEventsByModel,
   calculateFlashLiteCost,
   ESTIMATED_PAID_VALUE_BADGE,
   estimateDuplex1Cost,
@@ -189,4 +190,60 @@ test('formatUsd and formatCompactTokens format exact sub-cent costs, dollars, an
   assert.equal(formatCompactTokens(12_450), '12.5K');
   assert.equal(formatCompactTokens(450_000), '450K');
   assert.equal(formatCompactTokens(1_250_000), '1.25M');
+});
+
+test('aggregateTokenEventsByModel bills each (model, operation) at exact reference rates and zero-prices Ollama', () => {
+  const result = aggregateTokenEventsByModel([
+    // 1M in + 1M out on gemini-4-hydrogen ($0.50 + $3.00 = $3.50)
+    {
+      model: 'gemini-4-hydrogen',
+      operation: 'text_chat',
+      runs: 10,
+      inputTokens: 1_000_000,
+      outputTokens: 1_000_000,
+      totalTokens: 2_000_000,
+    },
+    // 1M in + 1M out on gemini-3.1-flash-lite ($0.10 + $0.40 = $0.50)
+    {
+      model: 'gemini-3.1-flash-lite',
+      operation: 'text_chat',
+      runs: 20,
+      inputTokens: 1_000_000,
+      outputTokens: 1_000_000,
+      totalTokens: 2_000_000,
+    },
+    // 200k in + 40k out on gemini-3.5-flash-lite memory ($0.06 + $0.10 = $0.16)
+    {
+      model: 'gemini-3.5-flash-lite',
+      operation: 'memory_auto',
+      runs: 5,
+      inputTokens: 200_000,
+      outputTokens: 40_000,
+      totalTokens: 240_000,
+    },
+    // Local Ollama fallback is always $0
+    {
+      model: 'qwen3.5:9b',
+      operation: 'text_chat',
+      runs: 3,
+      inputTokens: 50_000,
+      outputTokens: 10_000,
+      totalTokens: 60_000,
+    },
+  ]);
+
+  assert.equal(result.byModel.length, 4);
+  assert.equal(result.totalCostUsd, 4.16);
+  const ollamaRow = result.byModel.find((r) => r.model === 'qwen3.5:9b');
+  assert.equal(ollamaRow?.costUsd, 0);
+
+  // estimatePaidApiCost respects textModelCostOverride when provided
+  const overridden = estimatePaidApiCost({
+    timeframe: 'today',
+    flashLiteInputTokens: 2_250_000,
+    flashLiteOutputTokens: 2_050_000,
+    textModelCostOverride: result.totalCostUsd,
+  });
+  assert.equal(overridden.flashLiteCost, 4.16);
+  assert.equal(overridden.totalEstimatedCost, 4.16);
 });

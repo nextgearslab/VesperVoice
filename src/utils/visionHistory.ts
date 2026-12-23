@@ -410,3 +410,151 @@ export function getVisionFrameContextTooltip(state: VisionFrameContextState): st
   if (state === 'likely_trimmed') return VISION_CONTEXT_TOOLTIP_LIKELY_TRIMMED;
   return null;
 }
+
+export interface VisionFrameActionTarget {
+  frameNumber: number;
+  dataUrl: string;
+  width: number;
+  height: number;
+}
+
+export interface StagedVisionFrameImage {
+  thumbnailDataUrl: string;
+  fullDataUrl: string;
+  width: number;
+  height: number;
+}
+
+/**
+ * Generates a clean download filename for a captured RAM vision frame.
+ */
+export function buildVisionFrameFilename(frameNumber: number): string {
+  const safeNumber =
+    typeof frameNumber === 'number' && Number.isFinite(frameNumber) && frameNumber >= 0
+      ? Math.floor(frameNumber)
+      : 0;
+  return `vesper-frame-${safeNumber}.jpg`;
+}
+
+/**
+ * Converts a RAM-cached vision frame directly into a composer staged image object
+ * without re-encoding or persisting to Postgres.
+ */
+export function buildStagedImageFromVisionFrame(
+  frame: VisionFrameActionTarget | null | undefined
+): StagedVisionFrameImage | null {
+  if (!frame || typeof frame.dataUrl !== 'string') return null;
+  const trimmedUrl = frame.dataUrl.trim();
+  if (!/^data:image\/(?:jpeg|jpg|png|webp|gif);base64,/i.test(trimmedUrl)) {
+    return null;
+  }
+  const width =
+    typeof frame.width === 'number' && Number.isFinite(frame.width) && frame.width > 0
+      ? Math.round(frame.width)
+      : 0;
+  const height =
+    typeof frame.height === 'number' && Number.isFinite(frame.height) && frame.height > 0
+      ? Math.round(frame.height)
+      : 0;
+  if (width <= 0 || height <= 0) return null;
+  return {
+    thumbnailDataUrl: trimmedUrl,
+    fullDataUrl: trimmedUrl,
+    width,
+    height,
+  };
+}
+
+/**
+ * Triggers a direct client-side download of a JPEG vision frame data URL.
+ */
+export function saveVisionFrameToFile(
+  frame: Pick<VisionFrameActionTarget, 'frameNumber' | 'dataUrl'>
+): boolean {
+  if (typeof document === 'undefined' || !frame.dataUrl) return false;
+  try {
+    const link = document.createElement('a');
+    link.href = frame.dataUrl;
+    link.download = buildVisionFrameFilename(frame.frameNumber);
+    link.rel = 'noopener';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Decodes an image data URL onto an offscreen canvas and encodes it as a PNG Blob
+ * (required by Chromium/Safari `ClipboardItem` image writes).
+ */
+export async function dataUrlToPngBlob(dataUrl: string): Promise<Blob> {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') {
+    throw new Error('Clipboard image conversion is unavailable in this environment.');
+  }
+
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error('Could not decode vision frame image.'));
+    el.src = dataUrl;
+  });
+
+  const width = img.naturalWidth || img.width;
+  const height = img.naturalHeight || img.height;
+  if (!width || !height) {
+    throw new Error('Vision frame has invalid dimensions.');
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Could not initialize canvas context.');
+  }
+  ctx.drawImage(img, 0, 0, width, height);
+
+  const blob = await new Promise<Blob | null>((resolve) => {
+    canvas.toBlob((next) => resolve(next), 'image/png');
+  });
+  if (!blob) {
+    throw new Error('Could not encode PNG image for clipboard.');
+  }
+  return blob;
+}
+
+/**
+ * Copies a JPEG vision frame data URL to the system clipboard as `image/png`.
+ */
+export async function copyVisionFrameAsPng(
+  dataUrl: string
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (
+    typeof navigator === 'undefined' ||
+    !navigator.clipboard ||
+    typeof navigator.clipboard.write !== 'function' ||
+    typeof ClipboardItem === 'undefined'
+  ) {
+    return {
+      ok: false,
+      error: 'Image clipboard copy is not supported in this browser.',
+    };
+  }
+
+  try {
+    const blob = await dataUrlToPngBlob(dataUrl);
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : 'Could not copy image to clipboard.',
+    };
+  }
+}

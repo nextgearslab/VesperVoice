@@ -1,9 +1,13 @@
 import {
   Camera,
+  Check,
   ChevronLeft,
   ChevronRight,
+  Copy,
+  Download,
   Eye,
   Monitor,
+  Paperclip,
   Trash2,
   X,
   ZoomIn,
@@ -27,15 +31,17 @@ import type { VisionPanOffset } from '../utils/imageFrame';
 import {
   classifyVisionFrameContextState,
   computeHorizontalWheelScrollDelta,
+  copyVisionFrameAsPng,
   countVisionHistoryContextStates,
   formatVisionFrameMeta,
   formatVisionFrameTime,
   getVisionFrameContextTooltip,
   MAX_VISION_HISTORY,
   resolveSelectedVisionFrame,
+  saveVisionFrameToFile,
   stepVisionFrameScrub,
 } from '../utils/visionHistory';
-import type { VisionHistoryFrame } from '../utils/visionHistory';
+import type { VisionFrameActionTarget, VisionHistoryFrame } from '../utils/visionHistory';
 
 interface VisionTimelineDialogProps {
   isOpen: boolean;
@@ -44,6 +50,8 @@ interface VisionTimelineDialogProps {
   isCallActive?: boolean;
   sessionStartedAtMs?: number | null;
   lastCompressionAtMs?: number | null;
+  onAttachFrame?: (frame: VisionFrameActionTarget) => void;
+  onNotifyToast?: (message: string) => void;
   onClearHistory: () => void;
   onClose: () => void;
 }
@@ -62,10 +70,15 @@ export function VisionTimelineDialog({
   isCallActive = false,
   sessionStartedAtMs = null,
   lastCompressionAtMs = null,
+  onAttachFrame,
+  onNotifyToast,
   onClearHistory,
   onClose,
 }: VisionTimelineDialogProps) {
   const [selectedFrameId, setSelectedFrameId] = useState<string | null>(null);
+  const [filterInContextOnly, setFilterInContextOnly] = useState(false);
+  const [copiedFrameId, setCopiedFrameId] = useState<string | null>(null);
+  const [copyingFrame, setCopyingFrame] = useState(false);
   const [zoom, setZoom] = useState<number>(VISION_ZOOM_MIN);
   const [pan, setPan] = useState<VisionPanOffset>({ x: 0, y: 0 });
   const [isInteracting, setIsInteracting] = useState(false);
@@ -75,6 +88,7 @@ export function VisionTimelineDialog({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const filmstripRef = useRef<HTMLDivElement | null>(null);
   const prevOpenRef = useRef(false);
+  const copyFeedbackTimerRef = useRef<number | null>(null);
 
   const zoomRef = useRef<number>(zoom);
   zoomRef.current = zoom;
@@ -90,11 +104,41 @@ export function VisionTimelineDialog({
   const pinchOriginRef = useRef<{ initialDistance: number; baseZoom: number } | null>(null);
   const backdropPressedOutsideRef = useRef(false);
 
-  const resolved = resolveSelectedVisionFrame(frames, selectedFrameId);
+  const contextOptions = {
+    isCallActive,
+    sessionStartedAtMs,
+    lastCompressionAtMs,
+  };
+  const contextCounts = countVisionHistoryContextStates(frames, contextOptions);
+  const nonActiveCount = contextCounts.likelyTrimmed + contextCounts.priorCall;
+  const hasMixedContextStates = contextCounts.inContext > 0 && nonActiveCount > 0;
+  const effectiveFilterInContextOnly = filterInContextOnly && hasMixedContextStates;
+  const visibleFrames = effectiveFilterInContextOnly
+    ? frames.filter(
+        (frame) => classifyVisionFrameContextState(frame.timestamp, contextOptions) === 'in_context'
+      )
+    : frames;
+
+  const resolved = resolveSelectedVisionFrame(visibleFrames, selectedFrameId);
   const activeFrame = resolved.frame;
   const activeFrameId = activeFrame?.id ?? null;
   const activeIndex = resolved.index;
-  const hasFrames = frames.length > 0;
+  const hasFrames = visibleFrames.length > 0;
+
+  useEffect(() => {
+    return () => {
+      if (copyFeedbackTimerRef.current !== null) {
+        window.clearTimeout(copyFeedbackTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Auto-reset filter back to All if no in-context frames remain
+  useEffect(() => {
+    if (filterInContextOnly && contextCounts.inContext === 0) {
+      setFilterInContextOnly(false);
+    }
+  }, [contextCounts.inContext, filterInContextOnly]);
 
   const getStageDimensions = useCallback(() => {
     const el = stageRef.current;
@@ -136,6 +180,8 @@ export function VisionTimelineDialog({
     const wasOpen = prevOpenRef.current;
     prevOpenRef.current = isOpen;
     if (isOpen && !wasOpen) {
+      setFilterInContextOnly(false);
+      setCopiedFrameId(null);
       setSelectedFrameId(frames.length > 0 ? frames[frames.length - 1].id : null);
       resetZoomToFit();
     }
@@ -234,9 +280,9 @@ export function VisionTimelineDialog({
 
   const scrubFrame = useCallback(
     (direction: 'prev' | 'next') => {
-      if (frames.length === 0) return;
+      if (visibleFrames.length === 0) return;
       const nextId = stepVisionFrameScrub({
-        frames,
+        frames: visibleFrames,
         selectedFrameId: activeFrame?.id ?? null,
         direction,
         allowReturnToLive: false,
@@ -247,8 +293,49 @@ export function VisionTimelineDialog({
         setPan((prev) => clampVisionPan(prev, zoomRef.current, dims));
       }
     },
-    [activeFrame?.id, frames, getStageDimensions]
+    [activeFrame?.id, getStageDimensions, visibleFrames]
   );
+
+  const handleCopyActiveFrame = useCallback(async () => {
+    if (!activeFrame || copyingFrame) return;
+    setCopyingFrame(true);
+    const result = await copyVisionFrameAsPng(activeFrame.dataUrl);
+    setCopyingFrame(false);
+    if (result.ok) {
+      setCopiedFrameId(activeFrame.id);
+      if (copyFeedbackTimerRef.current !== null) {
+        window.clearTimeout(copyFeedbackTimerRef.current);
+      }
+      copyFeedbackTimerRef.current = window.setTimeout(() => {
+        copyFeedbackTimerRef.current = null;
+        setCopiedFrameId(null);
+      }, 1600);
+      onNotifyToast?.(`Copied frame #${activeFrame.frameNumber} to clipboard`);
+    } else {
+      onNotifyToast?.(result.error);
+    }
+  }, [activeFrame, copyingFrame, onNotifyToast]);
+
+  const handleSaveActiveFrame = useCallback(() => {
+    if (!activeFrame) return;
+    const saved = saveVisionFrameToFile(activeFrame);
+    if (saved) {
+      onNotifyToast?.(`Saved vesper-frame-${activeFrame.frameNumber}.jpg`);
+    } else {
+      onNotifyToast?.('Could not save vision frame.');
+    }
+  }, [activeFrame, onNotifyToast]);
+
+  const handleAttachActiveFrame = useCallback(() => {
+    if (!activeFrame || !onAttachFrame) return;
+    onAttachFrame({
+      frameNumber: activeFrame.frameNumber,
+      dataUrl: activeFrame.dataUrl,
+      width: activeFrame.width,
+      height: activeFrame.height,
+    });
+    requestClose();
+  }, [activeFrame, onAttachFrame, requestClose]);
 
   const handleStagePointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 && event.pointerType === 'mouse') return;
@@ -388,14 +475,7 @@ export function VisionTimelineDialog({
 
   const isAtFit = zoom <= VISION_ZOOM_MIN && pan.x === 0 && pan.y === 0;
   const canStepPrev = activeIndex > 0;
-  const canStepNext = activeIndex >= 0 && activeIndex < frames.length - 1;
-  const contextOptions = {
-    isCallActive,
-    sessionStartedAtMs,
-    lastCompressionAtMs,
-  };
-  const contextCounts = countVisionHistoryContextStates(frames, contextOptions);
-  const nonActiveCount = contextCounts.likelyTrimmed + contextCounts.priorCall;
+  const canStepNext = activeIndex >= 0 && activeIndex < visibleFrames.length - 1;
   const contextSummaryText =
     nonActiveCount === 0
       ? null
@@ -406,6 +486,7 @@ export function VisionTimelineDialog({
     ? classifyVisionFrameContextState(activeFrame.timestamp, contextOptions)
     : 'in_context';
   const activeFrameContextTooltip = getVisionFrameContextTooltip(activeFrameContextState);
+  const isCopiedCurrent = Boolean(activeFrame && copiedFrameId === activeFrame.id);
   const dialogExtraProps = { closedby: 'any' } as Record<string, string>;
 
   return (
@@ -415,6 +496,8 @@ export function VisionTimelineDialog({
       aria-labelledby={modalTitleId}
       data-testid="vision-timeline-dialog"
       onClose={() => {
+        setFilterInContextOnly(false);
+        setCopiedFrameId(null);
         setIsInteracting(false);
         activePointersRef.current.clear();
         dragOriginRef.current = null;
@@ -440,20 +523,43 @@ export function VisionTimelineDialog({
                     What It Saw · {personaName}
                   </h1>
                   <span className="shrink-0 rounded-full border border-hairline bg-canvas px-2 py-0.5 font-mono text-[10px] tabular-nums text-[#B5BAC1]">
-                    {activeIndex + 1} / {frames.length}
+                    {activeIndex + 1} / {visibleFrames.length}
                   </span>
-                  {contextSummaryText && (
-                    <span
-                      data-testid="vision-timeline-context-summary"
-                      title={`${contextCounts.inContext} in active context · ${contextCounts.likelyTrimmed} likely trimmed by 14k→8k compression · ${contextCounts.priorCall} from prior call`}
-                      className={`shrink-0 rounded-full border px-2 py-0.5 font-mono text-[10px] tabular-nums whitespace-nowrap ${
-                        contextCounts.inContext === 0 && contextCounts.priorCall > 0
-                          ? 'border-hairline bg-elevated text-[#B5BAC1]'
-                          : 'border-[#F0B232]/35 bg-[#2A2213]/85 text-[#FFD88A]'
+                  {hasMixedContextStates ? (
+                    <button
+                      type="button"
+                      onClick={() => setFilterInContextOnly((prev) => !prev)}
+                      aria-pressed={effectiveFilterInContextOnly}
+                      data-testid="vision-timeline-context-filter"
+                      title={
+                        effectiveFilterInContextOnly
+                          ? 'Showing only frames in active AI context — click to show all frames'
+                          : 'Click to filter to frames still in active AI context only'
+                      }
+                      className={`shrink-0 rounded-full border px-2 py-0.5 font-mono text-[10px] tabular-nums transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
+                        effectiveFilterInContextOnly
+                          ? 'border-[#23A55A]/55 bg-[#14261B] text-[#7BF2A4] hover:bg-[#1B3324]'
+                          : 'border-[#F0B232]/35 bg-[#2A2213]/85 text-[#FFD88A] hover:border-[#F0B232]/60 hover:bg-[#332916]'
                       }`}
                     >
-                      {contextSummaryText}
-                    </span>
+                      {effectiveFilterInContextOnly
+                        ? `In context only (${contextCounts.inContext})`
+                        : `All (${frames.length}) · ${nonActiveCount} trimmed`}
+                    </button>
+                  ) : (
+                    contextSummaryText && (
+                      <span
+                        data-testid="vision-timeline-context-summary"
+                        title={`${contextCounts.inContext} in active context · ${contextCounts.likelyTrimmed} likely trimmed by 14k→8k compression · ${contextCounts.priorCall} from prior call`}
+                        className={`shrink-0 rounded-full border px-2 py-0.5 font-mono text-[10px] tabular-nums whitespace-nowrap ${
+                          contextCounts.inContext === 0 && contextCounts.priorCall > 0
+                            ? 'border-hairline bg-elevated text-[#B5BAC1]'
+                            : 'border-[#F0B232]/35 bg-[#2A2213]/85 text-[#FFD88A]'
+                        }`}
+                      >
+                        {contextSummaryText}
+                      </span>
+                    )
                   )}
                 </div>
                 <p className="hidden truncate text-[11px] text-[#80848E] sm:block">
@@ -463,6 +569,49 @@ export function VisionTimelineDialog({
             </div>
 
             <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void handleCopyActiveFrame()}
+                disabled={copyingFrame}
+                data-testid="vision-timeline-copy"
+                aria-label="Copy frame image to clipboard"
+                title="Copy frame as PNG"
+                className="inline-flex h-8 w-8 items-center justify-center gap-1.5 rounded-lg border border-hairline bg-elevated text-xs font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap sm:w-auto sm:px-2.5"
+              >
+                {isCopiedCurrent ? (
+                  <Check className="h-3.5 w-3.5 text-[#57F287]" aria-hidden="true" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span className="hidden sm:inline">{isCopiedCurrent ? 'Copied' : 'Copy'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleSaveActiveFrame}
+                data-testid="vision-timeline-save"
+                aria-label={`Save frame #${activeFrame.frameNumber} as JPEG`}
+                title={`Download vesper-frame-${activeFrame.frameNumber}.jpg`}
+                className="inline-flex h-8 w-8 items-center justify-center gap-1.5 rounded-lg border border-hairline bg-elevated text-xs font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap sm:w-auto sm:px-2.5"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Save</span>
+              </button>
+
+              {onAttachFrame && (
+                <button
+                  type="button"
+                  onClick={handleAttachActiveFrame}
+                  data-testid="vision-timeline-attach"
+                  aria-label="Attach frame to message composer"
+                  title="Attach frame to composer (stays in memory until sent)"
+                  className="inline-flex h-8 w-8 items-center justify-center gap-1.5 rounded-lg border border-[#5865F2]/45 bg-[#5865F2]/15 text-xs font-medium text-[#D8DCFF] transition-colors hover:bg-[#5865F2]/25 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap sm:w-auto sm:px-2.5"
+                >
+                  <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">Attach</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => {
@@ -475,7 +624,7 @@ export function VisionTimelineDialog({
                 className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#DA373C]/45 bg-[#2E1A1C] px-2.5 text-xs font-medium text-[#F8D0D2] transition-colors hover:bg-[#3A2023] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#DA373C] whitespace-nowrap"
               >
                 <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Clear</span>
+                <span className="hidden sm:inline">Clear</span>
               </button>
 
               <button
@@ -527,7 +676,7 @@ export function VisionTimelineDialog({
               />
             </div>
 
-            {frames.length > 1 && (
+            {visibleFrames.length > 1 && (
               <>
                 <button
                   type="button"
@@ -568,7 +717,7 @@ export function VisionTimelineDialog({
             aria-label="Captured vision frames"
             className="flex shrink-0 select-none items-center gap-2 overflow-x-auto border-t border-hairline bg-[#111216] px-3.5 py-2.5 sm:px-5"
           >
-            {frames.map((frame) => {
+            {visibleFrames.map((frame) => {
               const isSelected = frame.id === activeFrame.id;
               const frameCtxState = classifyVisionFrameContextState(
                 frame.timestamp,
@@ -596,16 +745,21 @@ export function VisionTimelineDialog({
                     isSelected
                       ? 'border-[#5865F2] ring-2 ring-[#5865F2]/55'
                       : isMutedState
-                        ? 'border-white/10 opacity-55 hover:border-white/25 hover:opacity-100'
-                        : 'border-white/10 opacity-75 hover:border-white/25 hover:opacity-100'
+                        ? 'border-white/10 opacity-55 hover:border-white/25 hover:opacity-95'
+                        : 'border-white/10 opacity-80 hover:border-white/25 hover:opacity-100'
                   }`}
                 >
                   <img
                     src={frame.dataUrl}
                     alt={`Frame #${frame.frameNumber}`}
-                    className="h-full w-full object-cover"
+                    className={`h-full w-full object-cover ${isMutedState ? 'grayscale-[0.45]' : ''}`}
                     loading="lazy"
                   />
+                  {isMutedState && (
+                    <span className="pointer-events-none absolute top-1 left-1 rounded bg-black/75 px-1 py-0.5 font-sans text-[8px] font-semibold leading-none text-[#FFD88A]">
+                      {frameCtxState === 'prior_call' ? 'Prior' : 'Trimmed'}
+                    </span>
+                  )}
                   <span className="pointer-events-none absolute top-1 right-1 inline-flex h-4 w-4 items-center justify-center rounded bg-black/70 text-[#DBDEE1]">
                     {frame.source === 'camera' ? (
                       <Camera className="h-2.5 w-2.5" aria-hidden="true" />
@@ -638,13 +792,23 @@ export function VisionTimelineDialog({
                 )}
                 <span className="truncate">{formatVisionFrameMeta(activeFrame)}</span>
               </div>
+              {activeFrameContextState === 'in_context' && (
+                <span
+                  data-testid="vision-timeline-context-badge"
+                  title="Still inside active live context"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#23A55A]/40 bg-[#14261B]/90 px-1.5 py-0.5 text-[10px] font-medium text-[#7BF2A4] whitespace-nowrap"
+                >
+                  <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[#57F287]" />
+                  <span>In AI context</span>
+                </span>
+              )}
               {activeFrameContextState === 'prior_call' && (
                 <span
                   data-testid="vision-timeline-context-badge"
                   title={activeFrameContextTooltip ?? undefined}
                   className="inline-flex shrink-0 items-center rounded-md border border-hairline/90 bg-elevated px-1.5 py-0.5 text-[10px] font-medium text-[#B5BAC1] whitespace-nowrap"
                 >
-                  Prior call
+                  Prior call · AI can&apos;t see
                 </span>
               )}
               {activeFrameContextState === 'likely_trimmed' && (
@@ -653,7 +817,7 @@ export function VisionTimelineDialog({
                   title={activeFrameContextTooltip ?? undefined}
                   className="inline-flex shrink-0 items-center rounded-md border border-[#F0B232]/45 bg-[#2A2213]/95 px-1.5 py-0.5 text-[10px] font-medium text-[#FFD88A] whitespace-nowrap"
                 >
-                  ~ Likely trimmed
+                  Trimmed · AI can&apos;t see
                 </span>
               )}
               <span className="hidden text-[11px] text-[#6D717A] lg:inline">

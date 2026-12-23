@@ -43,7 +43,12 @@ import {
   parsePaginationCursorTimestamp,
 } from '../utils/captions.ts';
 import type { CaptionEntry, CaptionInputMode, CaptionSpeaker } from '../utils/captions.ts';
-import { estimatePaidApiCost } from '../utils/costEstimator.ts';
+import { AI_VOLUME_DEFAULT, clampAiVolume } from '../utils/settingsStorage.ts';
+import type { TurnMetricsEngine } from '../utils/turnMetrics.ts';
+import {
+  aggregateTokenEventsByModel,
+  estimatePaidApiCost,
+} from '../utils/costEstimator.ts';
 import type { CallSummaryEntry, MemoryItem } from '../utils/memoryHelpers.ts';
 import {
   countWords,
@@ -139,6 +144,7 @@ import type {
   RecentCallSession,
   RollupActivityInput,
   StatsTimeframe,
+  TurnSpeedEngineStats,
 } from '../utils/statsHelpers.ts';
 import { sanitizeCameoSpeaker } from '../utils/cameoMentions.ts';
 import {
@@ -712,7 +718,7 @@ function sanitizeSyncedSettingsPatch(raw: unknown): Record<string, unknown> {
     patch.alwaysShowTelemetry = obj.alwaysShowTelemetry;
   }
   if (typeof obj.aiVolume === 'number' && Number.isFinite(obj.aiVolume)) {
-    patch.aiVolume = Math.max(0, Math.min(1, Math.round(obj.aiVolume * 100) / 100));
+    patch.aiVolume = clampAiVolume(obj.aiVolume, AI_VOLUME_DEFAULT);
   }
   if (typeof obj.activePersonaId === 'string' && obj.activePersonaId.trim()) {
     patch.activePersonaId = obj.activePersonaId.trim().slice(0, 120);
@@ -4245,10 +4251,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             typeof rawSettings.alwaysShowTelemetry === 'boolean'
               ? rawSettings.alwaysShowTelemetry
               : false,
-          aiVolume:
-            typeof rawSettings.aiVolume === 'number' && Number.isFinite(rawSettings.aiVolume)
-              ? Math.max(0, Math.min(1, rawSettings.aiVolume))
-              : 1,
+          aiVolume: clampAiVolume(rawSettings.aiVolume, AI_VOLUME_DEFAULT),
           activePersonaId:
             typeof rawSettings.activePersonaId === 'string' ? rawSettings.activePersonaId : null,
           userAvatarType: avatar.avatarType,
@@ -4399,10 +4402,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             typeof mergedSettings.alwaysShowTelemetry === 'boolean'
               ? mergedSettings.alwaysShowTelemetry
               : false,
-          aiVolume:
-            typeof mergedSettings.aiVolume === 'number' && Number.isFinite(mergedSettings.aiVolume)
-              ? Math.max(0, Math.min(1, mergedSettings.aiVolume))
-              : 1,
+          aiVolume: clampAiVolume(mergedSettings.aiVolume, AI_VOLUME_DEFAULT),
           activePersonaId:
             typeof mergedSettings.activePersonaId === 'string'
               ? mergedSettings.activePersonaId
@@ -6103,6 +6103,23 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         pool.query<{
           msg_totals: MsgBreakdownRow;
           token_totals: TokenUsageRow;
+          token_by_model: Array<{
+            model: string;
+            operation: string;
+            runs: string | number;
+            input_tokens: string | number;
+            output_tokens: string | number;
+            total_tokens: string | number;
+          }>;
+          turn_speed: Array<{
+            engine: string;
+            latency_samples: string | number;
+            avg_latency_ms: string | number | null;
+            p50_latency_ms: string | number | null;
+            think_time_samples: string | number;
+            avg_think_time_ms: string | number | null;
+            p50_think_time_ms: string | number | null;
+          }>;
           daily_msgs: Array<{
             date_key: string;
             user_messages: string | number;
@@ -6138,6 +6155,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
                has_image,
                attachment_count,
                COALESCE(meta_json->>'channel', '') AS channel,
+               (meta_json ? 'cameoSpeaker') AS is_cameo,
+               turn_metrics,
                created_at,
                created_at AT TIME ZONE $2 AS local_ts,
                ${messageInRangeExpr} AS in_range
@@ -6202,6 +6221,56 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              WHERE in_range
              GROUP BY persona_id
            ),
+           turn_speed_raw AS (
+             SELECT
+               COALESCE(
+                 NULLIF(LOWER(TRIM(turn_metrics->>'engine')), ''),
+                 CASE
+                   WHEN channel = 'text_dm' AND is_cameo THEN 'cameo'
+                   WHEN channel = 'text_dm' THEN 'text_dm'
+                   ELSE NULL
+                 END
+               ) AS engine,
+               CASE
+                 WHEN jsonb_typeof(turn_metrics->'latencyMs') = 'number'
+                   AND (turn_metrics->>'latencyMs') ~ '^[0-9]+(\.[0-9]+)?$'
+                 THEN LEAST((turn_metrics->>'latencyMs')::double precision, 600000)
+                 ELSE NULL
+               END AS latency_ms,
+               CASE
+                 WHEN jsonb_typeof(turn_metrics->'thinkTimeMs') = 'number'
+                   AND (turn_metrics->>'thinkTimeMs') ~ '^[0-9]+(\.[0-9]+)?$'
+                 THEN LEAST((turn_metrics->>'thinkTimeMs')::double precision, 600000)
+                 ELSE NULL
+               END AS think_time_ms
+             FROM base_msgs
+             WHERE in_range
+               AND role = 'model'
+               AND turn_metrics IS NOT NULL
+               AND jsonb_typeof(turn_metrics) = 'object'
+           ),
+           turn_speed AS (
+             SELECT
+               engine,
+               COUNT(latency_ms)::int AS latency_samples,
+               ROUND((AVG(latency_ms) FILTER (WHERE latency_ms IS NOT NULL))::numeric)::int AS avg_latency_ms,
+               ROUND((PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY latency_ms) FILTER (WHERE latency_ms IS NOT NULL))::numeric)::int AS p50_latency_ms,
+               COUNT(think_time_ms)::int AS think_time_samples,
+               ROUND((AVG(think_time_ms) FILTER (WHERE think_time_ms IS NOT NULL))::numeric)::int AS avg_think_time_ms,
+               ROUND((PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY think_time_ms) FILTER (WHERE think_time_ms IS NOT NULL))::numeric)::int AS p50_think_time_ms
+             FROM turn_speed_raw
+             WHERE engine IN ('live1', 'duplex1', 'text_dm', 'cameo')
+               AND (latency_ms IS NOT NULL OR think_time_ms IS NOT NULL)
+             GROUP BY engine
+             ORDER BY
+               CASE engine
+                 WHEN 'live1' THEN 1
+                 WHEN 'duplex1' THEN 2
+                 WHEN 'text_dm' THEN 3
+                 WHEN 'cameo' THEN 4
+                 ELSE 5
+               END
+           ),
            token_totals AS (
              SELECT
                COUNT(*)::int AS runs,
@@ -6216,6 +6285,19 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
                COALESCE(SUM(GREATEST(output_tokens, 0)) FILTER (WHERE operation = 'text_chat'), 0)::bigint AS text_chat_output_tokens
              FROM ai_token_events
              WHERE user_id = $1 ${tokenRangeSql}
+           ),
+           token_by_model AS (
+             SELECT
+               COALESCE(NULLIF(LOWER(TRIM(model)), ''), 'gemini-3.5-flash-lite') AS model,
+               COALESCE(NULLIF(LOWER(TRIM(operation)), ''), 'memory') AS operation,
+               COUNT(*)::int AS runs,
+               COALESCE(SUM(GREATEST(input_tokens, 0)), 0)::bigint AS input_tokens,
+               COALESCE(SUM(GREATEST(output_tokens, 0)), 0)::bigint AS output_tokens,
+               COALESCE(SUM(GREATEST(total_tokens, 0)), 0)::bigint AS total_tokens
+             FROM ai_token_events
+             WHERE user_id = $1 ${tokenRangeSql}
+             GROUP BY 1, 2
+             ORDER BY total_tokens DESC, runs DESC
            ),
            active_days AS (
              SELECT DISTINCT date_key FROM (
@@ -6233,6 +6315,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
            SELECT
              (SELECT row_to_json(mt) FROM msg_totals mt) AS msg_totals,
              (SELECT row_to_json(tt) FROM token_totals tt) AS token_totals,
+             COALESCE((SELECT json_agg(tbm) FROM token_by_model tbm), '[]'::json) AS token_by_model,
+             COALESCE((SELECT json_agg(ts) FROM turn_speed ts), '[]'::json) AS turn_speed,
              COALESCE((SELECT json_agg(dm) FROM daily_msgs dm), '[]'::json) AS daily_msgs,
              COALESCE((SELECT json_agg(wm) FROM weekly_msgs wm), '[]'::json) AS weekly_msgs,
              COALESCE((SELECT json_agg(mm) FROM monthly_msgs mm), '[]'::json) AS monthly_msgs,
@@ -6328,6 +6412,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const usageTotals = usageRollup?.totals;
       const msgRow = msgAux?.msg_totals;
       const tokenRow = msgAux?.token_totals;
+      const tokenByModelRows = Array.isArray(msgAux?.token_by_model)
+        ? msgAux.token_by_model
+        : [];
+      const turnSpeedRows = Array.isArray(msgAux?.turn_speed) ? msgAux.turn_speed : [];
       const modelBreakdownRows = Array.isArray(usageRollup?.model_breakdown)
         ? usageRollup.model_breakdown
         : [];
@@ -6651,11 +6739,56 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const duplexAudioDuration = Math.max(0, Number(usageTotals?.duplex_audio_duration) || 0);
       const duplexVisionDuration = Math.max(0, Number(usageTotals?.duplex_vision_duration) || 0);
 
+      const aggregatedTokenModels = aggregateTokenEventsByModel(
+        tokenByModelRows.map((row) => ({
+          model: row.model,
+          operation: row.operation,
+          runs: row.runs,
+          inputTokens: row.input_tokens,
+          outputTokens: row.output_tokens,
+          totalTokens: row.total_tokens,
+        }))
+      );
+
+      const validSpeedEngines = new Set<TurnMetricsEngine>([
+        'live1',
+        'duplex1',
+        'text_dm',
+        'cameo',
+      ]);
+      const turnSpeed: TurnSpeedEngineStats[] = turnSpeedRows
+        .filter((row): row is typeof row & { engine: TurnMetricsEngine } =>
+          validSpeedEngines.has(row.engine as TurnMetricsEngine)
+        )
+        .map((row) => ({
+          engine: row.engine,
+          latencySamples: Math.max(0, Number(row.latency_samples) || 0),
+          avgLatencyMs:
+            row.avg_latency_ms !== null && Number.isFinite(Number(row.avg_latency_ms))
+              ? Math.max(0, Math.round(Number(row.avg_latency_ms)))
+              : null,
+          p50LatencyMs:
+            row.p50_latency_ms !== null && Number.isFinite(Number(row.p50_latency_ms))
+              ? Math.max(0, Math.round(Number(row.p50_latency_ms)))
+              : null,
+          thinkTimeSamples: Math.max(0, Number(row.think_time_samples) || 0),
+          avgThinkTimeMs:
+            row.avg_think_time_ms !== null && Number.isFinite(Number(row.avg_think_time_ms))
+              ? Math.max(0, Math.round(Number(row.avg_think_time_ms)))
+              : null,
+          p50ThinkTimeMs:
+            row.p50_think_time_ms !== null && Number.isFinite(Number(row.p50_think_time_ms))
+              ? Math.max(0, Math.round(Number(row.p50_think_time_ms)))
+              : null,
+        }));
+
       const costEstimate = estimatePaidApiCost({
         timeframe,
         observedSpanDays,
         flashLiteInputTokens,
         flashLiteOutputTokens,
+        textModelCostOverride:
+          tokenByModelRows.length > 0 ? aggregatedTokenModels.totalCostUsd : undefined,
         live1DurationSeconds: liveDurationSeconds,
         live1VisionDurationSeconds: liveVisionDuration,
         live1UserTurns: liveUserTurns,
@@ -6733,8 +6866,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           textChatTokens: flashLiteTextChatTokens,
           textChatInputTokens: flashLiteTextChatInputTokens,
           textChatOutputTokens: flashLiteTextChatOutputTokens,
+          byModel: aggregatedTokenModels.byModel,
         },
         live1ThoughtsTokens,
+        turnSpeed,
         costEstimate,
         dailyActivity: buildDailyActivitySeries(dailyInputs, dailyWindowDays, now, anchorDateKey),
         weeklyActivity: buildWeeklyRollupSeries(weeklyInputs, 12, now, anchorDateKey),

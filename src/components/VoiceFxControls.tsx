@@ -401,6 +401,8 @@ export function VoiceFxControls({
             onChange={(e) =>
               onChange(updateVoiceFxParams(value, { warmth: Number(e.target.value) }))
             }
+            onDoubleClick={() => onChange(updateVoiceFxParams(value, { warmth: 0 }))}
+            title="Double-click to reset to 0.0 dB"
             data-testid={`${testIdPrefix}-warmth-slider`}
             className="h-1.5 w-full cursor-pointer accent-[#5865F2]"
           />
@@ -423,6 +425,8 @@ export function VoiceFxControls({
             onChange={(e) =>
               onChange(updateVoiceFxParams(value, { analog: Number(e.target.value) }))
             }
+            onDoubleClick={() => onChange(updateVoiceFxParams(value, { analog: 0 }))}
+            title="Double-click to reset to 0%"
             data-testid={`${testIdPrefix}-analog-slider`}
             className="h-1.5 w-full cursor-pointer accent-[#5865F2]"
           />
@@ -445,6 +449,8 @@ export function VoiceFxControls({
             onChange={(e) =>
               onChange(updateVoiceFxParams(value, { deHarsh: Number(e.target.value) }))
             }
+            onDoubleClick={() => onChange(updateVoiceFxParams(value, { deHarsh: 0 }))}
+            title="Double-click to reset to 0%"
             data-testid={`${testIdPrefix}-deharsh-slider`}
             className="h-1.5 w-full cursor-pointer accent-[#5865F2]"
           />
@@ -469,6 +475,8 @@ export function VoiceFxControls({
             onChange={(e) =>
               onChange(updateVoiceFxParams(value, { air: Number(e.target.value) }))
             }
+            onDoubleClick={() => onChange(updateVoiceFxParams(value, { air: 0 }))}
+            title="Double-click to reset to 0.0 dB"
             data-testid={`${testIdPrefix}-air-slider`}
             className="h-1.5 w-full cursor-pointer accent-[#5865F2]"
           />
@@ -491,6 +499,8 @@ export function VoiceFxControls({
             onChange={(e) =>
               onChange(updateVoiceFxParams(value, { presence: Number(e.target.value) }))
             }
+            onDoubleClick={() => onChange(updateVoiceFxParams(value, { presence: 0 }))}
+            title="Double-click to reset to 0%"
             data-testid={`${testIdPrefix}-presence-slider`}
             className="h-1.5 w-full cursor-pointer accent-[#5865F2]"
           />
@@ -513,6 +523,8 @@ export function VoiceFxControls({
             onChange={(e) =>
               onChange(updateVoiceFxParams(value, { room: Number(e.target.value) }))
             }
+            onDoubleClick={() => onChange(updateVoiceFxParams(value, { room: 0 }))}
+            title="Double-click to reset to 0%"
             data-testid={`${testIdPrefix}-room-slider`}
             className="h-1.5 w-full cursor-pointer accent-[#5865F2]"
           />

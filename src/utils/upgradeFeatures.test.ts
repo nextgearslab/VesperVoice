@@ -138,4 +138,35 @@ test('settingsStorage defaults Google Search to OFF, liveModel to gemini-live-1,
   assert.equal(afterPartial.googleSearchEnabled, true);
   assert.equal(afterPartial.pushToTalkEnabled, true);
   assert.equal(afterPartial.aiVolume, 0.65);
+
+  // Soft AI volume headroom persists up to 1.5 (150%) and clamps cleanly outside [0, 1.5]
+  saveVoiceSettings(
+    {
+      customApiKey: 'AIza-test',
+      systemInstruction: 'Prompt',
+      aiVolume: 1.35,
+    },
+    storage
+  );
+  assert.equal(loadVoiceSettings(storage).aiVolume, 1.35);
+
+  saveVoiceSettings(
+    {
+      customApiKey: 'AIza-test',
+      systemInstruction: 'Prompt',
+      aiVolume: 2.4,
+    },
+    storage
+  );
+  assert.equal(loadVoiceSettings(storage).aiVolume, 1.5);
+
+  saveVoiceSettings(
+    {
+      customApiKey: 'AIza-test',
+      systemInstruction: 'Prompt',
+      aiVolume: -0.25,
+    },
+    storage
+  );
+  assert.equal(loadVoiceSettings(storage).aiVolume, 0);
 });

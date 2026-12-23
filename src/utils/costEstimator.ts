@@ -45,6 +45,16 @@ export const PAID_TIER_REFERENCE_RATES = {
   },
 } as const;
 
+export interface ModelTokenUsageRow {
+  model: string;
+  operation: string;
+  runs: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  costUsd: number;
+}
+
 export interface FlashLiteUsageStats {
   model: string;
   runs: number;
@@ -57,9 +67,11 @@ export interface FlashLiteUsageStats {
   textChatTokens?: number;
   textChatInputTokens?: number;
   textChatOutputTokens?: number;
+  byModel?: ModelTokenUsageRow[];
 }
 
 export interface TokenEventLogEntry {
+  model?: string | null;
   operation?: string | null;
   inputTokens?: number | null;
   outputTokens?: number | null;
@@ -88,6 +100,8 @@ export interface PaidApiCostEstimateInput {
   observedSpanDays?: number;
   flashLiteInputTokens?: number;
   flashLiteOutputTokens?: number;
+  /** Optional exact per-model USD sum overriding flat Flash-Lite rate calculation. */
+  textModelCostOverride?: number;
   live1DurationSeconds?: number;
   live1VisionDurationSeconds?: number;
   live1UserTurns?: number;
@@ -259,10 +273,15 @@ export function estimatePaidApiCost(input: PaidApiCostEstimateInput): PaidApiCos
     visionSeconds: input.duplex1VisionSeconds,
   });
 
-  const flashLiteCost = calculateFlashLiteCost(
-    input.flashLiteInputTokens ?? 0,
-    input.flashLiteOutputTokens ?? 0
-  );
+  const flashLiteCost =
+    typeof input.textModelCostOverride === 'number' &&
+    Number.isFinite(input.textModelCostOverride) &&
+    input.textModelCostOverride >= 0
+      ? roundUsd(input.textModelCostOverride)
+      : calculateFlashLiteCost(
+          input.flashLiteInputTokens ?? 0,
+          input.flashLiteOutputTokens ?? 0
+        );
 
   const totalEstimatedCost = roundUsd(live1Cost + duplex1Cost + flashLiteCost);
   const windowDays = resolveProjectionWindowDays(input.timeframe ?? 'all', input.observedSpanDays);
@@ -338,6 +357,91 @@ export function aggregateFlashLiteTokenEvents(
     textChatInputTokens,
     textChatOutputTokens,
     flashLiteCost: calculateFlashLiteCost(inputTokens, outputTokens),
+  };
+}
+
+/**
+ * Aggregates grouped `(model, operation)` `ai_token_events` rows using exact
+ * per-model reference rates via `calculateTextModelCost()` (local Ollama models = $0).
+ */
+export function aggregateTokenEventsByModel(
+  rows: readonly {
+    model?: string | null;
+    operation?: string | null;
+    runs?: number | string | null;
+    inputTokens?: number | string | null;
+    outputTokens?: number | string | null;
+    totalTokens?: number | string | null;
+  }[]
+): { byModel: ModelTokenUsageRow[]; totalCostUsd: number } {
+  const buckets = new Map<
+    string,
+    {
+      model: string;
+      operation: string;
+      runs: number;
+      inputTokens: number;
+      outputTokens: number;
+      totalTokens: number;
+    }
+  >();
+
+  if (Array.isArray(rows)) {
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue;
+      const model =
+        typeof row.model === 'string' && row.model.trim()
+          ? row.model.trim().toLowerCase()
+          : PAID_TIER_REFERENCE_RATES.flashLite.model;
+      const operation =
+        typeof row.operation === 'string' && row.operation.trim()
+          ? row.operation.trim().toLowerCase()
+          : 'memory';
+      const key = `${model}::${operation}`;
+      const runs = Math.max(0, Math.floor(clampNonNegative(row.runs)));
+      const inTok = Math.floor(clampNonNegative(row.inputTokens));
+      const outTok = Math.floor(clampNonNegative(row.outputTokens));
+      const totTok = Math.max(inTok + outTok, Math.floor(clampNonNegative(row.totalTokens)));
+
+      const prev = buckets.get(key);
+      if (prev) {
+        prev.runs += runs;
+        prev.inputTokens += inTok;
+        prev.outputTokens += outTok;
+        prev.totalTokens += totTok;
+      } else {
+        buckets.set(key, {
+          model,
+          operation,
+          runs,
+          inputTokens: inTok,
+          outputTokens: outTok,
+          totalTokens: totTok,
+        });
+      }
+    }
+  }
+
+  let totalCostUsd = 0;
+  const byModel: ModelTokenUsageRow[] = Array.from(buckets.values()).map((bucket) => {
+    const costUsd = calculateTextModelCost(bucket.model, bucket.inputTokens, bucket.outputTokens);
+    totalCostUsd += costUsd;
+    return {
+      ...bucket,
+      costUsd,
+    };
+  });
+
+  byModel.sort((a, b) => {
+    if (b.totalTokens !== a.totalTokens) return b.totalTokens - a.totalTokens;
+    if (b.runs !== a.runs) return b.runs - a.runs;
+    const modelCmp = a.model.localeCompare(b.model);
+    return modelCmp !== 0 ? modelCmp : a.operation.localeCompare(b.operation);
+  });
+
+  return {
+    byModel,
+    totalCostUsd: roundUsd(totalCostUsd),
   };
 }
 

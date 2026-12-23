@@ -2,10 +2,12 @@ import {
   AlertCircle,
   AppWindow,
   BarChart3,
+  ChevronRight,
   Clock,
   Coins,
   Cpu,
   Flame,
+  Gauge,
   Image as ImageIcon,
   Keyboard,
   Loader2,
@@ -35,6 +37,7 @@ import {
   findPeakActivityHour,
   formatCallTimeRange,
   formatTalkDuration,
+  formatTurnSpeedEngineLabel,
 } from '../utils/statsHelpers';
 import type {
   StatsRollupGranularity,
@@ -42,6 +45,8 @@ import type {
   UserStatsResponse,
 } from '../utils/statsHelpers';
 import { fetchDbStats } from '../utils/syncClient';
+import { formatTurnDurationMs } from '../utils/turnMetrics';
+import { formatDeviceTypeLabel } from '../utils/usageTracking';
 import type { UsageDeviceType } from '../utils/usageTracking';
 import { hexToRgba } from '../utils/visualizerMath';
 import { PersonaAvatar } from './PersonaAvatar';
@@ -52,6 +57,7 @@ interface StatsModalProps {
   personas: Persona[];
   memoryStore: LocalMemoryStoreState;
   onStatsLoaded?: (stats: UserStatsResponse) => void;
+  onSelectPersona?: (personaId: string) => void;
   onClose: () => void;
 }
 
@@ -94,6 +100,7 @@ export function StatsModal({
   personas,
   memoryStore,
   onStatsLoaded,
+  onSelectPersona,
   onClose,
 }: StatsModalProps) {
   const [timeframe, setTimeframe] = useState<StatsTimeframe>('all');
@@ -270,6 +277,14 @@ export function StatsModal({
     outputTokens: 0,
     totalTokens: 0,
   };
+  const tokenModelRows = flashLiteUsage.byModel ?? [];
+  const hasPerModelBreakdown =
+    tokenModelRows.length > 1 ||
+    (tokenModelRows.length === 1 && tokenModelRows[0].model !== 'gemini-3.5-flash-lite');
+  const turnSpeedRows =
+    activeStats.source === 'postgres' && Array.isArray(activeStats.turnSpeed)
+      ? activeStats.turnSpeed
+      : [];
   const costEstimate = activeStats.costEstimate ?? {
     live1Cost: 0,
     duplex1Cost: 0,
@@ -800,7 +815,7 @@ export function StatsModal({
 
                   <div className="rounded-lg border border-hairline bg-canvas/70 px-3 py-2.5">
                     <div className="flex items-center justify-between gap-1 text-[11px] text-[#80848E]">
-                      <span>Flash-Lite (Exact)</span>
+                      <span>{hasPerModelBreakdown ? 'Text & Mem (Exact)' : 'Flash-Lite (Exact)'}</span>
                       <span className="rounded bg-[#06B6D4]/15 px-1.5 py-0.5 font-mono text-[9px] text-[#67E8F9]">
                         logged
                       </span>
@@ -819,17 +834,21 @@ export function StatsModal({
                   </div>
                 </div>
 
-                {/* Detailed Split: Exact Flash-Lite Tokens + Paid-Tier Value Breakdown */}
+                {/* Detailed Split: Exact Token Logs + Paid-Tier Value Breakdown */}
                 <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
-                  {/* Left: Exact gemini-3.5-flash-lite stats */}
+                  {/* Left: Exact logged text/memory token stats */}
                   <div className="rounded-lg border border-hairline bg-canvas/60 p-3">
                     <div className="flex items-center justify-between gap-2 text-[11px]">
-                      <span className="inline-flex items-center gap-1.5 font-medium text-[#DBDEE1]">
-                        <Sparkles className="h-3.5 w-3.5 text-[#06B6D4]" aria-hidden="true" />
-                        <span className="font-mono">{flashLiteUsage.model}</span>
+                      <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-[#DBDEE1]">
+                        <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#06B6D4]" aria-hidden="true" />
+                        <span className="truncate font-mono">
+                          {hasPerModelBreakdown ? 'By Model & Operation' : flashLiteUsage.model}
+                        </span>
                       </span>
-                      <span className="font-mono text-[10px] text-[#6D717A]">
-                        $0.30 in / $2.50 out per 1M
+                      <span className="shrink-0 font-mono text-[10px] text-[#6D717A]">
+                        {hasPerModelBreakdown
+                          ? 'Per-model ref rates'
+                          : '$0.30 in / $2.50 out per 1M'}
                       </span>
                     </div>
 
@@ -865,6 +884,34 @@ export function StatsModal({
                         </div>
                       </div>
                     </div>
+
+                    {hasPerModelBreakdown && (
+                      <div
+                        data-testid="stats-token-by-model"
+                        className="mt-2.5 space-y-1 border-t border-hairline/70 pt-2"
+                      >
+                        {tokenModelRows.map((row) => {
+                          const opLabel = row.operation === 'text_chat' ? 'DM' : 'mem';
+                          return (
+                            <div
+                              key={`${row.model}:${row.operation}`}
+                              className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[10px] tabular-nums text-[#949BA4]"
+                            >
+                              <span className="inline-flex min-w-0 items-center gap-1.5">
+                                <span className="truncate text-[#DBDEE1]">{row.model}</span>
+                                <span className="shrink-0 rounded bg-elevated-2 px-1 py-0.5 text-[9px] text-[#9BA6FA]">
+                                  {opLabel}
+                                </span>
+                              </span>
+                              <span className="shrink-0 text-[#80848E]">
+                                {row.runs}× · {formatCompactTokens(row.totalTokens)} tok ·{' '}
+                                <span className="text-[#67E8F9]">{formatUsd(row.costUsd)}</span>
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
 
                     {flashLiteUsage.runs === 0 && (
                       <p className="mt-2 text-[10px] text-[#6D717A]">
@@ -947,7 +994,9 @@ export function StatsModal({
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex min-w-0 items-center gap-1.5">
                           <span className="h-2 w-2 shrink-0 rounded-full bg-[#06B6D4]" aria-hidden="true" />
-                          <span className="truncate font-medium text-[#F2F3F5]">Flash-Lite</span>
+                          <span className="truncate font-medium text-[#F2F3F5]">
+                            {hasPerModelBreakdown ? 'Text & Mem' : 'Flash-Lite'}
+                          </span>
                           <span className="truncate text-[10px] text-[#6D717A]">
                             exact logged tokens
                           </span>
@@ -967,8 +1016,9 @@ export function StatsModal({
 
                 <p className="mt-2.5 text-[10px] leading-relaxed text-[#6D717A]">
                   Reference Paid-Tier API value only — Vesper runs on your Free Tier key ($0).
-                  Flash-Lite uses exact logged tokens; Live 1 &amp; Duplex 1 estimate from tracked
-                  duration, turns, compression/caching baseline &amp; vision flags.
+                  Text &amp; memory runs use exact per-model logged tokens; Live 1 &amp; Duplex 1
+                  estimate from tracked duration, turns, compression/caching baseline &amp; vision
+                  flags.
                   {(activeStats.live1ThoughtsTokens ?? 0) > 0 && (
                     <span className="ml-1 font-mono text-[#949BA4]" data-testid="stat-live1-thoughts-tokens">
                       Live 1 thought tokens logged separately:{' '}
@@ -978,6 +1028,72 @@ export function StatsModal({
                   )}
                 </p>
               </div>
+
+              {/* Response Speed Telemetry (hidden in Local mode or when no turn_metrics exist) */}
+              {turnSpeedRows.length > 0 && (
+                <div
+                  data-testid="stats-response-speed"
+                  className="rounded-xl border border-hairline bg-sidebar p-4"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Gauge className="h-4 w-4 text-[#9BA6FA]" aria-hidden="true" />
+                      <h3 className="text-sm font-medium text-[#F2F3F5]">Response Speed</h3>
+                    </div>
+                    <span className="text-[11px] text-[#6D717A]">
+                      Real turn telemetry · avg / p50
+                    </span>
+                  </div>
+
+                  <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    {turnSpeedRows.map((row) => (
+                      <div
+                        key={row.engine}
+                        className="rounded-lg border border-hairline bg-canvas/65 px-3 py-2.5"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-medium text-[#F2F3F5]">
+                            {formatTurnSpeedEngineLabel(row.engine)}
+                          </span>
+                          <span className="font-mono text-[10px] tabular-nums text-[#6D717A]">
+                            n={Math.max(row.latencySamples, row.thinkTimeSamples)}
+                          </span>
+                        </div>
+                        <div className="mt-2 space-y-1 font-mono text-[11px] tabular-nums">
+                          {row.latencySamples > 0 &&
+                            row.avgLatencyMs !== null &&
+                            row.p50LatencyMs !== null && (
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[#80848E]">Latency</span>
+                                <span className="text-[#DBDEE1]">
+                                  {formatTurnDurationMs(row.avgLatencyMs)}
+                                  <span className="mx-1 text-[#4E5058]">/</span>
+                                  <span className="text-[#9BA6FA]">
+                                    p50 {formatTurnDurationMs(row.p50LatencyMs)}
+                                  </span>
+                                </span>
+                              </div>
+                            )}
+                          {row.thinkTimeSamples > 0 &&
+                            row.avgThinkTimeMs !== null &&
+                            row.p50ThinkTimeMs !== null && (
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[#80848E]">Think</span>
+                                <span className="text-[#DBDEE1]">
+                                  {formatTurnDurationMs(row.avgThinkTimeMs)}
+                                  <span className="mx-1 text-[#4E5058]">/</span>
+                                  <span className="text-[#C5CCFF]">
+                                    p50 {formatTurnDurationMs(row.p50ThinkTimeMs)}
+                                  </span>
+                                </span>
+                              </div>
+                            )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* Activity Trend Chart with Daily / Weekly / Monthly Rollup */}
               <div className="rounded-xl border border-hairline bg-sidebar p-4">
@@ -1233,6 +1349,22 @@ export function StatsModal({
                                     {thinkingBadge.short}
                                   </span>
                                 )}
+                                {!isDuplex && (session.thoughtsTokensTotal ?? 0) > 0 && (
+                                  <span
+                                    data-testid="recent-call-thoughts-badge"
+                                    title={`${(session.thoughtsTokensTotal ?? 0).toLocaleString()} Live 1 thought tokens`}
+                                    className="inline-flex shrink-0 items-center rounded-full border border-[#5865F2]/30 bg-[#1B1D2C] px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-[#C5CCFF]"
+                                  >
+                                    {formatCompactTokens(session.thoughtsTokensTotal ?? 0)} thought
+                                  </span>
+                                )}
+                                <span
+                                  title={formatDeviceTypeLabel(session.deviceType)}
+                                  aria-label={formatDeviceTypeLabel(session.deviceType)}
+                                  className="inline-flex shrink-0 items-center rounded-md border border-hairline bg-canvas/80 p-0.5"
+                                >
+                                  <DeviceIcon deviceType={session.deviceType} />
+                                </span>
                                 {session.isDeleted && (
                                   <span className="inline-flex shrink-0 items-center rounded-full border border-hairline bg-elevated-2 px-1.5 py-0.5 text-[10px] font-medium text-[#80848E]">
                                     Deleted
@@ -1286,11 +1418,9 @@ export function StatsModal({
                         metricVal > 0
                           ? Math.max(6, Math.round((metricVal / maxPersonaActivity) * 100))
                           : 0;
-                      return (
-                        <div
-                          key={item.personaId}
-                          className="rounded-xl border border-hairline bg-sidebar px-3.5 py-3"
-                        >
+                      const canClickPersona = !item.isDeleted && Boolean(onSelectPersona);
+                      const rowContent = (
+                        <>
                           <div className="flex items-center justify-between gap-3">
                             <div className="flex min-w-0 items-center gap-2.5">
                               <PersonaAvatar
@@ -1344,6 +1474,12 @@ export function StatsModal({
                               <span className="font-mono text-xs font-semibold tabular-nums text-[#DBDEE1]">
                                 {formatTalkDuration(item.totalDurationSeconds)}
                               </span>
+                              {canClickPersona && (
+                                <ChevronRight
+                                  className="h-3.5 w-3.5 text-[#6D717A] transition-colors group-hover:text-[#DBDEE1]"
+                                  aria-hidden="true"
+                                />
+                              )}
                             </div>
                           </div>
                           {widthPct > 0 && (
@@ -1358,6 +1494,31 @@ export function StatsModal({
                               />
                             </div>
                           )}
+                        </>
+                      );
+
+                      if (canClickPersona) {
+                        return (
+                          <button
+                            key={item.personaId}
+                            type="button"
+                            onClick={() => onSelectPersona?.(item.personaId)}
+                            data-testid={`stats-persona-row-${item.personaId}`}
+                            aria-label={`Open stats for ${item.name}`}
+                            className="group block w-full rounded-xl border border-hairline bg-sidebar px-3.5 py-3 text-left transition-colors hover:border-[#3A3D45] hover:bg-elevated focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+                          >
+                            {rowContent}
+                          </button>
+                        );
+                      }
+
+                      return (
+                        <div
+                          key={item.personaId}
+                          data-testid={`stats-persona-row-${item.personaId}`}
+                          className="rounded-xl border border-hairline bg-sidebar px-3.5 py-3"
+                        >
+                          {rowContent}
                         </div>
                       );
                     })}

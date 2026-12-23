@@ -107,10 +107,12 @@ import { formatPipWindowTitle } from './utils/documentPip';
 import { imageBlobToVisionFrame } from './utils/imageFrame';
 import {
   appendVisionHistoryForPersona,
+  buildStagedImageFromVisionFrame,
   clearVisionHistoryForPersona,
   getVisionHistoryForPersona,
 } from './utils/visionHistory';
 import type {
+  VisionFrameActionTarget,
   VisionFrameCaptureInput,
   VisionHistoryByPersona,
 } from './utils/visionHistory';
@@ -275,6 +277,8 @@ import {
 } from './utils/pinnedMessages';
 import type { PinnedMessageEntry, PinnedMessagesByPersona } from './utils/pinnedMessages';
 import {
+  AI_VOLUME_DEFAULT,
+  clampAiVolume,
   loadVoiceSettings,
   saveVoiceSettings,
 } from './utils/settingsStorage';
@@ -3905,7 +3909,7 @@ export default function App() {
 
   const handleChangeAiVolume = useCallback(
     (nextVol: number) => {
-      const clamped = Math.max(0, Math.min(1, Math.round(nextVol * 100) / 100));
+      const clamped = clampAiVolume(nextVol, AI_VOLUME_DEFAULT);
       if (clamped > 0) {
         lastNonZeroVolumeRef.current = clamped;
       }
@@ -5993,6 +5997,33 @@ export default function App() {
     void handleConfirmSwitchCall(activePersonaRef.current);
   }, [handleConfirmSwitchCall]);
   const handleOpenVisionTimeline = useCallback(() => setVisionTimelineOpen(true), []);
+  const handleSelectPersonaFromStats = useCallback((personaId: string) => {
+    const exists = personaStoreRef.current.personas.some((p) => p.id === personaId);
+    if (!exists) return;
+    setPersonaStatsTargetId(personaId);
+    setStatsOpen(false);
+    setPersonaStatsOpen(true);
+  }, []);
+  const isActivePersonaDuplexLocked = Boolean(
+    isCallActive && activeCallPersonaId === activePersona.id && isDuplexMode
+  );
+  const handleAttachVisionFrame = useCallback(
+    (frame: VisionFrameActionTarget) => {
+      if (isActivePersonaDuplexLocked) return;
+      const staged = buildStagedImageFromVisionFrame(frame);
+      if (!staged) {
+        showToast('Could not attach vision frame.');
+        return;
+      }
+      const targetPersonaId = activePersonaRef.current.id;
+      setStagedTextChatImageByPersona((prev) => ({
+        ...prev,
+        [targetPersonaId]: staged,
+      }));
+      showToast(`Attached frame #${frame.frameNumber} to composer`);
+    },
+    [isActivePersonaDuplexLocked, showToast]
+  );
   const handleToggleActivePinMessage = useCallback(
     (entry: CaptionEntry) => {
       void handleTogglePinMessage(activePersonaRef.current.id, entry);
@@ -6016,17 +6047,29 @@ export default function App() {
   );
 
   const activeVoiceFxSummary = formatVoiceFxSummaryBadge(effectiveCallVoiceFx);
+  const isAiVolumeBoosted = aiVolume > 1;
+  const aiVolumePercent = Math.round(aiVolume * 100);
   const compactVolumeControl = (
     <div className="flex shrink-0 items-center gap-1">
       <div
-        className="flex h-8 shrink-0 items-center gap-1 rounded-full border border-hairline bg-elevated px-2"
-        title={`AI Volume: ${Math.round(aiVolume * 100)}%`}
+        className={`flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 transition-colors ${
+          isAiVolumeBoosted
+            ? 'border-[#F0B232]/45 bg-[#261E0F]/80'
+            : 'border-hairline bg-elevated'
+        }`}
+        title={
+          isAiVolumeBoosted
+            ? `AI Volume: ${aiVolumePercent}% (boosted up to +3.5 dB — may clip loud audio). Double-click slider to reset to 100%.`
+            : `AI Volume: ${aiVolumePercent}%. Double-click slider to reset to 100%.`
+        }
       >
         <button
           type="button"
           onClick={handleToggleAiVolumeMute}
           aria-label={aiVolume === 0 ? 'Unmute AI audio' : 'Mute AI audio'}
-          className="flex h-6 w-6 items-center justify-center rounded-full text-[#949BA4] transition-colors hover:text-[#F2F3F5]"
+          className={`flex h-6 w-6 items-center justify-center rounded-full transition-colors hover:text-[#F2F3F5] ${
+            isAiVolumeBoosted ? 'text-[#F6C860]' : 'text-[#949BA4]'
+          }`}
         >
           {aiVolume === 0 ? (
             <VolumeX className="h-3.5 w-3.5 text-[#F2797D]" aria-hidden="true" />
@@ -6037,12 +6080,20 @@ export default function App() {
         <input
           type="range"
           min={0}
-          max={100}
+          max={150}
           step={5}
-          value={Math.round(aiVolume * 100)}
+          value={aiVolumePercent}
           onChange={(e) => handleChangeAiVolume(Number(e.target.value) / 100)}
+          onDoubleClick={() => handleChangeAiVolume(AI_VOLUME_DEFAULT)}
+          title={
+            isAiVolumeBoosted
+              ? `Boosted (${aiVolumePercent}%) — high levels may clip. Double-click to snap to 100%.`
+              : 'AI voice volume (0–150%). Double-click to snap to 100%.'
+          }
           aria-label="AI voice volume"
-          className="h-1 w-12 cursor-pointer accent-[#5865F2]"
+          className={`h-1 w-12 cursor-pointer ${
+            isAiVolumeBoosted ? 'accent-[#F0B232]' : 'accent-[#5865F2]'
+          }`}
         />
       </div>
 
@@ -6560,6 +6611,9 @@ export default function App() {
                   onFlipCamera={handleFlipWatchCameraClick}
                   onStopSharing={stopScreenWatch}
                   onClearVisionHistory={handleClearCallVisionHistory}
+                  onOpenVisionTimeline={isViewingCallPersona ? handleOpenVisionTimeline : undefined}
+                  onAttachFrame={isActivePersonaDuplexLocked ? undefined : handleAttachVisionFrame}
+                  onNotifyToast={showToast}
                 />
               </div>
             )}
@@ -7112,6 +7166,7 @@ export default function App() {
             personas={personaStore.personas}
             memoryStore={memoryStore}
             onStatsLoaded={handleStatsSnapshotLoaded}
+            onSelectPersona={handleSelectPersonaFromStats}
             onClose={() => setStatsOpen(false)}
           />
         </Suspense>
@@ -7173,6 +7228,8 @@ export default function App() {
                 ? (liveCall.liveContextState.lastCompression?.atMs ?? null)
                 : null
             }
+            onAttachFrame={isActivePersonaDuplexLocked ? undefined : handleAttachVisionFrame}
+            onNotifyToast={showToast}
             onClearHistory={() => handleClearVisionHistory(activePersona.id, activePersona.name)}
             onClose={() => setVisionTimelineOpen(false)}
           />

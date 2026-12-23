@@ -6,6 +6,7 @@ import {
   TARGET_INPUT_SAMPLE_RATE,
 } from '../utils/audioCodec';
 import { buildMicTrackConstraints, formatMicError } from '../utils/audioDevices';
+import { AI_VOLUME_DEFAULT, AI_VOLUME_MAX, AI_VOLUME_MIN } from '../utils/settingsStorage';
 import { DEFAULT_VOICE_FX, resolveVoiceFx } from '../utils/voiceFx';
 import type { VoiceFxConfig } from '../utils/voiceFx';
 import { VoiceFxChain } from './voiceFxChain';
@@ -100,7 +101,9 @@ export class VoiceAudioEngine {
   }
 
   setOutputVolume(volume: number): void {
-    const clamped = Number.isFinite(volume) ? Math.max(0, Math.min(1, volume)) : 1;
+    const clamped = Number.isFinite(volume)
+      ? Math.max(AI_VOLUME_MIN, Math.min(AI_VOLUME_MAX, volume))
+      : AI_VOLUME_DEFAULT;
     this.outputVolume = clamped;
     if (this.playbackGain && this.outputCtx) {
       const now = this.outputCtx.currentTime;

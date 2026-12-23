@@ -10,6 +10,8 @@ import {
   normalizeDeviceType,
 } from './usageTracking.ts';
 import type { UsageDeviceType, UsageEngineType } from './usageTracking.ts';
+import { formatTurnEngineLabel } from './turnMetrics.ts';
+import type { TurnMetricsEngine } from './turnMetrics.ts';
 
 export type StatsTimeframe = 'today' | '7d' | '30d' | 'all';
 export type StatsRollupGranularity = 'daily' | 'weekly' | 'monthly';
@@ -137,6 +139,20 @@ export interface RecentCallSession {
   isDeleted?: boolean;
 }
 
+export interface TurnSpeedEngineStats {
+  engine: TurnMetricsEngine;
+  latencySamples: number;
+  avgLatencyMs: number | null;
+  p50LatencyMs: number | null;
+  thinkTimeSamples: number;
+  avgThinkTimeMs: number | null;
+  p50ThinkTimeMs: number | null;
+}
+
+export function formatTurnSpeedEngineLabel(engine: TurnMetricsEngine): string {
+  return formatTurnEngineLabel(engine);
+}
+
 export interface UserStatsResponse {
   source: 'postgres' | 'local';
   timeframe: StatsTimeframe;
@@ -159,6 +175,7 @@ export interface UserStatsResponse {
   visionStats: VisionTelemetrySummary;
   flashLiteUsage: FlashLiteUsageStats;
   live1ThoughtsTokens?: number;
+  turnSpeed?: TurnSpeedEngineStats[];
   costEstimate: PaidApiCostBreakdown;
   dailyActivity: DailyActivityPoint[];
   weeklyActivity: RollupActivityPoint[];

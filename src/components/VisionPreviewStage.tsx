@@ -1,14 +1,19 @@
 import {
   Camera,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Copy,
   Crop,
+  Download,
   Eye,
+  History,
   Maximize2,
   Monitor,
   PanelRight,
+  Paperclip,
   RefreshCw,
   Rows2,
   Square,
@@ -50,16 +55,22 @@ import type { VoiceEngineMode } from '../utils/settingsStorage';
 import {
   classifyVisionFrameContextState,
   computeHorizontalWheelScrollDelta,
+  copyVisionFrameAsPng,
   EMPTY_VISION_HISTORY,
   formatVisionFrameMeta,
   formatVisionFrameTime,
   getVisionFrameContextTooltip,
   isFilmstripNearEnd,
   resolveSelectedVisionFrame,
+  saveVisionFrameToFile,
   shouldAutoScrollFilmstripOnNewFrame,
   stepVisionFrameScrub,
 } from '../utils/visionHistory';
-import type { VisionFrameContextState, VisionHistoryFrame } from '../utils/visionHistory';
+import type {
+  VisionFrameActionTarget,
+  VisionFrameContextState,
+  VisionHistoryFrame,
+} from '../utils/visionHistory';
 
 type PreviewMode = 'live' | 'ai-frame';
 
@@ -84,6 +95,9 @@ interface VisionPreviewStageProps {
   onFlipCamera: () => void;
   onStopSharing: () => void;
   onClearVisionHistory?: () => void;
+  onOpenVisionTimeline?: () => void;
+  onAttachFrame?: (frame: VisionFrameActionTarget) => void;
+  onNotifyToast?: (message: string) => void;
   isDockedRight?: boolean;
   onToggleDockRight?: () => void;
   highThinkingWarning?: boolean;
@@ -117,6 +131,9 @@ export const VisionPreviewStage = memo(function VisionPreviewStage({
   onFlipCamera,
   onStopSharing,
   onClearVisionHistory,
+  onOpenVisionTimeline,
+  onAttachFrame,
+  onNotifyToast,
   isDockedRight = false,
   onToggleDockRight,
   highThinkingWarning = false,
@@ -127,6 +144,8 @@ export const VisionPreviewStage = memo(function VisionPreviewStage({
   const [isExpanded, setIsExpanded] = useState(false);
   const [filmstripExpanded, setFilmstripExpanded] = useState(true);
   const [selectedFrameId, setSelectedFrameId] = useState<string | null>(null);
+  const [copiedFrameKey, setCopiedFrameKey] = useState<string | null>(null);
+  const [copyingFrame, setCopyingFrame] = useState(false);
   const [framePulseActive, setFramePulseActive] = useState(false);
   const [zoom, setZoom] = useState<number>(VISION_ZOOM_MIN);
   const [pan, setPan] = useState<VisionPanOffset>({ x: 0, y: 0 });
@@ -166,6 +185,15 @@ export const VisionPreviewStage = memo(function VisionPreviewStage({
   const inlineNearEndRef = useRef<boolean>(true);
   const modalNearEndRef = useRef<boolean>(true);
   const lastSeqRef = useRef<number>(0);
+  const copyFeedbackTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyFeedbackTimerRef.current !== null) {
+        window.clearTimeout(copyFeedbackTimerRef.current);
+      }
+    };
+  }, []);
 
   // Live refs for smooth pointer drag & pinch-to-zoom without re-binding listeners
   const zoomRef = useRef<number>(zoom);
@@ -1044,10 +1072,104 @@ export const VisionPreviewStage = memo(function VisionPreviewStage({
       ? `Next in ${watchNextFrameSeconds}s`
       : `1 frame / ${visionCadenceSec}s`;
 
+  const actionableFrame: VisionFrameActionTarget | null = activeHistoryFrame
+    ? {
+        frameNumber: activeHistoryFrame.frameNumber,
+        dataUrl: activeHistoryFrame.dataUrl,
+        width: activeHistoryFrame.width,
+        height: activeHistoryFrame.height,
+      }
+    : lastSentFrame
+      ? {
+          frameNumber: lastSentFrame.seq,
+          dataUrl: lastSentFrame.dataUrl,
+          width: lastSentFrame.width,
+          height: lastSentFrame.height,
+        }
+      : null;
+  const actionableFrameKey = actionableFrame
+    ? `${actionableFrame.frameNumber}:${actionableFrame.width}x${actionableFrame.height}`
+    : null;
+  const isCopiedActionable = Boolean(actionableFrameKey && copiedFrameKey === actionableFrameKey);
+
+  const handleCopyModalFrame = useCallback(async () => {
+    if (!actionableFrame || !actionableFrameKey || copyingFrame) return;
+    setCopyingFrame(true);
+    const result = await copyVisionFrameAsPng(actionableFrame.dataUrl);
+    setCopyingFrame(false);
+    if (result.ok) {
+      setCopiedFrameKey(actionableFrameKey);
+      if (copyFeedbackTimerRef.current !== null) {
+        window.clearTimeout(copyFeedbackTimerRef.current);
+      }
+      copyFeedbackTimerRef.current = window.setTimeout(() => {
+        copyFeedbackTimerRef.current = null;
+        setCopiedFrameKey(null);
+      }, 1600);
+      onNotifyToast?.(`Copied frame #${actionableFrame.frameNumber} to clipboard`);
+    } else {
+      onNotifyToast?.(result.error);
+    }
+  }, [actionableFrame, actionableFrameKey, copyingFrame, onNotifyToast]);
+
+  const handleSaveModalFrame = useCallback(() => {
+    if (!actionableFrame) return;
+    const saved = saveVisionFrameToFile(actionableFrame);
+    if (saved) {
+      onNotifyToast?.(`Saved vesper-frame-${actionableFrame.frameNumber}.jpg`);
+    } else {
+      onNotifyToast?.('Could not save vision frame.');
+    }
+  }, [actionableFrame, onNotifyToast]);
+
+  const handleAttachModalFrame = useCallback(() => {
+    if (!actionableFrame || !onAttachFrame) return;
+    closeFullscreen();
+    onAttachFrame(actionableFrame);
+  }, [actionableFrame, closeFullscreen, onAttachFrame]);
+
   const cadenceTooltips: Record<LiveVisionCadenceSec, string> = {
     8: '8s · Chill default (~1.9k tok/min max)',
     4: '4s · Gaming (~3.9k tok/min max)',
     2: '2s · Fast action (~7.7k tok/min max · faster 14k→8k context churn)',
+  };
+
+  const renderCadenceSwitcher = (testIdPrefix: 'vision' | 'vision-modal') => {
+    if (isDuplex || !onChangeVisionCadence) return null;
+    return (
+      <div
+        role="group"
+        aria-label="Live 1 vision capture cadence"
+        data-testid={`${testIdPrefix}-cadence-switcher`}
+        className="inline-flex shrink-0 items-center rounded-lg border border-hairline bg-canvas p-0.5 text-[11px] font-mono font-medium tabular-nums"
+      >
+        {LIVE_VISION_CADENCE_OPTIONS.map((sec) => {
+          const isActive = visionCadenceSec === sec;
+          const activeClass =
+            sec === 2
+              ? 'bg-[#F0B232]/20 text-[#FFD88A]'
+              : sec === 4
+                ? 'bg-[#5865F2]/25 text-[#D8DCFF]'
+                : 'bg-elevated-2 text-[#F2F3F5]';
+          return (
+            <button
+              key={sec}
+              type="button"
+              onClick={() => onChangeVisionCadence(sec)}
+              aria-pressed={isActive}
+              aria-label={`Capture 1 frame every ${sec} seconds`}
+              title={cadenceTooltips[sec]}
+              data-testid={`${testIdPrefix}-cadence-${sec}s`}
+              className={`rounded-md px-1.5 py-1 transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
+                isActive ? activeClass : 'text-[#80848E] hover:text-[#DBDEE1]'
+              }`}
+            >
+              {sec}s
+            </button>
+          );
+        })}
+      </div>
+    );
   };
 
   const sourceTitle = isCamera
@@ -1131,40 +1253,7 @@ export const VisionPreviewStage = memo(function VisionPreviewStage({
           {/* Mode Toggle + Controls */}
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             {/* Live 1 Vision Cadence Switcher (8s | 4s | 2s) — hidden in Duplex 1 */}
-            {!isDuplex && onChangeVisionCadence && (
-              <div
-                role="group"
-                aria-label="Live 1 vision capture cadence"
-                data-testid="vision-cadence-switcher"
-                className="inline-flex shrink-0 items-center rounded-lg border border-hairline bg-canvas p-0.5 text-[11px] font-mono font-medium tabular-nums"
-              >
-                {LIVE_VISION_CADENCE_OPTIONS.map((sec) => {
-                  const isActive = visionCadenceSec === sec;
-                  const activeClass =
-                    sec === 2
-                      ? 'bg-[#F0B232]/20 text-[#FFD88A]'
-                      : sec === 4
-                        ? 'bg-[#5865F2]/25 text-[#D8DCFF]'
-                        : 'bg-elevated-2 text-[#F2F3F5]';
-                  return (
-                    <button
-                      key={sec}
-                      type="button"
-                      onClick={() => onChangeVisionCadence(sec)}
-                      aria-pressed={isActive}
-                      aria-label={`Capture 1 frame every ${sec} seconds`}
-                      title={cadenceTooltips[sec]}
-                      data-testid={`vision-cadence-${sec}s`}
-                      className={`rounded-md px-1.5 py-1 transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] ${
-                        isActive ? activeClass : 'text-[#80848E] hover:text-[#DBDEE1]'
-                      }`}
-                    >
-                      {sec}s
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+            {renderCadenceSwitcher('vision')}
 
             {/* Live Video / AI Frame View Segmented Toggle */}
             <div
@@ -1385,6 +1474,30 @@ export const VisionPreviewStage = memo(function VisionPreviewStage({
               }}
               onKeyDown={(e) => {
                 if (isCropMode && viewMode === 'live') return;
+                const target = e.target as HTMLElement | null;
+                if (
+                  target &&
+                  (target.tagName === 'INPUT' ||
+                    target.tagName === 'TEXTAREA' ||
+                    target.tagName === 'SELECT' ||
+                    target.isContentEditable)
+                ) {
+                  return;
+                }
+                if (!isExpanded && viewMode === 'ai-frame' && visionFrames.length > 0) {
+                  if (e.key === 'ArrowLeft') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    scrubVisionHistory('prev');
+                    return;
+                  }
+                  if (e.key === 'ArrowRight') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    scrubVisionHistory('next');
+                    return;
+                  }
+                }
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault();
                   openFullscreen();
@@ -1529,33 +1642,54 @@ export const VisionPreviewStage = memo(function VisionPreviewStage({
                 </div>
               )}
 
-              {/* Overlay Metadata Pill: Frame-sent pulse + exact dimensions + KB size */}
-              {displayedFrameMeta && (
-                <div
-                  data-testid="vision-frame-meta"
-                  className={`pointer-events-none absolute right-3 bottom-2.5 flex max-w-[calc(100%-1.5rem)] items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] tabular-nums backdrop-blur-md transition-colors duration-200 ${
-                    isInspectingHistory
-                      ? 'border-[#5865F2]/65 bg-[#181B2C]/92 text-[#D8DCFF]'
-                      : framePulseActive
-                        ? 'border-[#57F287]/70 bg-[#12261A]/90 text-[#B8F5CC]'
-                        : 'border-hairline/90 bg-canvas/85 text-[#DBDEE1]'
-                  }`}
-                >
-                  <span
-                    aria-hidden="true"
-                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                      isInspectingHistory
-                        ? 'bg-[#9BA6FA]'
-                        : framePulseActive
-                          ? 'bg-[#57F287]'
-                          : 'bg-[#23A55A]'
-                    }`}
-                  />
-                  <span className="truncate">
-                    {viewMode === 'ai-frame'
-                      ? displayedFrameMeta
-                      : `AI Frame · ${latestHistoryFrame ? formatVisionFrameMeta(latestHistoryFrame) : displayedFrameMeta}`}
-                  </span>
+              {/* Overlay Metadata Pill: Frame-sent pulse + exact dimensions + KB size + direct History bridge */}
+              {(displayedFrameMeta || (visionFrames.length > 0 && onOpenVisionTimeline)) && (
+                <div className="absolute right-3 bottom-2.5 flex max-w-[calc(100%-1.5rem)] items-center gap-1.5">
+                  {displayedFrameMeta && (
+                    <div
+                      data-testid="vision-frame-meta"
+                      className={`pointer-events-none flex min-w-0 items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] tabular-nums backdrop-blur-md transition-colors duration-200 ${
+                        isInspectingHistory
+                          ? 'border-[#5865F2]/65 bg-[#181B2C]/92 text-[#D8DCFF]'
+                          : framePulseActive
+                            ? 'border-[#57F287]/70 bg-[#12261A]/90 text-[#B8F5CC]'
+                            : 'border-hairline/90 bg-canvas/85 text-[#DBDEE1]'
+                      }`}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                          isInspectingHistory
+                            ? 'bg-[#9BA6FA]'
+                            : framePulseActive
+                              ? 'bg-[#57F287]'
+                              : 'bg-[#23A55A]'
+                        }`}
+                      />
+                      <span className="truncate">
+                        {viewMode === 'ai-frame'
+                          ? displayedFrameMeta
+                          : `AI Frame · ${latestHistoryFrame ? formatVisionFrameMeta(latestHistoryFrame) : displayedFrameMeta}`}
+                      </span>
+                    </div>
+                  )}
+                  {visionFrames.length > 0 && onOpenVisionTimeline && (
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenVisionTimeline();
+                      }}
+                      data-testid="vision-open-timeline-bridge"
+                      aria-label={`Open vision timeline (${visionFrames.length} frames)`}
+                      title="Open full What It Saw timeline"
+                      className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[#5865F2]/45 bg-[#181B2C]/92 px-2 py-1 font-mono text-[10px] font-medium tabular-nums text-[#D8DCFF] backdrop-blur-md transition-colors hover:border-[#5865F2]/75 hover:bg-[#232740] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] whitespace-nowrap"
+                    >
+                      <History className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      <span>History ({visionFrames.length})</span>
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -1821,6 +1955,9 @@ export const VisionPreviewStage = memo(function VisionPreviewStage({
           </div>
 
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {/* Live 1 Vision Cadence Switcher (8s | 4s | 2s) — hidden in Duplex 1 */}
+            {renderCadenceSwitcher('vision-modal')}
+
             {/* Live Video | AI Frame Segmented Toggle */}
             <div
               role="group"
@@ -1857,6 +1994,54 @@ export const VisionPreviewStage = memo(function VisionPreviewStage({
                 <span>AI Frame</span>
               </button>
             </div>
+
+            {/* Copy / Save / Attach Actions (AI Frame mode only) */}
+            {viewMode === 'ai-frame' && actionableFrame && (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyModalFrame()}
+                  disabled={copyingFrame}
+                  data-testid="vision-modal-copy"
+                  aria-label="Copy frame image to clipboard"
+                  title="Copy frame as PNG"
+                  className="inline-flex h-7 w-7 items-center justify-center gap-1 rounded-lg border border-hairline bg-elevated text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] whitespace-nowrap sm:w-auto sm:px-2"
+                >
+                  {isCopiedActionable ? (
+                    <Check className="h-3 w-3 text-[#57F287]" aria-hidden="true" />
+                  ) : (
+                    <Copy className="h-3 w-3" aria-hidden="true" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {isCopiedActionable ? 'Copied' : 'Copy'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveModalFrame}
+                  data-testid="vision-modal-save"
+                  aria-label={`Save frame #${actionableFrame.frameNumber} as JPEG`}
+                  title={`Download vesper-frame-${actionableFrame.frameNumber}.jpg`}
+                  className="inline-flex h-7 w-7 items-center justify-center gap-1 rounded-lg border border-hairline bg-elevated text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] whitespace-nowrap sm:w-auto sm:px-2"
+                >
+                  <Download className="h-3 w-3" aria-hidden="true" />
+                  <span className="hidden sm:inline">Save</span>
+                </button>
+                {onAttachFrame && (
+                  <button
+                    type="button"
+                    onClick={handleAttachModalFrame}
+                    data-testid="vision-modal-attach"
+                    aria-label="Attach frame to message composer"
+                    title="Attach frame to composer (stays in memory until sent)"
+                    className="inline-flex h-7 w-7 items-center justify-center gap-1 rounded-lg border border-[#5865F2]/45 bg-[#5865F2]/15 text-[11px] font-medium text-[#D8DCFF] transition-colors hover:bg-[#5865F2]/25 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] whitespace-nowrap sm:w-auto sm:px-2"
+                  >
+                    <Paperclip className="h-3 w-3" aria-hidden="true" />
+                    <span className="hidden sm:inline">Attach</span>
+                  </button>
+                )}
+              </div>
+            )}
 
             {/* Flip Camera or Switch Screen */}
             {isCamera ? (
@@ -1912,6 +2097,15 @@ export const VisionPreviewStage = memo(function VisionPreviewStage({
             </button>
           </div>
         </header>
+
+        {highThinkingWarning && voiceMode === 'live1' && (
+          <div
+            data-testid="vision-modal-high-thinking-warning"
+            className="shrink-0 border-b border-[#F0B232]/25 bg-[#261E0F] px-3.5 py-1.5 text-[11px] font-medium text-[#F6C860] sm:px-5"
+          >
+            High thinking + continuous vision may hit Free Tier 65k TPM quickly.
+          </div>
+        )}
 
         {/* Zoomable & Pannable Viewport Stage */}
         <div

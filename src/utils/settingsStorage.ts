@@ -43,11 +43,15 @@ export interface StorageLike {
   setItem(key: string, value: string): void;
 }
 
-function clampVolume(value: unknown, fallback = 1): number {
+export const AI_VOLUME_MIN = 0;
+export const AI_VOLUME_MAX = 1.5;
+export const AI_VOLUME_DEFAULT = 1;
+
+export function clampAiVolume(value: unknown, fallback = AI_VOLUME_DEFAULT): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
     return fallback;
   }
-  return Math.max(0, Math.min(1, Math.round(value * 100) / 100));
+  return Math.max(AI_VOLUME_MIN, Math.min(AI_VOLUME_MAX, Math.round(value * 100) / 100));
 }
 
 export function getDefaultVoiceSettings(): VoiceSettings {
@@ -114,7 +118,7 @@ export function loadVoiceSettings(storage?: StorageLike | null): VoiceSettings {
         typeof parsed.snowfallEnabled === 'boolean' ? parsed.snowfallEnabled : true,
       muteKeepaliveEnabled:
         typeof parsed.muteKeepaliveEnabled === 'boolean' ? parsed.muteKeepaliveEnabled : true,
-      aiVolume: clampVolume(parsed.aiVolume, 1),
+      aiVolume: clampAiVolume(parsed.aiVolume, AI_VOLUME_DEFAULT),
       userAvatarType: avatar.avatarType,
       userAvatarValue: avatar.avatarValue,
       userAccentColor: sanitizeUserAccentColor(parsed.userAccentColor),
@@ -182,8 +186,8 @@ export function saveVoiceSettings(
         : (existing.muteKeepaliveEnabled ?? true),
     aiVolume:
       settings.aiVolume !== undefined
-        ? clampVolume(settings.aiVolume, 1)
-        : clampVolume(existing.aiVolume, 1),
+        ? clampAiVolume(settings.aiVolume, AI_VOLUME_DEFAULT)
+        : clampAiVolume(existing.aiVolume, AI_VOLUME_DEFAULT),
     ...(() => {
       const hasAvatarPatch =
         settings.userAvatarType !== undefined || settings.userAvatarValue !== undefined;

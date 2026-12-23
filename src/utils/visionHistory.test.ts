@@ -3,6 +3,8 @@ import test from 'node:test';
 import {
   appendVisionHistoryForPersona,
   appendVisionHistoryFrame,
+  buildStagedImageFromVisionFrame,
+  buildVisionFrameFilename,
   classifyVisionFrameContextState,
   clearVisionHistoryForPersona,
   computeHorizontalWheelScrollDelta,
@@ -494,5 +496,45 @@ test('countVisionHistoryContextStates summarizes mixed and all-prior ring buffer
       lastCompressionAtMs: compressionAt,
     }),
     { inContext: 0, likelyTrimmed: 0, priorCall: 6, total: 6 }
+  );
+});
+
+test('buildVisionFrameFilename and buildStagedImageFromVisionFrame sanitize frame action payloads', () => {
+  assert.equal(buildVisionFrameFilename(42), 'vesper-frame-42.jpg');
+  assert.equal(buildVisionFrameFilename(7.9), 'vesper-frame-7.jpg');
+  assert.equal(buildVisionFrameFilename(-5), 'vesper-frame-0.jpg');
+  assert.equal(buildVisionFrameFilename(Number.NaN), 'vesper-frame-0.jpg');
+
+  const staged = buildStagedImageFromVisionFrame({
+    frameNumber: 12,
+    dataUrl: 'data:image/jpeg;base64,QUJD',
+    width: 768,
+    height: 432,
+  });
+  assert.deepEqual(staged, {
+    thumbnailDataUrl: 'data:image/jpeg;base64,QUJD',
+    fullDataUrl: 'data:image/jpeg;base64,QUJD',
+    width: 768,
+    height: 432,
+  });
+
+  // Rejects invalid URLs (including SVG) and non-positive dimensions
+  assert.equal(
+    buildStagedImageFromVisionFrame({
+      frameNumber: 1,
+      dataUrl: 'data:image/svg+xml;base64,PHN2Zz4=',
+      width: 768,
+      height: 432,
+    }),
+    null
+  );
+  assert.equal(
+    buildStagedImageFromVisionFrame({
+      frameNumber: 1,
+      dataUrl: 'data:image/jpeg;base64,QUJD',
+      width: 0,
+      height: 432,
+    }),
+    null
   );
 });
