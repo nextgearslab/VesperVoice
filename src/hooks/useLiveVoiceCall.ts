@@ -180,6 +180,7 @@ interface ServerWsMessage {
   handle?: string | null;
   resumable?: boolean;
   seededLines?: number;
+  seededTranscript?: SpokenCaptionLine[];
   reseeded?: boolean;
   resumed?: boolean;
   keySource?: 'custom' | 'env';
@@ -221,6 +222,9 @@ export interface LiveSessionConnectedEvent {
   resumed: boolean;
   fallbackFresh: boolean;
   seededLines: number;
+  seededTranscript?: SpokenCaptionLine[];
+  effectiveSystemInstruction: string;
+  hasCameoContinuity: boolean;
   atMs: number;
 }
 
@@ -342,6 +346,7 @@ export interface UseLiveVoiceCallResult {
       beatLines?: string[];
       onSent?: (refreshedAtMs: number) => void;
       onExpired?: () => void;
+      onCancelled?: (atMs: number) => void;
     }
   ) => boolean;
   cancelPendingSilentContextRefresh: () => void;
@@ -491,6 +496,9 @@ export function useLiveVoiceCall({
 
   const cameoContinuityPromiseRef = useRef<Promise<string> | null>(null);
   const sessionCameoContinuityRef = useRef<string>('');
+  const lastSentSystemInstructionRef = useRef<string>('');
+  const lastSentHasCameoContinuityRef = useRef<boolean>(false);
+  const lastSentSeedLinesRef = useRef<SpokenCaptionLine[]>([]);
   const resolveSystemInstructionRef = useRef<
     ((personaId?: string, options?: { includeConversationGap?: boolean }) => string) | undefined
   >(resolveSystemInstruction);
@@ -662,6 +670,7 @@ export function useLiveVoiceCall({
     queuedAtMs: number;
     onSent?: (refreshedAtMs: number) => void;
     onExpired?: () => void;
+    onCancelled?: (atMs: number) => void;
   } | null>(null);
 
   const logActivityEvent = useCallback(
@@ -1395,6 +1404,9 @@ export function useLiveVoiceCall({
       callHeartbeatRef.current = null;
       cameoContinuityPromiseRef.current = null;
       sessionCameoContinuityRef.current = '';
+      lastSentSystemInstructionRef.current = '';
+      lastSentHasCameoContinuityRef.current = false;
+      lastSentSeedLinesRef.current = [];
 
       if (recordEndedDivider && wasActive && wasConnected && endedPersonaId) {
         const now = Date.now();
@@ -1583,6 +1595,20 @@ export function useLiveVoiceCall({
           customApiKeyRef.current.trim() ? 'Using Custom API Key' : 'Using Default API Key'
         );
 
+        const baseInstruction =
+          resolveSystemInstructionRef.current?.(targetPersonaId, {
+            includeConversationGap: !isReconnect,
+          }) ??
+          composedSystemInstructionRef.current ??
+          persona.systemInstruction;
+        const effectiveSystemInstruction = cameoContinuityBlock
+          ? `${baseInstruction}\n\n${cameoContinuityBlock}`
+          : baseInstruction;
+        lastSentSystemInstructionRef.current = effectiveSystemInstruction;
+        lastSentHasCameoContinuityRef.current = Boolean(cameoContinuityBlock);
+        lastSentSeedLinesRef.current =
+          seedCaptions && seedCaptions.length > 0 ? seedCaptions : [];
+
         ws.send(
           JSON.stringify({
             type: 'start',
@@ -1590,17 +1616,7 @@ export function useLiveVoiceCall({
             liveModel: selectedModel,
             voiceName: persona.voiceName,
             thinkingLevel: activeThinkingLevelRef.current,
-            systemInstruction: (() => {
-              const baseInstruction =
-                resolveSystemInstructionRef.current?.(targetPersonaId, {
-                  includeConversationGap: !isReconnect,
-                }) ??
-                composedSystemInstructionRef.current ??
-                persona.systemInstruction;
-              return cameoContinuityBlock
-                ? `${baseInstruction}\n\n${cameoContinuityBlock}`
-                : baseInstruction;
-            })(),
+            systemInstruction: effectiveSystemInstruction,
             timeZone: resolveClientTimeZone(),
             googleSearchEnabled: googleSearchEnabledRef.current,
             resumeHandle: isReconnect ? resumptionHandleRef.current : null,
@@ -1697,12 +1713,22 @@ export function useLiveVoiceCall({
                 }));
               }
 
+              const resolvedSeededTranscript =
+                Array.isArray(msg.seededTranscript) && msg.seededTranscript.length > 0
+                  ? msg.seededTranscript
+                  : seededCount > 0 && lastSentSeedLinesRef.current.length > 0
+                    ? lastSentSeedLinesRef.current
+                    : undefined;
+
               onSessionConnectedRef.current?.({
                 personaId: targetPersonaId,
                 mode: options.mode,
                 resumed: Boolean(msg.resumed),
                 fallbackFresh: Boolean(msg.fallbackFresh),
                 seededLines: seededCount,
+                ...(resolvedSeededTranscript ? { seededTranscript: resolvedSeededTranscript } : {}),
+                effectiveSystemInstruction: lastSentSystemInstructionRef.current,
+                hasCameoContinuity: lastSentHasCameoContinuityRef.current,
                 atMs: connectedNowMs,
               });
 
@@ -1741,15 +1767,17 @@ export function useLiveVoiceCall({
               setIsLoadingMemory(false);
               clearModelReasoning();
               resetTurnMetricsRefs();
-              const hadQueuedSilent = pendingSilentContextRef.current !== null;
+              const cancelledSilent = pendingSilentContextRef.current;
               pendingSilentContextRef.current = null;
-              if (hadQueuedSilent) {
+              if (cancelledSilent) {
+                const cancelledAtMs = Date.now();
                 setLastArcRefresh((prev) => ({
                   ...prev,
                   status: 'skipped',
                   lastSkipReason: 'cancelled_rollover',
-                  lastAttemptAtMs: Date.now(),
+                  lastAttemptAtMs: cancelledAtMs,
                 }));
+                cancelledSilent.onCancelled?.(cancelledAtMs);
               } else {
                 setLastArcRefresh((prev) =>
                   prev.status === 'queued'
@@ -1771,15 +1799,17 @@ export function useLiveVoiceCall({
               setIsLoadingMemory(false);
               clearModelReasoning();
               resetTurnMetricsRefs();
-              const hadQueuedSilent = pendingSilentContextRef.current !== null;
+              const cancelledSilent = pendingSilentContextRef.current;
               pendingSilentContextRef.current = null;
-              if (hadQueuedSilent) {
+              if (cancelledSilent) {
+                const cancelledAtMs = Date.now();
                 setLastArcRefresh((prev) => ({
                   ...prev,
                   status: 'skipped',
                   lastSkipReason: 'cancelled_rollover',
-                  lastAttemptAtMs: Date.now(),
+                  lastAttemptAtMs: cancelledAtMs,
                 }));
+                cancelledSilent.onCancelled?.(cancelledAtMs);
               } else {
                 setLastArcRefresh((prev) =>
                   prev.status === 'queued'
@@ -3278,6 +3308,7 @@ export function useLiveVoiceCall({
         beatLines?: string[];
         onSent?: (refreshedAtMs: number) => void;
         onExpired?: () => void;
+        onCancelled?: (atMs: number) => void;
       }
     ): boolean => {
       const text = rawText.trim().slice(0, TODAY_ARC_SILENT_MAX_CHARS);
@@ -3299,6 +3330,7 @@ export function useLiveVoiceCall({
         queuedAtMs: Date.now(),
         onSent: options.onSent,
         onExpired: options.onExpired,
+        onCancelled: options.onCancelled,
       };
       setLastArcRefresh((prev) => ({
         ...prev,

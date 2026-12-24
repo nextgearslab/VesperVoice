@@ -79,6 +79,13 @@ interface WakeLockSentinelLike {
   addEventListener?: (type: 'release', listener: () => void) => void;
 }
 
+export interface DuplexSessionConnectedEvent {
+  personaId: string;
+  isReconnect: boolean;
+  effectiveSystemInstruction: string;
+  atMs: number;
+}
+
 export interface UseDuplexVoiceCallParams {
   activePersona: Persona;
   composedSystemInstruction?: string;
@@ -98,6 +105,7 @@ export interface UseDuplexVoiceCallParams {
     updater: (prev: CaptionEntry[]) => CaptionEntry[]
   ) => void;
   onVisionFrameSent?: (personaId: string, frame: VisionFrameCaptureInput) => void;
+  onSessionConnected?: (event: DuplexSessionConnectedEvent) => void;
   onNotice?: (notice: CallNotice) => void;
 }
 
@@ -177,6 +185,7 @@ export function useDuplexVoiceCall({
   voiceFx = DEFAULT_VOICE_FX,
   onUpdatePersonaCaptions,
   onVisionFrameSent,
+  onSessionConnected,
   onNotice,
 }: UseDuplexVoiceCallParams): UseDuplexVoiceCallResult {
   const [status, setStatus] = useState<CallStatus>('idle');
@@ -236,6 +245,12 @@ export function useDuplexVoiceCall({
 
   const onVisionFrameSentRef = useRef(onVisionFrameSent);
   onVisionFrameSentRef.current = onVisionFrameSent;
+
+  const onSessionConnectedRef = useRef(onSessionConnected);
+  onSessionConnectedRef.current = onSessionConnected;
+
+  const lastSentSystemInstructionRef = useRef<string>('');
+  const isReconnectAttemptRef = useRef<boolean>(false);
 
   const onNoticeRef = useRef(onNotice);
   onNoticeRef.current = onNotice;
@@ -685,6 +700,8 @@ export function useDuplexVoiceCall({
       hasPlayedJoinChimeRef.current = false;
       connectedAtMsRef.current = null;
       callHeartbeatRef.current = null;
+      lastSentSystemInstructionRef.current = '';
+      isReconnectAttemptRef.current = false;
       if (endedPersonaId) {
         const shouldAppendEnded = recordEndedDivider && wasActive && wasConnected;
         const now = Date.now();
@@ -810,6 +827,12 @@ export function useDuplexVoiceCall({
           connectedAtMsRef.current = nowMs;
           callHeartbeatRef.current = createCallHeartbeatTracker(nowMs);
         }
+        onSessionConnectedRef.current?.({
+          personaId: targetPersonaId,
+          isReconnect: isReconnectAttemptRef.current,
+          effectiveSystemInstruction: lastSentSystemInstructionRef.current,
+          atMs: Date.now(),
+        });
         if (!hasPlayedJoinChimeRef.current) {
           hasPlayedJoinChimeRef.current = true;
           if (callChimesEnabledRef.current) {
@@ -970,14 +993,16 @@ export function useDuplexVoiceCall({
     });
 
     duplexClientRef.current = client;
+    const effectiveSystemInstruction =
+      resolveSystemInstructionRef.current?.(targetPersonaId, {
+        includeConversationGap: true,
+      }) ??
+      composedSystemInstructionRef.current ??
+      persona.systemInstruction;
+    lastSentSystemInstructionRef.current = effectiveSystemInstruction;
     client.connect({
       customApiKey: customApiKeyRef.current,
-      systemInstruction:
-        resolveSystemInstructionRef.current?.(targetPersonaId, {
-          includeConversationGap: true,
-        }) ??
-        composedSystemInstructionRef.current ??
-        persona.systemInstruction,
+      systemInstruction: effectiveSystemInstruction,
       voiceName: persona.voiceName,
     });
   }, [armNoMicSignalCheck, logActivityEvent, pushNotice, teardownCall]);
@@ -1015,6 +1040,7 @@ export function useDuplexVoiceCall({
     userEndedRef.current = false;
     callActiveRef.current = true;
     callPersonaIdRef.current = persona.id;
+    isReconnectAttemptRef.current = false;
 
     if (pushToTalkEnabledRef.current) {
       isMutedRef.current = true;
@@ -1289,6 +1315,7 @@ export function useDuplexVoiceCall({
 
   const reconnectCall = useCallback(() => {
     if (!callActiveRef.current || userEndedRef.current) return;
+    isReconnectAttemptRef.current = true;
     audioEngineRef.current?.interruptPlayback();
     setStatus('reconnecting');
     setErrorMessage(null);

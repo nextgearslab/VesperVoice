@@ -1,5 +1,9 @@
 import type { LiveContextCompressionEvent } from './contextWindow.ts';
-import type { MemoryInjectionPreviewResult } from './memoryHelpers.ts';
+import type {
+  LiveSeedGapKind,
+  MemoryInjectionPreviewResult,
+  SeededChatLine,
+} from './memoryHelpers.ts';
 import { formatCompactTokenCount } from './telemetry.ts';
 import type { TodayArcMidCallRefreshStatus } from './todayArc.ts';
 
@@ -13,6 +17,196 @@ export interface ActiveCallContextSnapshot {
   preview: MemoryInjectionPreviewResult;
   todayArcVersionKey: string;
   seededTranscriptLines: number;
+  /** Exact time & elapsed-gap anchor lines injected into systemInstruction at capture time. */
+  timeAnchorLine: string;
+  gapAnchorLine: string;
+  lastMessageAtMs: number | null;
+  /** Exact seeded chat lines sent to Live 1 (empty on Duplex 1 or fresh 0-history Live 1). */
+  seededLines: SeededChatLine[];
+  seededEstimatedTokens: number;
+  seedGapKind: LiveSeedGapKind;
+  /** Exact final effective systemInstruction sent on the wire (never includes keys/tokens/handles). */
+  effectiveSystemInstruction: string;
+  effectiveSystemPromptTokens: number;
+  hasCameoContinuity: boolean;
+}
+
+export interface PreCallContextDetails {
+  engine: 'live' | 'duplex';
+  capturedAtMs: number;
+  timeAnchorLine: string;
+  gapAnchorLine: string;
+  lastMessageAtMs: number | null;
+  seededLines: SeededChatLine[];
+  seededEstimatedTokens: number;
+  seedGapKind: LiveSeedGapKind;
+  effectiveSystemInstruction: string;
+  effectiveSystemPromptTokens: number;
+  hasCameoContinuity: boolean;
+  /** True in synced DB mode on Live 1 where cross-room cameo continuity is fetched async at Start Call. */
+  mayFetchDbCameoContinuity: boolean;
+}
+
+export const MAX_SESSION_CONTEXT_EVENTS = 20;
+
+export type SessionContextEventKind =
+  | 'start_call'
+  | 'compression_wipe'
+  | 'mid_call_refresh_queued'
+  | 'mid_call_refresh_sent'
+  | 'mid_call_refresh_skipped'
+  | 'mid_call_refresh_deferred'
+  | 'mid_call_refresh_cancelled'
+  | 'seamless_resume'
+  | 'fallback_reseed'
+  | 'manual_reconnect'
+  | 'mid_call_arc_checkpoint';
+
+export interface SessionContextEvent {
+  id: string;
+  kind: SessionContextEventKind;
+  atMs: number;
+  label: string;
+  detail?: string;
+}
+
+const LIVE_RESUME_FRAMING_NOTE =
+  '[Previous voice call history loaded as memory. Absorb this context silently and wait for me to speak — do not greet from scratch or mention loading memory.]';
+const LIVE_RECONNECT_FRAMING_NOTE =
+  '[Voice call reconnected cleanly — continue naturally from our recent conversation without mentioning the reconnect.]';
+
+let sessionContextEventCounter = 0;
+
+/**
+ * Pure newest-first ring buffer helper (capped at `maxEntries`, default 20) for in-call
+ * context events. Never mutates `prev`.
+ */
+export function appendSessionContextEvent(
+  prev: readonly SessionContextEvent[],
+  event: Omit<SessionContextEvent, 'id'>,
+  maxEntries = MAX_SESSION_CONTEXT_EVENTS
+): SessionContextEvent[] {
+  const safeCap = Math.max(1, Math.floor(maxEntries));
+  sessionContextEventCounter += 1;
+  const nextEntry: SessionContextEvent = {
+    id: `ctx-evt-${event.atMs}-${sessionContextEventCounter}`,
+    kind: event.kind,
+    atMs: event.atMs,
+    label: event.label,
+    ...(event.detail ? { detail: event.detail } : {}),
+  };
+  return [nextEntry, ...prev].slice(0, safeCap);
+}
+
+/**
+ * Estimates approximate token count using the app's standard `Math.ceil(chars / 4)` heuristic.
+ */
+export function estimateTextTokens(text: string | null | undefined): number {
+  if (typeof text !== 'string') return 0;
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  return Math.ceil(trimmed.length / 4);
+}
+
+/**
+ * Estimates approximate token count for seeded Live 1 chat lines including the 1-line
+ * server framing note prepended by `buildCaptionSeedTurns` in `liveConfig.ts`.
+ */
+export function estimateSeededChatTokens(
+  lines: ReadonlyArray<Pick<SeededChatLine, 'text'>> | null | undefined,
+  mode: 'resume_call' | 'reconnect' = 'resume_call'
+): number {
+  if (!Array.isArray(lines) || lines.length === 0) return 0;
+  const bodyChars = lines.reduce(
+    (sum, line) => sum + (typeof line?.text === 'string' ? line.text.trim().length : 0),
+    0
+  );
+  if (bodyChars === 0) return 0;
+  const framingLen =
+    mode === 'reconnect' ? LIVE_RECONNECT_FRAMING_NOTE.length : LIVE_RESUME_FRAMING_NOTE.length;
+  const newlineOverhead = lines.length;
+  return Math.ceil((bodyChars + framingLen + newlineOverhead) / 4);
+}
+
+const FRAMING_LINE_PREFIX_PATTERN =
+  /^\[(?:Past conversation from |PAST CONVERSATION — |End of past history — )/i;
+
+export interface TimestampLookupCaptionLike {
+  speaker?: string;
+  role?: string;
+  text?: string;
+  kind?: string;
+  createdAt?: string;
+  timestamp?: number;
+}
+
+/**
+ * Maps raw `{ speaker, text }` seeded transcript lines (e.g. from server `fallbackFresh`
+ * or manual reconnect) into `SeededChatLine[]`, best-effort backfilling `createdAt` from
+ * matching captions without ever fabricating timestamps.
+ */
+export function buildSeededLinesFromTranscript(
+  rawLines: ReadonlyArray<{ speaker: 'user' | 'model'; text: string }> | null | undefined,
+  personaName: string,
+  captionsForTimestamps?: ReadonlyArray<TimestampLookupCaptionLike> | null
+): SeededChatLine[] {
+  if (!Array.isArray(rawLines) || rawLines.length === 0) return [];
+  const cleanPersonaName = personaName.trim() || 'Assistant';
+
+  const lookupPool: Array<{ speaker: 'user' | 'model'; text: string; createdAt: string | null }> = [];
+  if (Array.isArray(captionsForTimestamps)) {
+    for (const c of captionsForTimestamps) {
+      if (!c || c.kind === 'divider') continue;
+      const role = typeof c.role === 'string' ? c.role : c.speaker;
+      if (role !== 'user' && role !== 'model') continue;
+      const text = typeof c.text === 'string' ? c.text.trim() : '';
+      if (!text) continue;
+      let createdAt: string | null = null;
+      if (typeof c.createdAt === 'string' && Number.isFinite(Date.parse(c.createdAt))) {
+        createdAt = new Date(Date.parse(c.createdAt)).toISOString();
+      } else if (typeof c.timestamp === 'number' && Number.isFinite(c.timestamp)) {
+        createdAt = new Date(c.timestamp).toISOString();
+      }
+      lookupPool.push({ speaker: role, text, createdAt });
+    }
+  }
+
+  // Match backwards so repeated phrases pick the most recent matching caption once each
+  let searchEndIdx = lookupPool.length - 1;
+  const matchedTimestamps = new Array<string | null>(rawLines.length).fill(null);
+
+  for (let i = rawLines.length - 1; i >= 0; i -= 1) {
+    const line = rawLines[i];
+    if (!line || (line.speaker !== 'user' && line.speaker !== 'model')) continue;
+    const trimmed = typeof line.text === 'string' ? line.text.trim() : '';
+    if (!trimmed || FRAMING_LINE_PREFIX_PATTERN.test(trimmed)) continue;
+
+    for (let j = searchEndIdx; j >= 0; j -= 1) {
+      if (lookupPool[j].speaker === line.speaker && lookupPool[j].text === trimmed) {
+        matchedTimestamps[i] = lookupPool[j].createdAt;
+        searchEndIdx = j - 1;
+        break;
+      }
+    }
+  }
+
+  const out: SeededChatLine[] = [];
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const line = rawLines[i];
+    if (!line || (line.speaker !== 'user' && line.speaker !== 'model')) continue;
+    const text = typeof line.text === 'string' ? line.text.trim() : '';
+    if (!text) continue;
+    const isFramingNote = line.speaker === 'user' && FRAMING_LINE_PREFIX_PATTERN.test(text);
+    out.push({
+      role: line.speaker,
+      speaker: isFramingNote ? 'Context Note' : line.speaker === 'user' ? 'You' : cleanPersonaName,
+      text,
+      createdAt: matchedTimestamps[i],
+      ...(isFramingNote ? { isFramingNote: true } : {}),
+    });
+  }
+
+  return out;
 }
 
 export interface LiveSessionResetEvent {
@@ -206,6 +400,41 @@ export function formatLatestCoveredSummaryClock(
     }
   }
   return latestMs !== null ? formatShortClockTime(latestMs, timeZone) : '';
+}
+
+/**
+ * Formats a wall-clock millisecond timestamp with seconds (e.g. "6:05:12 PM") for compact
+ * in-call session event logs.
+ */
+export function formatShortClockTimeWithSeconds(
+  atMs: number | null | undefined,
+  timeZone?: string
+): string {
+  if (typeof atMs !== 'number' || !Number.isFinite(atMs) || atMs <= 0) {
+    return '';
+  }
+  const date = new Date(atMs);
+  if (!Number.isFinite(date.getTime())) return '';
+  const opts: Intl.DateTimeFormatOptions = {
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: true,
+    ...(timeZone ? { timeZone } : {}),
+  };
+  try {
+    return new Intl.DateTimeFormat('en-US', opts)
+      .format(date)
+      .replace(/[\u00a0\u202f]+/g, ' ')
+      .trim();
+  } catch {
+    const { timeZone: _ignored, ...fallbackOpts } = opts;
+    void _ignored;
+    return new Intl.DateTimeFormat('en-US', fallbackOpts)
+      .format(date)
+      .replace(/[\u00a0\u202f]+/g, ' ')
+      .trim();
+  }
 }
 
 /**

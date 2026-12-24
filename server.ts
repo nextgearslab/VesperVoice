@@ -584,9 +584,11 @@ function attachLiveBridge(
       scheduleReconnect(reason, true, true);
     };
 
-    const applyFreshSeedIfNeeded = (session: Session): number => {
+    const applyFreshSeedIfNeeded = (
+      session: Session
+    ): { seededCount: number; seededTranscript: SeedCaptionLine[] } => {
       if (!shouldSeedOnFreshSetup || appliedFreshSeed) {
-        return 0;
+        return { seededCount: 0, seededTranscript: [] };
       }
       appliedFreshSeed = true;
       const effectiveMode: SeedMemoryMode = isMidCallFreshFallback ? 'reconnect' : seedMemoryMode;
@@ -605,8 +607,13 @@ function attachLiveBridge(
       // Reset one-shot manual-reconnect reply flag, while preserving rollingTranscript for future rollovers
       expectReplyIfUserLast = false;
       if (!payload) {
-        return 0;
+        return { seededCount: 0, seededTranscript: [] };
       }
+      const seededTranscript = seedLinesForFreshSetup
+        .filter((line) => line && (line.speaker === 'user' || line.speaker === 'model') && typeof line.text === 'string')
+        .map((line) => ({ speaker: line.speaker, text: line.text.trim() }))
+        .filter((line) => line.text.length > 0)
+        .slice(-effectiveMaxLines);
       sendJson(clientWs, {
         type: 'status',
         status: 'loading_memory',
@@ -618,16 +625,16 @@ function attachLiveBridge(
           turns: payload.turns,
           turnComplete: payload.turnComplete,
         });
-        return payload.seededCount;
+        return { seededCount: payload.seededCount, seededTranscript };
       } catch {
-        return 0;
+        return { seededCount: 0, seededTranscript: [] };
       }
     };
 
     const finalizeConnectedSession = (session: Session) => {
       if (finalizedConnected) return;
       finalizedConnected = true;
-      const seededLines = applyFreshSeedIfNeeded(session);
+      const { seededCount: seededLines, seededTranscript } = applyFreshSeedIfNeeded(session);
       flushPendingAudio(session);
       sendJson(clientWs, {
         type: 'status',
@@ -636,6 +643,7 @@ function attachLiveBridge(
         reseeded: seededLines > 0,
         fallbackFresh: isMidCallFreshFallback,
         seededLines,
+        ...(seededLines > 0 ? { seededTranscript } : {}),
         keySource: source,
         model,
         thinkingLevel: model === 'gemini-live-1' ? currentThinkingLevel : 'minimal',

@@ -88,6 +88,7 @@ import { DUPLEX_MODEL_ID } from './duplex/duplexClient';
 import { hexToRgba } from './utils/visualizerMath';
 import { useDocumentPip } from './hooks/useDocumentPip';
 import { useDuplexVoiceCall } from './hooks/useDuplexVoiceCall';
+import type { DuplexSessionConnectedEvent } from './hooks/useDuplexVoiceCall';
 import { useLiveVoiceCall } from './hooks/useLiveVoiceCall';
 import type {
   CallNotice,
@@ -149,7 +150,9 @@ import type { VisionLayoutState } from './utils/visionLayout';
 import {
   addMemoryBulletItem,
   addMemoryItem,
+  buildCurrentLocalDateTimeLine,
   buildMemoryInjectionPreview,
+  buildTimeAndGapContextSummary,
   composeSystemInstructionWithMemory,
   createDefaultPersonaMemory,
   createEmptyAboutYouProfile,
@@ -159,7 +162,9 @@ import {
   hasAboutYouProfileContent,
   MAX_CONSOLIDATION_TRANSCRIPT_LINES,
   MAX_GLOBAL_MEMORY_CHARS,
+  prepareLiveSeedCaptionsForStart,
   reconcileMemoryItemsWithRawText,
+  refreshSystemInstructionLocalTime,
   resolveClientTimeZone,
   resolveMemoryItems,
   rewritePersonaNameInMemoryItems,
@@ -376,8 +381,19 @@ import {
   shouldTriggerTodayArcCheckpoint,
 } from './utils/todayArc';
 import type { PersonaTodayArcState, TodayArcCheckpointTrigger } from './utils/todayArc';
-import { diffMemoryInjectionPreviews } from './utils/callContextStatus';
-import type { ActiveCallContextSnapshot } from './utils/callContextStatus';
+import {
+  appendSessionContextEvent,
+  buildSeededLinesFromTranscript,
+  diffMemoryInjectionPreviews,
+  estimateSeededChatTokens,
+  estimateTextTokens,
+} from './utils/callContextStatus';
+import type {
+  ActiveCallContextSnapshot,
+  PreCallContextDetails,
+  SessionContextEvent,
+} from './utils/callContextStatus';
+import { formatCompactTokenCount } from './utils/telemetry';
 import {
   DEFAULT_USER_PROFILE,
   sanitizeUserProfileAppearance,
@@ -456,9 +472,11 @@ export default function App() {
   const [voiceFxPopoverOpen, setVoiceFxPopoverOpen] = useState(false);
   const [voiceFxAnchorEl, setVoiceFxAnchorEl] = useState<HTMLElement | null>(null);
   const [contextPreviewOpen, setContextPreviewOpen] = useState(false);
+  const [contextPreviewOpenedAtMs, setContextPreviewOpenedAtMs] = useState<number>(() => Date.now());
   const [contextPreviewAnchorEl, setContextPreviewAnchorEl] = useState<HTMLElement | null>(null);
   const [activeCallContextSnapshot, setActiveCallContextSnapshot] =
     useState<ActiveCallContextSnapshot | null>(null);
+  const [sessionContextEvents, setSessionContextEvents] = useState<SessionContextEvent[]>([]);
   const [liveVoiceFxPreview, setLiveVoiceFxPreview] = useState<{
     personaId: string;
     fx: VoiceFxConfig;
@@ -658,6 +676,15 @@ export default function App() {
   );
   const handleLiveSessionConnectedStable = useCallback((event: LiveSessionConnectedEvent) => {
     onLiveSessionConnectedRef.current?.(event);
+  }, []);
+  const onDuplexSessionConnectedRef = useRef<
+    ((event: DuplexSessionConnectedEvent) => void) | null
+  >(null);
+  const handleDuplexSessionConnectedStable = useCallback((event: DuplexSessionConnectedEvent) => {
+    onDuplexSessionConnectedRef.current?.(event);
+  }, []);
+  const pushSessionContextEvent = useCallback((event: Omit<SessionContextEvent, 'id'>) => {
+    setSessionContextEvents((prev) => appendSessionContextEvent(prev, event));
   }, []);
   const callStartSnapshotRef = useRef<{
     personaId: string;
@@ -1295,6 +1322,7 @@ export default function App() {
     voiceFx: effectiveCallVoiceFx,
     onUpdatePersonaCaptions: handleUpdatePersonaCaptions,
     onVisionFrameSent: handleVisionFrameSent,
+    onSessionConnected: handleDuplexSessionConnectedStable,
     onNotice: pushToast,
   });
 
@@ -1369,6 +1397,7 @@ export default function App() {
       setVoiceFxPopoverOpen(false);
       setLiveVoiceFxPreview(null);
       setActiveCallContextSnapshot(null);
+      setSessionContextEvents([]);
       if (callPersonaId !== null) {
         callPersonaIdRef.current = null;
         setCallPersonaId(null);
@@ -1488,6 +1517,7 @@ export default function App() {
 
       lastActiveCallDurationSecRef.current = 0;
       const startNow = new Date();
+      const startTz = resolveClientTimeZone();
       const startArcForSeed = resolveActiveTodayArc(bundle.todayArc, {
         now: startNow,
         isInActiveCall: false,
@@ -1498,7 +1528,7 @@ export default function App() {
           : '';
       const startPreviewSnapshot = buildMemoryInjectionPreview({
         now: startNow,
-        timeZone: resolveClientTimeZone(),
+        timeZone: startTz,
         memoryEnabled: bundle.memory.memoryEnabled !== false,
         globalMemory: memoryStoreRef.current.global.content,
         aboutYouProfile: memoryStoreRef.current.global.profile,
@@ -1510,6 +1540,29 @@ export default function App() {
         isInActiveCall: false,
         recentSummaries: bundle.summaries,
       });
+      const startLastMessageAt = getLatestSavedMessageTimestamp(targetPersona.captions);
+      const startTimeAndGap = buildTimeAndGapContextSummary({
+        now: startNow,
+        timeZone: startTz,
+        lastMessageAt: startLastMessageAt,
+        includeGap: true,
+      });
+      const startPreparedSeed = targetIsDuplex
+        ? null
+        : prepareLiveSeedCaptionsForStart(targetPersona.captions, {
+            now: startNow,
+            timeZone: startTz,
+            personaName: targetPersona.name,
+            maxLines: 30,
+          });
+      const startSeededLines = startPreparedSeed ? startPreparedSeed.displayLines : [];
+      const startSystemInstruction = buildSystemInstructionForPersona(targetPersona.id, {
+        includeConversationGap: true,
+      });
+      const startHasLocalCameo =
+        !isDbModeRef.current &&
+        startSystemInstruction.includes('[RECENT CAMEO APPEARANCES IN OTHER CHATS');
+      setSessionContextEvents([]);
       setActiveCallContextSnapshot({
         personaId: targetPersona.id,
         engine: targetIsDuplex ? 'duplex' : 'live',
@@ -1517,7 +1570,16 @@ export default function App() {
         source: 'start_call',
         preview: startPreviewSnapshot,
         todayArcVersionKey: startTodayArcVersionKey,
-        seededTranscriptLines: 0,
+        seededTranscriptLines: startSeededLines.length,
+        timeAnchorLine: startTimeAndGap.currentTimeLine,
+        gapAnchorLine: startTimeAndGap.gapLine,
+        lastMessageAtMs: startTimeAndGap.lastMessageAtMs,
+        seededLines: startSeededLines,
+        seededEstimatedTokens: estimateSeededChatTokens(startSeededLines, 'resume_call'),
+        seedGapKind: startPreparedSeed ? startPreparedSeed.gapKind : 'none',
+        effectiveSystemInstruction: startSystemInstruction,
+        effectiveSystemPromptTokens: estimateTextTokens(startSystemInstruction),
+        hasCameoContinuity: startHasLocalCameo,
       });
       midCallArcRefreshTrackerRef.current = {
         personaId: targetPersona.id,
@@ -1529,7 +1591,7 @@ export default function App() {
       setCallPersonaId(targetPersona.id);
       return targetEngine.startCall(targetPersona);
     },
-    [authEnabled, authUser, dbHydrated, duplexCall, liveCall]
+    [authEnabled, authUser, buildSystemInstructionForPersona, dbHydrated, duplexCall, liveCall]
   );
   const startCall = useCallback(
     async () => startCallForPersona(activePersona),
@@ -1927,6 +1989,18 @@ export default function App() {
               "Today's Arc beat saved",
               `${result.newBeat.turnCount} turns · ${result.newBeat.timeLabel}`
             );
+            const isMidCallCheckpoint =
+              options.isMidCall === true ||
+              options.trigger === 'mid_call' ||
+              options.trigger === 'compression';
+            if (isMidCallCheckpoint && isCallActiveRef.current && callPersonaIdRef.current === personaId) {
+              pushSessionContextEvent({
+                kind: 'mid_call_arc_checkpoint',
+                atMs: Date.now(),
+                label: "Today's Arc checkpoint saved",
+                detail: `${result.newBeat.turnCount} turns · Saved for next call / next refresh`,
+              });
+            }
           }
           return updatedArc;
         }
@@ -1939,21 +2013,35 @@ export default function App() {
         todayArcInFlightIdsRef.current.delete(personaId);
       }
     },
-    [authEnabled, authUser, customApiKey, dbHydrated, logActiveActivityEvent]
+    [authEnabled, authUser, customApiKey, dbHydrated, logActiveActivityEvent, pushSessionContextEvent]
   );
 
-  // Live 1 ONLY: after 14k->8k compression, optionally checkpoint >=15 new turns and queue
-  // an idle-gated silent Today's Arc refresh when genuinely new mid-call beats exist.
+  // Live 1 ONLY: after 14k->8k compression, record the wipe event, optionally checkpoint >=15
+  // new turns, and queue an idle-gated silent Today's Arc refresh when genuinely new beats exist.
   const handleLiveContextCompressed = useCallback(
     async (event: LiveContextCompressedEvent) => {
       const personaId = event.personaId;
       if (
         !isCallActiveRef.current ||
         isDuplexModeRef.current ||
-        callPersonaIdRef.current !== personaId ||
-        !todayArcEnabledRef.current ||
-        !todayArcMidCallRefreshEnabledRef.current
+        callPersonaIdRef.current !== personaId
       ) {
+        return;
+      }
+
+      const beforeLabel =
+        typeof event.droppedFromTokens === 'number' && event.droppedFromTokens > 0
+          ? formatCompactTokenCount(event.droppedFromTokens)
+          : '14k';
+      const afterLabel = formatCompactTokenCount(event.nextTokens);
+      pushSessionContextEvent({
+        kind: 'compression_wipe',
+        atMs: event.timestamp,
+        label: `14k→8k wipe · ${beforeLabel} → ${afterLabel}`,
+        detail: `Wipe #${event.compressionCount} · Start Call system prompt stays pinned`,
+      });
+
+      if (!todayArcEnabledRef.current || !todayArcMidCallRefreshEnabledRef.current) {
         return;
       }
 
@@ -2024,6 +2112,18 @@ export default function App() {
       if (!decision.shouldRefresh) {
         if (decision.reason === 'cooldown' || decision.reason === 'no_new_beats') {
           liveCall.recordArcRefreshSkip(decision.reason);
+          pushSessionContextEvent({
+            kind: 'mid_call_refresh_skipped',
+            atMs: Date.now(),
+            label:
+              decision.reason === 'cooldown'
+                ? 'Mid-call refresh skipped (cooldown)'
+                : 'Mid-call refresh skipped (no new beats)',
+            detail:
+              decision.reason === 'cooldown'
+                ? 'Within 90s refresh cooldown'
+                : 'No new Today’s Arc beats since Start Call / last refresh',
+          });
         }
         return;
       }
@@ -2033,7 +2133,8 @@ export default function App() {
         return;
       }
 
-      liveCall.queueSilentContextRefresh(refreshText, {
+      const beatWord = activeArc.beats.length === 1 ? 'beat' : 'beats';
+      const queued = liveCall.queueSilentContextRefresh(refreshText, {
         targetPersonaId: personaId,
         beatsCount: activeArc.beats.length,
         estimatedTokens: decision.estimatedTokens,
@@ -2047,18 +2148,76 @@ export default function App() {
               lastRefreshedAtMs: sentAtMs,
             };
           }
+          pushSessionContextEvent({
+            kind: 'mid_call_refresh_sent',
+            atMs: sentAtMs,
+            label: `Mid-call refresh sent · ${activeArc.beats.length} ${beatWord}`,
+            detail: `~${decision.estimatedTokens}t silent clientContent (turnComplete: false)`,
+          });
+        },
+        onExpired: () => {
+          pushSessionContextEvent({
+            kind: 'mid_call_refresh_deferred',
+            atMs: Date.now(),
+            label: 'Mid-call refresh deferred',
+            detail: 'Call stayed busy for 45s window (expired_busy)',
+          });
+        },
+        onCancelled: (cancelledAtMs) => {
+          pushSessionContextEvent({
+            kind: 'mid_call_refresh_cancelled',
+            atMs: cancelledAtMs,
+            label: 'Mid-call refresh cancelled',
+            detail: 'Queued refresh dropped on session rollover',
+          });
         },
       });
+      if (queued) {
+        pushSessionContextEvent({
+          kind: 'mid_call_refresh_queued',
+          atMs: Date.now(),
+          label: `Mid-call refresh queued · ${activeArc.beats.length} ${beatWord}`,
+          detail: `~${decision.estimatedTokens}t · waiting for 1.5s pause`,
+        });
+      }
     },
-    [liveCall, runTodayArcCheckpoint]
+    [liveCall, pushSessionContextEvent, runTodayArcCheckpoint]
   );
   onLiveContextCompressedRef.current = (event) => {
     void handleLiveContextCompressed(event);
   };
   onLiveSessionConnectedRef.current = (event) => {
     if (callPersonaIdRef.current !== event.personaId) return;
-    if (event.mode === 'reconnect' && !event.resumed) {
-      // Manual Reconnect re-runs buildSystemInstructionForPersona with the latest live Memory & Arc
+    const tz = resolveClientTimeZone();
+    const persona = personaStoreRef.current.personas.find((p) => p.id === event.personaId);
+    const personaName = persona?.name ?? 'Assistant';
+    const personaCaptions = persona?.captions ?? [];
+    const refreshedClockLine = buildCurrentLocalDateTimeLine(event.atMs, tz);
+
+    if (event.mode === 'reconnect') {
+      if (event.resumed) {
+        setActiveCallContextSnapshot((prev) => {
+          if (!prev || prev.personaId !== event.personaId) return prev;
+          const nextPrompt =
+            refreshSystemInstructionLocalTime(prev.effectiveSystemInstruction, tz, event.atMs) ??
+            prev.effectiveSystemInstruction;
+          return {
+            ...prev,
+            timeAnchorLine: refreshedClockLine || prev.timeAnchorLine,
+            effectiveSystemInstruction: nextPrompt,
+            effectiveSystemPromptTokens: estimateTextTokens(nextPrompt),
+          };
+        });
+        pushSessionContextEvent({
+          kind: 'manual_reconnect',
+          atMs: event.atMs,
+          label: 'Manual reconnect (resumed via handle)',
+          detail: 'Preserved upstream context · local clock refreshed',
+        });
+        return;
+      }
+
+      // Manual Reconnect (fresh session) re-runs buildSystemInstructionForPersona with latest Memory & Arc
       const currentMem = memoryStoreRef.current;
       const bundle = getPersonaMemoryBundle(currentMem, event.personaId);
       const now = new Date(event.atMs);
@@ -2068,7 +2227,7 @@ export default function App() {
       });
       const freshPreview = buildMemoryInjectionPreview({
         now,
-        timeZone: resolveClientTimeZone(),
+        timeZone: tz,
         memoryEnabled: bundle.memory.memoryEnabled !== false,
         globalMemory: currentMem.global.content,
         aboutYouProfile: currentMem.global.profile,
@@ -2084,6 +2243,14 @@ export default function App() {
         bundle.memory.memoryEnabled && todayArcEnabledRef.current
           ? computeTodayArcVersionKey(activeArc.beats)
           : '';
+      const reconnectSeededLines = buildSeededLinesFromTranscript(
+        event.seededTranscript,
+        personaName,
+        personaCaptions
+      );
+      const effectivePrompt =
+        refreshSystemInstructionLocalTime(event.effectiveSystemInstruction, tz, event.atMs) ??
+        event.effectiveSystemInstruction;
       setActiveCallContextSnapshot({
         personaId: event.personaId,
         engine: 'live',
@@ -2092,6 +2259,15 @@ export default function App() {
         preview: freshPreview,
         todayArcVersionKey: freshVersionKey,
         seededTranscriptLines: event.seededLines,
+        timeAnchorLine: refreshedClockLine,
+        gapAnchorLine: '',
+        lastMessageAtMs: null,
+        seededLines: reconnectSeededLines,
+        seededEstimatedTokens: estimateSeededChatTokens(reconnectSeededLines, 'reconnect'),
+        seedGapKind: reconnectSeededLines.length > 0 ? 'recent' : 'none',
+        effectiveSystemInstruction: effectivePrompt,
+        effectiveSystemPromptTokens: estimateTextTokens(effectivePrompt),
+        hasCameoContinuity: event.hasCameoContinuity,
       });
       if (midCallArcRefreshTrackerRef.current.personaId === event.personaId) {
         midCallArcRefreshTrackerRef.current = {
@@ -2099,16 +2275,212 @@ export default function App() {
           lastRefreshedVersionKey: freshVersionKey,
         };
       }
+      pushSessionContextEvent({
+        kind: 'manual_reconnect',
+        atMs: event.atMs,
+        label: `Manual reconnect · ~${freshPreview.estimatedTokens}t memory`,
+        detail: `${event.seededLines} seeded ${event.seededLines === 1 ? 'line' : 'lines'} · loaded latest Living Memory`,
+      });
       return;
     }
 
-    if (!event.resumed && !event.fallbackFresh && event.seededLines > 0) {
-      setActiveCallContextSnapshot((prev) =>
-        prev && prev.personaId === event.personaId
-          ? { ...prev, seededTranscriptLines: event.seededLines }
-          : prev
-      );
+    if (event.resumed) {
+      setActiveCallContextSnapshot((prev) => {
+        if (!prev || prev.personaId !== event.personaId) return prev;
+        const nextPrompt =
+          refreshSystemInstructionLocalTime(prev.effectiveSystemInstruction, tz, event.atMs) ??
+          prev.effectiveSystemInstruction;
+        return {
+          ...prev,
+          timeAnchorLine: refreshedClockLine || prev.timeAnchorLine,
+          effectiveSystemInstruction: nextPrompt,
+          effectiveSystemPromptTokens: estimateTextTokens(nextPrompt),
+        };
+      });
+      pushSessionContextEvent({
+        kind: 'seamless_resume',
+        atMs: event.atMs,
+        label: 'Seamless resume via handle',
+        detail: 'Upstream context preserved · local clock refreshed',
+      });
+      return;
     }
+
+    if (event.fallbackFresh) {
+      const fallbackLines = buildSeededLinesFromTranscript(
+        event.seededTranscript,
+        personaName,
+        personaCaptions
+      );
+      setActiveCallContextSnapshot((prev) => {
+        if (!prev || prev.personaId !== event.personaId) return prev;
+        const nextPrompt =
+          refreshSystemInstructionLocalTime(prev.effectiveSystemInstruction, tz, event.atMs) ??
+          prev.effectiveSystemInstruction;
+        return {
+          ...prev,
+          seededTranscriptLines: event.seededLines,
+          seededLines: fallbackLines,
+          seededEstimatedTokens: estimateSeededChatTokens(fallbackLines, 'reconnect'),
+          seedGapKind: fallbackLines.length > 0 ? 'recent' : 'none',
+          timeAnchorLine: refreshedClockLine || prev.timeAnchorLine,
+          effectiveSystemInstruction: nextPrompt,
+          effectiveSystemPromptTokens: estimateTextTokens(nextPrompt),
+        };
+      });
+      pushSessionContextEvent({
+        kind: 'fallback_reseed',
+        atMs: event.atMs,
+        label: `Fallback re-seed · ${event.seededLines} ${event.seededLines === 1 ? 'line' : 'lines'}`,
+        detail: 'Kept Start Call system prompt & memory (local clock refreshed)',
+      });
+      return;
+    }
+
+    // Initial Start Call connected (exact final system prompt incl. any DB cameo continuity + seeded count)
+    const startEffectivePrompt =
+      refreshSystemInstructionLocalTime(event.effectiveSystemInstruction, tz, event.atMs) ??
+      event.effectiveSystemInstruction;
+    let startMemTokens = 0;
+    setActiveCallContextSnapshot((prev) => {
+      if (!prev || prev.personaId !== event.personaId) return prev;
+      startMemTokens = prev.preview.estimatedTokens;
+      const nextSeededLines =
+        event.seededLines === 0
+          ? []
+          : prev.seededLines.length === event.seededLines
+            ? prev.seededLines
+            : buildSeededLinesFromTranscript(event.seededTranscript, personaName, personaCaptions);
+      return {
+        ...prev,
+        seededTranscriptLines: event.seededLines,
+        seededLines: nextSeededLines,
+        seededEstimatedTokens: estimateSeededChatTokens(nextSeededLines, 'resume_call'),
+        timeAnchorLine: refreshedClockLine || prev.timeAnchorLine,
+        effectiveSystemInstruction: startEffectivePrompt || prev.effectiveSystemInstruction,
+        effectiveSystemPromptTokens: estimateTextTokens(
+          startEffectivePrompt || prev.effectiveSystemInstruction
+        ),
+        hasCameoContinuity: event.hasCameoContinuity || prev.hasCameoContinuity,
+      };
+    });
+    const currentMemBundle = getPersonaMemoryBundle(memoryStoreRef.current, event.personaId);
+    const fallbackPreviewTok =
+      startMemTokens ||
+      buildMemoryInjectionPreview({
+        now: new Date(event.atMs),
+        timeZone: tz,
+        memoryEnabled: currentMemBundle.memory.memoryEnabled !== false,
+        globalMemory: memoryStoreRef.current.global.content,
+        aboutYouProfile: memoryStoreRef.current.global.profile,
+        personaMemory: currentMemBundle.memory.content,
+        useGlobalMemory: currentMemBundle.memory.useGlobalMemory,
+        injectRecaps: currentMemBundle.memory.injectRecaps,
+        todayArcEnabled: todayArcEnabledRef.current,
+        todayArc: currentMemBundle.todayArc,
+        isInActiveCall: false,
+        recentSummaries: currentMemBundle.summaries,
+      }).estimatedTokens;
+    pushSessionContextEvent({
+      kind: 'start_call',
+      atMs: event.atMs,
+      label: `Start Call · ~${fallbackPreviewTok}t memory`,
+      detail: `${event.seededLines} seeded ${event.seededLines === 1 ? 'line' : 'lines'}${
+        event.hasCameoContinuity ? ' · +cameo continuity' : ''
+      }`,
+    });
+  };
+
+  onDuplexSessionConnectedRef.current = (event) => {
+    if (callPersonaIdRef.current !== event.personaId) return;
+    const tz = resolveClientTimeZone();
+    const currentMem = memoryStoreRef.current;
+    const bundle = getPersonaMemoryBundle(currentMem, event.personaId);
+    const now = new Date(event.atMs);
+    const persona = personaStoreRef.current.personas.find((p) => p.id === event.personaId);
+    const lastMessageAt = persona ? getLatestSavedMessageTimestamp(persona.captions) : null;
+    const timeAndGap = buildTimeAndGapContextSummary({
+      now,
+      timeZone: tz,
+      lastMessageAt,
+      includeGap: true,
+    });
+
+    if (event.isReconnect) {
+      const freshPreview = buildMemoryInjectionPreview({
+        now,
+        timeZone: tz,
+        memoryEnabled: bundle.memory.memoryEnabled !== false,
+        globalMemory: currentMem.global.content,
+        aboutYouProfile: currentMem.global.profile,
+        personaMemory: bundle.memory.content,
+        useGlobalMemory: bundle.memory.useGlobalMemory,
+        injectRecaps: bundle.memory.injectRecaps,
+        todayArcEnabled: todayArcEnabledRef.current,
+        todayArc: bundle.todayArc,
+        isInActiveCall: true,
+        recentSummaries: bundle.summaries,
+      });
+      setActiveCallContextSnapshot({
+        personaId: event.personaId,
+        engine: 'duplex',
+        capturedAtMs: event.atMs,
+        source: 'manual_reconnect',
+        preview: freshPreview,
+        todayArcVersionKey: '',
+        seededTranscriptLines: 0,
+        timeAnchorLine: timeAndGap.currentTimeLine,
+        gapAnchorLine: timeAndGap.gapLine,
+        lastMessageAtMs: timeAndGap.lastMessageAtMs,
+        seededLines: [],
+        seededEstimatedTokens: 0,
+        seedGapKind: 'none',
+        effectiveSystemInstruction: event.effectiveSystemInstruction,
+        effectiveSystemPromptTokens: estimateTextTokens(event.effectiveSystemInstruction),
+        hasCameoContinuity: false,
+      });
+      pushSessionContextEvent({
+        kind: 'manual_reconnect',
+        atMs: event.atMs,
+        label: `Manual reconnect (Duplex 1) · ~${freshPreview.estimatedTokens}t memory`,
+        detail: '0 seeded lines · loaded latest Living Memory',
+      });
+      return;
+    }
+
+    const startPreview = buildMemoryInjectionPreview({
+      now,
+      timeZone: tz,
+      memoryEnabled: bundle.memory.memoryEnabled !== false,
+      globalMemory: currentMem.global.content,
+      aboutYouProfile: currentMem.global.profile,
+      personaMemory: bundle.memory.content,
+      useGlobalMemory: bundle.memory.useGlobalMemory,
+      injectRecaps: bundle.memory.injectRecaps,
+      todayArcEnabled: todayArcEnabledRef.current,
+      todayArc: bundle.todayArc,
+      isInActiveCall: false,
+      recentSummaries: bundle.summaries,
+    });
+    setActiveCallContextSnapshot((prev) =>
+      prev && prev.personaId === event.personaId
+        ? {
+            ...prev,
+            timeAnchorLine: timeAndGap.currentTimeLine,
+            gapAnchorLine: timeAndGap.gapLine,
+            effectiveSystemInstruction: event.effectiveSystemInstruction || prev.effectiveSystemInstruction,
+            effectiveSystemPromptTokens: estimateTextTokens(
+              event.effectiveSystemInstruction || prev.effectiveSystemInstruction
+            ),
+          }
+        : prev
+    );
+    pushSessionContextEvent({
+      kind: 'start_call',
+      atMs: event.atMs,
+      label: `Start Call (Duplex 1) · ~${startPreview.estimatedTokens}t memory`,
+      detail: '0 seeded lines (Duplex 1 uses system prompt & Living Memory only)',
+    });
   };
 
   const schedulePostCallConsolidation = useCallback(
@@ -6719,9 +7091,9 @@ export default function App() {
   );
 
   const activeContextInjectionPreview = useMemo(() => {
-    void contextPreviewOpen;
+    const previewNow = contextPreviewOpen ? new Date(contextPreviewOpenedAtMs) : new Date();
     return buildMemoryInjectionPreview({
-      now: new Date(),
+      now: previewNow,
       timeZone: resolveClientTimeZone(),
       memoryEnabled: activeMemoryBundle.memory.memoryEnabled !== false,
       globalMemory: memoryStore.global.content,
@@ -6744,9 +7116,99 @@ export default function App() {
     activeMemoryBundle.todayArc,
     activePersona.id,
     contextPreviewOpen,
+    contextPreviewOpenedAtMs,
     isCallActive,
     memoryStore.global.content,
     memoryStore.global.profile,
+    todayArcEnabled,
+  ]);
+
+  const preCallContextDetails = useMemo<PreCallContextDetails | null>(() => {
+    if (!contextPreviewOpen) return null;
+    const now = new Date(contextPreviewOpenedAtMs);
+    const tz = resolveClientTimeZone();
+    const isSyncedDb = Boolean(authEnabled && authUser && dbHydrated);
+    const engine: 'live' | 'duplex' = activePersona.mode === 'duplex' ? 'duplex' : 'live';
+    const lastMessageAt = getLatestSavedMessageTimestamp(activePersona.captions);
+    const timeAndGap = buildTimeAndGapContextSummary({
+      now,
+      timeZone: tz,
+      lastMessageAt,
+      includeGap: true,
+    });
+    const preparedSeed =
+      engine === 'duplex'
+        ? null
+        : prepareLiveSeedCaptionsForStart(activePersona.captions, {
+            now,
+            timeZone: tz,
+            personaName: activePersona.name,
+            maxLines: 30,
+          });
+    const seededLines = preparedSeed ? preparedSeed.displayLines : [];
+    const composedBase = composeSystemInstructionWithMemory({
+      baseInstruction: activePersona.systemInstruction,
+      personaName: activePersona.name,
+      now,
+      timeZone: tz,
+      lastMessageAt,
+      memoryEnabled: activeMemoryBundle.memory.memoryEnabled !== false,
+      globalMemory: memoryStore.global.content,
+      aboutYouProfile: memoryStore.global.profile,
+      personaMemory: activeMemoryBundle.memory.content,
+      useGlobalMemory: activeMemoryBundle.memory.useGlobalMemory,
+      injectRecaps: activeMemoryBundle.memory.injectRecaps,
+      todayArcEnabled,
+      todayArc: activeMemoryBundle.todayArc,
+      isInActiveCall: false,
+      recentSummaries: activeMemoryBundle.summaries,
+    });
+    const localCameoBlock =
+      engine === 'live' && !isSyncedDb
+        ? buildLocalOutboundBlock(personaStore.personas, activePersona.id, {
+            now,
+            timeZone: tz,
+            lastPrivateDmAt: lastMessageAt,
+          })
+        : '';
+    const effectiveSystemInstruction = localCameoBlock
+      ? `${composedBase}\n\n${localCameoBlock}`
+      : composedBase;
+
+    return {
+      engine,
+      capturedAtMs: now.getTime(),
+      timeAnchorLine: timeAndGap.currentTimeLine,
+      gapAnchorLine: timeAndGap.gapLine,
+      lastMessageAtMs: timeAndGap.lastMessageAtMs,
+      seededLines,
+      seededEstimatedTokens: estimateSeededChatTokens(seededLines, 'resume_call'),
+      seedGapKind: preparedSeed ? preparedSeed.gapKind : 'none',
+      effectiveSystemInstruction,
+      effectiveSystemPromptTokens: estimateTextTokens(effectiveSystemInstruction),
+      hasCameoContinuity: Boolean(localCameoBlock),
+      mayFetchDbCameoContinuity: engine === 'live' && isSyncedDb,
+    };
+  }, [
+    activeMemoryBundle.memory.content,
+    activeMemoryBundle.memory.injectRecaps,
+    activeMemoryBundle.memory.memoryEnabled,
+    activeMemoryBundle.memory.useGlobalMemory,
+    activeMemoryBundle.summaries,
+    activeMemoryBundle.todayArc,
+    activePersona.captions,
+    activePersona.id,
+    activePersona.mode,
+    activePersona.name,
+    activePersona.systemInstruction,
+    authEnabled,
+    authUser,
+    contextPreviewOpen,
+    contextPreviewOpenedAtMs,
+    dbHydrated,
+    memoryStore.global.content,
+    memoryStore.global.profile,
+    personaStore.personas,
     todayArcEnabled,
   ]);
 
@@ -6774,7 +7236,13 @@ export default function App() {
 
   const handleToggleContextPreview = useCallback((triggerEl: HTMLElement) => {
     setContextPreviewAnchorEl(triggerEl);
-    setContextPreviewOpen((prev) => !prev);
+    setContextPreviewOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setContextPreviewOpenedAtMs(Date.now());
+      }
+      return next;
+    });
   }, []);
 
   const contextPeekTrigger = useMemo(() => {
@@ -8123,9 +8591,11 @@ export default function App() {
         personaName={activePersona.name}
         personaColor={activePersona.avatarColor}
         preview={activeContextInjectionPreview}
+        preCallDetails={preCallContextDetails}
         isInActiveCall={isViewingCallPersona}
         callEngine={isViewingCallPersona ? activeCallEngine : null}
         sessionSnapshot={activeSessionContextSnapshotForViewed}
+        sessionEvents={isViewingCallPersona ? sessionContextEvents : []}
         liveCompressionStats={
           isViewingCallPersona && !isDuplexMode ? liveCall.compressionStats : null
         }
@@ -8133,6 +8603,9 @@ export default function App() {
         liveArcRefreshStatus={
           isViewingCallPersona && !isDuplexMode ? liveCall.lastArcRefresh : null
         }
+        watchSource={isViewingCallPersona ? watchSource : null}
+        visionCadenceSec={isViewingCallPersona && !isDuplexMode ? liveCall.visionCadenceSec : null}
+        visionHistoryCount={activePersonaVisionFrames.length}
         onClearTodayArc={handleClearTodayArc}
         onOpenLivingMemory={() => setMemoryDrawerOpen(true)}
         onClose={() => setContextPreviewOpen(false)}

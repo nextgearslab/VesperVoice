@@ -1,11 +1,17 @@
 import {
+  Activity,
   AlertTriangle,
   Brain,
+  Check,
   ChevronDown,
   ChevronUp,
   Clock,
+  Copy,
+  Eye,
+  FileCode2,
   Globe,
   Loader2,
+  MessageSquareText,
   RefreshCw,
   Trash2,
   User,
@@ -18,11 +24,16 @@ import {
   diffMemoryInjectionPreviews,
   formatLastWipeSummary,
   formatShortClockTime,
+  formatShortClockTimeWithSeconds,
 } from '../utils/callContextStatus';
 import type {
   ActiveCallContextSnapshot,
   LiveCompressionStats,
+  PreCallContextDetails,
+  SessionContextEvent,
+  SessionContextEventKind,
 } from '../utils/callContextStatus';
+import type { LiveVisionCadenceSec, VisionWatchSource } from '../utils/imageFrame';
 import type { MemoryInjectionPreviewResult } from '../utils/memoryHelpers';
 import type { TodayArcMidCallRefreshStatus } from '../utils/todayArc';
 
@@ -34,15 +45,22 @@ interface ContextPreviewPopoverProps {
   personaColor: string;
   /** Current live store preview (used off-call, and as Next Call diff baseline in-call). */
   preview: MemoryInjectionPreviewResult;
+  /** Live pre-call time/gap, seeded chat, and full effective system prompt details. */
+  preCallDetails?: PreCallContextDetails | null;
   /** True when the viewed persona is currently in an active voice call. */
   isInActiveCall?: boolean;
   callEngine?: 'live' | 'duplex' | null;
   /** Exact Start Call / manual Reconnect Living Memory snapshot for the active call. */
   sessionSnapshot?: ActiveCallContextSnapshot | null;
+  /** Compact newest-first in-call session context event ring buffer (max 20 entries). */
+  sessionEvents?: readonly SessionContextEvent[];
   /** Live 1 compression & rollover stats for the active call (null on Duplex 1 or off-call). */
   liveCompressionStats?: LiveCompressionStats | null;
   todayArcMidCallRefreshEnabled?: boolean;
   liveArcRefreshStatus?: TodayArcMidCallRefreshStatus | null;
+  watchSource?: VisionWatchSource | null;
+  visionCadenceSec?: LiveVisionCadenceSec | null;
+  visionHistoryCount?: number;
   onClearTodayArc?: () => Promise<void>;
   onOpenLivingMemory: () => void;
   onClose: () => void;
@@ -64,6 +82,27 @@ function parseTodayArcDisplayLine(line: string): { timeLabel: string | null; tex
   return { timeLabel: null, text: cleaned };
 }
 
+function getSessionEventDotClass(kind: SessionContextEventKind): string {
+  switch (kind) {
+    case 'start_call':
+    case 'mid_call_refresh_sent':
+    case 'seamless_resume':
+      return 'bg-[#57F287]';
+    case 'compression_wipe':
+    case 'mid_call_refresh_deferred':
+    case 'mid_call_refresh_skipped':
+    case 'mid_call_refresh_cancelled':
+      return 'bg-[#F0B232]';
+    case 'mid_call_refresh_queued':
+    case 'fallback_reseed':
+    case 'manual_reconnect':
+    case 'mid_call_arc_checkpoint':
+      return 'bg-[#9BA6FA]';
+    default:
+      return 'bg-[#8B909A]';
+  }
+}
+
 /**
  * Lightweight anchored pre-call & in-call Living Memory quick-peek popover.
  * No `<dialog>`, no dim backdrop/overlay — opens cleanly below the Persona Top Header
@@ -76,17 +115,23 @@ export function ContextPreviewPopover({
   personaName,
   personaColor,
   preview,
+  preCallDetails = null,
   isInActiveCall = false,
   callEngine = null,
   sessionSnapshot = null,
+  sessionEvents = [],
   liveCompressionStats = null,
   todayArcMidCallRefreshEnabled = false,
   liveArcRefreshStatus = null,
+  watchSource = null,
+  visionCadenceSec = null,
+  visionHistoryCount = 0,
   onClearTodayArc,
   onOpenLivingMemory,
   onClose,
 }: ContextPreviewPopoverProps) {
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const [coords, setCoords] = useState<{ top: number; left: number; maxHeight: number }>({
     top: VIEWPORT_MARGIN_PX,
     left: VIEWPORT_MARGIN_PX,
@@ -97,10 +142,48 @@ export function ContextPreviewPopover({
   const [clearError, setClearError] = useState<string | null>(null);
   const [showNextCallDetails, setShowNextCallDetails] = useState(false);
   const [showLastRefreshLines, setShowLastRefreshLines] = useState(false);
+  const [showSeededChat, setShowSeededChat] = useState(false);
+  const [showFullSystemPrompt, setShowFullSystemPrompt] = useState(false);
+  const [showSessionEventLog, setShowSessionEventLog] = useState(false);
+  const [copiedSystemPrompt, setCopiedSystemPrompt] = useState(false);
 
   const showingActiveSession = Boolean(isInActiveCall && sessionSnapshot);
   const primaryPreview = showingActiveSession && sessionSnapshot ? sessionSnapshot.preview : preview;
-  const isLive1Call = showingActiveSession && callEngine === 'live';
+  const activeEngine: 'live' | 'duplex' = showingActiveSession
+    ? callEngine === 'duplex' || sessionSnapshot?.engine === 'duplex'
+      ? 'duplex'
+      : 'live'
+    : preCallDetails?.engine ?? 'live';
+  const isLive1Call = showingActiveSession && activeEngine === 'live';
+
+  const activeTimeAnchorLine = showingActiveSession
+    ? sessionSnapshot?.timeAnchorLine ?? ''
+    : preCallDetails?.timeAnchorLine ?? '';
+  const activeGapAnchorLine = showingActiveSession
+    ? sessionSnapshot?.gapAnchorLine ?? ''
+    : preCallDetails?.gapAnchorLine ?? '';
+  const activeLastMessageAtMs = showingActiveSession
+    ? sessionSnapshot?.lastMessageAtMs ?? null
+    : preCallDetails?.lastMessageAtMs ?? null;
+  const activeSeededLines = showingActiveSession
+    ? sessionSnapshot?.seededLines ?? []
+    : preCallDetails?.seededLines ?? [];
+  const activeSeededTokens = showingActiveSession
+    ? sessionSnapshot?.seededEstimatedTokens ?? 0
+    : preCallDetails?.seededEstimatedTokens ?? 0;
+  const activeSeedGapKind = showingActiveSession
+    ? sessionSnapshot?.seedGapKind ?? 'none'
+    : preCallDetails?.seedGapKind ?? 'none';
+  const activeSystemPrompt = showingActiveSession
+    ? sessionSnapshot?.effectiveSystemInstruction ?? ''
+    : preCallDetails?.effectiveSystemInstruction ?? '';
+  const activeSystemPromptTokens = showingActiveSession
+    ? sessionSnapshot?.effectiveSystemPromptTokens ?? 0
+    : preCallDetails?.effectiveSystemPromptTokens ?? 0;
+  const activeHasCameoContinuity = showingActiveSession
+    ? Boolean(sessionSnapshot?.hasCameoContinuity)
+    : Boolean(preCallDetails?.hasCameoContinuity);
+  const mayFetchDbCameoContinuity = !showingActiveSession && Boolean(preCallDetails?.mayFetchDbCameoContinuity);
 
   const personaLines = useMemo(
     () =>
@@ -211,8 +294,42 @@ export function ContextPreviewPopover({
       setClearError(null);
       setShowNextCallDetails(false);
       setShowLastRefreshLines(false);
+      setShowSeededChat(false);
+      setShowFullSystemPrompt(false);
+      setShowSessionEventLog(false);
+      setCopiedSystemPrompt(false);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
     }
   }, [isOpen, personaId]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleCopySystemPrompt = useCallback(async () => {
+    if (!activeSystemPrompt) return;
+    try {
+      await navigator.clipboard.writeText(activeSystemPrompt);
+      setCopiedSystemPrompt(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedSystemPrompt(false);
+      }, 1800);
+    } catch {
+      // Ignore clipboard write errors in restricted contexts
+    }
+  }, [activeSystemPrompt]);
 
   useEffect(() => {
     if (!confirmClearToday) return;
@@ -263,6 +380,10 @@ export function ContextPreviewPopover({
     liveDiff?.hasChanges,
     showNextCallDetails,
     showLastRefreshLines,
+    showSeededChat,
+    showFullSystemPrompt,
+    showSessionEventLog,
+    sessionEvents.length,
     confirmClearToday,
   ]);
 
@@ -683,6 +804,104 @@ export function ContextPreviewPopover({
                   Duplex 1 · Start Call snapshot only (no sliding compression or mid-call refresh).
                 </p>
               )}
+
+              {(watchSource !== null || visionHistoryCount > 0) && (
+                <div
+                  data-testid="context-preview-vision-note"
+                  className="flex items-start gap-1.5 rounded-lg border border-white/[0.06] bg-canvas/75 px-2 py-1.5 font-mono text-[10px] leading-snug text-[#B5BAC1]"
+                >
+                  <Eye
+                    className={`mt-0.5 h-3 w-3 shrink-0 ${
+                      watchSource !== null ? 'text-[#57F287]' : 'text-[#8B909A]'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span className="min-w-0 flex-1">
+                    {watchSource !== null ? (
+                      <>
+                        {watchSource === 'camera' ? 'Camera' : 'Watch Screen'} active (
+                        {isLive1Call
+                          ? `1 frame / ${visionCadenceSec ?? 8}s`
+                          : '1 FPS'}
+                        )
+                        {visionHistoryCount > 0
+                          ? ` · ${visionHistoryCount} ${
+                              visionHistoryCount === 1 ? 'frame' : 'frames'
+                            } in Vision History`
+                          : ''}
+                      </>
+                    ) : (
+                      <>
+                        Vision History: {visionHistoryCount}{' '}
+                        {visionHistoryCount === 1 ? 'frame' : 'frames'} this session
+                      </>
+                    )}
+                  </span>
+                </div>
+              )}
+            </div>
+          </section>
+        )}
+
+        {/* Time & Elapsed-Gap Anchor Context (always visible, pre-call & in-call) */}
+        {(activeTimeAnchorLine || activeGapAnchorLine || activeLastMessageAtMs !== null) && (
+          <section
+            aria-label="Time and Gap Context"
+            data-testid="context-preview-time-gap"
+            className="space-y-1.5 rounded-xl border border-hairline bg-[#13151B]/95 p-2.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <div className="flex items-center gap-1.5">
+                <Clock className="h-3 w-3 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                <span className="text-[11px] font-semibold text-[#DBDEE1]">
+                  Time &amp; Gap Context
+                </span>
+              </div>
+              <span className="font-mono text-[9.5px] text-[#80848E]">
+                {showingActiveSession
+                  ? sessionSnapshot?.source === 'manual_reconnect'
+                    ? 'Frozen at Reconnect'
+                    : 'Frozen at Start Call'
+                  : 'Injected at Start Call'}
+              </span>
+            </div>
+
+            <div className="space-y-1 text-[10.5px] leading-relaxed">
+              {activeTimeAnchorLine && (
+                <p
+                  data-testid="context-preview-time-line"
+                  className="font-mono text-[10px] text-[#D1D4DA]"
+                >
+                  {activeTimeAnchorLine}
+                </p>
+              )}
+              {activeGapAnchorLine ? (
+                <p
+                  data-testid="context-preview-gap-line"
+                  className="rounded-lg border border-[#F0B232]/25 bg-[#221C11]/75 px-2 py-1 text-[10.5px] leading-snug text-[#FCE4B3]"
+                >
+                  {activeGapAnchorLine}
+                </p>
+              ) : (
+                <p
+                  data-testid="context-preview-gap-empty"
+                  className="text-[10px] text-[#80848E]"
+                >
+                  {showingActiveSession && sessionSnapshot?.source === 'manual_reconnect' && isLive1Call
+                    ? 'Manual reconnect — elapsed-gap note omitted.'
+                    : activeLastMessageAtMs !== null
+                      ? 'Recent chat (<15m) — no elapsed-gap note injected.'
+                      : 'Fresh chat — no prior history.'}
+                </p>
+              )}
+              {activeEngine === 'live' &&
+                (activeSeedGapKind === 'short_gap' || activeSeedGapKind === 'stale_gap') && (
+                  <p className="text-[10px] text-[#8B909A]">
+                    {activeSeedGapKind === 'stale_gap'
+                      ? 'Multi-day gap: seeded chat wrapped in [PAST CONVERSATION] + [End of past history] notes.'
+                      : 'Gap ≥15m: seeded chat wrapped with [Past conversation] & [End of past history] boundaries.'}
+                  </p>
+                )}
             </div>
           </section>
         )}
@@ -924,6 +1143,251 @@ export function ContextPreviewPopover({
               </section>
             )}
           </>
+        )}
+
+        {/* 5. Seeded Chat Tail (collapsed by default — pre-call & in-call) */}
+        <section
+          aria-label="Seeded chat tail"
+          data-testid="context-preview-seeded-chat"
+          className="overflow-hidden rounded-xl border border-hairline bg-[#13151B]/90"
+        >
+          <button
+            type="button"
+            aria-expanded={showSeededChat}
+            data-testid="context-preview-seeded-chat-toggle"
+            onClick={() => setShowSeededChat((v) => !v)}
+            className="flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left transition-colors hover:bg-white/[0.04] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              <MessageSquareText
+                className="h-3 w-3 shrink-0 text-[#9BA6FA]"
+                aria-hidden="true"
+              />
+              <span className="truncate text-[11px] font-semibold text-[#DBDEE1]">
+                Seeded chat ({activeSeededLines.length}{' '}
+                {activeSeededLines.length === 1 ? 'line' : 'lines'}
+                {activeSeededTokens > 0 ? ` · ~${activeSeededTokens}t` : ''})
+              </span>
+            </div>
+            {showSeededChat ? (
+              <ChevronUp className="h-3.5 w-3.5 shrink-0 text-[#8B909A]" aria-hidden="true" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#8B909A]" aria-hidden="true" />
+            )}
+          </button>
+
+          {showSeededChat && (
+            <div className="space-y-2 border-t border-hairline/80 px-2.5 py-2">
+              {activeEngine === 'duplex' ? (
+                <p className="text-[10.5px] leading-snug text-[#8B909A]">
+                  Duplex 1 doesn&apos;t seed prior chat turns — Start Call sends the system prompt
+                  and Living Memory only.
+                </p>
+              ) : activeSeededLines.length === 0 ? (
+                <p className="text-[10.5px] leading-snug text-[#8B909A]">
+                  {showingActiveSession
+                    ? '0 lines seeded into this session (fresh start).'
+                    : '0 prior spoken messages — next Start Call will begin fresh.'}
+                </p>
+              ) : (
+                <>
+                  <p className="text-[10px] leading-snug text-[#80848E]">
+                    {showingActiveSession && sessionReset?.kind === 'fallback_reseed'
+                      ? 'Server re-seeded these rolling transcript lines via sendClientContent (reconnect framing).'
+                      : showingActiveSession && sessionSnapshot?.source === 'manual_reconnect'
+                        ? 'Seeded on manual reconnect via sendClientContent (reconnect framing).'
+                        : 'Sent silently via sendClientContent (turnComplete: false) with the 1-line memory framing header.'}
+                  </p>
+                  <ul
+                    data-testid="context-preview-seeded-chat-list"
+                    className="max-h-56 space-y-1.5 overflow-y-auto overscroll-contain pr-1"
+                  >
+                    {activeSeededLines.map((line, idx) => {
+                      const timeLabel = line.createdAt
+                        ? formatShortClockTime(Date.parse(line.createdAt))
+                        : '';
+                      return (
+                        <li
+                          key={`seeded-${idx}`}
+                          className={`rounded-lg border px-2 py-1.5 text-[10.5px] leading-relaxed ${
+                            line.isFramingNote
+                              ? 'border-[#F0B232]/25 bg-[#221C11]/70 text-[#FCE4B3]'
+                              : 'border-white/[0.05] bg-canvas/85 text-[#D1D4DA]'
+                          }`}
+                        >
+                          <div className="mb-0.5 flex items-center justify-between gap-2 text-[9.5px]">
+                            <span
+                              className={`font-semibold ${
+                                line.isFramingNote
+                                  ? 'text-[#F6C860]'
+                                  : line.role === 'user'
+                                    ? 'text-[#9BA6FA]'
+                                    : 'text-[#7BF2A4]'
+                              }`}
+                            >
+                              {line.speaker}
+                            </span>
+                            {timeLabel && (
+                              <span className="font-mono tabular-nums text-[#7E838F]">
+                                {timeLabel}
+                              </span>
+                            )}
+                          </div>
+                          <p className="whitespace-pre-wrap break-words">{line.text}</p>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </>
+              )}
+            </div>
+          )}
+        </section>
+
+        {/* 6. Full Effective System Prompt Peek (collapsed by default, sibling Copy button) */}
+        {activeSystemPrompt && (
+          <section
+            aria-label="Full effective system prompt"
+            data-testid="context-preview-full-prompt"
+            className="overflow-hidden rounded-xl border border-hairline bg-[#13151B]/90"
+          >
+            <div className="flex items-center justify-between gap-1.5 px-2.5 py-2">
+              <button
+                type="button"
+                aria-expanded={showFullSystemPrompt}
+                data-testid="context-preview-full-prompt-toggle"
+                onClick={() => setShowFullSystemPrompt((v) => !v)}
+                className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md text-left transition-colors hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+              >
+                <FileCode2 className="h-3 w-3 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                <span className="truncate text-[11px] font-semibold text-[#DBDEE1]">
+                  Full system prompt (~{activeSystemPromptTokens}t)
+                </span>
+                {showFullSystemPrompt ? (
+                  <ChevronUp className="h-3.5 w-3.5 shrink-0 text-[#8B909A]" aria-hidden="true" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#8B909A]" aria-hidden="true" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                data-testid="context-preview-copy-prompt"
+                onClick={() => void handleCopySystemPrompt()}
+                title="Copy full effective system prompt"
+                className={`inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-2 text-[10px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
+                  copiedSystemPrompt
+                    ? 'border-[#23A55A]/45 bg-[#16291D] text-[#7BF2A4]'
+                    : 'border-hairline bg-elevated text-[#B5BAC1] hover:border-[#5865F2]/50 hover:text-white'
+                }`}
+              >
+                {copiedSystemPrompt ? (
+                  <Check className="h-2.5 w-2.5" aria-hidden="true" />
+                ) : (
+                  <Copy className="h-2.5 w-2.5" aria-hidden="true" />
+                )}
+                <span>{copiedSystemPrompt ? 'Copied' : 'Copy'}</span>
+              </button>
+            </div>
+
+            {showFullSystemPrompt && (
+              <div className="space-y-1.5 border-t border-hairline/80 px-2.5 py-2">
+                <pre
+                  data-testid="context-preview-full-prompt-text"
+                  className="max-h-64 overflow-y-auto overscroll-contain rounded-lg border border-white/[0.06] bg-canvas/90 p-2.5 font-mono text-[10px] leading-relaxed whitespace-pre-wrap break-words text-[#D1D4DA]"
+                >
+                  {activeSystemPrompt}
+                </pre>
+                <p className="text-[9.5px] leading-snug text-[#7E838F]">
+                  {mayFetchDbCameoContinuity
+                    ? 'Cross-room cameo continuity (if any within 48h) is fetched at Start Call and appended automatically.'
+                    : showingActiveSession && isLive1Call
+                      ? `Exact prompt sent on the wire${
+                          activeHasCameoContinuity ? ' (includes cameo continuity)' : ''
+                        }. Server refreshes only the local clock line on connect & rollover.`
+                      : 'Exact prompt sent as systemInstruction — never includes API keys, auth tokens, or resumption handles.'}
+                </p>
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* 7. Compact In-Call Session Context Event Log (in-call only, collapsed by default, newest-first) */}
+        {showingActiveSession && (
+          <section
+            aria-label="Session context events"
+            data-testid="context-preview-session-events"
+            className="overflow-hidden rounded-xl border border-hairline bg-[#13151B]/90"
+          >
+            <button
+              type="button"
+              aria-expanded={showSessionEventLog}
+              data-testid="context-preview-session-events-toggle"
+              onClick={() => setShowSessionEventLog((v) => !v)}
+              className="flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left transition-colors hover:bg-white/[0.04] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#5865F2]"
+            >
+              <div className="flex min-w-0 items-center gap-1.5">
+                <Activity className="h-3 w-3 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                <span className="truncate text-[11px] font-semibold text-[#DBDEE1]">
+                  Session events ({sessionEvents.length})
+                </span>
+              </div>
+              {showSessionEventLog ? (
+                <ChevronUp className="h-3.5 w-3.5 shrink-0 text-[#8B909A]" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#8B909A]" aria-hidden="true" />
+              )}
+            </button>
+
+            {showSessionEventLog && (
+              <div className="space-y-2 border-t border-hairline/80 px-2.5 py-2">
+                {sessionEvents.length === 0 ? (
+                  <p className="text-[10.5px] text-[#80848E]">
+                    Waiting for session connect event...
+                  </p>
+                ) : (
+                  <ul
+                    data-testid="context-preview-session-events-list"
+                    className="max-h-52 space-y-1.5 overflow-y-auto overscroll-contain pr-1"
+                  >
+                    {sessionEvents.map((evt) => (
+                      <li
+                        key={evt.id}
+                        className="flex items-start gap-2 rounded-lg border border-white/[0.05] bg-canvas/85 px-2 py-1.5 text-[10.5px] leading-snug"
+                      >
+                        <span
+                          aria-hidden="true"
+                          className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${getSessionEventDotClass(
+                            evt.kind
+                          )}`}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-baseline justify-between gap-1.5">
+                            <span className="font-medium text-[#E3E5E8]">{evt.label}</span>
+                            <span className="shrink-0 font-mono text-[9.5px] tabular-nums text-[#7E838F]">
+                              {formatShortClockTimeWithSeconds(evt.atMs)}
+                            </span>
+                          </div>
+                          {evt.detail && (
+                            <p className="mt-0.5 text-[10px] leading-snug text-[#8B909A]">
+                              {evt.detail}
+                            </p>
+                          )}
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <p
+                  data-testid="context-preview-sliding-window-caveat"
+                  className="text-[9.5px] leading-snug text-[#7E838F]"
+                >
+                  Per-line eviction inside Google&apos;s 14k→8k sliding window isn&apos;t exposed
+                  by the Live API.
+                </p>
+              </div>
+            )}
+          </section>
         )}
       </div>
 

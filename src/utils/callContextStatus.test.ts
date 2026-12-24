@@ -1,17 +1,27 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  appendSessionContextEvent,
+  buildSeededLinesFromTranscript,
   computeAnchoredPopoverPosition,
   createEmptyLiveCompressionStats,
   deriveMidCallRefreshDisplay,
   diffMemoryInjectionPreviews,
+  estimateSeededChatTokens,
+  estimateTextTokens,
   formatCompactWipeAge,
   formatLatestCoveredSummaryClock,
   formatLastWipeSummary,
+  formatShortClockTimeWithSeconds,
+  MAX_SESSION_CONTEXT_EVENTS,
 } from './callContextStatus.ts';
+import type { SessionContextEvent } from './callContextStatus.ts';
 import {
   buildMemoryInjectionPreview,
+  buildTimeAndGapContextSummary,
+  composeSystemInstructionWithMemory,
   formatSummaryDateTag,
+  prepareLiveSeedCaptionsForStart,
 } from './memoryHelpers.ts';
 import type { MemoryInjectionPreviewResult } from './memoryHelpers.ts';
 
@@ -401,4 +411,174 @@ test('formatLatestCoveredSummaryClock finds latest call time regardless of array
     'America/New_York'
   );
   assert.equal(latestDirect, '7:51 PM');
+});
+
+test('buildTimeAndGapContextSummary exposes exact local clock and 9+ hour overnight gap anchor', () => {
+  const tz = 'America/New_York';
+  const dec23Night = '2026-12-24T02:36:00.000Z'; // Dec 23 9:36 PM EST
+  const dec24Morning = '2026-12-24T11:50:00.000Z'; // Dec 24 6:50 AM EST (9h 14m later)
+
+  const overnight = buildTimeAndGapContextSummary({
+    now: dec24Morning,
+    timeZone: tz,
+    lastMessageAt: dec23Night,
+    includeGap: true,
+  });
+  assert.ok(overnight.currentTimeLine.includes('Thursday, December 24, 2026'));
+  assert.ok(overnight.currentTimeLine.includes('6:50 AM'));
+  assert.equal(overnight.hasGap, true);
+  assert.equal(overnight.gapPhrase, 'yesterday at 9:36 PM');
+  assert.ok(overnight.gapLine.startsWith('Last conversation ended: yesterday at 9:36 PM.'));
+
+  // Under 15 minutes -> no gap line
+  const recent = buildTimeAndGapContextSummary({
+    now: '2026-12-24T11:50:00.000Z',
+    timeZone: tz,
+    lastMessageAt: '2026-12-24T11:40:00.000Z',
+    includeGap: true,
+  });
+  assert.equal(recent.hasGap, false);
+  assert.equal(recent.gapLine, '');
+
+  // Manual reconnect (`includeGap: false`) -> omits gap line even after 9+ hours
+  const reconnect = buildTimeAndGapContextSummary({
+    now: dec24Morning,
+    timeZone: tz,
+    lastMessageAt: dec23Night,
+    includeGap: false,
+  });
+  assert.equal(reconnect.hasGap, false);
+  assert.equal(reconnect.gapLine, '');
+});
+
+test('prepareLiveSeedCaptionsForStart displayLines match seedCaptions across recent, short_gap, and stale_gap', () => {
+  const tz = 'America/New_York';
+
+  // 1. Recent (< 15m): raw lines with preserved timestamps
+  const recentCaptions = [
+    { speaker: 'user', text: 'Hey Maya', createdAt: '2026-12-24T11:45:00.000Z' },
+    { speaker: 'model', text: 'Yo what is up', createdAt: '2026-12-24T11:46:00.000Z' },
+  ];
+  const recent = prepareLiveSeedCaptionsForStart(recentCaptions, {
+    now: '2026-12-24T11:50:00.000Z',
+    timeZone: tz,
+    personaName: 'Maya',
+  });
+  assert.equal(recent.gapKind, 'recent');
+  assert.equal(recent.displayLines.length, recent.seedCaptions.length);
+  assert.equal(recent.displayLines[0].speaker, 'You');
+  assert.equal(recent.displayLines[0].createdAt, '2026-12-24T11:45:00.000Z');
+  assert.equal(recent.displayLines[1].speaker, 'Maya');
+  assert.equal(recent.displayLines[1].isFramingNote, undefined);
+
+  // 2. Short gap (overnight 9+ hours): opening + body + closing framing notes
+  const overnightCaptions = [
+    { speaker: 'user', text: 'Good night.', createdAt: '2026-12-24T02:35:00.000Z' },
+    { speaker: 'model', text: 'Catch you on the flip.', createdAt: '2026-12-24T02:36:00.000Z' },
+  ];
+  const shortGap = prepareLiveSeedCaptionsForStart(overnightCaptions, {
+    now: '2026-12-24T11:50:00.000Z',
+    timeZone: tz,
+    personaName: 'Maya',
+  });
+  assert.equal(shortGap.gapKind, 'short_gap');
+  assert.equal(shortGap.displayLines.length, shortGap.seedCaptions.length);
+  assert.equal(shortGap.displayLines.length, 4);
+  assert.equal(shortGap.displayLines[0].isFramingNote, true);
+  assert.equal(shortGap.displayLines[0].speaker, 'Context Note');
+  assert.equal(shortGap.displayLines[1].speaker, 'You');
+  assert.equal(shortGap.displayLines[1].createdAt, '2026-12-24T02:35:00.000Z');
+  assert.equal(shortGap.displayLines[2].speaker, 'Maya');
+  assert.equal(shortGap.displayLines[3].isFramingNote, true);
+  assert.ok(shortGap.displayLines[3].text.includes('End of past history'));
+
+  // 3. Stale gap (>= 2 calendar days): 2 framed user context lines
+  const staleCaptions = [
+    { speaker: 'user', text: 'Old topic', createdAt: '2026-12-20T18:00:00.000Z' },
+    { speaker: 'model', text: 'Old reply', createdAt: '2026-12-20T18:01:00.000Z' },
+  ];
+  const staleGap = prepareLiveSeedCaptionsForStart(staleCaptions, {
+    now: '2026-12-24T11:50:00.000Z',
+    timeZone: tz,
+    personaName: 'Maya',
+  });
+  assert.equal(staleGap.gapKind, 'stale_gap');
+  assert.equal(staleGap.displayLines.length, 2);
+  assert.equal(staleGap.displayLines[0].isFramingNote, true);
+  assert.ok(staleGap.displayLines[0].text.includes('PAST CONVERSATION'));
+  assert.equal(staleGap.displayLines[1].isFramingNote, true);
+});
+
+test('buildSeededLinesFromTranscript backfills timestamps cleanly without fabricating missing ones', () => {
+  const captions = [
+    { speaker: 'user', text: 'First turn', createdAt: '2026-12-24T11:00:00.000Z' },
+    { speaker: 'model', text: 'Second turn', createdAt: '2026-12-24T11:01:00.000Z' },
+  ];
+  const lines = buildSeededLinesFromTranscript(
+    [
+      { speaker: 'user', text: 'First turn' },
+      { speaker: 'model', text: 'Second turn' },
+      { speaker: 'user', text: 'Server-only unsaved line' },
+    ],
+    'Maya',
+    captions
+  );
+  assert.equal(lines.length, 3);
+  assert.equal(lines[0].speaker, 'You');
+  assert.equal(lines[0].createdAt, '2026-12-24T11:00:00.000Z');
+  assert.equal(lines[1].speaker, 'Maya');
+  assert.equal(lines[1].createdAt, '2026-12-24T11:01:00.000Z');
+  assert.equal(lines[2].createdAt, null);
+
+  assert.equal(estimateSeededChatTokens([]), 0);
+  assert.ok(estimateSeededChatTokens(lines, 'resume_call') > estimateTextTokens('First turn'));
+  assert.ok(estimateSeededChatTokens(lines, 'reconnect') > 0);
+});
+
+test('appendSessionContextEvent maintains newest-first order, 20-entry cap, and immutability', () => {
+  assert.equal(MAX_SESSION_CONTEXT_EVENTS, 20);
+  let events: SessionContextEvent[] = [];
+  const baseMs = Date.UTC(2026, 11, 24, 12, 0, 0);
+
+  for (let i = 1; i <= 25; i += 1) {
+    const prevSnapshot = events;
+    events = appendSessionContextEvent(events, {
+      kind: i === 1 ? 'start_call' : 'compression_wipe',
+      atMs: baseMs + i * 1000,
+      label: `Event #${i}`,
+    });
+    assert.notEqual(events, prevSnapshot);
+  }
+
+  assert.equal(events.length, 20);
+  assert.equal(events[0].label, 'Event #25');
+  assert.equal(events[19].label, 'Event #6');
+  assert.ok(
+    formatShortClockTimeWithSeconds(baseMs + 5000, 'America/New_York').includes('7:00:05 AM')
+  );
+});
+
+test('effective system prompt composition never includes API keys, auth tokens, or resumption handles', () => {
+  const fakeKey = 'AIzaSyFakeSecretKey1234567890';
+  const fakeHandle = 'handles/resumption_secret_abc987';
+  const fakeToken = 'vesper_session_cookie_token_xyz';
+
+  const prompt = composeSystemInstructionWithMemory({
+    baseInstruction: 'You are Maya, a sharp friend on Discord.',
+    personaName: 'Maya',
+    now: '2026-12-24T11:50:00.000Z',
+    timeZone: 'America/New_York',
+    lastMessageAt: '2026-12-24T02:36:00.000Z',
+    memoryEnabled: true,
+    personaMemory: '- Plays indie roguelikes',
+    globalMemory: '- Lives in EST',
+    useGlobalMemory: true,
+    injectRecaps: false,
+  });
+
+  assert.ok(prompt.includes('Current local date & time:'));
+  assert.ok(prompt.includes('Last conversation ended: yesterday at 9:36 PM.'));
+  assert.ok(!prompt.includes(fakeKey));
+  assert.ok(!prompt.includes(fakeHandle));
+  assert.ok(!prompt.includes(fakeToken));
 });

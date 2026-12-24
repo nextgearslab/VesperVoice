@@ -282,6 +282,7 @@ test('prepareLiveSeedCaptionsForStart preserves <15m calls, frames 15m-48h gaps,
   // Empty / divider-only
   assert.deepEqual(prepareLiveSeedCaptionsForStart([], { now, timeZone: tz }), {
     seedCaptions: [],
+    displayLines: [],
     gapKind: 'none',
     gapPhrase: '',
   });
@@ -290,7 +291,7 @@ test('prepareLiveSeedCaptionsForStart preserves <15m calls, frames 15m-48h gaps,
       [{ kind: 'divider', speaker: 'system', text: 'Call ended', createdAt: now }],
       { now, timeZone: tz }
     ),
-    { seedCaptions: [], gapKind: 'none', gapPhrase: '' }
+    { seedCaptions: [], displayLines: [], gapKind: 'none', gapPhrase: '' }
   );
 
   // Recent (< 15m): raw lines untouched

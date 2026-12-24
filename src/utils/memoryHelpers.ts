@@ -2014,8 +2014,17 @@ export interface LiveSeedCaptionOutput {
   text: string;
 }
 
+export interface SeededChatLine {
+  role: 'user' | 'model';
+  speaker: string;
+  text: string;
+  createdAt?: string | null;
+  isFramingNote?: boolean;
+}
+
 export interface PrepareLiveSeedResult {
   seedCaptions: LiveSeedCaptionOutput[];
+  displayLines: SeededChatLine[];
   gapKind: LiveSeedGapKind;
   gapPhrase: string;
 }
@@ -2042,11 +2051,12 @@ export function prepareLiveSeedCaptionsForStart(
   }
 ): PrepareLiveSeedResult {
   if (!Array.isArray(captions) || captions.length === 0) {
-    return { seedCaptions: [], gapKind: 'none', gapPhrase: '' };
+    return { seedCaptions: [], displayLines: [], gapKind: 'none', gapPhrase: '' };
   }
 
   const maxLines = Math.max(4, Math.floor(options?.maxLines ?? 30));
   const staleMaxLines = Math.max(2, Math.min(12, Math.floor(options?.staleMaxLines ?? 10)));
+  const cleanPersonaName = (options?.personaName ?? '').trim() || 'Assistant';
   const spoken = captions
     .filter((entry): entry is LiveSeedCaptionInput => {
       if (!entry || typeof entry !== 'object') return false;
@@ -2067,8 +2077,19 @@ export function prepareLiveSeedCaptionsForStart(
     }));
 
   if (spoken.length === 0) {
-    return { seedCaptions: [], gapKind: 'none', gapPhrase: '' };
+    return { seedCaptions: [], displayLines: [], gapKind: 'none', gapPhrase: '' };
   }
+
+  const toDisplayLine = (line: {
+    speaker: 'user' | 'model';
+    text: string;
+    ts: Date | null;
+  }): SeededChatLine => ({
+    role: line.speaker,
+    speaker: line.speaker === 'user' ? 'You' : cleanPersonaName,
+    text: line.text,
+    createdAt: line.ts ? line.ts.toISOString() : null,
+  });
 
   const nowDate = resolveValidDate(options?.now) ?? new Date();
   const safeTimeZone = isValidIanaTimeZone(options?.timeZone) ? options!.timeZone!.trim() : undefined;
@@ -2081,8 +2102,10 @@ export function prepareLiveSeedCaptionsForStart(
   }
 
   if (!lastDate) {
+    const recentSlice = spoken.slice(-maxLines);
     return {
-      seedCaptions: spoken.slice(-maxLines).map(({ speaker, text }) => ({ speaker, text })),
+      seedCaptions: recentSlice.map(({ speaker, text }) => ({ speaker, text })),
+      displayLines: recentSlice.map(toDisplayLine),
       gapKind: 'recent',
       gapPhrase: '',
     };
@@ -2090,8 +2113,10 @@ export function prepareLiveSeedCaptionsForStart(
 
   const elapsedMs = nowDate.getTime() - lastDate.getTime();
   if (!Number.isFinite(elapsedMs) || elapsedMs < MIN_CONVERSATION_GAP_MS) {
+    const recentSlice = spoken.slice(-maxLines);
     return {
-      seedCaptions: spoken.slice(-maxLines).map(({ speaker, text }) => ({ speaker, text })),
+      seedCaptions: recentSlice.map(({ speaker, text }) => ({ speaker, text })),
+      displayLines: recentSlice.map(toDisplayLine),
       gapKind: 'recent',
       gapPhrase: '',
     };
@@ -2114,7 +2139,6 @@ export function prepareLiveSeedCaptionsForStart(
   const lastStamp = [lastDateLabel, lastTimeLabel].filter(Boolean).join(', ');
 
   if (calendarDayDiff >= 2) {
-    const cleanPersonaName = (options?.personaName ?? '').trim() || 'Assistant';
     const tail = spoken.slice(-staleMaxLines);
     const transcriptBlock = tail
       .map((line) => {
@@ -2124,10 +2148,27 @@ export function prepareLiveSeedCaptionsForStart(
       })
       .join('\n');
     const header = `[PAST CONVERSATION — ${lastStamp || 'earlier'} (${gapPhrase}) — background context only, NOT from this call]`;
+    const combinedBlock = `${header}\n${transcriptBlock}`;
     return {
       seedCaptions: [
-        { speaker: 'user', text: `${header}\n${transcriptBlock}` },
+        { speaker: 'user', text: combinedBlock },
         { speaker: 'user', text: closingBoundary },
+      ],
+      displayLines: [
+        {
+          role: 'user',
+          speaker: 'Context Note',
+          text: combinedBlock,
+          createdAt: lastDate.toISOString(),
+          isFramingNote: true,
+        },
+        {
+          role: 'user',
+          speaker: 'Context Note',
+          text: closingBoundary,
+          createdAt: nowDate.toISOString(),
+          isFramingNote: true,
+        },
       ],
       gapKind: 'stale_gap',
       gapPhrase,
@@ -2136,7 +2177,8 @@ export function prepareLiveSeedCaptionsForStart(
 
   // Short gap (15m .. < 2 calendar days): keep recent turns + explicit opening & closing boundaries
   const bodyLimit = Math.max(1, maxLines - 2);
-  const tail = spoken.slice(-bodyLimit).map(({ speaker, text }) => ({ speaker, text }));
+  const bodySlice = spoken.slice(-bodyLimit);
+  const tail = bodySlice.map(({ speaker, text }) => ({ speaker, text }));
   const headerGapPhrase = formatLastConversationEndedPhrase(lastDate, nowDate, safeTimeZone, {
     includeTime: false,
   });
@@ -2146,6 +2188,23 @@ export function prepareLiveSeedCaptionsForStart(
       { speaker: 'user', text: openingHeader },
       ...tail,
       { speaker: 'user', text: closingBoundary },
+    ],
+    displayLines: [
+      {
+        role: 'user',
+        speaker: 'Context Note',
+        text: openingHeader,
+        createdAt: lastDate.toISOString(),
+        isFramingNote: true,
+      },
+      ...bodySlice.map(toDisplayLine),
+      {
+        role: 'user',
+        speaker: 'Context Note',
+        text: closingBoundary,
+        createdAt: nowDate.toISOString(),
+        isFramingNote: true,
+      },
     ],
     gapKind: 'short_gap',
     gapPhrase,
@@ -2163,6 +2222,57 @@ export function buildLastConversationEndedLine(
 ): string {
   const phrase = formatLastConversationEndedPhrase(lastMessageAt, now, timeZone);
   return phrase ? `Last conversation ended: ${phrase}. ${LAST_CONVERSATION_GAP_RULE}` : '';
+}
+
+export interface TimeAndGapContextSummary {
+  currentTimeLine: string;
+  gapLine: string;
+  gapPhrase: string;
+  lastMessageAtMs: number | null;
+  elapsedMs: number | null;
+  hasGap: boolean;
+}
+
+/**
+ * Builds the exact local clock and elapsed-gap anchor lines injected into `systemInstruction`
+ * at Start Call (so ContextPreviewPopover renders 100% verbatim what the model receives).
+ */
+export function buildTimeAndGapContextSummary(input: {
+  now?: Date | number | string | null;
+  timeZone?: string;
+  lastMessageAt?: Date | number | string | null;
+  includeGap?: boolean;
+}): TimeAndGapContextSummary {
+  const nowDate = resolveValidDate(input.now) ?? new Date();
+  const lastDate = resolveValidDate(input.lastMessageAt);
+  const currentTimeLine = buildCurrentLocalDateTimeLine(nowDate, input.timeZone);
+  const lastMessageAtMs = lastDate ? lastDate.getTime() : null;
+  const elapsedMs =
+    lastMessageAtMs !== null ? Math.max(0, nowDate.getTime() - lastMessageAtMs) : null;
+
+  if (input.includeGap === false || !lastDate) {
+    return {
+      currentTimeLine,
+      gapLine: '',
+      gapPhrase: '',
+      lastMessageAtMs,
+      elapsedMs,
+      hasGap: false,
+    };
+  }
+
+  const gapPhrase = formatLastConversationEndedPhrase(lastDate, nowDate, input.timeZone);
+  const gapLine = gapPhrase
+    ? `Last conversation ended: ${gapPhrase}. ${LAST_CONVERSATION_GAP_RULE}`
+    : '';
+  return {
+    currentTimeLine,
+    gapLine,
+    gapPhrase,
+    lastMessageAtMs,
+    elapsedMs,
+    hasGap: gapLine.length > 0,
+  };
 }
 
 function injectLineAfterCurrentTime(instruction: string, extraLine: string): string {
