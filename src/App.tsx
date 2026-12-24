@@ -7743,7 +7743,7 @@ export default function App() {
   const compactVolumeControl = (
     <div className="flex shrink-0 items-center gap-1">
       <div
-        className={`flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 transition-colors ${
+        className={`flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-2 transition-colors sm:px-2.5 ${
           isAiVolumeBoosted
             ? 'border-[#F0B232]/45 bg-[#261E0F]/80'
             : 'border-hairline bg-elevated'
@@ -7758,7 +7758,7 @@ export default function App() {
           type="button"
           onClick={handleToggleAiVolumeMute}
           aria-label={aiVolume === 0 ? 'Unmute AI audio' : 'Mute AI audio'}
-          className={`flex h-6 w-6 items-center justify-center rounded-full transition-colors hover:text-[#F2F3F5] ${
+          className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-colors hover:text-[#F2F3F5] ${
             isAiVolumeBoosted ? 'text-[#F6C860]' : 'text-[#949BA4]'
           }`}
         >
@@ -7772,7 +7772,7 @@ export default function App() {
           type="range"
           min={0}
           max={150}
-          step={5}
+          step={1}
           value={aiVolumePercent}
           onChange={(e) => handleChangeAiVolume(Number(e.target.value) / 100)}
           onDoubleClick={() => handleChangeAiVolume(AI_VOLUME_DEFAULT)}
@@ -7782,10 +7782,22 @@ export default function App() {
               : 'AI voice volume (0–150%). Double-click to snap to 100%.'
           }
           aria-label="AI voice volume"
-          className={`h-1 w-12 cursor-pointer ${
+          className={`h-1 w-14 cursor-pointer sm:w-28 md:w-32 ${
             isAiVolumeBoosted ? 'accent-[#F0B232]' : 'accent-[#5865F2]'
           }`}
         />
+        <span
+          aria-hidden="true"
+          className={`min-w-[4ch] shrink-0 select-none text-right font-mono text-[11px] leading-none tabular-nums ${
+            aiVolume === 0
+              ? 'text-[#F2797D]'
+              : isAiVolumeBoosted
+                ? 'text-[#F6C860]'
+                : 'text-[#B5BAC1]'
+          }`}
+        >
+          {aiVolumePercent}%
+        </span>
       </div>
 
       {isCallActive && (
