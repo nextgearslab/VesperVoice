@@ -649,6 +649,99 @@ export function matchTrailingCallEndedDivider(
 }
 
 /**
+ * Pending non-terminal reconnect end-reason hint captured while Live 1 is auto-reconnecting
+ * (e.g., WS close `1012` during a brief container restart or Cloudflare Tunnel bounce).
+ * Cleared as soon as the call reconnects; only emitted if auto-reconnect exhausts all retries.
+ */
+export interface PendingReconnectEndHint {
+  reason: CallEndReason;
+  detail: string | null;
+  code: number | null;
+}
+
+/**
+ * Returns true if a Live 1 WebSocket close or server restart signal is reconnectable and
+ * MUST enter the auto-reconnect loop instead of immediately hanging up an active call.
+ */
+export function isReconnectableLiveClose(input: {
+  code?: number | null;
+  explicitEndReason?: unknown;
+}): boolean {
+  const code = typeof input.code === 'number' && Number.isFinite(input.code) ? input.code : null;
+  if (code === 1012) return true;
+  if (
+    typeof input.explicitEndReason === 'string' &&
+    normalizeCallEndReason(input.explicitEndReason) === 'server_restarted'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Updates the non-terminal reconnect end-reason hint on a Live 1 disconnect while retrying.
+ * Preserves an earlier `server_restarted` hint across subsequent `1006` retry failures until
+ * the call either reconnects (caller clears to `null`) or exhausts all retries.
+ */
+export function updatePendingReconnectEndHint(
+  current: PendingReconnectEndHint | null,
+  incoming: {
+    code?: number | null;
+    reason?: string | null;
+    explicitEndReason?: unknown;
+  }
+): PendingReconnectEndHint | null {
+  if (isReconnectableLiveClose(incoming)) {
+    const code =
+      typeof incoming.code === 'number' && Number.isFinite(incoming.code) ? incoming.code : 1012;
+    return {
+      reason: 'server_restarted',
+      detail: sanitizeCallEndDetail(incoming.reason) || 'Server restarted / redeployed',
+      code,
+    };
+  }
+  return current;
+}
+
+/**
+ * Resolves the final terminal `CallEndReason` ONLY when Live 1 auto-reconnect exhausts all
+ * retries. Preserves any pending `server_restarted` hint; otherwise falls back to `network_dropped`.
+ */
+export function resolveReconnectExhaustedEndReason(
+  pendingHint: PendingReconnectEndHint | null,
+  lastClose?: { code?: number | null; reason?: string | null }
+): PendingReconnectEndHint {
+  if (pendingHint && pendingHint.reason !== 'unknown') {
+    return {
+      reason: pendingHint.reason,
+      detail: sanitizeCallEndDetail(pendingHint.detail),
+      code:
+        typeof pendingHint.code === 'number' && Number.isFinite(pendingHint.code)
+          ? pendingHint.code
+          : null,
+    };
+  }
+
+  const code =
+    typeof lastClose?.code === 'number' && Number.isFinite(lastClose.code)
+      ? lastClose.code
+      : null;
+  const cleanReason = sanitizeCallEndDetail(lastClose?.reason);
+  const detail =
+    code !== null
+      ? cleanReason
+        ? `code ${code} · ${cleanReason}`
+        : `code ${code}`
+      : cleanReason || 'Connection dropped';
+
+  return {
+    reason: 'network_dropped',
+    detail: sanitizeCallEndDetail(detail),
+    code,
+  };
+}
+
+/**
  * Classifies a fatal Live 1 server error / close into an honest CallEndReason + concise detail.
  */
 export function classifyLiveFatalEndReason(input: {

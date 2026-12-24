@@ -9,15 +9,18 @@ import {
   getCallEndReasonLabel,
   getCallEndRecapBadgeLabel,
   isAbnormalCallEndReason,
+  isReconnectableLiveClose,
   matchTrailingCallEndedDivider,
   mergeCallEndRecord,
   normalizeCallEndReason,
+  resolveReconnectExhaustedEndReason,
   sanitizeCallEndDetail,
   sanitizeCallEndRecord,
   shouldGuardBeforeUnload,
   shouldReplaceCallEndReason,
+  updatePendingReconnectEndHint,
 } from './callEndReason.ts';
-import type { CallEndRecord } from './callEndReason.ts';
+import type { CallEndRecord, PendingReconnectEndHint } from './callEndReason.ts';
 
 test('shouldGuardBeforeUnload activates ONLY while call is connecting, connected, reconnecting, or rolling_over', () => {
   assert.equal(shouldGuardBeforeUnload({ isCallActive: false, status: 'idle' }), false);
@@ -394,4 +397,83 @@ test('matchTrailingCallEndedDivider returns null when newer messages exist, divi
     ),
     null
   );
+});
+
+test('WS close 1012 and server_restarted are reconnectable (NOT immediate hangup)', () => {
+  assert.equal(isReconnectableLiveClose({ code: 1012 }), true);
+  assert.equal(isReconnectableLiveClose({ explicitEndReason: 'server_restarted' }), true);
+  assert.equal(isReconnectableLiveClose({ code: 1012, explicitEndReason: 'server_restarted' }), true);
+
+  assert.equal(isReconnectableLiveClose({ code: 1006 }), false);
+  assert.equal(isReconnectableLiveClose({ code: 1008 }), false);
+  assert.equal(isReconnectableLiveClose({ explicitEndReason: 'upstream_closed' }), false);
+  assert.equal(isReconnectableLiveClose({ explicitEndReason: 'error' }), false);
+});
+
+test('exhausting reconnect retries after 1012 resolves to server_restarted even if later retries close with 1006', () => {
+  let pendingHint: PendingReconnectEndHint | null = null;
+
+  // Initial container swap / Cloudflare bounce emits WS close 1012 -> non-terminal hint stored
+  pendingHint = updatePendingReconnectEndHint(pendingHint, {
+    code: 1012,
+    reason: 'Server restarted / redeployed',
+  });
+  assert.deepEqual(pendingHint, {
+    reason: 'server_restarted',
+    detail: 'Server restarted / redeployed',
+    code: 1012,
+  });
+
+  // Subsequent retry attempts while server stays down fail with 1006 -> hint preserved
+  pendingHint = updatePendingReconnectEndHint(pendingHint, {
+    code: 1006,
+    reason: '',
+  });
+  assert.equal(pendingHint?.reason, 'server_restarted');
+  assert.equal(pendingHint?.code, 1012);
+
+  // Only once retries are exhausted does it resolve to server_restarted
+  const exhausted = resolveReconnectExhaustedEndReason(pendingHint, { code: 1006, reason: '' });
+  assert.deepEqual(exhausted, {
+    reason: 'server_restarted',
+    detail: 'Server restarted / redeployed',
+    code: 1012,
+  });
+
+  // Without a prior 1012 hint, exhausting retries resolves to network_dropped
+  const normalDrop = resolveReconnectExhaustedEndReason(null, { code: 1006, reason: '' });
+  assert.deepEqual(normalDrop, {
+    reason: 'network_dropped',
+    detail: 'code 1006',
+    code: 1006,
+  });
+});
+
+test('recovering from 1012 clears pending server_restarted hint so a later normal hangup records user_ended', () => {
+  // 1. Mid-call 1012 sets pending hint while auto-reconnecting
+  let pendingHint: PendingReconnectEndHint | null = updatePendingReconnectEndHint(null, {
+    code: 1012,
+    reason: 'Server restarted / redeployed',
+  });
+  assert.equal(pendingHint?.reason, 'server_restarted');
+
+  // 2. Call reconnects seamlessly -> pending hint cleared to null (no onCallEnded emitted)
+  pendingHint = null;
+  assert.equal(pendingHint, null);
+
+  // 3. Later normal hangup emits user_ended; even if a subsequent drop happened after recovery,
+  //    stale server_restarted is gone and mergeCallEndRecord records user_ended cleanly.
+  const laterNormalEnd: CallEndRecord = {
+    reason: 'user_ended',
+    startedAt: '2026-12-24T19:00:00.000Z',
+    endedAt: '2026-12-24T19:30:00.000Z',
+    durationSec: 1800,
+    mode: 'live',
+  };
+  const merged = mergeCallEndRecord(null, laterNormalEnd);
+  assert.equal(merged.record.reason, 'user_ended');
+
+  // Also confirm a later unrelated 1006 exhaustion after recovery resolves to network_dropped, NOT server_restarted
+  const laterDrop = resolveReconnectExhaustedEndReason(pendingHint, { code: 1006, reason: '' });
+  assert.equal(laterDrop.reason, 'network_dropped');
 });

@@ -471,7 +471,7 @@ function attachLiveBridge(
   const startHeartbeatTimer = () => {
     stopHeartbeatTimer();
     heartbeatTimer = setInterval(() => {
-      if (userEnded || !hasStartedCall || clientWs.readyState !== WebSocket.OPEN) {
+      if (userEnded || isServerShuttingDown || !hasStartedCall || clientWs.readyState !== WebSocket.OPEN) {
         stopHeartbeatTimer();
         return;
       }
@@ -516,20 +516,11 @@ function attachLiveBridge(
       }
     },
     shutdownForRestart: async () => {
-      setAuthoritativeEnd('server_restarted', 'Server restarted / redeployed', 1012);
-      sendJson(clientWs, {
-        type: 'error',
-        message: 'Server restarted / redeployed.',
-        code: 1012,
-        endReason: 'server_restarted',
-        fatal: true,
-      });
-      await persistCallEndOnce(
-        'server_restarted',
-        'Server restarted / redeployed',
-        1012,
-        'server_shutdown'
-      );
+      // Do NOT send a fatal error payload or prematurely persist `server_restarted` for Live 1:
+      // closing cleanly with WS code 1012 lets Live 1 clients immediately enter auto-reconnect
+      // across brief container swaps (`update.sh`) and only record `server_restarted` if
+      // reconnect actually exhausts all retries.
+      callEndPersisted = true;
       cleanupAll();
       try {
         if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
@@ -555,7 +546,6 @@ function attachLiveBridge(
       clearTimeout(goAwayTimer);
       goAwayTimer = null;
     }
-    stopHeartbeatTimer();
   };
 
   const closeSessionQuietly = (session: Session | null) => {
@@ -594,6 +584,7 @@ function attachLiveBridge(
   const cleanupAll = () => {
     userEnded = true;
     clearTimers();
+    stopHeartbeatTimer();
     pendingAudioChunks.length = 0;
     const prev = activeSession;
     const prevResolve = resolveActiveSessionClose;
@@ -1479,29 +1470,20 @@ function attachLiveBridge(
   clientWs.on('close', (code) => {
     activeLiveSessions.delete(trackedSession);
     const closeCode = typeof code === 'number' && Number.isFinite(code) ? code : null;
-    if (hasStartedCall && !callEndPersisted) {
-      if (isServerShuttingDown) {
-        void persistCallEndOnce(
-          'server_restarted',
-          'Server restarted / redeployed',
-          1012,
-          'server_shutdown'
-        );
-      } else {
-        void persistCallEndOnce(
-          'network_dropped',
-          closeCode && closeCode !== 1000 && closeCode !== 1005 ? `code ${closeCode}` : null,
-          closeCode,
-          'live_ws_close'
-        );
-      }
+    if (hasStartedCall && !callEndPersisted && !isServerShuttingDown) {
+      void persistCallEndOnce(
+        'network_dropped',
+        closeCode && closeCode !== 1000 && closeCode !== 1005 ? `code ${closeCode}` : null,
+        closeCode,
+        'live_ws_close'
+      );
     }
     cleanupAll();
   });
 
   clientWs.on('error', () => {
     activeLiveSessions.delete(trackedSession);
-    if (hasStartedCall && !callEndPersisted) {
+    if (hasStartedCall && !callEndPersisted && !isServerShuttingDown) {
       void persistCallEndOnce('network_dropped', 'WebSocket error', null, 'live_ws_error');
     }
     cleanupAll();
@@ -2088,7 +2070,8 @@ async function startServer(): Promise<void> {
     shutdownPromise = (async () => {
       const persistTasks: Promise<unknown>[] = [];
 
-      // 1. Mark & persist all tracked Live 1 WS sessions + notify clients with close code 1012
+      // 1. Cleanly close all tracked Live 1 WS sessions with close code 1012 (NO fatal client abort)
+      //    so clients seamlessly auto-reconnect across brief container swaps (`update.sh`).
       for (const session of Array.from(activeLiveSessions)) {
         persistTasks.push(session.shutdownForRestart().catch(() => {}));
       }
@@ -2104,7 +2087,9 @@ async function startServer(): Promise<void> {
         }
       }
 
-      // 3. Persist `server_restarted` for any open recent usage sessions (covers Duplex 1 calls too)
+      // 3. Persist `server_restarted` only for open recent Duplex 1 usage sessions (Duplex 1 does
+      //    not auto-reconnect on 1012; Live 1 clients auto-reconnect and only record
+      //    `server_restarted` if reconnect actually fails).
       if (isDbConnected()) {
         persistTasks.push(
           (async () => {
@@ -2120,6 +2105,7 @@ async function startServer(): Promise<void> {
                 `SELECT user_id, persona_id, mode, started_at, duration_seconds
                  FROM usage_sessions
                  WHERE ended_at IS NULL
+                   AND mode = 'duplex'
                    AND COALESCE(last_seen_at, started_at) >= NOW() - INTERVAL '${SLEEP_STALE_USAGE_SESSION_SECONDS} seconds'`
               );
               const nowIso = new Date().toISOString();

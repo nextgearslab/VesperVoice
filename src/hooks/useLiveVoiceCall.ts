@@ -32,8 +32,13 @@ import {
   createCallHeartbeatTracker,
 } from '../utils/callHeartbeat';
 import type { CallHeartbeatTracker } from '../utils/callHeartbeat';
-import { classifyLiveFatalEndReason } from '../utils/callEndReason';
-import type { CallEndReason } from '../utils/callEndReason';
+import {
+  classifyLiveFatalEndReason,
+  isReconnectableLiveClose,
+  resolveReconnectExhaustedEndReason,
+  updatePendingReconnectEndHint,
+} from '../utils/callEndReason';
+import type { CallEndReason, PendingReconnectEndHint } from '../utils/callEndReason';
 import {
   classifyMicHealthEvent,
   OS_MUTE_DEBOUNCE_MS,
@@ -598,6 +603,7 @@ export function useLiveVoiceCall({
   const resumptionHandleRef = useRef<string | null>(activePersona.resumptionHandle);
   const wsReconnectTimerRef = useRef<number | null>(null);
   const wsReconnectAttemptsRef = useRef(0);
+  const pendingReconnectEndReasonRef = useRef<PendingReconnectEndHint | null>(null);
   const durationTimerRef = useRef<number | null>(null);
   const compressedTimerRef = useRef<number | null>(null);
   const thinkingTimerRef = useRef<number | null>(null);
@@ -1451,6 +1457,7 @@ export function useLiveVoiceCall({
       callActiveRef.current = false;
       callPersonaIdRef.current = null;
       wsReconnectAttemptsRef.current = 0;
+      pendingReconnectEndReasonRef.current = null;
       hasPlayedJoinChimeRef.current = false;
       connectedAtMsRef.current = null;
       callAttemptStartedAtIsoRef.current = null;
@@ -1616,7 +1623,6 @@ export function useLiveVoiceCall({
           ws.close();
           return;
         }
-        wsReconnectAttemptsRef.current = 0;
         const persona = activePersonaRef.current;
 
         const isReconnect = options.mode === 'reconnect';
@@ -1725,6 +1731,8 @@ export function useLiveVoiceCall({
                 msg.fallbackFresh ? 'Fallback transcript re-seed after session reset' : undefined
               );
             } else if (msg.status === 'connected') {
+              wsReconnectAttemptsRef.current = 0;
+              pendingReconnectEndReasonRef.current = null;
               const connectedModel = msg.model
                 ? normalizeLiveModelId(msg.model)
                 : liveModelRef.current;
@@ -2411,8 +2419,30 @@ export function useLiveVoiceCall({
           }
           case 'error': {
             const rawErr = msg.message || 'Connection to Gemini Live failed.';
+            const errCode = typeof msg.code === 'number' ? msg.code : null;
+            if (
+              isReconnectableLiveClose({
+                code: errCode,
+                explicitEndReason: msg.endReason,
+              })
+            ) {
+              pendingReconnectEndReasonRef.current = updatePendingReconnectEndHint(
+                pendingReconnectEndReasonRef.current,
+                {
+                  code: errCode ?? 1012,
+                  reason: rawErr,
+                  explicitEndReason: msg.endReason,
+                }
+              );
+              logActivityEvent(
+                'warning',
+                'Server restarting (code 1012) — auto-reconnecting with memory',
+                rawErr || undefined
+              );
+              break;
+            }
             const friendly = formatPlainEnglishError(rawErr, {
-              code: typeof msg.code === 'number' ? msg.code : undefined,
+              code: errCode ?? undefined,
               willReconnect: false,
             });
             setErrorMessage(friendly.title);
@@ -2426,13 +2456,24 @@ export function useLiveVoiceCall({
             if (msg.fatal) {
               const classified = classifyLiveFatalEndReason({
                 explicitEndReason: msg.endReason,
-                code: typeof msg.code === 'number' ? msg.code : null,
+                code: errCode,
                 message: rawErr,
               });
+              if (classified.reason === 'server_restarted') {
+                pendingReconnectEndReasonRef.current = updatePendingReconnectEndHint(
+                  pendingReconnectEndReasonRef.current,
+                  {
+                    code: errCode ?? 1012,
+                    reason: classified.detail || rawErr,
+                    explicitEndReason: 'server_restarted',
+                  }
+                );
+                break;
+              }
               teardownCall(false, false, true, {
                 reason: classified.reason,
                 detail: classified.detail,
-                code: typeof msg.code === 'number' ? msg.code : null,
+                code: errCode,
               });
             }
             break;
@@ -2452,46 +2493,47 @@ export function useLiveVoiceCall({
 
         const code = closeEvent?.code;
         const reason = closeEvent?.reason || '';
+        const numericCode = typeof code === 'number' && Number.isFinite(code) ? code : null;
+        const isServerRestartClose = isReconnectableLiveClose({ code: numericCode });
 
-        if (code === 1012) {
-          const restartMsg = 'Server restarted / redeployed. Reconnect when ready.';
-          setErrorMessage(restartMsg);
-          logActivityEvent('warning', 'Server restarted / redeployed (code 1012)', reason || undefined);
-          pushNotice({
-            title: 'Server restarted / redeployed',
-            detail: 'Your call ended because Vesper Voice restarted or updated.',
-            severity: 'warning',
-            action: 'reconnect',
-          });
-          teardownCall(false, false, true, {
-            reason: 'server_restarted',
-            detail: reason || 'Server restarted / redeployed',
-            code: 1012,
-          });
-          return;
-        }
+        // Never hang up immediately on WS close 1012 (container swap / Cloudflare edge bounce).
+        // Capture a non-terminal reconnect hint and let the normal auto-reconnect loop recover.
+        pendingReconnectEndReasonRef.current = updatePendingReconnectEndHint(
+          pendingReconnectEndReasonRef.current,
+          { code: numericCode, reason }
+        );
 
         wsReconnectAttemptsRef.current += 1;
 
         if (wsReconnectAttemptsRef.current > 8) {
-          const msg = 'Connection dropped and could not be restored. Try starting the call again.';
+          const finalEnd = resolveReconnectExhaustedEndReason(
+            pendingReconnectEndReasonRef.current,
+            { code: numericCode, reason }
+          );
+          const isRestartFailure = finalEnd.reason === 'server_restarted';
+          const msg = isRestartFailure
+            ? 'Server restarted / redeployed. Reconnect when ready.'
+            : 'Connection dropped and could not be restored. Try starting the call again.';
           setErrorMessage(msg);
-          logActivityEvent('error', `Client WebSocket closed (code ${code}) — max retries reached`, reason);
+          logActivityEvent(
+            'error',
+            isRestartFailure
+              ? `Server restarted / redeployed (code ${finalEnd.code ?? 1012}) — max reconnect retries reached`
+              : `Client WebSocket closed (code ${code}) — max retries reached`,
+            finalEnd.detail || reason || undefined
+          );
           pushNotice({
-            title: msg,
-            detail: reason || `Last close code: ${code}`,
-            severity: 'error',
+            title: isRestartFailure ? 'Server restarted / redeployed' : msg,
+            detail: isRestartFailure
+              ? 'Could not restore your call after Vesper Voice restarted or updated.'
+              : reason || `Last close code: ${code}`,
+            severity: isRestartFailure ? 'warning' : 'error',
             action: 'reconnect',
           });
           teardownCall(false, false, true, {
-            reason: 'network_dropped',
-            detail:
-              typeof code === 'number'
-                ? reason
-                  ? `code ${code} · ${reason}`
-                  : `code ${code}`
-                : reason || 'Connection dropped',
-            code: typeof code === 'number' ? code : null,
+            reason: finalEnd.reason,
+            detail: finalEnd.detail,
+            code: finalEnd.code,
           });
           return;
         }
@@ -2501,15 +2543,25 @@ export function useLiveVoiceCall({
         setIsSearchingWeb(false);
         logActivityEvent(
           'warning',
-          `Bridge socket dropped (code ${code}) — retrying (${wsReconnectAttemptsRef.current}/8)`,
+          isServerRestartClose
+            ? `Server restarting (code 1012) — auto-reconnecting (${wsReconnectAttemptsRef.current}/8)`
+            : `Bridge socket dropped (code ${code}) — retrying (${wsReconnectAttemptsRef.current}/8)`,
           reason || undefined
         );
-        const friendly = formatPlainEnglishError(reason, { code, willReconnect: true });
-        pushNotice({
-          title: friendly.title,
-          detail: friendly.detail,
-          severity: 'warning',
-        });
+        if (isServerRestartClose) {
+          pushNotice({
+            title: 'Server restarting (code 1012) — auto-reconnecting with memory',
+            detail: 'Your call will resume automatically as soon as the server is back.',
+            severity: 'warning',
+          });
+        } else {
+          const friendly = formatPlainEnglishError(reason, { code, willReconnect: true });
+          pushNotice({
+            title: friendly.title,
+            detail: friendly.detail,
+            severity: 'warning',
+          });
+        }
 
         const delayMs = Math.min(
           4000,
@@ -2657,6 +2709,8 @@ export function useLiveVoiceCall({
     connectedAtMsRef.current = null;
     callAttemptStartedAtIsoRef.current = new Date().toISOString();
     callHeartbeatRef.current = null;
+    wsReconnectAttemptsRef.current = 0;
+    pendingReconnectEndReasonRef.current = null;
     userEndedRef.current = false;
     callActiveRef.current = true;
     callPersonaIdRef.current = persona.id;

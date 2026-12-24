@@ -1012,7 +1012,7 @@ export function useDuplexVoiceCall({
         logActivityEvent(kind, message, detail);
       },
       onSessionEnded: ({ classified, code, wasCleanUserClose }) => {
-        if (userEndedRef.current || wasCleanUserClose) return;
+        if (userEndedRef.current || wasCleanUserClose || duplexClientRef.current !== client) return;
         const mapped = classifyDuplexSessionEndReason({
           category: classified.category,
           title: classified.title,
