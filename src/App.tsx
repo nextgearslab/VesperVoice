@@ -601,6 +601,9 @@ export default function App() {
   const [callPersonaId, setCallPersonaId] = useState<string | null>(null);
   const callPersonaIdRef = useRef<string | null>(null);
   callPersonaIdRef.current = callPersonaId;
+  const [activeCallStartedAtMs, setActiveCallStartedAtMs] = useState<number | null>(null);
+  const activeCallStartedAtMsRef = useRef<number | null>(null);
+  activeCallStartedAtMsRef.current = activeCallStartedAtMs;
   const [loadingMemoryPersonaId, setLoadingMemoryPersonaId] = useState<string | null>(null);
   const [memoryHistoryByPersona, setMemoryHistoryByPersona] = useState<
     Record<string, PersonaMemorySnapshot[]>
@@ -1223,6 +1226,9 @@ export default function App() {
       const lastMessageAt = options?.includeConversationGap
         ? getLatestSavedMessageTimestamp(persona.captions)
         : null;
+      const isPersonaInCall = Boolean(
+        isCallActiveRef.current && callPersonaIdRef.current === persona.id
+      );
       const composed = composeSystemInstructionWithMemory({
         baseInstruction: persona.systemInstruction,
         personaName: persona.name,
@@ -1237,7 +1243,8 @@ export default function App() {
         injectRecaps: bundle.memory.injectRecaps,
         todayArcEnabled: todayArcEnabledRef.current,
         todayArc: bundle.todayArc,
-        isInActiveCall: Boolean(isCallActiveRef.current && callPersonaIdRef.current === persona.id),
+        isInActiveCall: isPersonaInCall,
+        callStartedAtMs: isPersonaInCall ? activeCallStartedAtMsRef.current : null,
         recentSummaries: bundle.summaries,
       });
       // Local-only mode: derive read-only outbound cameo continuity on fresh starts from memory.
@@ -1270,9 +1277,12 @@ export default function App() {
         todayArcEnabled,
         todayArc: callMemoryBundle.todayArc,
         isInActiveCall: Boolean(callPersonaId && callPersonaId === callPersona.id),
+        callStartedAtMs:
+          callPersonaId && callPersonaId === callPersona.id ? activeCallStartedAtMs : null,
         recentSummaries: callMemoryBundle.summaries,
       }),
     [
+      activeCallStartedAtMs,
       callPersona.id,
       callPersona.name,
       callPersona.systemInstruction,
@@ -1402,8 +1412,12 @@ export default function App() {
         callPersonaIdRef.current = null;
         setCallPersonaId(null);
       }
+      if (activeCallStartedAtMs !== null) {
+        activeCallStartedAtMsRef.current = null;
+        setActiveCallStartedAtMs(null);
+      }
     }
-  }, [callPersonaId, flushPendingVoiceFxSave, isCallActive]);
+  }, [activeCallStartedAtMs, callPersonaId, flushPendingVoiceFxSave, isCallActive]);
 
   useEffect(() => {
     if (!isViewingCallPersona && voiceFxPopoverOpen) {
@@ -1589,6 +1603,8 @@ export default function App() {
       };
       callPersonaIdRef.current = targetPersona.id;
       setCallPersonaId(targetPersona.id);
+      activeCallStartedAtMsRef.current = startNow.getTime();
+      setActiveCallStartedAtMs(startNow.getTime());
       return targetEngine.startCall(targetPersona);
     },
     [authEnabled, authUser, buildSystemInstructionForPersona, dbHydrated, duplexCall, liveCall]
@@ -2051,10 +2067,12 @@ export default function App() {
       }
 
       // 1. Try an incremental compression checkpoint first if >= 15 unsummarized turns exist
+      const activeCallStartMs =
+        activeCallStartedAtMsRef.current ?? callStartSnapshotRef.current?.startedAtMs ?? null;
       let latestArc = initialBundle.todayArc ?? createEmptyTodayArcState(personaId);
       const checkpointedArc = await runTodayArcCheckpoint(personaId, {
         trigger: 'compression',
-        callStartedAtMs: callStartSnapshotRef.current?.startedAtMs ?? null,
+        callStartedAtMs: activeCallStartMs,
         isMidCall: true,
       });
       if (checkpointedArc) {
@@ -2084,6 +2102,7 @@ export default function App() {
       const activeArc = resolveActiveTodayArc(latestArc, {
         now: new Date(),
         isInActiveCall: true,
+        callStartedAtMs: activeCallStartMs,
       });
       const tracker =
         midCallArcRefreshTrackerRef.current.personaId === personaId
@@ -2221,9 +2240,12 @@ export default function App() {
       const currentMem = memoryStoreRef.current;
       const bundle = getPersonaMemoryBundle(currentMem, event.personaId);
       const now = new Date(event.atMs);
+      const reconnectCallStartMs =
+        activeCallStartedAtMsRef.current ?? callStartSnapshotRef.current?.startedAtMs ?? null;
       const activeArc = resolveActiveTodayArc(bundle.todayArc, {
         now,
         isInActiveCall: true,
+        callStartedAtMs: reconnectCallStartMs,
       });
       const freshPreview = buildMemoryInjectionPreview({
         now,
@@ -2237,6 +2259,7 @@ export default function App() {
         todayArcEnabled: todayArcEnabledRef.current,
         todayArc: bundle.todayArc,
         isInActiveCall: true,
+        callStartedAtMs: reconnectCallStartMs,
         recentSummaries: bundle.summaries,
       });
       const freshVersionKey =
@@ -2407,6 +2430,8 @@ export default function App() {
     });
 
     if (event.isReconnect) {
+      const reconnectCallStartMs =
+        activeCallStartedAtMsRef.current ?? callStartSnapshotRef.current?.startedAtMs ?? null;
       const freshPreview = buildMemoryInjectionPreview({
         now,
         timeZone: tz,
@@ -2419,6 +2444,7 @@ export default function App() {
         todayArcEnabled: todayArcEnabledRef.current,
         todayArc: bundle.todayArc,
         isInActiveCall: true,
+        callStartedAtMs: reconnectCallStartMs,
         recentSummaries: bundle.summaries,
       });
       setActiveCallContextSnapshot({
@@ -2583,7 +2609,7 @@ export default function App() {
         callStartSnapshotRef.current = {
           personaId: resolvedCallPersona.id,
           mode: resolvedCallPersona.mode,
-          startedAtMs: Date.now(),
+          startedAtMs: activeCallStartedAtMsRef.current ?? Date.now(),
           existingIds: new Set(resolvedCallPersona.captions.map((c) => c.id)),
           hadConnected: status === 'connected',
           lastCheckpointTurnCount: 0,
@@ -2701,6 +2727,8 @@ export default function App() {
         }
         callPersonaIdRef.current = null;
         setCallPersonaId(null);
+        activeCallStartedAtMsRef.current = null;
+        setActiveCallStartedAtMs(null);
       }
 
       // 4. Start new call for the target persona
@@ -3096,6 +3124,8 @@ export default function App() {
     }
     callPersonaIdRef.current = null;
     setCallPersonaId(null);
+    activeCallStartedAtMsRef.current = null;
+    setActiveCallStartedAtMs(null);
     flushEndUsageSession({ keepalive: true });
     try {
       await logoutAccount();
@@ -4307,6 +4337,8 @@ export default function App() {
             },
             todayArc: memBundle.todayArc ?? null,
             isInActiveCall: Boolean(isCallActive && activeCallPersonaId === target.id),
+            callStartedAtMs:
+              isCallActive && activeCallPersonaId === target.id ? activeCallStartedAtMs : null,
             pinnedMessages: localPins,
             callSummaries: memBundle.summaries,
             messages: target.captions,
@@ -4333,7 +4365,16 @@ export default function App() {
         });
       }
     },
-    [activeCallPersonaId, authEnabled, authUser, dbHydrated, isCallActive, pushToast, showToast]
+    [
+      activeCallPersonaId,
+      activeCallStartedAtMs,
+      authEnabled,
+      authUser,
+      dbHydrated,
+      isCallActive,
+      pushToast,
+      showToast,
+    ]
   );
 
   const handleClonePersona = useCallback(
@@ -7092,6 +7133,7 @@ export default function App() {
 
   const activeContextInjectionPreview = useMemo(() => {
     const previewNow = contextPreviewOpen ? new Date(contextPreviewOpenedAtMs) : new Date();
+    const isViewedInActiveCall = Boolean(isCallActive && activeCallPersonaId === activePersona.id);
     return buildMemoryInjectionPreview({
       now: previewNow,
       timeZone: resolveClientTimeZone(),
@@ -7103,11 +7145,13 @@ export default function App() {
       injectRecaps: activeMemoryBundle.memory.injectRecaps,
       todayArcEnabled,
       todayArc: activeMemoryBundle.todayArc,
-      isInActiveCall: Boolean(isCallActive && activeCallPersonaId === activePersona.id),
+      isInActiveCall: isViewedInActiveCall,
+      callStartedAtMs: isViewedInActiveCall ? activeCallStartedAtMs : null,
       recentSummaries: activeMemoryBundle.summaries,
     });
   }, [
     activeCallPersonaId,
+    activeCallStartedAtMs,
     activeMemoryBundle.memory.content,
     activeMemoryBundle.memory.injectRecaps,
     activeMemoryBundle.memory.memoryEnabled,
@@ -8804,6 +8848,11 @@ export default function App() {
             }
             isLoadingHistory={loadingMemoryHistoryPersonaId === activePersona.id}
             isActivePersonaInCall={Boolean(isCallActive && activeCallPersonaId === activePersona.id)}
+            activeCallStartedAtMs={
+              isCallActive && activeCallPersonaId === activePersona.id
+                ? activeCallStartedAtMs
+                : null
+            }
             isConsolidating={isActivePersonaConsolidating}
             canConsolidate={canConsolidateActivePersona}
             isLoading={loadingMemoryPersonaId === activePersona.id}

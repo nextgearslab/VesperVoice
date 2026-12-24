@@ -6122,8 +6122,12 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         }
 
         // Intra-batch + boundary 5h sleep-gap detection (NEVER wipes mid-call)
+        const effectiveLastActivityAt =
+          currentArc.lastActivityAt ??
+          currentArc.beats[currentArc.beats.length - 1]?.endedAt ??
+          null;
         const sliced = sliceLatestWakingDayMessages(candidateRows, {
-          lastActivityAt: currentArc.lastActivityAt,
+          lastActivityAt: effectiveLastActivityAt,
           isInActiveCall: isMidCall,
           callStartedAt: callStartedAtIso,
         });

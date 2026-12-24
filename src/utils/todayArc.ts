@@ -280,39 +280,55 @@ export function formatTodayArcTimeRange(
 
 /**
  * Determines whether the waking-day Today's Arc should reset due to a real sleep/inactivity gap
- * of >= 5 hours. NEVER resets mid-call (even if a call crosses midnight or runs 6+ hours).
+ * of >= 5 hours.
+ * - Off-call: resets when `now - lastActivityAt >= sleepGapMs`.
+ * - In an active call: NEVER wipes an Arc that was still valid when the call started
+ *   (`callStartedAtMs - lastActivityAt < sleepGapMs`, including negative delta after a fresh
+ *   beat is saved mid-call), while keeping an Arc that was ALREADY expired BEFORE the call
+ *   started (`callStartedAtMs - lastActivityAt >= sleepGapMs`) expired so stale yesterday
+ *   beats never resurrect mid-call.
+ * - Backwards compatibility: if `isInActiveCall` is true and `callStartedAtMs` is omitted/null,
+ *   returns `false`.
  */
 export function shouldResetTodayArcForSleepGap(input: {
   lastActivityAt?: Date | number | string | null;
   now?: Date | number | string | null;
   isInActiveCall?: boolean;
+  callStartedAtMs?: number | null;
   sleepGapMs?: number;
 }): boolean {
-  if (input.isInActiveCall === true) {
-    return false;
-  }
   const lastMs = toValidTimestampMs(input.lastActivityAt);
   if (lastMs === null) {
     return false;
   }
-  const nowMs = toValidTimestampMs(input.now) ?? Date.now();
   const threshold =
     typeof input.sleepGapMs === 'number' && Number.isFinite(input.sleepGapMs) && input.sleepGapMs > 0
       ? input.sleepGapMs
       : TODAY_ARC_SLEEP_GAP_MS;
+
+  if (input.isInActiveCall === true) {
+    if (typeof input.callStartedAtMs === 'number' && Number.isFinite(input.callStartedAtMs)) {
+      return input.callStartedAtMs - lastMs >= threshold;
+    }
+    return false;
+  }
+
+  const nowMs = toValidTimestampMs(input.now) ?? Date.now();
   return nowMs - lastMs >= threshold;
 }
 
 /**
  * Resolves the currently active waking-day beats for prompt injection or UI display.
- * When >= 5 hours have elapsed since `lastActivityAt` (and not currently in an active call),
- * returns an empty active beat list so stale yesterday beats never leak into Start Call or UI.
+ * When >= 5 hours have elapsed since `lastActivityAt` (either off-call vs `now`, or already
+ * expired before `callStartedAtMs` when in an active call), returns an empty active beat list
+ * so stale yesterday beats never leak into Start Call, Reconnect, Mid-call refresh, or UI.
  */
 export function resolveActiveTodayArc(
   state: PersonaTodayArcState | null | undefined,
   options: {
     now?: Date | number | string | null;
     isInActiveCall?: boolean;
+    callStartedAtMs?: number | null;
     sleepGapMs?: number;
   } = {}
 ): {
@@ -336,6 +352,7 @@ export function resolveActiveTodayArc(
     lastActivityAt: effectiveLastActivity,
     now: options.now,
     isInActiveCall: options.isInActiveCall,
+    callStartedAtMs: options.callStartedAtMs,
     sleepGapMs: options.sleepGapMs,
   });
 

@@ -22,6 +22,7 @@ import {
   computeAnchoredPopoverPosition,
   deriveMidCallRefreshDisplay,
   diffMemoryInjectionPreviews,
+  formatCompactWipeAge,
   formatLastWipeSummary,
   formatShortClockTime,
   formatShortClockTimeWithSeconds,
@@ -146,6 +147,7 @@ export function ContextPreviewPopover({
   const [showFullSystemPrompt, setShowFullSystemPrompt] = useState(false);
   const [showSessionEventLog, setShowSessionEventLog] = useState(false);
   const [copiedSystemPrompt, setCopiedSystemPrompt] = useState(false);
+  const [ageNowMs, setAgeNowMs] = useState<number>(() => Date.now());
 
   const showingActiveSession = Boolean(isInActiveCall && sessionSnapshot);
   const primaryPreview = showingActiveSession && sessionSnapshot ? sessionSnapshot.preview : preview;
@@ -304,6 +306,15 @@ export function ContextPreviewPopover({
       }
     }
   }, [isOpen, personaId]);
+
+  useEffect(() => {
+    if (!isOpen || !showingActiveSession) return;
+    setAgeNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setAgeNowMs(Date.now());
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [isOpen, showingActiveSession, sessionSnapshot?.capturedAtMs]);
 
   useEffect(() => {
     return () => {
@@ -525,6 +536,10 @@ export function ContextPreviewPopover({
     showingActiveSession && sessionSnapshot
       ? formatShortClockTime(sessionSnapshot.capturedAtMs)
       : '';
+  const startAgeLabel =
+    showingActiveSession && sessionSnapshot
+      ? formatCompactWipeAge(sessionSnapshot.capturedAtMs, ageNowMs)
+      : null;
   const sessionReset = isLive1Call ? liveCompressionStats?.lastSessionReset ?? null : null;
   const sessionResetTimeLabel = sessionReset ? formatShortClockTime(sessionReset.atMs) : '';
 
@@ -652,10 +667,14 @@ export function ContextPreviewPopover({
                 Session Context Status
               </span>
               {startTimeLabel && (
-                <span className="font-mono text-[10px] tabular-nums text-[#8B909A]">
+                <span
+                  data-testid="context-preview-start-time"
+                  className="font-mono text-[10px] tabular-nums text-[#8B909A]"
+                >
                   {sessionSnapshot.source === 'manual_reconnect'
                     ? `Reconnect ${startTimeLabel}`
                     : `Start Call ${startTimeLabel}`}
+                  {startAgeLabel ? ` · ${startAgeLabel} ago` : ''}
                 </span>
               )}
             </div>
@@ -1393,10 +1412,10 @@ export function ContextPreviewPopover({
 
       {/* Sticky Footer: Status hint + Open Living Memory Link */}
       <div className="sticky bottom-0 z-10 flex items-center justify-between gap-2 border-t border-hairline bg-[#181A1F]/98 px-3.5 py-2 backdrop-blur-md">
-        <span className="truncate text-[10px] text-[#7E838F]">
+        <span className="min-w-0 text-[10px] leading-tight text-[#7E838F]">
           {showingActiveSession
             ? liveDiff?.hasChanges
-              ? 'Pinned at Start Call · edits apply next call'
+              ? 'Pinned at Start Call · edits apply on Reconnect or next call'
               : 'Pinned at Start Call · matches next call'
             : 'Exact Living Memory sent at Start Call'}
         </span>

@@ -105,6 +105,7 @@ export interface ComposeMemoryInstructionInput {
   todayArcEnabled?: boolean;
   todayArc?: PersonaTodayArcState | null;
   isInActiveCall?: boolean;
+  callStartedAtMs?: number | null;
   recentSummaries?: Array<{
     id?: string;
     summary: string;
@@ -2664,6 +2665,7 @@ export function buildMemoryInjectionPreview(
       ? resolveActiveTodayArc(input.todayArc, {
           now: input.now ?? new Date(),
           isInActiveCall: input.isInActiveCall,
+          callStartedAtMs: input.callStartedAtMs,
         })
       : { beats: [], wakingDayStartedAt: null, lastActivityAt: null, expiredBySleepGap: false };
   const todayArcLines = formatTodayArcPromptLines(activeTodayArc.beats);

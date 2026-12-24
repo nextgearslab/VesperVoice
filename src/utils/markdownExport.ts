@@ -77,6 +77,7 @@ export interface PersonaMarkdownExportInput {
   } | null;
   todayArc?: PersonaTodayArcState | null;
   isInActiveCall?: boolean;
+  callStartedAtMs?: number | null;
   pinnedMessages?: PinnedMessageEntry[] | null;
   callSummaries?: CallSummaryEntry[] | null;
   messages?: PersonaMarkdownExportMessage[] | null;
@@ -101,6 +102,7 @@ export interface PersonaMemoryMarkdownExportInput {
   } | null;
   todayArc?: PersonaTodayArcState | null;
   isInActiveCall?: boolean;
+  callStartedAtMs?: number | null;
   callSummaries?: CallSummaryEntry[] | null;
 }
 
@@ -333,13 +335,15 @@ function buildTodayArcSection(
   personaId: string,
   exportedDate: Date,
   safeZone?: string,
-  isInActiveCall?: boolean
+  isInActiveCall?: boolean,
+  callStartedAtMs?: number | null
 ): string | null {
   if (!todayArc) return null;
   const sanitized = sanitizeTodayArcState(todayArc, personaId);
   const active = resolveActiveTodayArc(sanitized, {
     now: exportedDate,
     isInActiveCall: Boolean(isInActiveCall),
+    callStartedAtMs,
   });
   if (active.beats.length === 0) return null;
 
@@ -562,7 +566,8 @@ export function formatPersonaMarkdownExport(input: PersonaMarkdownExportInput): 
     input.persona?.id ?? 'persona',
     exportedDate,
     safeZone,
-    input.isInActiveCall
+    input.isInActiveCall,
+    input.callStartedAtMs
   );
   if (todayArcSection) {
     sections.push(todayArcSection);
@@ -679,7 +684,8 @@ export function formatPersonaMemoryMarkdownExport(
     input.persona?.id ?? 'persona',
     exportedDate,
     safeZone,
-    input.isInActiveCall
+    input.isInActiveCall,
+    input.callStartedAtMs
   );
   if (todayArcSection) {
     sections.push(todayArcSection);

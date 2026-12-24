@@ -144,6 +144,7 @@ interface MemoryDrawerProps {
   snapshots?: PersonaMemorySnapshot[];
   isLoadingHistory?: boolean;
   isActivePersonaInCall?: boolean;
+  activeCallStartedAtMs?: number | null;
   isConsolidating: boolean;
   canConsolidate: boolean;
   isLoading?: boolean;
@@ -217,6 +218,7 @@ export function MemoryDrawer({
   snapshots = [],
   isLoadingHistory = false,
   isActivePersonaInCall = false,
+  activeCallStartedAtMs = null,
   isConsolidating,
   canConsolidate,
   isLoading = false,
@@ -459,8 +461,9 @@ export function MemoryDrawer({
       resolveActiveTodayArc(effectiveTodayArc, {
         now: new Date(),
         isInActiveCall: isActivePersonaInCall,
+        callStartedAtMs: isActivePersonaInCall ? activeCallStartedAtMs : null,
       }),
-    [effectiveTodayArc, isActivePersonaInCall]
+    [activeCallStartedAtMs, effectiveTodayArc, isActivePersonaInCall]
   );
   const filteredTodayArcBeats = useMemo(() => {
     const newestFirst = activeTodayArc.beats.slice().reverse();
@@ -486,9 +489,11 @@ export function MemoryDrawer({
         todayArcEnabled,
         todayArc: effectiveTodayArc,
         isInActiveCall: isActivePersonaInCall,
+        callStartedAtMs: isActivePersonaInCall ? activeCallStartedAtMs : null,
         recentSummaries: summaries,
       }),
     [
+      activeCallStartedAtMs,
       personaMemory.memoryEnabled,
       personaMemory.content,
       personaMemory.useGlobalMemory,
@@ -625,6 +630,7 @@ export function MemoryDrawer({
       },
       todayArc: effectiveTodayArc,
       isInActiveCall: isActivePersonaInCall,
+      callStartedAtMs: isActivePersonaInCall ? activeCallStartedAtMs : null,
       callSummaries: summaries,
     });
     const filename = sanitizeMemoryExportFilename(persona.name, now, timeZone);

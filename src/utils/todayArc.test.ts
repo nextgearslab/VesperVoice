@@ -710,3 +710,148 @@ test('injectedSummaryIds matches exact recaps in composed prompt when Today Arc 
   assert.deepEqual(memoryOff.excludedByTodayArcSummaryIds, []);
   assert.equal(memoryOff.todayArcWakingDayStartedAt, null);
 });
+
+test('stale Today Arc never resurrects when starting an active call after >= 5h overnight sleep gap', () => {
+  // Dec 23 9:36 PM EST = 2026-12-24T02:36:00.000Z
+  const yesterdayLastActivityIso = '2026-12-24T02:36:00.000Z';
+  // Dec 24 7:14 AM EST = 2026-12-24T12:14:00.000Z (9h 38m later)
+  const morningCallStartedAtMs = Date.parse('2026-12-24T12:14:00.000Z');
+  // Dec 24 7:29 AM EST = 2026-12-24T12:29:00.000Z
+  const morningNowIso = '2026-12-24T12:29:00.000Z';
+
+  const staleYesterdayArc: PersonaTodayArcState = {
+    personaId: 'maya',
+    beats: Array.from({ length: 8 }, (_, idx) =>
+      makeBeat(
+        idx + 1,
+        new Date(Date.parse('2026-12-23T19:00:00.000Z') + idx * 45 * 60_000).toISOString(),
+        new Date(Date.parse('2026-12-23T19:36:00.000Z') + idx * 45 * 60_000).toISOString()
+      )
+    ),
+    wakingDayStartedAt: '2026-12-23T19:00:00.000Z',
+    lastActivityAt: yesterdayLastActivityIso,
+    lastSummarizedMessageId: 'msg-yesterday-last',
+    lastSummarizedCreatedAt: yesterdayLastActivityIso,
+    updatedAt: yesterdayLastActivityIso,
+  };
+
+  // 1) Overnight gap: Arc was already expired BEFORE call start -> stays expired (`true` / 0 beats)
+  assert.equal(
+    shouldResetTodayArcForSleepGap({
+      lastActivityAt: yesterdayLastActivityIso,
+      now: morningNowIso,
+      isInActiveCall: true,
+      callStartedAtMs: morningCallStartedAtMs,
+    }),
+    true
+  );
+  const resolvedOvernightInCall = resolveActiveTodayArc(staleYesterdayArc, {
+    now: morningNowIso,
+    isInActiveCall: true,
+    callStartedAtMs: morningCallStartedAtMs,
+  });
+  assert.equal(resolvedOvernightInCall.expiredBySleepGap, true);
+  assert.equal(resolvedOvernightInCall.beats.length, 0);
+  assert.equal(resolvedOvernightInCall.wakingDayStartedAt, null);
+
+  // Preview during the morning call must match pre-call (0 beats, no false 0 -> 8 resurrection!)
+  const morningPreview = buildMemoryInjectionPreview({
+    now: morningNowIso,
+    timeZone: 'America/New_York',
+    memoryEnabled: true,
+    useGlobalMemory: false,
+    personaMemory: '- Prefers concise answers.',
+    injectRecaps: false,
+    todayArcEnabled: true,
+    todayArc: staleYesterdayArc,
+    isInActiveCall: true,
+    callStartedAtMs: morningCallStartedAtMs,
+  });
+  assert.equal(morningPreview.todayArcBeatCount, 0);
+  assert.deepEqual(morningPreview.todayArcLines, []);
+
+  // 2) Same morning call after first fresh beat is saved at 7:45 AM -> active (`false`)
+  const freshBeatStartIso = '2026-12-24T12:14:00.000Z'; // 7:14 AM EST
+  const freshBeatEndIso = '2026-12-24T12:45:00.000Z'; // 7:45 AM EST
+  const morningAfterBeatNowIso = '2026-12-24T13:00:00.000Z'; // 8:00 AM EST
+  const freshMorningArc: PersonaTodayArcState = {
+    personaId: 'maya',
+    beats: [makeBeat(1, freshBeatStartIso, freshBeatEndIso, 'Morning coffee chat and planning.')],
+    wakingDayStartedAt: freshBeatStartIso,
+    lastActivityAt: freshBeatEndIso,
+    lastSummarizedMessageId: 'msg-morning-1',
+    lastSummarizedCreatedAt: freshBeatEndIso,
+    updatedAt: freshBeatEndIso,
+  };
+  assert.equal(
+    shouldResetTodayArcForSleepGap({
+      lastActivityAt: freshBeatEndIso,
+      now: morningAfterBeatNowIso,
+      isInActiveCall: true,
+      callStartedAtMs: morningCallStartedAtMs,
+    }),
+    false
+  );
+  const resolvedFreshMorning = resolveActiveTodayArc(freshMorningArc, {
+    now: morningAfterBeatNowIso,
+    isInActiveCall: true,
+    callStartedAtMs: morningCallStartedAtMs,
+  });
+  assert.equal(resolvedFreshMorning.expiredBySleepGap, false);
+  assert.equal(resolvedFreshMorning.beats.length, 1);
+
+  // 3) Afternoon call started with valid Arc (3:00 PM lastActivity, 3:10 PM callStart, 9:15 PM now)
+  //    -> NEVER wipes mid-call even > 6 hours later (`false`)
+  const afternoonLastActivityIso = '2026-12-24T20:00:00.000Z'; // 3:00 PM EST
+  const afternoonCallStartedAtMs = Date.parse('2026-12-24T20:10:00.000Z'); // 3:10 PM EST
+  const nightNowIso = '2026-12-25T02:15:00.000Z'; // 9:15 PM EST (6h 15m after lastActivity)
+  const afternoonArc: PersonaTodayArcState = {
+    personaId: 'maya',
+    beats: [
+      makeBeat(
+        1,
+        '2026-12-24T19:00:00.000Z',
+        afternoonLastActivityIso,
+        'Reviewed synth presets and afternoon errands.'
+      ),
+    ],
+    wakingDayStartedAt: '2026-12-24T19:00:00.000Z',
+    lastActivityAt: afternoonLastActivityIso,
+    lastSummarizedMessageId: 'msg-afternoon-1',
+    lastSummarizedCreatedAt: afternoonLastActivityIso,
+    updatedAt: afternoonLastActivityIso,
+  };
+  assert.equal(
+    shouldResetTodayArcForSleepGap({
+      lastActivityAt: afternoonLastActivityIso,
+      now: nightNowIso,
+      isInActiveCall: true,
+      callStartedAtMs: afternoonCallStartedAtMs,
+    }),
+    false
+  );
+  const resolvedAfternoonMidCall = resolveActiveTodayArc(afternoonArc, {
+    now: nightNowIso,
+    isInActiveCall: true,
+    callStartedAtMs: afternoonCallStartedAtMs,
+  });
+  assert.equal(resolvedAfternoonMidCall.expiredBySleepGap, false);
+  assert.equal(resolvedAfternoonMidCall.beats.length, 1);
+
+  // 4) Off-call (`isInActiveCall: false`, `now - lastActivityAt >= 5h`) -> expired (`true`)
+  assert.equal(
+    shouldResetTodayArcForSleepGap({
+      lastActivityAt: yesterdayLastActivityIso,
+      now: morningNowIso,
+      isInActiveCall: false,
+      callStartedAtMs: morningCallStartedAtMs,
+    }),
+    true
+  );
+  const resolvedOffCall = resolveActiveTodayArc(staleYesterdayArc, {
+    now: morningNowIso,
+    isInActiveCall: false,
+  });
+  assert.equal(resolvedOffCall.expiredBySleepGap, true);
+  assert.equal(resolvedOffCall.beats.length, 0);
+});
