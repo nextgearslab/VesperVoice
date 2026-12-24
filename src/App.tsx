@@ -209,6 +209,11 @@ import {
 } from './utils/messageSearch';
 import type { HistoricalJumpViewState } from './utils/messageSearch';
 import {
+  loadMicProcessingSettings,
+  saveMicProcessingSettings,
+} from './utils/micAudioSettings';
+import type { MicProcessingSettings } from './utils/micAudioSettings';
+import {
   buildLiveRecallInjection,
   buildTextDmRecallContext,
   extractMomentRecall,
@@ -441,6 +446,9 @@ export default function App() {
     initialSettings.liveModel ?? DEFAULT_LIVE_MODEL_ID
   );
   const [micDeviceId, setMicDeviceId] = useState<string>(initialSettings.micDeviceId ?? '');
+  const [micProcessing, setMicProcessing] = useState<MicProcessingSettings>(() =>
+    loadMicProcessingSettings()
+  );
   const [googleSearchEnabled, setGoogleSearchEnabled] = useState<boolean>(
     initialSettings.googleSearchEnabled ?? false
   );
@@ -1340,6 +1348,7 @@ export default function App() {
     customApiKey,
     liveModel,
     micDeviceId,
+    micProcessing,
     googleSearchEnabled,
     pushToTalkEnabled,
     callChimesEnabled,
@@ -1361,6 +1370,7 @@ export default function App() {
     resolveSystemInstruction: buildSystemInstructionForPersona,
     customApiKey,
     micDeviceId,
+    micProcessing,
     pushToTalkEnabled,
     callChimesEnabled,
     aiVolume,
@@ -1496,6 +1506,7 @@ export default function App() {
   const isWakeLockActive = isDuplexMode ? duplexCall.isWakeLockActive : liveCall.isWakeLockActive;
   const hasResumptionHandle = isDuplexMode ? false : liveCall.hasResumptionHandle;
   const activeMicName = isDuplexMode ? duplexCall.activeMicName : liveCall.activeMicName;
+  const activeMicCapture = isDuplexMode ? duplexCall.activeMicCapture : liveCall.activeMicCapture;
   const noMicSignalWarning = isDuplexMode ? duplexCall.noMicSignalWarning : liveCall.noMicSignalWarning;
   const micHealth = isDuplexMode ? duplexCall.micHealth : liveCall.micHealth;
   const isReconnectingMic = isDuplexMode ? duplexCall.isReconnectingMic : liveCall.isReconnectingMic;
@@ -5135,14 +5146,28 @@ export default function App() {
     [persistPrefs]
   );
 
+  const handleChangeMicProcessing = useCallback((next: MicProcessingSettings) => {
+    const saved = saveMicProcessingSettings(next);
+    setMicProcessing(saved);
+  }, []);
+
   const handleSwitchMicNow = useCallback(
-    async (nextDeviceId: string): Promise<boolean> => {
+    async (
+      nextDeviceId: string,
+      nextMicProcessing?: MicProcessingSettings
+    ): Promise<boolean> => {
       const saved = persistPrefs({ micDeviceId: nextDeviceId });
       const resolvedId = saved.micDeviceId ?? '';
       setMicDeviceId(resolvedId);
-      return reconnectMic(resolvedId);
+      const resolvedProcessing = nextMicProcessing
+        ? saveMicProcessingSettings(nextMicProcessing)
+        : micProcessing;
+      if (nextMicProcessing) {
+        setMicProcessing(resolvedProcessing);
+      }
+      return reconnectMic(resolvedId, { micProcessing: resolvedProcessing });
     },
-    [persistPrefs, reconnectMic]
+    [micProcessing, persistPrefs, reconnectMic]
   );
 
   const handleChangeCallPreferences = useCallback(
@@ -8853,6 +8878,8 @@ export default function App() {
             customApiKey={customApiKey}
             liveModel={liveModel}
             micDeviceId={micDeviceId}
+            micProcessing={micProcessing}
+            activeMicCapture={activeMicCapture}
             googleSearchEnabled={googleSearchEnabled}
             pushToTalkEnabled={pushToTalkEnabled}
             callChimesEnabled={callChimesEnabled}
@@ -8881,6 +8908,7 @@ export default function App() {
             onClose={() => setSettingsOpen(false)}
             onChangeLiveModel={handleChangeLiveModel}
             onChangeMicDeviceId={handleChangeMicDeviceId}
+            onChangeMicProcessing={handleChangeMicProcessing}
             onChangeCallPreferences={handleChangeCallPreferences}
             onExportAllBackup={handleExportAllBackup}
             onExportSingleBackup={handleExportSingleBackup}
@@ -9086,6 +9114,7 @@ export default function App() {
             }
             customApiKey={customApiKey}
             micDeviceId={micDeviceId}
+            micProcessing={micProcessing}
             isCallMuted={isMuted}
             onSetCallMuted={setCallMuted}
             getActiveCallMicTrack={

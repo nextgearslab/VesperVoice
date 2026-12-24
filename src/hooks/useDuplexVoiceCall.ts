@@ -22,6 +22,14 @@ import { appendActivityEvent } from '../utils/activityLog';
 import type { ActivityEvent, ActivityEventKind } from '../utils/activityLog';
 import { formatShortMicName } from '../utils/audioDevices';
 import {
+  DEFAULT_MIC_PROCESSING_SETTINGS,
+  summarizeAppliedMicTrackSettings,
+} from '../utils/micAudioSettings';
+import type {
+  ActiveMicCaptureSnapshot,
+  MicProcessingSettings,
+} from '../utils/micAudioSettings';
+import {
   resetAudioLevels,
   setModelAudioLevel,
   setUserAudioLevel,
@@ -99,6 +107,7 @@ export interface UseDuplexVoiceCallParams {
   ) => string;
   customApiKey: string;
   micDeviceId: string;
+  micProcessing?: MicProcessingSettings;
   pushToTalkEnabled: boolean;
   callChimesEnabled: boolean;
   aiVolume: number;
@@ -133,6 +142,7 @@ export interface UseDuplexVoiceCallResult {
   outputAnalyser: AnalyserNode | null;
   isWakeLockActive: boolean;
   activeMicName: string;
+  activeMicCapture: ActiveMicCaptureSnapshot | null;
   noMicSignalWarning: boolean;
   micHealth: MicHealthWarning | null;
   isReconnectingMic: boolean;
@@ -144,7 +154,10 @@ export interface UseDuplexVoiceCallResult {
   startCall: (personaOverride?: Persona) => Promise<void>;
   endCall: () => void;
   reconnectCall: () => void;
-  reconnectMic: (deviceIdOverride?: string) => Promise<boolean>;
+  reconnectMic: (
+    deviceIdOverride?: string,
+    options?: { micProcessing?: MicProcessingSettings }
+  ) => Promise<boolean>;
   getActiveMicTrack: () => MediaStreamTrack | null;
   setMuted: (muted: boolean, options?: { silent?: boolean }) => void;
   toggleMute: () => void;
@@ -184,6 +197,7 @@ export function useDuplexVoiceCall({
   resolveSystemInstruction,
   customApiKey,
   micDeviceId,
+  micProcessing = DEFAULT_MIC_PROCESSING_SETTINGS,
   pushToTalkEnabled,
   callChimesEnabled,
   aiVolume,
@@ -210,6 +224,7 @@ export function useDuplexVoiceCall({
   const [isWakeLockActive, setIsWakeLockActive] = useState(false);
   const [isModelAudible, setIsModelAudible] = useState(false);
   const [activeMicName, setActiveMicName] = useState('Default Mic');
+  const [activeMicCapture, setActiveMicCapture] = useState<ActiveMicCaptureSnapshot | null>(null);
   const [noMicSignalWarning, setNoMicSignalWarning] = useState(false);
   const [micHealth, setMicHealth] = useState<MicHealthWarning | null>(null);
   const [isReconnectingMic, setIsReconnectingMic] = useState(false);
@@ -235,6 +250,8 @@ export function useDuplexVoiceCall({
 
   const micDeviceIdRef = useRef(micDeviceId);
   micDeviceIdRef.current = micDeviceId;
+  const micProcessingRef = useRef<MicProcessingSettings>(micProcessing);
+  micProcessingRef.current = micProcessing;
 
   const pushToTalkEnabledRef = useRef(pushToTalkEnabled);
   pushToTalkEnabledRef.current = pushToTalkEnabled;
@@ -782,6 +799,7 @@ export function useDuplexVoiceCall({
       }
       setInputAnalyser(null);
       setOutputAnalyser(null);
+      setActiveMicCapture(null);
       micHealthRef.current = null;
       setMicHealth(null);
       isReconnectingMicRef.current = false;
@@ -1150,12 +1168,21 @@ export function useDuplexVoiceCall({
     let boundMicDeviceId = '';
     try {
       // Stream steady 60ms 16kHz mono Int16LE PCM chunks (960 samples/chunk, exact 3:1 ratio from 48kHz)
-      const { micLabel, deviceId, track } = await engine.start(micDeviceIdRef.current, { targetChunkMs: 60 });
+      const { micLabel, deviceId, track, requestedProcessing, appliedSettings } =
+        await engine.start(micDeviceIdRef.current, {
+          targetChunkMs: 60,
+          micProcessing: micProcessingRef.current,
+        });
       boundMicTrack = track;
       boundMicDeviceId = deviceId;
       const shortMic = formatShortMicName(micLabel);
       setActiveMicName(shortMic);
-      logActivityEvent('info', `Microphone active: ${shortMic}`);
+      setActiveMicCapture({ requested: requestedProcessing, applied: appliedSettings });
+      logActivityEvent(
+        'info',
+        `Microphone active: ${shortMic}`,
+        summarizeAppliedMicTrackSettings(appliedSettings, requestedProcessing)
+      );
     } catch (err) {
       const rawMsg =
         err instanceof Error
@@ -1264,7 +1291,10 @@ export function useDuplexVoiceCall({
     teardownCall,
   ]);
 
-  const reconnectMic = useCallback(async (deviceIdOverride?: string): Promise<boolean> => {
+  const reconnectMic = useCallback(async (
+    deviceIdOverride?: string,
+    options?: { micProcessing?: MicProcessingSettings }
+  ): Promise<boolean> => {
     if (!callActiveRef.current || userEndedRef.current || isReconnectingMicRef.current) {
       return false;
     }
@@ -1282,6 +1312,7 @@ export function useDuplexVoiceCall({
     try {
       const requestedDeviceId =
         deviceIdOverride !== undefined ? deviceIdOverride : micDeviceIdRef.current;
+      const requestedMicProcessing = options?.micProcessing ?? micProcessingRef.current;
       let preferredDeviceId: string | undefined = requestedDeviceId.trim() || undefined;
       if (navigator.mediaDevices?.enumerateDevices) {
         try {
@@ -1296,7 +1327,10 @@ export function useDuplexVoiceCall({
         return false;
       }
 
-      const { micLabel, deviceId, track } = await engine.replaceMicInput(preferredDeviceId);
+      const { micLabel, deviceId, track, requestedProcessing, appliedSettings } =
+        await engine.replaceMicInput(preferredDeviceId, {
+          micProcessing: requestedMicProcessing,
+        });
 
       if (!callActiveRef.current || userEndedRef.current || audioEngineRef.current !== engine) {
         return false;
@@ -1304,6 +1338,7 @@ export function useDuplexVoiceCall({
 
       const shortMic = formatShortMicName(micLabel);
       setActiveMicName(shortMic);
+      setActiveMicCapture({ requested: requestedProcessing, applied: appliedSettings });
       micHealthRef.current = null;
       setMicHealth(null);
       clearNoMicSignalTimer();
@@ -1312,12 +1347,18 @@ export function useDuplexVoiceCall({
         armNoMicSignalCheck();
       }
       attachMicWatchdog(track, deviceId || preferredDeviceId);
+      const processingDetail = summarizeAppliedMicTrackSettings(
+        appliedSettings,
+        requestedProcessing
+      );
       logActivityEvent(
         'info',
-        `Microphone reconnected: ${shortMic}`,
-        preferredDeviceId
-          ? 'Re-bound saved input device without interrupting call'
-          : 'Switched to system default input without interrupting call'
+        `Microphone updated: ${shortMic}`,
+        `${processingDetail} · ${
+          preferredDeviceId
+            ? 'Re-bound saved input without dropping call'
+            : 'Using system default without dropping call'
+        }`
       );
       return true;
     } catch (err) {
@@ -1823,6 +1864,7 @@ export function useDuplexVoiceCall({
     outputAnalyser,
     isWakeLockActive,
     activeMicName,
+    activeMicCapture,
     noMicSignalWarning,
     micHealth,
     isReconnectingMic,

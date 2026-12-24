@@ -1,3 +1,6 @@
+import { buildMicAudioConstraints } from './micAudioSettings';
+import type { MicProcessingSettings } from './micAudioSettings';
+
 export interface AudioInputOption {
   deviceId: string;
   label: string;
@@ -10,23 +13,14 @@ export interface MediaDeviceLike {
 }
 
 /**
- * Builds WebRTC getUserMedia audio constraints with explicit echoCancellation,
- * noiseSuppression, and autoGainControl enabled, plus an optional preferred deviceId.
+ * Builds WebRTC getUserMedia audio constraints via the shared mic processing helper.
+ * Defaults to all 3 processing booleans enabled when `micProcessing` is omitted.
  */
-export function buildMicTrackConstraints(deviceId?: string | null): MediaTrackConstraints {
-  const constraints: MediaTrackConstraints = {
-    channelCount: 1,
-    echoCancellation: true,
-    noiseSuppression: true,
-    autoGainControl: true,
-  };
-
-  const trimmed = typeof deviceId === 'string' ? deviceId.trim() : '';
-  if (trimmed.length > 0 && trimmed !== 'default') {
-    constraints.deviceId = { ideal: trimmed };
-  }
-
-  return constraints;
+export function buildMicTrackConstraints(
+  deviceId?: string | null,
+  micProcessing?: MicProcessingSettings | null
+): MediaTrackConstraints {
+  return buildMicAudioConstraints(micProcessing, { deviceId });
 }
 
 /**

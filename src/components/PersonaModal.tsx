@@ -44,9 +44,13 @@ import {
 import type { GeminiLiveVoiceName } from '../constants/personas';
 import { PERSONA_LIBRARY_TEMPLATES } from '../constants/personaTemplates';
 import {
-  buildMicTrackConstraints,
   formatMicError,
 } from '../utils/audioDevices';
+import {
+  buildMicAudioConstraints,
+  DEFAULT_MIC_PROCESSING_SETTINGS,
+} from '../utils/micAudioSettings';
+import type { MicProcessingSettings } from '../utils/micAudioSettings';
 import {
   AUDIO_TRANSCRIBE_BITRATE_BPS,
   AUDIO_TRANSCRIBE_MAX_DURATION_MS,
@@ -144,6 +148,7 @@ interface PersonaModalProps {
   } | null;
   customApiKey: string;
   micDeviceId?: string;
+  micProcessing?: MicProcessingSettings;
   isCallMuted?: boolean;
   onSetCallMuted?: (muted: boolean, options?: { silent?: boolean }) => void;
   getActiveCallMicTrack?: () => MediaStreamTrack | null;
@@ -264,6 +269,7 @@ export function PersonaModal({
   activeCallInfo = null,
   customApiKey,
   micDeviceId = '',
+  micProcessing = DEFAULT_MIC_PROCESSING_SETTINGS,
   isCallMuted = false,
   onSetCallMuted,
   getActiveCallMicTrack,
@@ -385,6 +391,8 @@ export function PersonaModal({
   getActiveCallMicTrackRef.current = getActiveCallMicTrack;
   const micDeviceIdRef = useRef(micDeviceId);
   micDeviceIdRef.current = micDeviceId;
+  const micProcessingRef = useRef<MicProcessingSettings>(micProcessing);
+  micProcessingRef.current = micProcessing;
   const customApiKeyRef = useRef(customApiKey);
   customApiKeyRef.current = customApiKey;
   const isMediaRecorderSupported = typeof MediaRecorder !== 'undefined';
@@ -818,13 +826,15 @@ export function PersonaModal({
     }
     try {
       return await navigator.mediaDevices.getUserMedia({
-        audio: buildMicTrackConstraints(micDeviceIdRef.current),
+        audio: buildMicAudioConstraints(micProcessingRef.current, {
+          deviceId: micDeviceIdRef.current,
+        }),
         video: false,
       });
     } catch (err) {
       if (isOverconstrainedMicError(err)) {
         return await navigator.mediaDevices.getUserMedia({
-          audio: true,
+          audio: buildMicAudioConstraints(micProcessingRef.current),
           video: false,
         });
       }

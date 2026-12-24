@@ -55,6 +55,23 @@ import {
 import type { MergeImportResult } from '../utils/backupTransfer';
 import { computeHonestMessageCounts, formatMessageCount } from '../utils/captions';
 import {
+  DEFAULT_MIC_PROCESSING_SETTINGS,
+  diffAppliedMicProcessing,
+  formatMicProcessingSummary,
+  isDefaultMicProcessing,
+  isRawMicProcessing,
+  MIC_PROCESSING_SHORT_LABELS,
+  micProcessingEquals,
+  RAW_MIC_PROCESSING_SETTINGS,
+  sanitizeMicProcessingSettings,
+  summarizeAppliedMicTrackSettings,
+} from '../utils/micAudioSettings';
+import type {
+  ActiveMicCaptureSnapshot,
+  MicProcessingKey,
+  MicProcessingSettings,
+} from '../utils/micAudioSettings';
+import {
   createInitialMicTestMuteState,
   formatMicTestDuration,
   formatMidCallMicTestError,
@@ -132,6 +149,8 @@ interface SettingsDrawerProps {
   customApiKey: string;
   liveModel: LiveModelId;
   micDeviceId: string;
+  micProcessing?: MicProcessingSettings;
+  activeMicCapture?: ActiveMicCaptureSnapshot | null;
   googleSearchEnabled: boolean;
   pushToTalkEnabled: boolean;
   callChimesEnabled: boolean;
@@ -146,7 +165,10 @@ interface SettingsDrawerProps {
   isCallMuted?: boolean;
   onSetCallMuted?: (muted: boolean, options?: { silent?: boolean }) => void;
   isSwitchingMic?: boolean;
-  onSwitchMicNow?: (deviceId: string) => Promise<boolean>;
+  onSwitchMicNow?: (
+    deviceId: string,
+    micProcessing?: MicProcessingSettings
+  ) => Promise<boolean>;
   authEnabled?: boolean;
   hasSavedServerApiKey?: boolean;
   savedApiKeyPreview?: string | null;
@@ -156,6 +178,7 @@ interface SettingsDrawerProps {
   onClose: () => void;
   onChangeLiveModel: (model: LiveModelId) => void;
   onChangeMicDeviceId: (deviceId: string) => void;
+  onChangeMicProcessing?: (settings: MicProcessingSettings) => void;
   onChangeCallPreferences: (patch: {
     googleSearchEnabled?: boolean;
     pushToTalkEnabled?: boolean;
@@ -184,6 +207,8 @@ export function SettingsDrawer({
   customApiKey,
   liveModel,
   micDeviceId,
+  micProcessing = DEFAULT_MIC_PROCESSING_SETTINGS,
+  activeMicCapture = null,
   googleSearchEnabled,
   pushToTalkEnabled,
   callChimesEnabled,
@@ -208,6 +233,7 @@ export function SettingsDrawer({
   onClose,
   onChangeLiveModel,
   onChangeMicDeviceId,
+  onChangeMicProcessing,
   onChangeCallPreferences,
   onExportAllBackup,
   onExportSingleBackup,
@@ -247,6 +273,9 @@ export function SettingsDrawer({
   const [draftApiKey, setDraftApiKey] = useState(customApiKey);
   const [draftLiveModel, setDraftLiveModel] = useState<LiveModelId>(liveModel);
   const [draftMicDeviceId, setDraftMicDeviceId] = useState(micDeviceId);
+  const [draftMicProcessing, setDraftMicProcessing] = useState<MicProcessingSettings>(() =>
+    sanitizeMicProcessingSettings(micProcessing)
+  );
   const [showApiKey, setShowApiKey] = useState(false);
 
   // Draft Profile state (committed on "Save Settings")
@@ -276,6 +305,7 @@ export function SettingsDrawer({
   const [isTestingMic, setIsTestingMic] = useState(false);
   const [hearMyself, setHearMyself] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
+  const [testMicCapture, setTestMicCapture] = useState<ActiveMicCaptureSnapshot | null>(null);
   const [isPlayingTone, setIsPlayingTone] = useState(false);
   const [audioCheckError, setAudioCheckError] = useState<string | null>(null);
 
@@ -361,6 +391,7 @@ export function SettingsDrawer({
     setIsTestingMic(false);
     setIsRecordingMic(false);
     setMicLevel(0);
+    setTestMicCapture(null);
     setIsPlayingTone(false);
     setRecordingElapsedMs(0);
   }, []);
@@ -469,6 +500,7 @@ export function SettingsDrawer({
       setDraftApiKey(authEnabled ? '' : customApiKey);
       setDraftLiveModel(liveModel);
       setDraftMicDeviceId(micDeviceId);
+      setDraftMicProcessing(sanitizeMicProcessingSettings(micProcessing));
       setShowApiKey(false);
 
       setDraftAvatarType(userProfile.avatarType);
@@ -502,6 +534,7 @@ export function SettingsDrawer({
     customApiKey,
     liveModel,
     micDeviceId,
+    micProcessing,
     userProfile,
     refreshDevices,
     cleanupAllMedia,
@@ -732,9 +765,14 @@ export function SettingsDrawer({
 
   // ---- Audio Check & Mic Test handlers ----
 
-  const startMicTestForDevice = async (targetDeviceId: string, loopback: boolean) => {
+  const startMicTestForDevice = async (
+    targetDeviceId: string,
+    loopback: boolean,
+    targetProcessing: MicProcessingSettings = draftMicProcessing
+  ) => {
     setAudioCheckError(null);
     setMicRecordError(null);
+    setTestMicCapture(null);
     clearRecordedClip(false);
     const opSeq = ++micTestOpSeqRef.current;
 
@@ -750,8 +788,9 @@ export function SettingsDrawer({
       const engine = getAudioCheckEngine();
       engine.cancelMicRecording();
       setIsRecordingMic(false);
-      await engine.startMicTest({
+      const captureSnapshot = await engine.startMicTest({
         deviceId: targetDeviceId,
+        micProcessing: targetProcessing,
         loopback,
         onLevel: (level) => {
           setMicLevel(level);
@@ -767,10 +806,12 @@ export function SettingsDrawer({
         if (opSeq === micTestOpSeqRef.current) {
           setIsTestingMic(false);
           setMicLevel(0);
+          setTestMicCapture(null);
           applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
         }
         return;
       }
+      setTestMicCapture(captureSnapshot);
       setIsTestingMic(true);
       void refreshDevices();
     } catch (err) {
@@ -778,6 +819,7 @@ export function SettingsDrawer({
       audioCheckRef.current?.stopMicTest();
       setIsTestingMic(false);
       setMicLevel(0);
+      setTestMicCapture(null);
       applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
       const baseMsg = err instanceof Error ? err.message : 'Could not access microphone.';
       setAudioCheckError(formatMidCallMicTestError(baseMsg, isCallActiveRef.current, err));
@@ -790,10 +832,11 @@ export function SettingsDrawer({
       audioCheckRef.current?.stopMicTest();
       setIsTestingMic(false);
       setMicLevel(0);
+      setTestMicCapture(null);
       applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
       return;
     }
-    void startMicTestForDevice(draftMicDeviceId, hearMyselfRef.current);
+    void startMicTestForDevice(draftMicDeviceId, hearMyselfRef.current, draftMicProcessing);
   };
 
   const handleToggleHearMyself = () => {
@@ -812,6 +855,7 @@ export function SettingsDrawer({
     clearRecordedClip(false);
     setIsTestingMic(false);
     setMicLevel(0);
+    setTestMicCapture(null);
     setRecordingElapsedMs(0);
 
     const opSeq = ++micTestOpSeqRef.current;
@@ -826,19 +870,22 @@ export function SettingsDrawer({
 
     try {
       const engine = getAudioCheckEngine();
-      await engine.startMicRecording({
+      const captureSnapshot = await engine.startMicRecording({
         deviceId: draftMicDeviceId,
+        micProcessing: draftMicProcessing,
         maxDurationMs: MIC_TEST_MAX_DURATION_MS,
         onLevel: (level) => setMicLevel(level),
         onElapsed: (elapsedMs) => setRecordingElapsedMs(elapsedMs),
         onAutoStopped: (clip) => {
           setIsRecordingMic(false);
           setMicLevel(0);
+          setTestMicCapture(null);
           attachAndPlayClip(clip, true);
         },
         onError: (msg) => {
           setIsRecordingMic(false);
           setMicLevel(0);
+          setTestMicCapture(null);
           setMicRecordError(msg);
           if (micTestMuteStateRef.current.phase === 'recording') {
             applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
@@ -855,10 +902,12 @@ export function SettingsDrawer({
         if (opSeq === micTestOpSeqRef.current) {
           setIsRecordingMic(false);
           setMicLevel(0);
+          setTestMicCapture(null);
           applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
         }
         return;
       }
+      setTestMicCapture(captureSnapshot);
       setIsRecordingMic(true);
       void refreshDevices();
     } catch (err) {
@@ -866,6 +915,7 @@ export function SettingsDrawer({
       audioCheckRef.current?.cancelMicRecording();
       setIsRecordingMic(false);
       setMicLevel(0);
+      setTestMicCapture(null);
       applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
       const baseMsg = err instanceof Error ? err.message : 'Could not start recording.';
       setMicRecordError(formatMidCallMicTestError(baseMsg, isCallActiveRef.current, err));
@@ -877,6 +927,7 @@ export function SettingsDrawer({
     if (!engine) return;
     setIsRecordingMic(false);
     setMicLevel(0);
+    setTestMicCapture(null);
     const clip = await engine.stopMicRecording();
     if (!isOpenRef.current || activeTabRef.current !== 'voice') {
       applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
@@ -909,12 +960,38 @@ export function SettingsDrawer({
       audioCheckRef.current?.cancelMicRecording();
       setIsRecordingMic(false);
       setMicLevel(0);
+      setTestMicCapture(null);
       setRecordingElapsedMs(0);
       applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
     }
     if (isTestingMic) {
-      void startMicTestForDevice(nextDeviceId, hearMyselfRef.current);
+      void startMicTestForDevice(nextDeviceId, hearMyselfRef.current, draftMicProcessing);
     }
+  };
+
+  const handleUpdateMicProcessing = (next: MicProcessingSettings) => {
+    const sanitized = sanitizeMicProcessingSettings(next);
+    setDraftMicProcessing(sanitized);
+    onChangeMicProcessing?.(sanitized);
+    if (isRecordingMic) {
+      micTestOpSeqRef.current += 1;
+      audioCheckRef.current?.cancelMicRecording();
+      setIsRecordingMic(false);
+      setMicLevel(0);
+      setTestMicCapture(null);
+      setRecordingElapsedMs(0);
+      applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
+    }
+    if (isTestingMic) {
+      void startMicTestForDevice(draftMicDeviceId, hearMyselfRef.current, sanitized);
+    }
+  };
+
+  const handleToggleMicProcessingKey = (key: MicProcessingKey) => {
+    handleUpdateMicProcessing({
+      ...draftMicProcessing,
+      [key]: !draftMicProcessing[key],
+    });
   };
 
   const handleSwitchMicNowClick = async () => {
@@ -927,12 +1004,13 @@ export function SettingsDrawer({
       setIsTestingMic(false);
       setIsRecordingMic(false);
       setMicLevel(0);
+      setTestMicCapture(null);
       setRecordingElapsedMs(0);
       applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
     }
-    const ok = await onSwitchMicNow(draftMicDeviceId);
+    const ok = await onSwitchMicNow(draftMicDeviceId, draftMicProcessing);
     if (ok) {
-      onNotifyToast('Switched microphone live without dropping the call.');
+      onNotifyToast('Applied mic & filter settings live without dropping the call.');
     }
   };
 
@@ -1278,7 +1356,7 @@ export function SettingsDrawer({
                 </h2>
                 <p className="mt-0.5 truncate text-xs text-[#8B909A]">
                   {authEnabled
-                    ? 'Synced to your account · Mic device & snowfall stay local'
+                    ? 'Synced to your account · Mic device, filters & snowfall stay local'
                     : 'Saved locally in this browser'}
                 </p>
               </div>
@@ -2378,7 +2456,18 @@ export function SettingsDrawer({
                               ) : (
                                 <Mic className="h-3 w-3" aria-hidden="true" />
                               )}
-                              <span>{isSwitchingMic ? 'Switching...' : 'Switch mic now'}</span>
+                              <span>
+                                {isSwitchingMic
+                                  ? 'Applying...'
+                                  : isCallActive &&
+                                      activeMicCapture &&
+                                      !micProcessingEquals(
+                                        draftMicProcessing,
+                                        activeMicCapture.requested
+                                      )
+                                    ? 'Apply to live call'
+                                    : 'Switch mic now'}
+                              </span>
                             </button>
                           )}
                         </div>
@@ -2458,6 +2547,217 @@ export function SettingsDrawer({
                       </p>
                     )}
                   </section>
+
+                  {/* Per-browser WebRTC Mic Processing Controls */}
+                  {(() => {
+                    const isRawPreset = isRawMicProcessing(draftMicProcessing);
+                    const isDefaultPreset = isDefaultMicProcessing(draftMicProcessing);
+                    const hasPendingLiveFilterChange =
+                      isCallActive &&
+                      activeMicCapture !== null &&
+                      !micProcessingEquals(draftMicProcessing, activeMicCapture.requested);
+                    const liveOverrides =
+                      isCallActive && activeMicCapture
+                        ? diffAppliedMicProcessing(
+                            activeMicCapture.requested,
+                            activeMicCapture.applied
+                          )
+                        : [];
+                    const testOverrides = testMicCapture
+                      ? diffAppliedMicProcessing(testMicCapture.requested, testMicCapture.applied)
+                      : [];
+                    const filterRows: ReadonlyArray<{
+                      key: MicProcessingKey;
+                      label: string;
+                      hint: string;
+                    }> = [
+                      {
+                        key: 'echoCancellation',
+                        label: 'Echo Cancellation',
+                        hint: 'Stops speaker bleed on open speakers',
+                      },
+                      {
+                        key: 'noiseSuppression',
+                        label: 'Noise Suppression',
+                        hint: 'Can gate your voice over white noise',
+                      },
+                      {
+                        key: 'autoGainControl',
+                        label: 'Auto Gain Control',
+                        hint: 'Auto-adjusts mic input volume',
+                      },
+                    ];
+
+                    return (
+                      <section
+                        aria-label="Browser Mic Filters"
+                        data-testid="browser-mic-filters-section"
+                        className="space-y-3 rounded-xl border border-hairline bg-sidebar p-4"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <h3 className="text-sm font-medium text-[#F2F3F5]">
+                              Browser Mic Filters
+                            </h3>
+                            <p className="text-[11px] text-[#8B909A]">
+                              Saved to this browser · Keep on for phone speakerphone, off for headphones
+                            </p>
+                          </div>
+                          <div
+                            role="group"
+                            aria-label="Mic filter presets"
+                            className="inline-flex shrink-0 items-center rounded-lg border border-hairline bg-canvas p-0.5"
+                          >
+                            <button
+                              type="button"
+                              aria-pressed={isRawPreset}
+                              data-testid="mic-filter-preset-raw"
+                              onClick={() =>
+                                handleUpdateMicProcessing({ ...RAW_MIC_PROCESSING_SETTINGS })
+                              }
+                              className={`rounded-md px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
+                                isRawPreset
+                                  ? 'bg-[#5865F2] text-white'
+                                  : 'text-[#949BA4] hover:text-[#F2F3F5]'
+                              }`}
+                            >
+                              Raw (All Off)
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={isDefaultPreset}
+                              data-testid="mic-filter-preset-default"
+                              onClick={() =>
+                                handleUpdateMicProcessing({ ...DEFAULT_MIC_PROCESSING_SETTINGS })
+                              }
+                              className={`rounded-md px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-[#5865F2] ${
+                                isDefaultPreset
+                                  ? 'bg-[#5865F2] text-white'
+                                  : 'text-[#949BA4] hover:text-[#F2F3F5]'
+                              }`}
+                            >
+                              Browser Default (All On)
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="divide-y divide-hairline overflow-hidden rounded-lg border border-hairline bg-canvas">
+                          {filterRows.map((row) => {
+                            const checked = draftMicProcessing[row.key];
+                            const code = MIC_PROCESSING_SHORT_LABELS[row.key];
+                            return (
+                              <button
+                                key={row.key}
+                                type="button"
+                                role="switch"
+                                aria-checked={checked}
+                                data-testid={`mic-filter-toggle-${row.key}`}
+                                onClick={() => handleToggleMicProcessingKey(row.key)}
+                                className="flex w-full items-center justify-between gap-3 px-3 py-2.5 text-left transition-colors hover:bg-elevated/60 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[#5865F2]"
+                              >
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="text-xs font-medium text-[#F2F3F5]">
+                                      {row.label}
+                                    </span>
+                                    <span className="rounded bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-[#949BA4]">
+                                      {code}
+                                    </span>
+                                  </div>
+                                  <p className="mt-0.5 text-[11px] text-[#8B909A]">{row.hint}</p>
+                                </div>
+                                <span
+                                  aria-hidden="true"
+                                  className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                                    checked ? 'bg-[#5865F2]' : 'bg-[#3F4147]'
+                                  }`}
+                                >
+                                  <span
+                                    className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform ${
+                                      checked ? 'translate-x-[18px]' : 'translate-x-[3px]'
+                                    }`}
+                                  />
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {hasPendingLiveFilterChange && (
+                          <div
+                            role="status"
+                            data-testid="mic-filters-pending-banner"
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#F0B232]/35 bg-[#262014] px-3 py-2 text-[11px] text-[#FCE4B3]"
+                          >
+                            <span>Pending — click Apply to update active call without dropping</span>
+                            {onSwitchMicNow && (
+                              <button
+                                type="button"
+                                onClick={() => void handleSwitchMicNowClick()}
+                                disabled={isSwitchingMic}
+                                data-testid="mic-filters-apply-live-button"
+                                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-[#F0B232]/50 bg-[#F0B232]/15 px-2.5 text-[11px] font-semibold text-[#FCE4B3] transition-colors hover:bg-[#F0B232]/25 disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap"
+                              >
+                                {isSwitchingMic && (
+                                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                                )}
+                                <span>{isSwitchingMic ? 'Applying…' : 'Apply to live call'}</span>
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        <div
+                          data-testid="mic-filters-readout"
+                          className="space-y-1 rounded-lg border border-hairline bg-canvas/70 px-3 py-2 text-[11px] leading-relaxed"
+                        >
+                          <p className="text-[#949BA4]">
+                            <span className="font-medium text-[#B5BAC1]">Requested:</span>{' '}
+                            <span className="font-mono">
+                              {formatMicProcessingSummary(draftMicProcessing)}
+                            </span>
+                          </p>
+                          {isCallActive && activeMicCapture && (
+                            <p
+                              data-testid="mic-filters-live-readout"
+                              className={
+                                liveOverrides.length > 0 ? 'text-[#FCE4B3]' : 'text-[#7DD3A0]'
+                              }
+                            >
+                              <span className="font-medium">Live mic:</span>{' '}
+                              <span className="font-mono">
+                                {summarizeAppliedMicTrackSettings(
+                                  activeMicCapture.applied,
+                                  activeMicCapture.requested
+                                )}
+                              </span>
+                            </p>
+                          )}
+                          {(isTestingMic || isRecordingMic) && testMicCapture && (
+                            <p
+                              data-testid="mic-filters-test-readout"
+                              className={
+                                testOverrides.length > 0 ? 'text-[#FCE4B3]' : 'text-[#C7CCFF]'
+                              }
+                            >
+                              <span className="font-medium">
+                                {isRecordingMic ? 'Recording:' : 'Test mic:'}
+                              </span>{' '}
+                              <span className="font-mono">
+                                {summarizeAppliedMicTrackSettings(
+                                  testMicCapture.applied,
+                                  testMicCapture.requested
+                                )}
+                              </span>
+                            </p>
+                          )}
+                          <p className="text-[10px] text-[#72767D]">
+                            Applies to Live 1, Duplex 1, Mic Test, and Dictation.
+                          </p>
+                        </div>
+                      </section>
+                    );
+                  })()}
 
                   {/* NEW Client-Side Mic Test (Record & Playback, max 10s) */}
                   <section
@@ -2741,7 +3041,7 @@ export function SettingsDrawer({
                   : activeTab === 'profile'
                     ? 'Save Settings applies avatar & accent color.'
                     : activeTab === 'voice'
-                      ? 'Mic selection saves immediately · Save Settings closes.'
+                      ? 'Mic & filter settings save immediately · Save Settings closes.'
                       : activeTab === 'backups'
                         ? 'Exports download immediately · Imports merge into your account.'
                         : 'Toggles & key removal save immediately · Save Settings commits API key.'}

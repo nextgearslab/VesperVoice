@@ -1,5 +1,14 @@
 import { computeRmsLevel } from '../utils/audioCodec';
-import { buildMicTrackConstraints, formatMicError } from '../utils/audioDevices';
+import { formatMicError } from '../utils/audioDevices';
+import {
+  buildMicAudioConstraints,
+  readMicTrackSettings,
+  sanitizeMicProcessingSettings,
+} from '../utils/micAudioSettings';
+import type {
+  ActiveMicCaptureSnapshot,
+  MicProcessingSettings,
+} from '../utils/micAudioSettings';
 import {
   MIC_TEST_MAX_DURATION_MS,
   pickSupportedRecorderMimeType,
@@ -7,12 +16,14 @@ import {
 
 export interface MicTestStartOptions {
   deviceId?: string;
+  micProcessing?: MicProcessingSettings;
   loopback: boolean;
   onLevel: (level: number) => void;
 }
 
 export interface MicRecordingStartOptions {
   deviceId?: string;
+  micProcessing?: MicProcessingSettings;
   maxDurationMs?: number;
   onLevel: (level: number) => void;
   onElapsed: (elapsedMs: number) => void;
@@ -64,7 +75,7 @@ export class AudioCheckEngine {
   private recStopResolver: ((clip: RecordedMicClip | null) => void) | null = null;
   private recCancelled = false;
 
-  async startMicTest(options: MicTestStartOptions): Promise<void> {
+  async startMicTest(options: MicTestStartOptions): Promise<ActiveMicCaptureSnapshot | null> {
     this.stopMicTest();
 
     const gen = ++this.micGeneration;
@@ -73,10 +84,11 @@ export class AudioCheckEngine {
       throw new Error('Microphone capture is not supported in this browser context.');
     }
 
+    const requested = sanitizeMicProcessingSettings(options.micProcessing);
     let stream: MediaStream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
-        audio: buildMicTrackConstraints(options.deviceId),
+        audio: buildMicAudioConstraints(requested, { deviceId: options.deviceId }),
         video: false,
       });
     } catch (err) {
@@ -88,8 +100,10 @@ export class AudioCheckEngine {
       for (const track of stream.getTracks()) {
         track.stop();
       }
-      return;
+      return null;
     }
+
+    const applied = readMicTrackSettings(stream.getAudioTracks()[0] ?? null);
 
     const AudioCtx =
       window.AudioContext ||
@@ -104,7 +118,7 @@ export class AudioCheckEngine {
         track.stop();
       }
       void ctx.close().catch(() => {});
-      return;
+      return null;
     }
 
     const source = ctx.createMediaStreamSource(stream);
@@ -134,6 +148,7 @@ export class AudioCheckEngine {
       this.meterRafId = window.requestAnimationFrame(tick);
     };
     this.meterRafId = window.requestAnimationFrame(tick);
+    return { requested, applied };
   }
 
   setLoopback(enabled: boolean): void {
@@ -305,7 +320,9 @@ export class AudioCheckEngine {
    * Captures up to `maxDurationMs` (default 10s) of audio from the chosen mic
    * with a live AnalyserNode RMS meter and safe MediaRecorder MIME fallback.
    */
-  async startMicRecording(options: MicRecordingStartOptions): Promise<void> {
+  async startMicRecording(
+    options: MicRecordingStartOptions
+  ): Promise<ActiveMicCaptureSnapshot | null> {
     this.stopMicTest();
     this.cancelMicRecording();
 
@@ -319,10 +336,11 @@ export class AudioCheckEngine {
       throw new Error('Audio recording (MediaRecorder) is not supported in this browser.');
     }
 
+    const requested = sanitizeMicProcessingSettings(options.micProcessing);
     let stream: MediaStream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
-        audio: buildMicTrackConstraints(options.deviceId),
+        audio: buildMicAudioConstraints(requested, { deviceId: options.deviceId }),
         video: false,
       });
     } catch (err) {
@@ -334,8 +352,10 @@ export class AudioCheckEngine {
       for (const track of stream.getTracks()) {
         track.stop();
       }
-      return;
+      return null;
     }
+
+    const applied = readMicTrackSettings(stream.getAudioTracks()[0] ?? null);
 
     const AudioCtx =
       window.AudioContext ||
@@ -352,7 +372,7 @@ export class AudioCheckEngine {
       if (gen !== this.recGeneration) {
         for (const track of stream.getTracks()) track.stop();
         void ctx.close().catch(() => {});
-        return;
+        return null;
       }
 
       recorder = preferredMime
@@ -472,6 +492,7 @@ export class AudioCheckEngine {
     }, this.recMaxDurationMs);
 
     recorder.start();
+    return { requested, applied };
   }
 
   /**

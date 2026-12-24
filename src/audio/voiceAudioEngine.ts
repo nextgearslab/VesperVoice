@@ -5,7 +5,16 @@ import {
   pcm16Base64ToFloat32,
   TARGET_INPUT_SAMPLE_RATE,
 } from '../utils/audioCodec';
-import { buildMicTrackConstraints, formatMicError } from '../utils/audioDevices';
+import { formatMicError } from '../utils/audioDevices';
+import {
+  buildMicAudioConstraints,
+  readMicTrackSettings,
+  sanitizeMicProcessingSettings,
+} from '../utils/micAudioSettings';
+import type {
+  AppliedMicTrackSettings,
+  MicProcessingSettings,
+} from '../utils/micAudioSettings';
 import { AI_VOLUME_DEFAULT, AI_VOLUME_MAX, AI_VOLUME_MIN } from '../utils/settingsStorage';
 import { DEFAULT_VOICE_FX, resolveVoiceFx } from '../utils/voiceFx';
 import type { VoiceFxConfig } from '../utils/voiceFx';
@@ -59,12 +68,21 @@ export interface VoiceAudioStartOptions {
    * When omitted, uses the default 2048-sample worklet buffer (Live 1 default).
    */
   targetChunkMs?: number;
+  /** Per-browser mic processing flags (defaults to browser defaults when omitted). */
+  micProcessing?: MicProcessingSettings;
+}
+
+export interface VoiceAudioReplaceMicOptions {
+  /** Per-browser mic processing flags (defaults to browser defaults when omitted). */
+  micProcessing?: MicProcessingSettings;
 }
 
 export interface VoiceAudioMicBinding {
   micLabel: string;
   deviceId: string;
   track: MediaStreamTrack | null;
+  requestedProcessing: MicProcessingSettings;
+  appliedSettings: AppliedMicTrackSettings;
 }
 
 /**
@@ -163,10 +181,11 @@ export class VoiceAudioEngine {
       );
     }
 
+    const requestedProcessing = sanitizeMicProcessingSettings(options?.micProcessing);
     let stream: MediaStream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
-        audio: buildMicTrackConstraints(deviceId),
+        audio: buildMicAudioConstraints(requestedProcessing, { deviceId }),
         video: false,
       });
     } catch (err) {
@@ -175,10 +194,8 @@ export class VoiceAudioEngine {
     this.mediaStream = stream;
     const activeTrack = stream.getAudioTracks()[0] ?? null;
     const micLabel = activeTrack?.label?.trim() || '';
-    const activeDeviceId =
-      typeof activeTrack?.getSettings === 'function'
-        ? activeTrack.getSettings().deviceId?.trim() || ''
-        : '';
+    const appliedSettings = readMicTrackSettings(activeTrack);
+    const activeDeviceId = appliedSettings.deviceId || '';
 
     // Input AudioContext targeting 16kHz (resampler guarantees 16kHz even if browser overrides)
     const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -279,7 +296,13 @@ export class VoiceAudioEngine {
 
     this.connectSourceToInputGraph(source);
     this.startMeterLoop();
-    return { micLabel, deviceId: activeDeviceId, track: activeTrack };
+    return {
+      micLabel,
+      deviceId: activeDeviceId,
+      track: activeTrack,
+      requestedProcessing,
+      appliedSettings,
+    };
   }
 
   /**
@@ -287,7 +310,10 @@ export class VoiceAudioEngine {
    * the existing AudioContext graph (same analyser + worklet/script processor -> silent sink)
    * without tearing down playback, mute state, or the live WebSocket session.
    */
-  async replaceMicInput(deviceId?: string): Promise<VoiceAudioMicBinding> {
+  async replaceMicInput(
+    deviceId?: string,
+    options?: VoiceAudioReplaceMicOptions
+  ): Promise<VoiceAudioMicBinding> {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       throw new Error(
         'Microphone capture is not supported in this browser context. Ensure you are on HTTPS or localhost.'
@@ -297,10 +323,11 @@ export class VoiceAudioEngine {
       throw new Error('Voice audio engine is not active.');
     }
 
+    const requestedProcessing = sanitizeMicProcessingSettings(options?.micProcessing);
     let nextStream: MediaStream;
     try {
       nextStream = await navigator.mediaDevices.getUserMedia({
-        audio: buildMicTrackConstraints(deviceId),
+        audio: buildMicAudioConstraints(requestedProcessing, { deviceId }),
         video: false,
       });
     } catch (err) {
@@ -350,12 +377,16 @@ export class VoiceAudioEngine {
 
     const activeTrack = nextStream.getAudioTracks()[0] ?? null;
     const micLabel = activeTrack?.label?.trim() || '';
-    const activeDeviceId =
-      typeof activeTrack?.getSettings === 'function'
-        ? activeTrack.getSettings().deviceId?.trim() || ''
-        : '';
+    const appliedSettings = readMicTrackSettings(activeTrack);
+    const activeDeviceId = appliedSettings.deviceId || '';
 
-    return { micLabel, deviceId: activeDeviceId, track: activeTrack };
+    return {
+      micLabel,
+      deviceId: activeDeviceId,
+      track: activeTrack,
+      requestedProcessing,
+      appliedSettings,
+    };
   }
 
   private attachScriptProcessorFallback(
