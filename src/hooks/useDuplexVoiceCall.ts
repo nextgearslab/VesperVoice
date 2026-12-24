@@ -15,7 +15,9 @@ import {
   isDisplayCaptureBlockedByPolicy,
   SCREEN_SHARE_IFRAME_BLOCKED_MESSAGE,
 } from '../duplex/duplexClient';
-import type { CallNotice, CallPhase, CallStatus } from './useLiveVoiceCall';
+import type { CallEndedClientEvent, CallNotice, CallPhase, CallStatus } from './useLiveVoiceCall';
+import { classifyDuplexSessionEndReason } from '../utils/callEndReason';
+import type { CallEndReason } from '../utils/callEndReason';
 import { appendActivityEvent } from '../utils/activityLog';
 import type { ActivityEvent, ActivityEventKind } from '../utils/activityLog';
 import { formatShortMicName } from '../utils/audioDevices';
@@ -106,6 +108,7 @@ export interface UseDuplexVoiceCallParams {
   ) => void;
   onVisionFrameSent?: (personaId: string, frame: VisionFrameCaptureInput) => void;
   onSessionConnected?: (event: DuplexSessionConnectedEvent) => void;
+  onCallEnded?: (event: CallEndedClientEvent) => void;
   onNotice?: (notice: CallNotice) => void;
 }
 
@@ -186,6 +189,7 @@ export function useDuplexVoiceCall({
   onUpdatePersonaCaptions,
   onVisionFrameSent,
   onSessionConnected,
+  onCallEnded,
   onNotice,
 }: UseDuplexVoiceCallParams): UseDuplexVoiceCallResult {
   const [status, setStatus] = useState<CallStatus>('idle');
@@ -248,6 +252,11 @@ export function useDuplexVoiceCall({
 
   const onSessionConnectedRef = useRef(onSessionConnected);
   onSessionConnectedRef.current = onSessionConnected;
+
+  const onCallEndedRef = useRef(onCallEnded);
+  onCallEndedRef.current = onCallEnded;
+
+  const callAttemptStartedAtIsoRef = useRef<string | null>(null);
 
   const lastSentSystemInstructionRef = useRef<string>('');
   const isReconnectAttemptRef = useRef<boolean>(false);
@@ -688,37 +697,57 @@ export function useDuplexVoiceCall({
   }, [clearNoMicSignalTimer]);
 
   const teardownCall = useCallback(
-    (playEndChime = false, recordEndedDivider = true) => {
+    (
+      playEndChime = false,
+      recordEndedDivider = true,
+      endMeta?: { reason: CallEndReason; detail?: string | null; code?: number | null } | null
+    ) => {
       const wasActive = callActiveRef.current;
       const wasConnected = hasPlayedJoinChimeRef.current || connectedAtMsRef.current !== null;
       const endedPersonaId = callPersonaIdRef.current;
       const connectedAtMs = connectedAtMsRef.current;
+      const callStartedAtIso = callAttemptStartedAtIsoRef.current;
       const heartbeat = callHeartbeatRef.current;
       userEndedRef.current = true;
       callActiveRef.current = false;
       callPersonaIdRef.current = null;
       hasPlayedJoinChimeRef.current = false;
       connectedAtMsRef.current = null;
+      callAttemptStartedAtIsoRef.current = null;
       callHeartbeatRef.current = null;
       lastSentSystemInstructionRef.current = '';
       isReconnectAttemptRef.current = false;
+
+      const now = Date.now();
+      const isHidden =
+        typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      const finalized = heartbeat?.finalize(now, isHidden) ?? null;
+      const elapsedSec = finalized
+        ? finalized.activeDurationSeconds
+        : connectedAtMs !== null
+          ? Math.max(0, Math.floor((now - connectedAtMs) / 1000))
+          : 0;
+      const dividerTs = finalized ? finalized.endedAtMs : now;
+
       if (endedPersonaId) {
         const shouldAppendEnded = recordEndedDivider && wasActive && wasConnected;
-        const now = Date.now();
-        const isHidden =
-          typeof document !== 'undefined' && document.visibilityState === 'hidden';
-        const finalized = heartbeat?.finalize(now, isHidden) ?? null;
-        const elapsedSec = finalized
-          ? finalized.activeDurationSeconds
-          : connectedAtMs !== null
-            ? Math.max(0, Math.floor((now - connectedAtMs) / 1000))
-            : 0;
-        const dividerTs = finalized ? finalized.endedAtMs : now;
         onUpdateCaptionsRef.current(endedPersonaId, (prev) => {
           const finalizedCaptions = finalizeAllOpenCaptions(prev, false);
           return shouldAppendEnded
             ? appendCallEndedDivider(finalizedCaptions, elapsedSec, dividerTs)
             : finalizedCaptions;
+        });
+      }
+      if (wasActive && endedPersonaId && endMeta) {
+        onCallEndedRef.current?.({
+          personaId: endedPersonaId,
+          mode: 'duplex',
+          reason: endMeta.reason,
+          detail: endMeta.detail ?? null,
+          code: endMeta.code ?? null,
+          startedAt: callStartedAtIso,
+          endedAtMs: dividerTs,
+          durationSec: elapsedSec,
         });
       }
       hasSeenMicSignalRef.current = false;
@@ -789,7 +818,7 @@ export function useDuplexVoiceCall({
   // Cleanup on unmount
   useEffect(() => {
     return () => {
-      teardownCall(false, false);
+      teardownCall(false, false, null);
     };
   }, [teardownCall]);
 
@@ -979,16 +1008,34 @@ export function useDuplexVoiceCall({
       onServerLog: (kind, message, detail) => {
         logActivityEvent(kind, message, detail);
       },
-      onSessionEnded: ({ classified, wasCleanUserClose }) => {
+      onSessionEnded: ({ classified, code, wasCleanUserClose }) => {
         if (userEndedRef.current || wasCleanUserClose) return;
-        setErrorMessage(classified.title);
-        pushNotice({
+        const mapped = classifyDuplexSessionEndReason({
+          category: classified.category,
           title: classified.title,
           detail: classified.detail,
+          code,
+        });
+        setErrorMessage(
+          mapped.reason === 'server_restarted' ? 'Server restarted / redeployed.' : classified.title
+        );
+        pushNotice({
+          title:
+            mapped.reason === 'server_restarted'
+              ? 'Server restarted / redeployed'
+              : classified.title,
+          detail:
+            mapped.reason === 'server_restarted'
+              ? 'Your call ended because Vesper Voice restarted or updated.'
+              : classified.detail,
           severity: classified.severity,
           action: classified.action,
         });
-        teardownCall(false);
+        teardownCall(false, true, {
+          reason: mapped.reason,
+          detail: mapped.detail,
+          code: typeof code === 'number' ? code : null,
+        });
       },
     });
 
@@ -1030,6 +1077,7 @@ export function useDuplexVoiceCall({
     hasSeenMicSignalRef.current = false;
     hasPlayedJoinChimeRef.current = false;
     connectedAtMsRef.current = null;
+    callAttemptStartedAtIsoRef.current = new Date().toISOString();
     callHeartbeatRef.current = null;
     modelLevelRef.current = 0;
     lastServerPacketAtRef.current = null;
@@ -1119,7 +1167,10 @@ export function useDuplexVoiceCall({
         severity: 'error',
         action: friendly.action,
       });
-      teardownCall(false);
+      teardownCall(false, false, {
+        reason: 'error',
+        detail: friendly.title,
+      });
       return;
     }
 
@@ -1164,7 +1215,10 @@ export function useDuplexVoiceCall({
           detail: `Paused while your device was asleep (~${gapMins}m). Active duration kept accurately.`,
           severity: 'warning',
         });
-        teardownCall(false, true);
+        teardownCall(false, true, {
+          reason: 'heartbeat_timeout',
+          detail: `Device asleep (~${gapMins}m)`,
+        });
       }
     };
 
@@ -1310,7 +1364,7 @@ export function useDuplexVoiceCall({
   }, []);
 
   const endCall = useCallback(() => {
-    teardownCall(true);
+    teardownCall(true, true, { reason: 'user_ended' });
   }, [teardownCall]);
 
   const reconnectCall = useCallback(() => {

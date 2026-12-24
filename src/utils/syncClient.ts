@@ -1,4 +1,5 @@
 import type { LiveModelId } from '../constants/defaultPrompt';
+import type { CallEndReason, CallEndRecord } from './callEndReason';
 import { MAX_OUTBOUND_CAMEO_CHARS } from './cameoContinuity';
 import type { CaptionCameoSpeaker, CaptionEntry, CaptionRecalledMoment } from './captions';
 import { extractSpokenCaptions } from './captions';
@@ -393,6 +394,62 @@ export async function deleteDbPersona(
     headers: { 'Content-Type': 'application/json' },
     ...(hasPassword ? { body: JSON.stringify({ password: options!.password }) } : {}),
   });
+}
+
+export async function recordDbPersonaCallEnd(
+  personaId: string,
+  record: CallEndRecord,
+  options: { keepalive?: boolean; code?: number | null; source?: 'client_api' | 'beacon' } = {}
+): Promise<{ ok: boolean; persisted?: boolean; lastCallEnd?: CallEndRecord | null }> {
+  return apiJson<{ ok: boolean; persisted?: boolean; lastCallEnd?: CallEndRecord | null }>(
+    `/api/personas/${encodeURIComponent(personaId)}/call-end`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...record,
+        ...(typeof options.code === 'number' && Number.isFinite(options.code)
+          ? { code: Math.floor(options.code) }
+          : {}),
+        ...(options.source ? { source: options.source } : {}),
+      }),
+      ...(options.keepalive ? { keepalive: true } : {}),
+    }
+  );
+}
+
+/**
+ * Lightweight same-origin cookie-authenticated beacon used on `pagehide` while a call is active
+ * to tag the persona's call end as `tab_closed` before the browser terminates the tab.
+ * Falls back to `fetch(..., { keepalive: true })` if `sendBeacon` is unavailable or returns false.
+ */
+export function sendPersonaCallEndBeacon(personaId: string, record: CallEndRecord): boolean {
+  const url = `/api/personas/${encodeURIComponent(personaId)}/call-end`;
+  const payload = JSON.stringify({
+    ...record,
+    source: 'beacon',
+  });
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+      const blob = new Blob([payload], { type: 'application/json' });
+      if (navigator.sendBeacon(url, blob)) {
+        return true;
+      }
+    }
+  } catch {
+    // Fall through to keepalive fetch fallback
+  }
+  try {
+    void fetch(url, {
+      method: 'POST',
+      credentials: 'include',
+      keepalive: true,
+      headers: { 'Content-Type': 'application/json' },
+      body: payload,
+    }).catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // ---- Custom Persona Templates API ----
@@ -1296,6 +1353,8 @@ export interface ConsolidateMemoryRequest {
   totalTurnCount?: number;
   startMessageId?: string | null;
   startedAt?: string | null;
+  endReason?: CallEndReason | null;
+  endDetail?: string | null;
   customApiKey?: string;
   existingGlobalMemory?: string;
   existingPersonaMemory?: string;
@@ -1351,6 +1410,8 @@ export async function consolidatePersonaMemory(
           : {}),
         ...(payload.startMessageId?.trim() ? { startMessageId: payload.startMessageId.trim() } : {}),
         ...(payload.startedAt?.trim() ? { startedAt: payload.startedAt.trim() } : {}),
+        ...(payload.endReason ? { endReason: payload.endReason } : {}),
+        ...(payload.endDetail?.trim() ? { endDetail: payload.endDetail.trim() } : {}),
         ...(payload.customApiKey?.trim() ? { customApiKey: payload.customApiKey.trim() } : {}),
         ...(payload.existingGlobalMemory !== undefined
           ? { existingGlobalMemory: payload.existingGlobalMemory }

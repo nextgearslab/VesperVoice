@@ -99,6 +99,10 @@ import {
 } from '../utils/callContextStatus';
 import type { LiveCompressionStats } from '../utils/callContextStatus';
 import {
+  formatCallEndRecapTooltip,
+  getCallEndRecapBadgeLabel,
+} from '../utils/callEndReason';
+import {
   createEmptyTodayArcState,
   resolveActiveTodayArc,
 } from '../utils/todayArc';
@@ -3365,6 +3369,7 @@ export function MemoryDrawer({
               ) => {
                 const { summary: item, dateLabel, modeLabel } = entry;
                 const durationBadge = formatCallJournalDuration(item.durationSeconds);
+                const endReasonBadge = getCallEndRecapBadgeLabel(item.endReason);
                 const jumpState = resolveCallSummaryJumpState(item, {
                   isSyncedMode,
                   loadedCaptionIds,
@@ -3417,6 +3422,15 @@ export function MemoryDrawer({
                             <span aria-hidden="true">·</span>
                             <span>{item.messageCount} turns</span>
                           </>
+                        )}
+                        {endReasonBadge && (
+                          <span
+                            data-testid={`call-summary-end-reason-${item.id}`}
+                            title={formatCallEndRecapTooltip(item.endReason, item.endDetail)}
+                            className="rounded-full border border-[#F0B232]/25 bg-[#221C11]/70 px-1.5 py-0.5 text-[10px] font-medium leading-none text-[#DFC48E]"
+                          >
+                            {renderHighlightedText(endReasonBadge, trimmedSearch)}
+                          </span>
                         )}
                         {bucket === 'injected' && (
                           <span

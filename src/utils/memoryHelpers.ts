@@ -1,4 +1,10 @@
 import {
+  getCallEndRecapBadgeLabel,
+  normalizeCallEndReason,
+  sanitizeCallEndDetail,
+} from './callEndReason.ts';
+import type { CallEndReason } from './callEndReason.ts';
+import {
   formatTodayArcPromptLines,
   resolveActiveTodayArc,
 } from './todayArc.ts';
@@ -70,6 +76,8 @@ export interface CallSummaryEntry {
   startedAt?: string | null;
   /** False when the call's opening message is known to have been deleted. */
   startMessageAvailable?: boolean;
+  endReason?: CallEndReason | null;
+  endDetail?: string | null;
 }
 
 export interface PersonaMemoryBundle {
@@ -3206,6 +3214,13 @@ export function normalizeCallSummaryEntry(
         ? rawAvailable
         : true;
 
+  const rawEndReason = obj.endReason ?? obj.end_reason;
+  const endReason: CallEndReason | null =
+    typeof rawEndReason === 'string' && rawEndReason.trim().length > 0
+      ? normalizeCallEndReason(rawEndReason)
+      : null;
+  const endDetail = sanitizeCallEndDetail(obj.endDetail ?? obj.end_detail);
+
   return {
     id,
     personaId: rawPersonaId,
@@ -3217,6 +3232,8 @@ export function normalizeCallSummaryEntry(
     startMessageId,
     startedAt,
     startMessageAvailable,
+    ...(endReason ? { endReason } : {}),
+    ...(endDetail ? { endDetail } : {}),
   };
 }
 
@@ -3427,6 +3444,11 @@ export function filterCallSummaries(
     if (entry.summary.mode.toLowerCase().includes(needle)) return true;
     const durationLabel = formatCallJournalDuration(entry.summary.durationSeconds);
     if (durationLabel && durationLabel.toLowerCase().includes(needle)) return true;
+    const endBadge = getCallEndRecapBadgeLabel(entry.summary.endReason);
+    if (endBadge && endBadge.toLowerCase().includes(needle)) return true;
+    if (entry.summary.endDetail && entry.summary.endDetail.toLowerCase().includes(needle)) {
+      return true;
+    }
     return false;
   });
 }

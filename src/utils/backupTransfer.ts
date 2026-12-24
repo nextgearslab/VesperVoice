@@ -4,6 +4,8 @@ import type { GeminiLiveVoiceName } from '../constants/personas.ts';
 import { countNonDividerCaptions, formatMessageCount } from './captions.ts';
 import type { CaptionEntry, CaptionInputMode } from './captions.ts';
 import { sanitizeCameoSpeaker } from './cameoMentions.ts';
+import { sanitizeCallEndRecord } from './callEndReason.ts';
+import type { CallEndRecord } from './callEndReason.ts';
 import { sanitizeCaptionLinkPreview } from './linkPreview.ts';
 import {
   createDefaultPersonaMemory,
@@ -94,6 +96,7 @@ export interface ExportedPersona {
   mode?: PersonaMode;
   thinkingLevel?: PersonaThinkingLevel | null;
   voiceFx?: VoiceFxConfig | null;
+  lastCallEnd?: CallEndRecord | null;
   pinned?: boolean;
   createdAt?: string | null;
   sortOrder?: number;
@@ -342,6 +345,7 @@ export function serializePersonaForExport(
   const vibePrompt = normalizePersonaVibePrompt(persona.vibePrompt);
   const thinkingLevel = toNullablePersonaThinkingLevel(persona.thinkingLevel);
   const voiceFx = toNullableVoiceFx(persona.voiceFx);
+  const lastCallEnd = sanitizeCallEndRecord(persona.lastCallEnd);
   const createdAt = toIsoOrNull(persona.createdAt);
 
   const captions: CaptionEntry[] = persona.captions.map((entry) => {
@@ -428,6 +432,7 @@ export function serializePersonaForExport(
     mode: normalizePersonaMode(persona.mode),
     ...(thinkingLevel ? { thinkingLevel } : {}),
     ...(voiceFx ? { voiceFx } : {}),
+    ...(lastCallEnd ? { lastCallEnd } : {}),
     ...(persona.pinned === true ? { pinned: true } : {}),
     ...(createdAt ? { createdAt } : {}),
     ...(typeof persona.sortOrder === 'number' && Number.isFinite(persona.sortOrder)
@@ -723,6 +728,7 @@ function sanitizeImportedPersona(
   const vibePrompt = normalizePersonaVibePrompt(candidate.vibePrompt);
   const thinkingLevel = toNullablePersonaThinkingLevel(candidate.thinkingLevel);
   const voiceFx = toNullableVoiceFx(candidate.voiceFx);
+  const lastCallEnd = sanitizeCallEndRecord(candidate.lastCallEnd);
   const createdAt = toIsoOrNull(candidate.createdAt);
 
   const extras: ExportedPersonaExtras = {};
@@ -770,6 +776,7 @@ function sanitizeImportedPersona(
     mode: normalizePersonaMode(candidate.mode),
     ...(thinkingLevel ? { thinkingLevel } : {}),
     ...(voiceFx ? { voiceFx } : {}),
+    ...(lastCallEnd ? { lastCallEnd } : {}),
     ...(candidate.pinned === true ? { pinned: true } : {}),
     ...(createdAt ? { createdAt } : {}),
     ...(typeof candidate.sortOrder === 'number' && Number.isFinite(candidate.sortOrder)

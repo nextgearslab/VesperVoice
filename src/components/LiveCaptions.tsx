@@ -42,6 +42,7 @@ import type {
   ReactNode,
 } from 'react';
 import type { CallStatus } from '../hooks/useLiveVoiceCall';
+import { formatCallEndFooter } from '../utils/callEndReason';
 import {
   cancelCaptionDeleteConfirm,
   computeDistanceFromBottom,
@@ -1169,6 +1170,11 @@ export const LiveCaptions = memo(function LiveCaptions({
     [pinnedMessages]
   );
   const pinnedCount = pinnedMessages.length;
+
+  const lastCallEndFooter = useMemo(() => {
+    if (status !== 'idle' || !persona.lastCallEnd) return null;
+    return formatCallEndFooter(persona.lastCallEnd, { timeZone: resolveClientTimeZone() });
+  }, [persona.lastCallEnd, status]);
 
   const timelineItems = useMemo(
     () => groupCaptionsWithDayDividers(filteredCaptions),
@@ -2842,6 +2848,41 @@ export const LiveCaptions = memo(function LiveCaptions({
                   )}
                 </div>
               )}
+              {status === 'idle' && lastCallEndFooter && (
+                <p
+                  data-testid="last-call-end-footer"
+                  title={lastCallEndFooter.tooltip}
+                  className="mt-4 flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5 border-t border-white/[0.06] pt-3 text-center text-[11px] leading-snug text-[#7E838F]"
+                >
+                  <span>
+                    {lastCallEndFooter.timeLabel
+                      ? `Last call ended ${lastCallEndFooter.timeLabel}`
+                      : 'Last call ended'}
+                  </span>
+                  <span aria-hidden="true" className="text-white/20">
+                    ·
+                  </span>
+                  <span
+                    className={
+                      lastCallEndFooter.isAbnormal ? 'text-[#DFC48E]/90' : 'text-[#949BA4]'
+                    }
+                  >
+                    {lastCallEndFooter.detailLabel
+                      ? `${lastCallEndFooter.reasonLabel} (${lastCallEndFooter.detailLabel})`
+                      : lastCallEndFooter.reasonLabel}
+                  </span>
+                  {lastCallEndFooter.durationLabel && (
+                    <>
+                      <span aria-hidden="true" className="text-white/20">
+                        ·
+                      </span>
+                      <span className="font-mono tabular-nums text-[#8B909A]">
+                        {lastCallEndFooter.durationLabel}
+                      </span>
+                    </>
+                  )}
+                </p>
+              )}
             </div>
           </div>
         ) : timelineItems.length === 0 ? (
@@ -3824,6 +3865,45 @@ export const LiveCaptions = memo(function LiveCaptions({
                 </div>
               );
             })()}
+            {status === 'idle' &&
+              !isFiltering &&
+              !showRemoteSearchResults &&
+              !isViewingHistoricalJump &&
+              lastCallEndFooter && (
+                <div
+                  data-testid="last-call-end-footer"
+                  title={lastCallEndFooter.tooltip}
+                  className="mt-2 flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5 border-t border-white/[0.04] px-2 pt-2.5 pb-1 text-center text-[11px] leading-snug text-[#7E838F]"
+                >
+                  <span>
+                    {lastCallEndFooter.timeLabel
+                      ? `Last call ended ${lastCallEndFooter.timeLabel}`
+                      : 'Last call ended'}
+                  </span>
+                  <span aria-hidden="true" className="text-white/20">
+                    ·
+                  </span>
+                  <span
+                    className={
+                      lastCallEndFooter.isAbnormal ? 'text-[#DFC48E]/90' : 'text-[#949BA4]'
+                    }
+                  >
+                    {lastCallEndFooter.detailLabel
+                      ? `${lastCallEndFooter.reasonLabel} (${lastCallEndFooter.detailLabel})`
+                      : lastCallEndFooter.reasonLabel}
+                  </span>
+                  {lastCallEndFooter.durationLabel && (
+                    <>
+                      <span aria-hidden="true" className="text-white/20">
+                        ·
+                      </span>
+                      <span className="font-mono tabular-nums text-[#8B909A]">
+                        {lastCallEndFooter.durationLabel}
+                      </span>
+                    </>
+                  )}
+                </div>
+              )}
           </div>
         )}
         </div>

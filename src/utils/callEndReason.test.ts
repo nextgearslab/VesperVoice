@@ -1,0 +1,288 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  CALL_END_REASON_PRIORITY,
+  classifyDuplexSessionEndReason,
+  classifyLiveFatalEndReason,
+  formatCallEndDuration,
+  formatCallEndFooter,
+  getCallEndReasonLabel,
+  getCallEndRecapBadgeLabel,
+  isAbnormalCallEndReason,
+  mergeCallEndRecord,
+  normalizeCallEndReason,
+  sanitizeCallEndDetail,
+  sanitizeCallEndRecord,
+  shouldGuardBeforeUnload,
+  shouldReplaceCallEndReason,
+} from './callEndReason.ts';
+import type { CallEndRecord } from './callEndReason.ts';
+
+test('shouldGuardBeforeUnload activates ONLY while call is connecting, connected, reconnecting, or rolling_over', () => {
+  assert.equal(shouldGuardBeforeUnload({ isCallActive: false, status: 'idle' }), false);
+  assert.equal(shouldGuardBeforeUnload({ isCallActive: true, status: 'idle' }), false);
+  assert.equal(shouldGuardBeforeUnload({ isCallActive: false, status: 'connected' }), false);
+
+  assert.equal(shouldGuardBeforeUnload({ isCallActive: true, status: 'connecting' }), true);
+  assert.equal(shouldGuardBeforeUnload({ isCallActive: true, status: 'connected' }), true);
+  assert.equal(shouldGuardBeforeUnload({ isCallActive: true, status: 'reconnecting' }), true);
+  assert.equal(shouldGuardBeforeUnload({ isCallActive: true, status: 'rolling_over' }), true);
+});
+
+test('precedence ordering guarantees specific causes beat generic drops/timeouts', () => {
+  assert.ok(CALL_END_REASON_PRIORITY.user_ended > CALL_END_REASON_PRIORITY.server_restarted);
+  assert.ok(CALL_END_REASON_PRIORITY.server_restarted > CALL_END_REASON_PRIORITY.upstream_closed);
+  assert.ok(CALL_END_REASON_PRIORITY.upstream_closed > CALL_END_REASON_PRIORITY.tab_closed);
+  assert.ok(CALL_END_REASON_PRIORITY.tab_closed > CALL_END_REASON_PRIORITY.error);
+  assert.ok(CALL_END_REASON_PRIORITY.error > CALL_END_REASON_PRIORITY.heartbeat_timeout);
+  assert.ok(CALL_END_REASON_PRIORITY.heartbeat_timeout > CALL_END_REASON_PRIORITY.network_dropped);
+  assert.ok(CALL_END_REASON_PRIORITY.network_dropped > CALL_END_REASON_PRIORITY.unknown);
+
+  assert.equal(shouldReplaceCallEndReason('network_dropped', 'tab_closed'), true);
+  assert.equal(shouldReplaceCallEndReason('tab_closed', 'network_dropped'), false);
+  assert.equal(shouldReplaceCallEndReason('user_ended', 'heartbeat_timeout'), false);
+  assert.equal(shouldReplaceCallEndReason('server_restarted', 'network_dropped'), false);
+  assert.equal(shouldReplaceCallEndReason('upstream_closed', 'network_dropped'), false);
+});
+
+test('mergeCallEndRecord resolves concurrent tab_closed beacon vs WS network_dropped in BOTH orders', () => {
+  const startedAt = '2026-12-24T17:20:00.000Z';
+  const tabClosed: CallEndRecord = {
+    reason: 'tab_closed',
+    endedAt: '2026-12-24T17:44:00.000Z',
+    startedAt,
+    durationSec: 1440,
+    mode: 'live',
+  };
+  const wsDropped: CallEndRecord = {
+    reason: 'network_dropped',
+    endedAt: '2026-12-24T17:44:00.250Z',
+    startedAt,
+    durationSec: 1441,
+    mode: 'live',
+  };
+
+  // Order A: beacon arrives first, WS close arrives 250ms later -> tab_closed preserved
+  const a = mergeCallEndRecord(tabClosed, wsDropped);
+  assert.equal(a.record.reason, 'tab_closed');
+
+  // Order B: WS close arrives first, beacon arrives 250ms later -> upgraded to tab_closed
+  const b = mergeCallEndRecord(wsDropped, { ...tabClosed, durationSec: null });
+  assert.equal(b.changed, true);
+  assert.equal(b.record.reason, 'tab_closed');
+  assert.equal(b.record.durationSec, 1441); // preserves server duration when beacon omitted it
+});
+
+test('mergeCallEndRecord: 60s-later WS heartbeat_timeout NEVER overwrites earlier tab_closed from the same call', () => {
+  const startedAt = '2026-12-24T17:20:00.000Z';
+  const tabClosedAtT: CallEndRecord = {
+    reason: 'tab_closed',
+    endedAt: '2026-12-24T17:44:00.000Z',
+    startedAt,
+    durationSec: 1440,
+    mode: 'live',
+  };
+  const delayedHeartbeatAtTPlus60s: CallEndRecord = {
+    reason: 'heartbeat_timeout',
+    detail: 'No client heartbeat for 60s',
+    endedAt: '2026-12-24T17:45:00.000Z', // 60s later (> 15s fallback window)
+    startedAt: '2026-12-24T17:20:00.800Z', // same call within 10s start tolerance
+    durationSec: 1500,
+    mode: 'live',
+  };
+
+  const merged = mergeCallEndRecord(tabClosedAtT, delayedHeartbeatAtTPlus60s);
+  assert.equal(merged.changed, false);
+  assert.equal(merged.record.reason, 'tab_closed');
+  assert.equal(merged.record.durationSec, 1440);
+  assert.equal(merged.record.endedAt, tabClosedAtT.endedAt);
+});
+
+test('mergeCallEndRecord: 60s-later heartbeat_timeout without existing startedAt still loses when incoming startedAt <= existing endedAt', () => {
+  const tabClosedWithoutStart: CallEndRecord = {
+    reason: 'tab_closed',
+    endedAt: '2026-12-24T17:44:00.000Z',
+    durationSec: 1440,
+    mode: 'live',
+  };
+  const delayedHeartbeat: CallEndRecord = {
+    reason: 'heartbeat_timeout',
+    endedAt: '2026-12-24T17:45:05.000Z',
+    startedAt: '2026-12-24T17:20:00.000Z', // started BEFORE existing endedAt -> cannot be a newer call
+    durationSec: 1505,
+    mode: 'live',
+  };
+
+  const merged = mergeCallEndRecord(tabClosedWithoutStart, delayedHeartbeat);
+  assert.equal(merged.record.reason, 'tab_closed');
+  assert.equal(merged.record.endedAt, tabClosedWithoutStart.endedAt);
+});
+
+test('mergeCallEndRecord: a genuinely newer call cleanly replaces an older tab_closed record', () => {
+  const olderCall: CallEndRecord = {
+    reason: 'tab_closed',
+    endedAt: '2026-12-24T17:44:00.000Z',
+    startedAt: '2026-12-24T17:20:00.000Z',
+    durationSec: 1440,
+    mode: 'live',
+  };
+  const newerCall: CallEndRecord = {
+    reason: 'network_dropped',
+    endedAt: '2026-12-24T17:46:00.000Z',
+    startedAt: '2026-12-24T17:45:00.000Z', // started AFTER olderCall ended
+    durationSec: 60,
+    mode: 'live',
+  };
+
+  const merged = mergeCallEndRecord(olderCall, newerCall);
+  assert.equal(merged.changed, true);
+  assert.equal(merged.record.reason, 'network_dropped');
+  assert.equal(merged.record.durationSec, 60);
+});
+
+test('mergeCallEndRecord ignores stale out-of-order writes from an earlier call', () => {
+  const latestCall: CallEndRecord = {
+    reason: 'user_ended',
+    endedAt: '2026-12-24T18:00:00.000Z',
+    startedAt: '2026-12-24T17:50:00.000Z',
+    durationSec: 600,
+    mode: 'live',
+  };
+  const staleEarlierCall: CallEndRecord = {
+    reason: 'server_restarted',
+    endedAt: '2026-12-24T17:30:00.000Z',
+    startedAt: '2026-12-24T17:10:00.000Z',
+    durationSec: 1200,
+    mode: 'live',
+  };
+
+  const merged = mergeCallEndRecord(latestCall, staleEarlierCall);
+  assert.equal(merged.changed, false);
+  assert.equal(merged.record.reason, 'user_ended');
+});
+
+test('sanitizeCallEndDetail redacts API keys, normalizes whitespace, and truncates cleanly', () => {
+  assert.equal(sanitizeCallEndDetail('   \n\t  '), null);
+  assert.equal(
+    sanitizeCallEndDetail('Failed ?key=secret12345 and x-goog-api-key: my-secret-token'),
+    'Failed ?key=[REDACTED] and x-goog-api-key: [REDACTED]'
+  );
+  assert.equal(
+    sanitizeCallEndDetail('Key AIzaSyB1234567890abcdefGHIJKLM failed'),
+    'Key [REDACTED] failed'
+  );
+  const longText = 'x'.repeat(200);
+  const sanitized = sanitizeCallEndDetail(longText);
+  assert.ok(sanitized && sanitized.length === 140 && sanitized.endsWith('…'));
+});
+
+test('sanitizeCallEndRecord handles invalid/legacy inputs safely', () => {
+  assert.equal(sanitizeCallEndRecord(null), null);
+  assert.equal(sanitizeCallEndRecord({}), null);
+  assert.equal(normalizeCallEndReason('bogus_reason'), 'unknown');
+
+  const valid = sanitizeCallEndRecord({
+    reason: 'UPSTREAM_CLOSED',
+    detail: 'code 1011 · Internal error',
+    endedAt: '2026-12-24T17:46:00.000Z',
+    startedAt: '2026-12-24T17:22:00.000Z',
+    durationSec: 1440.9,
+    mode: 'live',
+  });
+  assert.deepEqual(valid, {
+    reason: 'upstream_closed',
+    detail: 'code 1011 · Internal error',
+    endedAt: '2026-12-24T17:46:00.000Z',
+    startedAt: '2026-12-24T17:22:00.000Z',
+    durationSec: 1440,
+    mode: 'live',
+  });
+});
+
+test('labels, recap badge suppression, and footer formatting work cleanly across dates & reasons', () => {
+  assert.equal(getCallEndReasonLabel('user_ended'), 'Ended by you');
+  assert.equal(getCallEndReasonLabel('tab_closed'), 'Tab closed or refreshed');
+  assert.equal(getCallEndReasonLabel('heartbeat_timeout'), 'Connection timed out (heartbeat)');
+  assert.equal(getCallEndReasonLabel('network_dropped'), 'Connection dropped');
+  assert.equal(getCallEndReasonLabel('server_restarted'), 'Server restarted / redeployed');
+  assert.equal(getCallEndReasonLabel('upstream_closed'), 'Google upstream closed');
+  assert.equal(getCallEndReasonLabel('error'), 'Call error');
+  assert.equal(getCallEndReasonLabel('unknown'), 'Ended (unknown)');
+
+  assert.equal(isAbnormalCallEndReason('user_ended'), false);
+  assert.equal(isAbnormalCallEndReason('unknown'), false);
+  assert.equal(isAbnormalCallEndReason('tab_closed'), true);
+  assert.equal(getCallEndRecapBadgeLabel('user_ended'), null);
+  assert.equal(getCallEndRecapBadgeLabel('unknown'), null);
+  assert.equal(getCallEndRecapBadgeLabel('tab_closed'), 'Tab closed');
+  assert.equal(getCallEndRecapBadgeLabel('server_restarted'), 'Server restarted');
+  assert.equal(getCallEndRecapBadgeLabel('heartbeat_timeout'), 'Heartbeat timeout');
+  assert.equal(getCallEndRecapBadgeLabel('upstream_closed'), 'Upstream closed');
+
+  assert.equal(formatCallEndDuration(0), null);
+  assert.equal(formatCallEndDuration(42), '42s');
+  assert.equal(formatCallEndDuration(1440), '24m');
+  assert.equal(formatCallEndDuration(4500), '1h 15m');
+
+  const now = new Date('2026-12-24T18:00:00.000Z'); // 1:00 PM EST
+  const todayFooter = formatCallEndFooter(
+    {
+      reason: 'tab_closed',
+      endedAt: '2026-12-24T17:46:00.000Z', // 12:46 PM EST
+      durationSec: 1440,
+      mode: 'live',
+    },
+    { now, timeZone: 'America/New_York' }
+  );
+  assert.ok(todayFooter);
+  assert.equal(todayFooter.fullText, 'Last call ended 12:46 PM · Tab closed or refreshed · 24m');
+  assert.equal(todayFooter.isAbnormal, true);
+
+  const yesterdayFooter = formatCallEndFooter(
+    {
+      reason: 'upstream_closed',
+      detail: 'code 1011',
+      endedAt: '2026-12-23T17:46:00.000Z',
+      durationSec: 120,
+      mode: 'live',
+    },
+    { now, timeZone: 'America/New_York' }
+  );
+  assert.ok(yesterdayFooter);
+  assert.equal(
+    yesterdayFooter.fullText,
+    'Last call ended Yesterday, 12:46 PM · Google upstream closed (code 1011) · 2m'
+  );
+});
+
+test('Live 1 and Duplex 1 end-reason classifiers map codes and categories accurately', () => {
+  assert.equal(
+    classifyLiveFatalEndReason({ code: 1012, message: 'Server restarted' }).reason,
+    'server_restarted'
+  );
+  assert.equal(
+    classifyLiveFatalEndReason({ code: 1011, message: 'Internal error' }).reason,
+    'upstream_closed'
+  );
+  assert.equal(
+    classifyLiveFatalEndReason({ explicitEndReason: 'server_restarted', message: 'redeploy' }).reason,
+    'server_restarted'
+  );
+
+  assert.deepEqual(
+    classifyDuplexSessionEndReason({ category: 'idle_timeout', code: 1000 }),
+    { reason: 'upstream_closed', detail: '60s idle timeout' }
+  );
+  assert.deepEqual(
+    classifyDuplexSessionEndReason({ category: 'session_cap', code: 1000 }),
+    { reason: 'upstream_closed', detail: '15m session limit' }
+  );
+  assert.deepEqual(
+    classifyDuplexSessionEndReason({ category: 'generic', code: 1012 }),
+    { reason: 'server_restarted', detail: 'Server restarted / redeployed' }
+  );
+  assert.deepEqual(
+    classifyDuplexSessionEndReason({ category: 'generic', code: 1006 }),
+    { reason: 'network_dropped', detail: 'code 1006' }
+  );
+});

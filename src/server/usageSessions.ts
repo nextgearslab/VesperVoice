@@ -1,4 +1,5 @@
 import type pg from 'pg';
+import { persistPersonaCallEnd } from './callEndStore.ts';
 
 /** Hard cap for a single call duration (12h) so a stuck open row can never explode totals. */
 export const MAX_USAGE_SESSION_SECONDS = 43_200;
@@ -139,8 +140,17 @@ export async function reconcileStaleUsageSessions(
     params
   );
 
-  // 2) Heartbeat-tracked rows abandoned mid-call: close at the last heartbeat.
-  await pool.query(
+  // 2) Heartbeat-tracked rows abandoned mid-call: close at the last heartbeat and backfill
+  //    `heartbeat_timeout` on `personas.last_call_end` (precedence-safe so `tab_closed` /
+  //    `user_ended` / `server_restarted` / `upstream_closed` are never overwritten).
+  const staleRes = await pool.query<{
+    user_id: string;
+    persona_id: string;
+    mode: string;
+    started_at: Date | string;
+    last_seen_at: Date | string;
+    duration_seconds: number;
+  }>(
     `UPDATE usage_sessions us
      SET
        duration_seconds = GREATEST(
@@ -154,7 +164,27 @@ export async function reconcileStaleUsageSessions(
      WHERE us.ended_at IS NULL
        AND us.last_seen_at IS NOT NULL
        AND us.last_seen_at < NOW() - INTERVAL '${SLEEP_STALE_USAGE_SESSION_SECONDS} seconds'
-       ${userFilter}`,
+       ${userFilter}
+     RETURNING us.user_id, us.persona_id, us.mode, us.started_at, us.last_seen_at, us.duration_seconds`,
     params
   );
+
+  for (const row of staleRes.rows) {
+    if (!row.persona_id || row.persona_id === 'unknown') continue;
+    const endedAt = new Date(row.last_seen_at);
+    const startedAt = new Date(row.started_at);
+    if (!Number.isFinite(endedAt.getTime())) continue;
+    await persistPersonaCallEnd(pool, {
+      userId: row.user_id,
+      personaId: row.persona_id,
+      record: {
+        reason: 'heartbeat_timeout',
+        endedAt: endedAt.toISOString(),
+        ...(Number.isFinite(startedAt.getTime()) ? { startedAt: startedAt.toISOString() } : {}),
+        durationSec: Math.max(0, Number(row.duration_seconds) || 0),
+        mode: row.mode === 'duplex' ? 'duplex' : 'live',
+      },
+      source: 'stale_reconcile',
+    }).catch(() => {});
+  }
 }

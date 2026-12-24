@@ -60,7 +60,14 @@ import {
 import type { RequestWithAuth } from './src/server/auth.ts';
 import { createAdminRouter } from './src/server/adminRoutes.ts';
 import { getBuildInfo } from './src/server/buildInfo.ts';
-import { getPool, initDatabase, isDbConfigured, isDbConnected } from './src/server/db.ts';
+import { persistPersonaCallEnd } from './src/server/callEndStore.ts';
+import { closeDatabase, getPool, initDatabase, isDbConfigured, isDbConnected } from './src/server/db.ts';
+import { SLEEP_STALE_USAGE_SESSION_SECONDS } from './src/server/usageSessions.ts';
+import {
+  sanitizeCallEndDetail,
+  shouldReplaceCallEndReason,
+} from './src/utils/callEndReason.ts';
+import type { CallEndReason } from './src/utils/callEndReason.ts';
 import { extractGeminiUsageMetadata } from './src/server/memoryEngine.ts';
 import { createStorageRouter } from './src/server/storageRoutes.ts';
 import {
@@ -252,6 +259,8 @@ function getTtsClient(customApiKey?: string | null): {
 
 interface ClientStartMessage {
   type: 'start';
+  personaId?: string;
+  startedAt?: string;
   customApiKey?: string;
   liveModel?: string;
   voiceName?: string;
@@ -313,6 +322,19 @@ type ClientMessage =
   | ClientUpdateSystemInstructionMessage
   | ClientStopMessage;
 
+const LIVE_WS_HEARTBEAT_INTERVAL_MS = 30_000;
+const LIVE_WS_HEARTBEAT_MAX_MISSED = 2;
+
+interface TrackedLiveSession {
+  userId: string | null;
+  getPersonaId: () => string | null;
+  markExternalCallEnd: (reason: CallEndReason, detail?: string | null) => void;
+  shutdownForRestart: () => Promise<void>;
+}
+
+const activeLiveSessions = new Set<TrackedLiveSession>();
+let isServerShuttingDown = false;
+
 function sendJson(ws: WebSocket, payload: Record<string, unknown>): void {
   if (ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(payload));
@@ -321,8 +343,13 @@ function sendJson(ws: WebSocket, payload: Record<string, unknown>): void {
 
 function attachLiveBridge(
   clientWs: WebSocket,
-  fallbackCustomApiKey?: string | null
+  options: {
+    userId?: string | null;
+    fallbackCustomApiKey?: string | null;
+  } = {}
 ): void {
+  const sessionUserId = options.userId ?? null;
+  const fallbackCustomApiKey = options.fallbackCustomApiKey ?? null;
   let activeSession: Session | null = null;
   let activeSessionClosePromise: Promise<void> | null = null;
   let resolveActiveSessionClose: (() => void) | null = null;
@@ -333,8 +360,19 @@ function attachLiveBridge(
   let alreadyConnectedRetryCount = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let goAwayTimer: ReturnType<typeof setTimeout> | null = null;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let missedPongs = 0;
   let goAwayPending = false;
   let modelSpeaking = false;
+
+  let currentPersonaId: string | null = null;
+  let hasStartedCall = false;
+  let callStartedAtMs: number | null = null;
+  let callStartedAtIso: string | null = null;
+  let authoritativeEndReason: CallEndReason | null = null;
+  let authoritativeEndDetail: string | null = null;
+  let authoritativeEndCode: number | null = null;
+  let callEndPersisted = false;
 
   let currentCustomApiKey: string | null = null;
   let currentLiveModel: LiveModelId = DEFAULT_LIVE_MODEL_ID;
@@ -358,6 +396,156 @@ function attachLiveBridge(
       setTimeout(resolve, ms);
     });
 
+  const setAuthoritativeEnd = (
+    reason: CallEndReason,
+    detail: string | null = null,
+    code: number | null = null
+  ) => {
+    if (
+      authoritativeEndReason === null ||
+      shouldReplaceCallEndReason(authoritativeEndReason, reason)
+    ) {
+      authoritativeEndReason = reason;
+      authoritativeEndDetail = sanitizeCallEndDetail(detail);
+      authoritativeEndCode = code;
+    } else if (authoritativeEndReason === reason) {
+      if (!authoritativeEndDetail && detail) {
+        authoritativeEndDetail = sanitizeCallEndDetail(detail);
+      }
+      if (authoritativeEndCode === null && code !== null) {
+        authoritativeEndCode = code;
+      }
+    }
+  };
+
+  const persistCallEndOnce = async (
+    fallbackReason: CallEndReason,
+    fallbackDetail: string | null,
+    fallbackCode: number | null,
+    source: string
+  ): Promise<void> => {
+    if (!hasStartedCall || callEndPersisted) return;
+    callEndPersisted = true;
+
+    const reason = authoritativeEndReason ?? fallbackReason;
+    const detail = authoritativeEndReason
+      ? authoritativeEndDetail
+      : sanitizeCallEndDetail(fallbackDetail);
+    const code = authoritativeEndReason ? authoritativeEndCode : fallbackCode;
+    const durationSec =
+      callStartedAtMs !== null
+        ? Math.max(0, Math.floor((Date.now() - callStartedAtMs) / 1000))
+        : null;
+    const endedAt = new Date().toISOString();
+
+    if (isDbConnected() && sessionUserId && currentPersonaId) {
+      await persistPersonaCallEnd(getPool(), {
+        userId: sessionUserId,
+        personaId: currentPersonaId,
+        record: {
+          reason,
+          ...(detail ? { detail } : {}),
+          endedAt,
+          ...(callStartedAtIso ? { startedAt: callStartedAtIso } : {}),
+          ...(durationSec !== null ? { durationSec } : {}),
+          mode: 'live',
+        },
+        code,
+        source,
+      });
+    } else {
+      console.log(
+        `[CallEnd] mode=live user=${sessionUserId ?? 'local'} persona=${currentPersonaId ?? 'unknown'} reason=${reason} code=${code ?? 'none'} durationSec=${durationSec ?? 'unknown'} source=${source}`
+      );
+    }
+  };
+
+  const stopHeartbeatTimer = () => {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    missedPongs = 0;
+  };
+
+  const startHeartbeatTimer = () => {
+    stopHeartbeatTimer();
+    heartbeatTimer = setInterval(() => {
+      if (userEnded || !hasStartedCall || clientWs.readyState !== WebSocket.OPEN) {
+        stopHeartbeatTimer();
+        return;
+      }
+      if (authoritativeEndReason === 'tab_closed' || authoritativeEndReason === 'user_ended') {
+        stopHeartbeatTimer();
+        return;
+      }
+      if (missedPongs >= LIVE_WS_HEARTBEAT_MAX_MISSED) {
+        stopHeartbeatTimer();
+        setAuthoritativeEnd('heartbeat_timeout', 'No client heartbeat for 60s', null);
+        void persistCallEndOnce(
+          'heartbeat_timeout',
+          'No client heartbeat for 60s',
+          null,
+          'live_ws_heartbeat'
+        );
+        cleanupAll();
+        try {
+          clientWs.terminate();
+        } catch {
+          // Ignore terminate errors
+        }
+        return;
+      }
+      missedPongs += 1;
+      try {
+        clientWs.ping();
+      } catch {
+        // Ignore ping send errors
+      }
+    }, LIVE_WS_HEARTBEAT_INTERVAL_MS);
+  };
+
+  const trackedSession: TrackedLiveSession = {
+    userId: sessionUserId,
+    getPersonaId: () => currentPersonaId,
+    markExternalCallEnd: (reason, detail) => {
+      setAuthoritativeEnd(reason, detail ?? null, null);
+      if (reason === 'tab_closed' || reason === 'user_ended') {
+        callEndPersisted = true;
+        stopHeartbeatTimer();
+      }
+    },
+    shutdownForRestart: async () => {
+      setAuthoritativeEnd('server_restarted', 'Server restarted / redeployed', 1012);
+      sendJson(clientWs, {
+        type: 'error',
+        message: 'Server restarted / redeployed.',
+        code: 1012,
+        endReason: 'server_restarted',
+        fatal: true,
+      });
+      await persistCallEndOnce(
+        'server_restarted',
+        'Server restarted / redeployed',
+        1012,
+        'server_shutdown'
+      );
+      cleanupAll();
+      try {
+        if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
+          clientWs.close(1012, 'Server restarted / redeployed');
+        }
+      } catch {
+        // Ignore close errors during shutdown
+      }
+    },
+  };
+  activeLiveSessions.add(trackedSession);
+
+  clientWs.on('pong', () => {
+    missedPongs = 0;
+  });
+
   const clearTimers = () => {
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
@@ -367,6 +555,7 @@ function attachLiveBridge(
       clearTimeout(goAwayTimer);
       goAwayTimer = null;
     }
+    stopHeartbeatTimer();
   };
 
   const closeSessionQuietly = (session: Session | null) => {
@@ -477,9 +666,21 @@ function attachLiveBridge(
     reconnectAttempt += 1;
 
     if (reconnectAttempt > 8) {
+      setAuthoritativeEnd(
+        'network_dropped',
+        'Lost connection to Gemini Live after multiple reconnect attempts',
+        null
+      );
+      void persistCallEndOnce(
+        'network_dropped',
+        'Lost connection to Gemini Live after multiple reconnect attempts',
+        null,
+        'live_ws_reconnect_limit'
+      );
       sendJson(clientWs, {
         type: 'error',
         message: 'Lost connection to Gemini Live after multiple reconnect attempts.',
+        endReason: 'network_dropped',
         fatal: true,
       });
       cleanupAll();
@@ -881,9 +1082,13 @@ function attachLiveBridge(
               return;
             }
             if (isFatalLiveError(undefined, errMessage)) {
+              const fatalMsg = errMessage || 'Invalid API key or Gemini Live configuration error.';
+              setAuthoritativeEnd('upstream_closed', fatalMsg, null);
+              void persistCallEndOnce('upstream_closed', fatalMsg, null, 'live_ws_upstream_error');
               sendJson(clientWs, {
                 type: 'error',
-                message: errMessage || 'Invalid API key or Gemini Live configuration error.',
+                message: fatalMsg,
+                endReason: 'upstream_closed',
                 fatal: true,
               });
               cleanupAll();
@@ -946,6 +1151,19 @@ function attachLiveBridge(
                 (code === 1008
                   ? 'Authentication failed. Check your Gemini API key in Settings.'
                   : `Gemini Live rejected the session (code ${code}).`);
+              const upstreamDetail =
+                typeof code === 'number' ? `code ${code} · ${readable}` : readable;
+              setAuthoritativeEnd(
+                'upstream_closed',
+                upstreamDetail,
+                typeof code === 'number' ? code : null
+              );
+              void persistCallEndOnce(
+                'upstream_closed',
+                upstreamDetail,
+                typeof code === 'number' ? code : null,
+                'live_ws_upstream_close'
+              );
               sendJson(clientWs, {
                 type: 'ws_close',
                 code: typeof code === 'number' ? code : null,
@@ -958,6 +1176,7 @@ function attachLiveBridge(
                 type: 'error',
                 message: readable,
                 code: typeof code === 'number' ? code : undefined,
+                endReason: 'upstream_closed',
                 fatal: true,
               });
               cleanupAll();
@@ -1023,9 +1242,12 @@ function attachLiveBridge(
       }
 
       if (isFatalLiveError(undefined, message)) {
+        setAuthoritativeEnd('upstream_closed', message, null);
+        void persistCallEndOnce('upstream_closed', message, null, 'live_ws_connect_fatal');
         sendJson(clientWs, {
           type: 'error',
           message,
+          endReason: 'upstream_closed',
           fatal: true,
         });
         cleanupAll();
@@ -1034,9 +1256,12 @@ function attachLiveBridge(
       if (isSilentResume || latestResumptionHandle) {
         scheduleReconnect('connect_retry', false, false);
       } else {
+        setAuthoritativeEnd('error', message, null);
+        void persistCallEndOnce('error', message, null, 'live_ws_connect_error');
         sendJson(clientWs, {
           type: 'error',
           message,
+          endReason: 'error',
           fatal: true,
         });
         cleanupAll();
@@ -1045,6 +1270,7 @@ function attachLiveBridge(
   };
 
   clientWs.on('message', (raw) => {
+    missedPongs = 0;
     let parsed: ClientMessage;
     try {
       parsed = JSON.parse(raw.toString()) as ClientMessage;
@@ -1058,6 +1284,28 @@ function attachLiveBridge(
       reconnectAttempt = 0;
       alreadyConnectedRetryCount = 0;
       goAwayPending = false;
+      const incomingPersonaId =
+        typeof parsed.personaId === 'string' && parsed.personaId.trim().length > 0
+          ? parsed.personaId.trim().slice(0, 120)
+          : null;
+      if (incomingPersonaId) {
+        currentPersonaId = incomingPersonaId;
+      }
+      const parsedStartMs =
+        typeof parsed.startedAt === 'string' ? Date.parse(parsed.startedAt) : NaN;
+      if (Number.isFinite(parsedStartMs) && parsedStartMs > 0) {
+        callStartedAtMs = parsedStartMs;
+        callStartedAtIso = new Date(parsedStartMs).toISOString();
+      } else if (callStartedAtMs === null) {
+        callStartedAtMs = Date.now();
+        callStartedAtIso = new Date(callStartedAtMs).toISOString();
+      }
+      hasStartedCall = true;
+      callEndPersisted = false;
+      authoritativeEndReason = null;
+      authoritativeEndDetail = null;
+      authoritativeEndCode = null;
+      startHeartbeatTimer();
       currentCustomApiKey =
         typeof parsed.customApiKey === 'string' && parsed.customApiKey.trim().length > 0
           ? parsed.customApiKey.trim()
@@ -1221,16 +1469,41 @@ function attachLiveBridge(
     }
 
     if (parsed.type === 'stop') {
+      setAuthoritativeEnd('user_ended', null, 1000);
+      void persistCallEndOnce('user_ended', null, 1000, 'live_ws_stop');
       cleanupAll();
       sendJson(clientWs, { type: 'status', status: 'disconnected' });
     }
   });
 
-  clientWs.on('close', () => {
+  clientWs.on('close', (code) => {
+    activeLiveSessions.delete(trackedSession);
+    const closeCode = typeof code === 'number' && Number.isFinite(code) ? code : null;
+    if (hasStartedCall && !callEndPersisted) {
+      if (isServerShuttingDown) {
+        void persistCallEndOnce(
+          'server_restarted',
+          'Server restarted / redeployed',
+          1012,
+          'server_shutdown'
+        );
+      } else {
+        void persistCallEndOnce(
+          'network_dropped',
+          closeCode && closeCode !== 1000 && closeCode !== 1005 ? `code ${closeCode}` : null,
+          closeCode,
+          'live_ws_close'
+        );
+      }
+    }
     cleanupAll();
   });
 
   clientWs.on('error', () => {
+    activeLiveSessions.delete(trackedSession);
+    if (hasStartedCall && !callEndPersisted) {
+      void persistCallEndOnce('network_dropped', 'WebSocket error', null, 'live_ws_error');
+    }
     cleanupAll();
   });
 }
@@ -1712,7 +1985,20 @@ async function startServer(): Promise<void> {
   app.use('/api/admin', requireAuth, requireAdmin, createAdminRouter());
 
   // Protected Postgres persistence & sync endpoints (/api/personas*, /api/memory*, /api/settings, /api/import, /api/usage*, /api/stats)
-  app.use('/api', requireAuth, createStorageRouter({ getTextClient }));
+  app.use(
+    '/api',
+    requireAuth,
+    createStorageRouter({
+      getTextClient,
+      onCallEndRecorded: ({ userId, personaId, reason, detail }) => {
+        for (const session of activeLiveSessions) {
+          if (session.userId === userId && session.getPersonaId() === personaId) {
+            session.markExternalCallEnd(reason, detail ?? null);
+          }
+        }
+      },
+    })
+  );
 
   if (!IS_PRODUCTION) {
     const { createServer: createViteServer } = await import('vite');
@@ -1737,7 +2023,10 @@ async function startServer(): Promise<void> {
     perMessageDeflate: false,
   });
 
-  const wsAuthContext = new WeakMap<http.IncomingMessage, { fallbackCustomApiKey: string | null }>();
+  const wsAuthContext = new WeakMap<
+    http.IncomingMessage,
+    { userId: string | null; fallbackCustomApiKey: string | null }
+  >();
 
   server.on('upgrade', (request, socket, head) => {
     const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
@@ -1756,7 +2045,10 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      wsAuthContext.set(request, { fallbackCustomApiKey: authResult.fallbackCustomApiKey });
+      wsAuthContext.set(request, {
+        userId: authResult.user?.id ?? null,
+        fallbackCustomApiKey: authResult.fallbackCustomApiKey,
+      });
 
       if (url.pathname === '/ws/live') {
         wss.handleUpgrade(request, socket, head, (ws) => {
@@ -1772,7 +2064,10 @@ async function startServer(): Promise<void> {
 
   wss.on('connection', (clientWs, request) => {
     const ctx = wsAuthContext.get(request);
-    attachLiveBridge(clientWs, ctx?.fallbackCustomApiKey ?? null);
+    attachLiveBridge(clientWs, {
+      userId: ctx?.userId ?? null,
+      fallbackCustomApiKey: ctx?.fallbackCustomApiKey ?? null,
+    });
   });
 
   duplexWss.on('connection', (clientWs, request) => {
@@ -1783,6 +2078,102 @@ async function startServer(): Promise<void> {
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Vesper Voice server listening on http://0.0.0.0:${PORT}`);
   });
+
+  let shutdownPromise: Promise<void> | null = null;
+  const handleGracefulShutdown = (signal: string) => {
+    if (shutdownPromise) return;
+    isServerShuttingDown = true;
+    console.log(`[Vesper] Received ${signal} — persisting active call ends and shutting down...`);
+
+    shutdownPromise = (async () => {
+      const persistTasks: Promise<unknown>[] = [];
+
+      // 1. Mark & persist all tracked Live 1 WS sessions + notify clients with close code 1012
+      for (const session of Array.from(activeLiveSessions)) {
+        persistTasks.push(session.shutdownForRestart().catch(() => {}));
+      }
+
+      // 2. Notify any open Duplex 1 WS clients with close code 1012 (without touching duplexBridge.ts)
+      for (const client of duplexWss.clients) {
+        try {
+          if (client.readyState === WebSocket.OPEN || client.readyState === WebSocket.CONNECTING) {
+            client.close(1012, 'Server restarted / redeployed');
+          }
+        } catch {
+          // Ignore close errors during shutdown
+        }
+      }
+
+      // 3. Persist `server_restarted` for any open recent usage sessions (covers Duplex 1 calls too)
+      if (isDbConnected()) {
+        persistTasks.push(
+          (async () => {
+            try {
+              const pool = getPool();
+              const activeUsage = await pool.query<{
+                user_id: string;
+                persona_id: string;
+                mode: string;
+                started_at: Date | string;
+                duration_seconds: number;
+              }>(
+                `SELECT user_id, persona_id, mode, started_at, duration_seconds
+                 FROM usage_sessions
+                 WHERE ended_at IS NULL
+                   AND COALESCE(last_seen_at, started_at) >= NOW() - INTERVAL '${SLEEP_STALE_USAGE_SESSION_SECONDS} seconds'`
+              );
+              const nowIso = new Date().toISOString();
+              for (const row of activeUsage.rows) {
+                if (!row.persona_id || row.persona_id === 'unknown') continue;
+                const startedMs = new Date(row.started_at).getTime();
+                const durationSec = Number.isFinite(startedMs)
+                  ? Math.max(
+                      Math.max(0, Number(row.duration_seconds) || 0),
+                      Math.floor((Date.now() - startedMs) / 1000)
+                    )
+                  : Math.max(0, Number(row.duration_seconds) || 0);
+                await persistPersonaCallEnd(pool, {
+                  userId: row.user_id,
+                  personaId: row.persona_id,
+                  record: {
+                    reason: 'server_restarted',
+                    detail: 'Server restarted / redeployed',
+                    endedAt: nowIso,
+                    ...(Number.isFinite(startedMs)
+                      ? { startedAt: new Date(startedMs).toISOString() }
+                      : {}),
+                    durationSec,
+                    mode: row.mode === 'duplex' ? 'duplex' : 'live',
+                  },
+                  code: 1012,
+                  source: 'server_shutdown',
+                });
+              }
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              console.warn('[Vesper] Shutdown call-end backfill failed:', msg);
+            }
+          })()
+        );
+      }
+
+      // Bound shutdown persistence to 4s so Docker SIGTERM grace window is always respected
+      await Promise.race([
+        Promise.allSettled(persistTasks),
+        new Promise((resolve) => setTimeout(resolve, 4000)),
+      ]);
+
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        setTimeout(resolve, 1000);
+      });
+      await closeDatabase();
+      process.exit(0);
+    })();
+  };
+
+  process.on('SIGTERM', () => handleGracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => handleGracefulShutdown('SIGINT'));
 }
 
 void startServer();

@@ -60,7 +60,8 @@ export type SessionContextEventKind =
   | 'seamless_resume'
   | 'fallback_reseed'
   | 'manual_reconnect'
-  | 'mid_call_arc_checkpoint';
+  | 'mid_call_arc_checkpoint'
+  | 'call_ended';
 
 export interface SessionContextEvent {
   id: string;

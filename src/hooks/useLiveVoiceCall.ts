@@ -32,6 +32,8 @@ import {
   createCallHeartbeatTracker,
 } from '../utils/callHeartbeat';
 import type { CallHeartbeatTracker } from '../utils/callHeartbeat';
+import { classifyLiveFatalEndReason } from '../utils/callEndReason';
+import type { CallEndReason } from '../utils/callEndReason';
 import {
   classifyMicHealthEvent,
   OS_MUTE_DEBOUNCE_MS,
@@ -199,7 +201,19 @@ interface ServerWsMessage {
   thoughtsTokenCount?: number | null;
   queries?: string[];
   message?: string;
+  endReason?: CallEndReason;
   fatal?: boolean;
+}
+
+export interface CallEndedClientEvent {
+  personaId: string;
+  mode: 'live' | 'duplex';
+  reason: CallEndReason;
+  detail?: string | null;
+  code?: number | null;
+  startedAt?: string | null;
+  endedAtMs: number;
+  durationSec: number;
 }
 
 interface WakeLockSentinelLike {
@@ -253,6 +267,7 @@ export interface UseLiveVoiceCallParams {
   onVisionFrameSent?: (personaId: string, frame: VisionFrameCaptureInput) => void;
   onContextCompressed?: (event: LiveContextCompressedEvent) => void;
   onSessionConnected?: (event: LiveSessionConnectedEvent) => void;
+  onCallEnded?: (event: CallEndedClientEvent) => void;
   onNotice?: (notice: CallNotice) => void;
 }
 
@@ -422,6 +437,7 @@ export function useLiveVoiceCall({
   onVisionFrameSent,
   onContextCompressed,
   onSessionConnected,
+  onCallEnded,
   onNotice,
 }: UseLiveVoiceCallParams): UseLiveVoiceCallResult {
   const [status, setStatus] = useState<CallStatus>('idle');
@@ -541,6 +557,11 @@ export function useLiveVoiceCall({
 
   const onSessionConnectedRef = useRef(onSessionConnected);
   onSessionConnectedRef.current = onSessionConnected;
+
+  const onCallEndedRef = useRef(onCallEnded);
+  onCallEndedRef.current = onCallEnded;
+
+  const callAttemptStartedAtIsoRef = useRef<string | null>(null);
 
   const liveContextStateRef = useRef<LiveContextTrackingState>(liveContextState);
   liveContextStateRef.current = liveContextState;
@@ -1389,11 +1410,17 @@ export function useLiveVoiceCall({
   }, []);
 
   const teardownCall = useCallback(
-    (notifyServer: boolean, playEndChime = false, recordEndedDivider = true) => {
+    (
+      notifyServer: boolean,
+      playEndChime = false,
+      recordEndedDivider = true,
+      endMeta?: { reason: CallEndReason; detail?: string | null; code?: number | null } | null
+    ) => {
       const wasActive = callActiveRef.current;
       const wasConnected = hasPlayedJoinChimeRef.current || connectedAtMsRef.current !== null;
       const endedPersonaId = callPersonaIdRef.current;
       const connectedAtMs = connectedAtMsRef.current;
+      const callStartedAtIso = callAttemptStartedAtIsoRef.current;
       const heartbeat = callHeartbeatRef.current;
       userEndedRef.current = true;
       callActiveRef.current = false;
@@ -1401,6 +1428,7 @@ export function useLiveVoiceCall({
       wsReconnectAttemptsRef.current = 0;
       hasPlayedJoinChimeRef.current = false;
       connectedAtMsRef.current = null;
+      callAttemptStartedAtIsoRef.current = null;
       callHeartbeatRef.current = null;
       cameoContinuityPromiseRef.current = null;
       sessionCameoContinuityRef.current = '';
@@ -1408,20 +1436,33 @@ export function useLiveVoiceCall({
       lastSentHasCameoContinuityRef.current = false;
       lastSentSeedLinesRef.current = [];
 
+      const now = Date.now();
+      const isHidden =
+        typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      const finalized = heartbeat?.finalize(now, isHidden) ?? null;
+      const elapsedSec = finalized
+        ? finalized.activeDurationSeconds
+        : connectedAtMs !== null
+          ? Math.max(0, Math.floor((now - connectedAtMs) / 1000))
+          : 0;
+      const dividerTs = finalized ? finalized.endedAtMs : now;
+
       if (recordEndedDivider && wasActive && wasConnected && endedPersonaId) {
-        const now = Date.now();
-        const isHidden =
-          typeof document !== 'undefined' && document.visibilityState === 'hidden';
-        const finalized = heartbeat?.finalize(now, isHidden) ?? null;
-        const elapsedSec = finalized
-          ? finalized.activeDurationSeconds
-          : connectedAtMs !== null
-            ? Math.max(0, Math.floor((now - connectedAtMs) / 1000))
-            : 0;
-        const dividerTs = finalized ? finalized.endedAtMs : now;
         onUpdateCaptionsRef.current(endedPersonaId, (prev) =>
           appendCallEndedDivider(prev, elapsedSec, dividerTs)
         );
+      }
+      if (wasActive && endedPersonaId && endMeta) {
+        onCallEndedRef.current?.({
+          personaId: endedPersonaId,
+          mode: 'live',
+          reason: endMeta.reason,
+          detail: endMeta.detail ?? null,
+          code: endMeta.code ?? null,
+          startedAt: callStartedAtIso,
+          endedAtMs: dividerTs,
+          durationSec: elapsedSec,
+        });
       }
       pendingGroundedRef.current = false;
       hasActiveUserTurnTranscriptRef.current = false;
@@ -1612,6 +1653,10 @@ export function useLiveVoiceCall({
         ws.send(
           JSON.stringify({
             type: 'start',
+            personaId: targetPersonaId,
+            ...(callAttemptStartedAtIsoRef.current
+              ? { startedAt: callAttemptStartedAtIsoRef.current }
+              : {}),
             customApiKey: customApiKeyRef.current,
             liveModel: selectedModel,
             voiceName: persona.voiceName,
@@ -2354,7 +2399,16 @@ export function useLiveVoiceCall({
               action: friendly.action,
             });
             if (msg.fatal) {
-              teardownCall(false, false);
+              const classified = classifyLiveFatalEndReason({
+                explicitEndReason: msg.endReason,
+                code: typeof msg.code === 'number' ? msg.code : null,
+                message: rawErr,
+              });
+              teardownCall(false, false, true, {
+                reason: classified.reason,
+                detail: classified.detail,
+                code: typeof msg.code === 'number' ? msg.code : null,
+              });
             }
             break;
           }
@@ -2370,10 +2424,29 @@ export function useLiveVoiceCall({
           return;
         }
         wsRef.current = null;
-        wsReconnectAttemptsRef.current += 1;
 
         const code = closeEvent?.code;
         const reason = closeEvent?.reason || '';
+
+        if (code === 1012) {
+          const restartMsg = 'Server restarted / redeployed. Reconnect when ready.';
+          setErrorMessage(restartMsg);
+          logActivityEvent('warning', 'Server restarted / redeployed (code 1012)', reason || undefined);
+          pushNotice({
+            title: 'Server restarted / redeployed',
+            detail: 'Your call ended because Vesper Voice restarted or updated.',
+            severity: 'warning',
+            action: 'reconnect',
+          });
+          teardownCall(false, false, true, {
+            reason: 'server_restarted',
+            detail: reason || 'Server restarted / redeployed',
+            code: 1012,
+          });
+          return;
+        }
+
+        wsReconnectAttemptsRef.current += 1;
 
         if (wsReconnectAttemptsRef.current > 8) {
           const msg = 'Connection dropped and could not be restored. Try starting the call again.';
@@ -2385,7 +2458,16 @@ export function useLiveVoiceCall({
             severity: 'error',
             action: 'reconnect',
           });
-          teardownCall(false, false);
+          teardownCall(false, false, true, {
+            reason: 'network_dropped',
+            detail:
+              typeof code === 'number'
+                ? reason
+                  ? `code ${code} · ${reason}`
+                  : `code ${code}`
+                : reason || 'Connection dropped',
+            code: typeof code === 'number' ? code : null,
+          });
           return;
         }
 
@@ -2548,6 +2630,7 @@ export function useLiveVoiceCall({
     lastServerPacketAtRef.current = null;
     hasPlayedJoinChimeRef.current = false;
     connectedAtMsRef.current = null;
+    callAttemptStartedAtIsoRef.current = new Date().toISOString();
     callHeartbeatRef.current = null;
     userEndedRef.current = false;
     callActiveRef.current = true;
@@ -2660,7 +2743,10 @@ export function useLiveVoiceCall({
         severity: 'error',
         action: friendly.action,
       });
-      teardownCall(false, false);
+      teardownCall(false, false, false, {
+        reason: 'error',
+        detail: friendly.title,
+      });
       return;
     }
 
@@ -2705,7 +2791,10 @@ export function useLiveVoiceCall({
           detail: `Paused while your device was asleep (~${gapMins}m). Active duration kept accurately.`,
           severity: 'warning',
         });
-        teardownCall(false, false, true);
+        teardownCall(false, false, true, {
+          reason: 'heartbeat_timeout',
+          detail: `Device asleep (~${gapMins}m)`,
+        });
       }
     };
 
@@ -2992,7 +3081,7 @@ export function useLiveVoiceCall({
   }, []);
 
   const endCall = useCallback(() => {
-    teardownCall(true, true);
+    teardownCall(true, true, true, { reason: 'user_ended' });
   }, [teardownCall]);
 
   const setMuted = useCallback(
@@ -3718,7 +3807,7 @@ export function useLiveVoiceCall({
 
   useEffect(() => {
     return () => {
-      teardownCall(true, false, false);
+      teardownCall(true, false, false, null);
     };
   }, [teardownCall]);
 

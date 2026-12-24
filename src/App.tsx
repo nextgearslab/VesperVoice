@@ -91,11 +91,19 @@ import { useDuplexVoiceCall } from './hooks/useDuplexVoiceCall';
 import type { DuplexSessionConnectedEvent } from './hooks/useDuplexVoiceCall';
 import { useLiveVoiceCall } from './hooks/useLiveVoiceCall';
 import type {
+  CallEndedClientEvent,
   CallNotice,
   CallStatus,
   LiveContextCompressedEvent,
   LiveSessionConnectedEvent,
 } from './hooks/useLiveVoiceCall';
+import {
+  getCallEndReasonLabel,
+  isAbnormalCallEndReason,
+  mergeCallEndRecord,
+  shouldGuardBeforeUnload,
+} from './utils/callEndReason';
+import type { CallEndReason, CallEndRecord } from './utils/callEndReason';
 import { useUsageSessionTracker } from './hooks/useUsageSessionTracker';
 import {
   buildBackupFilename,
@@ -346,12 +354,14 @@ import {
   logoutAccount,
   markLocalImportAcknowledged,
   pinDbMessage,
+  recordDbPersonaCallEnd,
   resetDbPersona,
   restoreDbPersonaMemorySnapshot,
   saveDbGlobalMemory,
   saveDbMessage,
   saveDbPersonaMemory,
   saveDbSettings,
+  sendPersonaCallEndBeacon,
   sendPersonaTextChat,
   unpinDbMessage,
   updateDbCustomTemplate,
@@ -423,6 +433,8 @@ function resolveBrowserTimeZone(): string {
   return resolveClientTimeZone() ?? 'UTC';
 }
 
+const EMPTY_SESSION_CONTEXT_EVENTS: readonly SessionContextEvent[] = [];
+
 export default function App() {
   const initialSettings = loadVoiceSettings();
   const [customApiKey, setCustomApiKey] = useState<string>(initialSettings.customApiKey);
@@ -476,7 +488,14 @@ export default function App() {
   const [contextPreviewAnchorEl, setContextPreviewAnchorEl] = useState<HTMLElement | null>(null);
   const [activeCallContextSnapshot, setActiveCallContextSnapshot] =
     useState<ActiveCallContextSnapshot | null>(null);
-  const [sessionContextEvents, setSessionContextEvents] = useState<SessionContextEvent[]>([]);
+  const [sessionContextEventsState, setSessionContextEventsState] = useState<{
+    personaId: string | null;
+    events: SessionContextEvent[];
+  }>({ personaId: null, events: [] });
+  const retainPostDropEventsForPersonaRef = useRef<string | null>(null);
+  const lastEndedCallByPersonaRef = useRef<
+    Map<string, { reason: CallEndReason; detail: string | null; endedAtMs: number }>
+  >(new Map());
   const [liveVoiceFxPreview, setLiveVoiceFxPreview] = useState<{
     personaId: string;
     fx: VoiceFxConfig;
@@ -686,9 +705,25 @@ export default function App() {
   const handleDuplexSessionConnectedStable = useCallback((event: DuplexSessionConnectedEvent) => {
     onDuplexSessionConnectedRef.current?.(event);
   }, []);
-  const pushSessionContextEvent = useCallback((event: Omit<SessionContextEvent, 'id'>) => {
-    setSessionContextEvents((prev) => appendSessionContextEvent(prev, event));
+  const onCallEndedHandlerRef = useRef<((event: CallEndedClientEvent) => void) | null>(null);
+  const handleCallEndedStable = useCallback((event: CallEndedClientEvent) => {
+    onCallEndedHandlerRef.current?.(event);
   }, []);
+  const pushSessionContextEvent = useCallback(
+    (event: Omit<SessionContextEvent, 'id'>, personaIdOverride?: string | null) => {
+      setSessionContextEventsState((prev) => {
+        const targetPersonaId =
+          personaIdOverride ?? callPersonaIdRef.current ?? prev.personaId ?? null;
+        if (!targetPersonaId) return prev;
+        const baseEvents = prev.personaId === targetPersonaId ? prev.events : [];
+        return {
+          personaId: targetPersonaId,
+          events: appendSessionContextEvent(baseEvents, event),
+        };
+      });
+    },
+    []
+  );
   const callStartSnapshotRef = useRef<{
     personaId: string;
     mode: PersonaMode;
@@ -1317,6 +1352,7 @@ export default function App() {
     onVisionFrameSent: handleVisionFrameSent,
     onContextCompressed: handleLiveContextCompressedStable,
     onSessionConnected: handleLiveSessionConnectedStable,
+    onCallEnded: handleCallEndedStable,
     onNotice: pushToast,
   });
 
@@ -1333,6 +1369,7 @@ export default function App() {
     onUpdatePersonaCaptions: handleUpdatePersonaCaptions,
     onVisionFrameSent: handleVisionFrameSent,
     onSessionConnected: handleDuplexSessionConnectedStable,
+    onCallEnded: handleCallEndedStable,
     onNotice: pushToast,
   });
 
@@ -1407,7 +1444,11 @@ export default function App() {
       setVoiceFxPopoverOpen(false);
       setLiveVoiceFxPreview(null);
       setActiveCallContextSnapshot(null);
-      setSessionContextEvents([]);
+      setSessionContextEventsState((prev) =>
+        prev.personaId && prev.personaId === retainPostDropEventsForPersonaRef.current
+          ? prev
+          : { personaId: null, events: [] }
+      );
       if (callPersonaId !== null) {
         callPersonaIdRef.current = null;
         setCallPersonaId(null);
@@ -1576,7 +1617,8 @@ export default function App() {
       const startHasLocalCameo =
         !isDbModeRef.current &&
         startSystemInstruction.includes('[RECENT CAMEO APPEARANCES IN OTHER CHATS');
-      setSessionContextEvents([]);
+      retainPostDropEventsForPersonaRef.current = null;
+      setSessionContextEventsState({ personaId: targetPersona.id, events: [] });
       setActiveCallContextSnapshot({
         personaId: targetPersona.id,
         engine: targetIsDuplex ? 'duplex' : 'live',
@@ -1675,6 +1717,125 @@ export default function App() {
     imagesSentSeq: callImagesSentSeq,
   });
 
+  const isCallUnloadGuarded = shouldGuardBeforeUnload({ isCallActive, status });
+
+  // Part 1 & 2: Mid-call tab-close / refresh guard (`beforeunload`) + `pagehide` beacon (`tab_closed`).
+  // Strictly active ONLY while a Live 1 or Duplex 1 call is connecting, connected, reconnecting, or rolling over.
+  // Requires zero password prompts (including on `is_locked = true` personas) and cleans up immediately when idle.
+  useEffect(() => {
+    if (!isCallUnloadGuarded) return;
+
+    let pageHideRecorded = false;
+
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+
+    const handlePageHide = () => {
+      if (pageHideRecorded) return;
+      pageHideRecorded = true;
+      const targetPersonaId = callPersonaIdRef.current ?? activeCallPersonaId;
+      if (!targetPersonaId) return;
+
+      const liveDurationSec = getCallDurationSeconds();
+      const startedMs = activeCallStartedAtMsRef.current;
+      const fallbackElapsed =
+        startedMs !== null ? Math.max(0, Math.floor((Date.now() - startedMs) / 1000)) : 0;
+      const durationSec = Math.max(
+        0,
+        liveDurationSec || lastActiveCallDurationSecRef.current || fallbackElapsed
+      );
+      const record: CallEndRecord = {
+        reason: 'tab_closed',
+        endedAt: new Date().toISOString(),
+        ...(startedMs !== null ? { startedAt: new Date(startedMs).toISOString() } : {}),
+        durationSec,
+        mode: activeCallEngine ?? 'live',
+      };
+
+      if (isDbModeRef.current) {
+        sendPersonaCallEndBeacon(targetPersonaId, record);
+      } else {
+        const currentStore = personaStoreRef.current;
+        const target = currentStore.personas.find((p) => p.id === targetPersonaId);
+        if (target) {
+          const merged = mergeCallEndRecord(target.lastCallEnd, record).record;
+          savePersonaStore(updatePersonaInStore(currentStore, targetPersonaId, { lastCallEnd: merged }));
+        }
+      }
+    };
+
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('pagehide', handlePageHide);
+    };
+  }, [activeCallEngine, activeCallPersonaId, isCallUnloadGuarded]);
+
+  onCallEndedHandlerRef.current = (event: CallEndedClientEvent) => {
+    const incomingRecord: CallEndRecord = {
+      reason: event.reason,
+      ...(event.detail ? { detail: event.detail } : {}),
+      endedAt: new Date(event.endedAtMs).toISOString(),
+      ...(event.startedAt
+        ? { startedAt: event.startedAt }
+        : activeCallStartedAtMsRef.current !== null
+          ? { startedAt: new Date(activeCallStartedAtMsRef.current).toISOString() }
+          : {}),
+      durationSec: Math.max(0, Math.floor(event.durationSec)),
+      mode: event.mode,
+    };
+
+    lastEndedCallByPersonaRef.current.set(event.personaId, {
+      reason: event.reason,
+      detail: event.detail ?? null,
+      endedAtMs: event.endedAtMs,
+    });
+
+    setPersonaStore((prev) => {
+      const target = prev.personas.find((p) => p.id === event.personaId);
+      if (!target) return prev;
+      const merged = mergeCallEndRecord(target.lastCallEnd, incomingRecord);
+      if (!merged.changed) return prev;
+      return updatePersonaInStore(prev, event.personaId, { lastCallEnd: merged.record });
+    });
+
+    if (isAbnormalCallEndReason(event.reason)) {
+      retainPostDropEventsForPersonaRef.current = event.personaId;
+      pushSessionContextEvent(
+        {
+          kind: 'call_ended',
+          atMs: event.endedAtMs,
+          label: `Call ended · ${getCallEndReasonLabel(event.reason)}`,
+          ...(event.detail ? { detail: event.detail } : {}),
+        },
+        event.personaId
+      );
+    } else if (retainPostDropEventsForPersonaRef.current === event.personaId) {
+      retainPostDropEventsForPersonaRef.current = null;
+    }
+
+    if (isDbModeRef.current) {
+      void recordDbPersonaCallEnd(event.personaId, incomingRecord, {
+        code: event.code ?? null,
+        source: 'client_api',
+      })
+        .then((res) => {
+          if (!res?.lastCallEnd) return;
+          setPersonaStore((prev) => {
+            const target = prev.personas.find((p) => p.id === event.personaId);
+            if (!target) return prev;
+            const merged = mergeCallEndRecord(target.lastCallEnd, res.lastCallEnd!);
+            if (!merged.changed) return prev;
+            return updatePersonaInStore(prev, event.personaId, { lastCallEnd: merged.record });
+          });
+        })
+        .catch(() => {});
+    }
+  };
+
   const runMemoryConsolidation = useCallback(
     async (
       personaId: string,
@@ -1685,6 +1846,8 @@ export default function App() {
         totalTurnCount?: number;
         startMessageId?: string | null;
         startedAt?: string | null;
+        endReason?: CallEndReason | null;
+        endDetail?: string | null;
         mode?: PersonaMode;
       }
     ): Promise<void> => {
@@ -1744,6 +1907,8 @@ export default function App() {
             : {}),
           ...(options.startMessageId ? { startMessageId: options.startMessageId } : {}),
           ...(options.startedAt ? { startedAt: options.startedAt } : {}),
+          ...(options.endReason ? { endReason: options.endReason } : {}),
+          ...(options.endDetail ? { endDetail: options.endDetail } : {}),
           skipCallSummary: options.trigger === 'checkpoint',
           trigger: options.trigger,
           customApiKey: customApiKey.trim() || undefined,
@@ -2576,6 +2741,9 @@ export default function App() {
           .slice(-MAX_CONSOLIDATION_TRANSCRIPT_LINES);
 
         if (newSpokenTurns.length >= 2) {
+          const lastEnded = lastEndedCallByPersonaRef.current.get(snapshot.personaId);
+          const matchingEndMeta =
+            lastEnded && lastEnded.endedAtMs >= snapshot.startedAtMs - 10_000 ? lastEnded : null;
           void runMemoryConsolidation(snapshot.personaId, {
             trigger: 'auto',
             transcriptOverride: newSpokenTurns,
@@ -2583,6 +2751,9 @@ export default function App() {
             totalTurnCount: callEntries.length,
             startMessageId,
             startedAt,
+            ...(matchingEndMeta
+              ? { endReason: matchingEndMeta.reason, endDetail: matchingEndMeta.detail }
+              : {}),
             mode: snapshot.mode,
           });
         }
@@ -4639,7 +4810,17 @@ export default function App() {
       setStagedRecallByPersona((prev) =>
         prev[personaId] ? { ...prev, [personaId]: null } : prev
       );
-      setPersonaStore((prev) => clearPersonaChatInStore(prev, personaId));
+      setPersonaStore((prev) =>
+        updatePersonaInStore(clearPersonaChatInStore(prev, personaId), personaId, {
+          lastCallEnd: null,
+        })
+      );
+      if (retainPostDropEventsForPersonaRef.current === personaId) {
+        retainPostDropEventsForPersonaRef.current = null;
+      }
+      setSessionContextEventsState((prev) =>
+        prev.personaId === personaId ? { personaId: null, events: [] } : prev
+      );
       clearSyncedFingerprintsForPersona(personaId);
       setPinnedMessagesByPersona((prev) => ({
         ...prev,
@@ -8639,7 +8820,11 @@ export default function App() {
         isInActiveCall={isViewingCallPersona}
         callEngine={isViewingCallPersona ? activeCallEngine : null}
         sessionSnapshot={activeSessionContextSnapshotForViewed}
-        sessionEvents={isViewingCallPersona ? sessionContextEvents : []}
+        sessionEvents={
+          sessionContextEventsState.personaId === activePersona.id
+            ? sessionContextEventsState.events
+            : EMPTY_SESSION_CONTEXT_EVENTS
+        }
         liveCompressionStats={
           isViewingCallPersona && !isDuplexMode ? liveCall.compressionStats : null
         }

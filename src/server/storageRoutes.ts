@@ -18,6 +18,13 @@ import {
   resolveSessionSecret,
   verifyPassword,
 } from './cryptoUtils.ts';
+import { persistPersonaCallEnd } from './callEndStore.ts';
+import {
+  normalizeCallEndReason,
+  sanitizeCallEndDetail,
+  sanitizeCallEndRecord,
+} from '../utils/callEndReason.ts';
+import type { CallEndReason, CallEndRecord } from '../utils/callEndReason.ts';
 import { fetchSafeLinkPreview } from './linkReader.ts';
 import {
   extractFirstHttpUrl,
@@ -253,6 +260,14 @@ export type TextClientResolver = (customApiKey?: string | null) => {
 
 export interface StorageRouterOptions {
   getTextClient?: TextClientResolver;
+  onCallEndRecorded?: (info: {
+    userId: string;
+    personaId: string;
+    reason: CallEndReason;
+    detail?: string | null;
+    endedAt: string;
+    startedAt?: string | null;
+  }) => void;
 }
 
 interface PersonaRow {
@@ -267,6 +282,7 @@ interface PersonaRow {
   is_locked: boolean;
   thinking_level: string | null;
   voice_fx: unknown | null;
+  last_call_end?: unknown | null;
   voice_name: string;
   mode: string;
   system_instruction: string;
@@ -302,6 +318,8 @@ interface CallSummaryRow {
   start_message_id?: string | null;
   started_at?: Date | string | null;
   start_message_exists?: boolean | null;
+  end_reason?: string | null;
+  end_detail?: string | null;
   created_at: Date | string;
 }
 
@@ -552,6 +570,7 @@ function sanitizePersonaInput(raw: unknown, fallbackIndex = 0) {
   const isLocked = obj.isLocked === true || obj.is_locked === true;
   const thinkingLevel = toNullablePersonaThinkingLevel(obj.thinkingLevel ?? obj.thinking_level);
   const voiceFx = toNullableVoiceFx(obj.voiceFx ?? obj.voice_fx);
+  const lastCallEnd = sanitizeCallEndRecord(obj.lastCallEnd ?? obj.last_call_end);
   const voiceName = isValidVoiceName(obj.voiceName) ? obj.voiceName : 'Aoede';
   const mode = obj.mode === 'duplex' ? 'duplex' : 'live';
   const systemInstruction =
@@ -577,6 +596,7 @@ function sanitizePersonaInput(raw: unknown, fallbackIndex = 0) {
     isLocked,
     thinkingLevel,
     voiceFx,
+    lastCallEnd,
     voiceName,
     mode,
     systemInstruction,
@@ -856,6 +876,11 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         : typeof row.start_message_exists === 'boolean'
           ? row.start_message_exists
           : true;
+    const endReason =
+      typeof row.end_reason === 'string' && row.end_reason.trim().length > 0
+        ? normalizeCallEndReason(row.end_reason)
+        : null;
+    const endDetail = sanitizeCallEndDetail(row.end_detail);
 
     return {
       id: row.id,
@@ -870,6 +895,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       startMessageId,
       startedAt,
       startMessageAvailable,
+      ...(endReason ? { endReason } : {}),
+      ...(endDetail ? { endDetail } : {}),
     };
   }
 
@@ -1061,8 +1088,11 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
     try {
       const pool = getPool();
+      // Reconcile any abandoned heartbeat sessions before reading personas so silent
+      // disconnects immediately surface `heartbeat_timeout` on reopen.
+      await reconcileStaleUsageSessions(pool, auth.userId).catch(() => {});
       const personasRes = await pool.query<PersonaRow>(
-        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, thinking_level, voice_fx, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
+        `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, thinking_level, voice_fx, last_call_end, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
          FROM personas
          WHERE user_id = $1
          ORDER BY pinned DESC, GREATEST(COALESCE(last_message_at, created_at), created_at) DESC, updated_at DESC, sort_order ASC, created_at ASC`,
@@ -1125,6 +1155,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         const isLocked = Boolean(p.is_locked);
         const thinkingLevel = toNullablePersonaThinkingLevel(p.thinking_level);
         const voiceFx = toNullableVoiceFx(p.voice_fx);
+        const lastCallEnd = sanitizeCallEndRecord(p.last_call_end);
         const captions = messagesByPersona.get(p.id) ?? [];
         const loadedCount = countNonDividerCaptions(captions);
         const totalMessageCount = Math.max(loadedCount, countByPersona.get(p.id) ?? 0);
@@ -1141,6 +1172,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           isLocked,
           ...(thinkingLevel ? { thinkingLevel } : {}),
           ...(voiceFx ? { voiceFx } : {}),
+          ...(lastCallEnd ? { lastCallEnd } : {}),
           voiceName: isValidVoiceName(p.voice_name) ? p.voice_name : 'Aoede',
           mode: p.mode === 'duplex' ? 'duplex' : 'live',
           systemInstruction: p.system_instruction,
@@ -1488,6 +1520,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
                cs.message_count,
                cs.start_message_id,
                cs.started_at,
+               cs.end_reason,
+               cs.end_detail,
                (m.id IS NOT NULL) AS start_message_exists,
                cs.created_at
              FROM call_summaries cs
@@ -1604,6 +1638,56 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
   router.put('/personas/:id', handleUpdatePersona);
   router.patch('/personas/:id', handleUpdatePersona);
+
+  // Lock-safe, cookie-authed endpoint for persisting why a call ended (supports fetch + navigator.sendBeacon)
+  router.post('/personas/:id/call-end', async (req: RequestWithAuth, res: Response) => {
+    const auth = requireAuthedDbUser(req, res);
+    if (!auth) return;
+
+    const personaId = String(req.params.id ?? '').trim().slice(0, 120);
+    if (!personaId) {
+      res.status(400).json({ error: 'Invalid persona ID.' });
+      return;
+    }
+
+    const body =
+      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const record = sanitizeCallEndRecord(body);
+    if (!record) {
+      res.status(400).json({ error: 'Invalid call-end payload.' });
+      return;
+    }
+
+    const rawCode = body.code;
+    const code =
+      typeof rawCode === 'number' && Number.isFinite(rawCode) ? Math.floor(rawCode) : null;
+    const source = body.source === 'beacon' ? 'pagehide_beacon' : 'client_api';
+
+    // Immediately notify in-memory active Live 1 WS tracking so a lingering socket cannot
+    // overwrite `tab_closed` / `user_ended` 60s later with `heartbeat_timeout`.
+    options.onCallEndRecorded?.({
+      userId: auth.userId,
+      personaId,
+      reason: record.reason,
+      detail: record.detail ?? null,
+      endedAt: record.endedAt,
+      startedAt: record.startedAt ?? null,
+    });
+
+    try {
+      const pool = getPool();
+      const result = await persistPersonaCallEnd(pool, {
+        userId: auth.userId,
+        personaId,
+        record,
+        code,
+        source,
+      });
+      res.json({ ok: true, persisted: result.persisted, lastCallEnd: result.record });
+    } catch {
+      res.status(500).json({ error: 'Failed to record call end reason.' });
+    }
+  });
 
   router.post('/personas/:id/clone', async (req: RequestWithAuth, res: Response) => {
     const auth = requireAuthedDbUser(req, res);
@@ -4301,7 +4385,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         personaId,
       ]);
       await client.query(
-        'UPDATE personas SET last_message_at = NULL WHERE user_id = $1 AND id = $2',
+        scope === 'full'
+          ? 'UPDATE personas SET last_message_at = NULL, last_call_end = NULL WHERE user_id = $1 AND id = $2'
+          : 'UPDATE personas SET last_message_at = NULL WHERE user_id = $1 AND id = $2',
         [auth.userId, personaId]
       );
 
@@ -4627,14 +4713,14 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const personasRes =
         scope === 'single'
           ? await pool.query<PersonaRow>(
-              `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, thinking_level, voice_fx, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
+              `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, thinking_level, voice_fx, last_call_end, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
                FROM personas
                WHERE user_id = $1 AND id = $2
                LIMIT 1`,
               [auth.userId, requestedPersonaId]
             )
           : await pool.query<PersonaRow>(
-              `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, thinking_level, voice_fx, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
+              `SELECT id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, thinking_level, voice_fx, last_call_end, voice_name, mode, system_instruction, sort_order, pinned, last_message_at, created_at, updated_at
                FROM personas
                WHERE user_id = $1
                ORDER BY pinned DESC, GREATEST(COALESCE(last_message_at, created_at), created_at) DESC, updated_at DESC, sort_order ASC, created_at ASC`,
@@ -4678,7 +4764,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             personaFilterParams
           ),
           pool.query<CallSummaryRow>(
-            `SELECT id, persona_id, mode, summary, duration_seconds, message_count, start_message_id, started_at, created_at
+            `SELECT id, persona_id, mode, summary, duration_seconds, message_count, start_message_id, started_at, end_reason, end_detail, created_at
              FROM call_summaries
              WHERE user_id = $1 ${personaFilterSql}
              ORDER BY created_at DESC`,
@@ -4806,6 +4892,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         const vibePrompt = normalizePersonaVibePrompt(p.vibe_prompt);
         const thinkingLevel = toNullablePersonaThinkingLevel(p.thinking_level);
         const voiceFx = toNullableVoiceFx(p.voice_fx);
+        const lastCallEnd = sanitizeCallEndRecord(p.last_call_end);
         const captions = captionsByPersona.get(p.id) ?? [];
         return {
           id: p.id,
@@ -4819,6 +4906,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           isLocked: Boolean(p.is_locked),
           ...(thinkingLevel ? { thinkingLevel } : {}),
           ...(voiceFx ? { voiceFx } : {}),
+          ...(lastCallEnd ? { lastCallEnd } : {}),
           voiceName: isValidVoiceName(p.voice_name) ? p.voice_name : ('Aoede' as const),
           mode: p.mode === 'duplex' ? ('duplex' as const) : ('live' as const),
           systemInstruction: p.system_instruction,
@@ -4924,8 +5012,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
         // created_at and existing is_locked are preserved on conflict (never overwritten by re-imports)
         const upsertRes = await client.query<{ created_at: Date | string }>(
-          `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, thinking_level, voice_fx, voice_name, mode, system_instruction, sort_order, pinned, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15, $16, $17, COALESCE($18::timestamptz, NOW()))
+          `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, thinking_level, voice_fx, last_call_end, voice_name, mode, system_instruction, sort_order, pinned, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13::jsonb, $14, $15, $16, $17, $18, COALESCE($19::timestamptz, NOW()))
            ON CONFLICT (user_id, id) DO UPDATE SET
              name = EXCLUDED.name,
              avatar_color = EXCLUDED.avatar_color,
@@ -4936,6 +5024,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              vibe_prompt = COALESCE(EXCLUDED.vibe_prompt, personas.vibe_prompt),
              thinking_level = COALESCE(EXCLUDED.thinking_level, personas.thinking_level),
              voice_fx = COALESCE(EXCLUDED.voice_fx, personas.voice_fx),
+             last_call_end = COALESCE(EXCLUDED.last_call_end, personas.last_call_end),
              voice_name = EXCLUDED.voice_name,
              mode = EXCLUDED.mode,
              system_instruction = EXCLUDED.system_instruction,
@@ -4956,6 +5045,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             cleanPersona.isLocked,
             cleanPersona.thinkingLevel,
             cleanPersona.voiceFx ? JSON.stringify(cleanPersona.voiceFx) : null,
+            cleanPersona.lastCallEnd ? JSON.stringify(cleanPersona.lastCallEnd) : null,
             cleanPersona.voiceName,
             cleanPersona.mode,
             cleanPersona.systemInstruction,
@@ -5098,9 +5188,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             const sumRes = await client.query(
               `INSERT INTO call_summaries (
                  id, user_id, persona_id, mode, summary,
-                 duration_seconds, message_count, start_message_id, started_at, created_at
+                 duration_seconds, message_count, start_message_id, started_at, end_reason, end_detail, created_at
                )
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::timestamptz, $10::timestamptz)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::timestamptz, $10, $11, $12::timestamptz)
                ON CONFLICT (id) DO NOTHING`,
               [
                 summaryUuid,
@@ -5112,6 +5202,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
                 cleanSum.messageCount,
                 cleanSum.startMessageId ?? null,
                 cleanSum.startedAt ?? null,
+                cleanSum.endReason ?? null,
+                cleanSum.endDetail ?? null,
                 cleanSum.createdAt,
               ]
             );
@@ -5356,6 +5448,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
              cs.message_count,
              cs.start_message_id,
              cs.started_at,
+             cs.end_reason,
+             cs.end_detail,
              (m.id IS NOT NULL) AS start_message_exists,
              cs.created_at
            FROM call_summaries cs
@@ -6369,6 +6463,11 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           ? body.startMessageId.trim().slice(0, 140)
           : null;
       const startedAtIso = sanitizeCreatedAtInput(body.startedAt);
+      const endReason: CallEndReason | null =
+        typeof body.endReason === 'string' && body.endReason.trim().length > 0
+          ? normalizeCallEndReason(body.endReason)
+          : null;
+      const endDetail = sanitizeCallEndDetail(body.endDetail);
       const mode: 'live' | 'duplex' = body.mode === 'duplex' ? 'duplex' : 'live';
       const clientCustomApiKey =
         typeof body.customApiKey === 'string' ? body.customApiKey.trim().slice(0, 256) : '';
@@ -6622,6 +6721,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
                 startMessageId,
                 startedAt: startedAtIso,
                 startMessageAvailable: Boolean(startMessageId),
+                ...(endReason ? { endReason } : {}),
+                ...(endDetail ? { endDetail } : {}),
               }
             : null;
 
@@ -6693,11 +6794,11 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
             const sumSaveRes = await pool.query<CallSummaryRow>(
               `INSERT INTO call_summaries (
                  id, user_id, persona_id, mode, summary, duration_seconds,
-                 message_count, start_message_id, started_at, created_at
+                 message_count, start_message_id, started_at, end_reason, end_detail, created_at
                )
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::timestamptz, NOW())
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::timestamptz, $10, $11, NOW())
                RETURNING id, persona_id, mode, summary, duration_seconds, message_count,
-                         start_message_id, started_at, created_at`,
+                         start_message_id, started_at, end_reason, end_detail, created_at`,
               [
                 savedSummary.id,
                 userId,
@@ -6708,6 +6809,8 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
                 summaryTurnCount,
                 startMessageId,
                 startedAtIso,
+                endReason,
+                endDetail,
               ]
             );
             if (sumSaveRes.rows[0]) {

@@ -93,6 +93,7 @@ function getSessionEventDotClass(kind: SessionContextEventKind): string {
     case 'mid_call_refresh_deferred':
     case 'mid_call_refresh_skipped':
     case 'mid_call_refresh_cancelled':
+    case 'call_ended':
       return 'bg-[#F0B232]';
     case 'mid_call_refresh_queued':
     case 'fallback_reseed':
@@ -1331,8 +1332,8 @@ export function ContextPreviewPopover({
           </section>
         )}
 
-        {/* 7. Compact In-Call Session Context Event Log (in-call only, collapsed by default, newest-first) */}
-        {showingActiveSession && (
+        {/* 7. Compact In-Call (or retained post-drop) Session Context Event Log (collapsed by default, newest-first) */}
+        {(showingActiveSession || sessionEvents.length > 0) && (
           <section
             aria-label="Session context events"
             data-testid="context-preview-session-events"

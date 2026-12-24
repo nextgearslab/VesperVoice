@@ -12,6 +12,8 @@ import {
   resolveCaptionTimestamp,
 } from './captions.ts';
 import { sanitizeCameoSpeaker } from './cameoMentions.ts';
+import { sanitizeCallEndRecord } from './callEndReason.ts';
+import type { CallEndRecord } from './callEndReason.ts';
 import { sanitizeCaptionLinkPreview } from './linkPreview.ts';
 import { sanitizeRecalledMoment } from './momentRecall.ts';
 import { sanitizeTurnMetrics } from './turnMetrics.ts';
@@ -131,6 +133,7 @@ export interface Persona {
   mode: PersonaMode;
   thinkingLevel?: PersonaThinkingLevel | null;
   voiceFx?: VoiceFxConfig | null;
+  lastCallEnd?: CallEndRecord | null;
   systemInstruction: string;
   captions: CaptionEntry[];
   /** True Postgres count of non-divider messages for this persona (falls back to loaded count in local mode). */
@@ -313,6 +316,7 @@ function sanitizePersona(raw: unknown, index: number): Persona | null {
   const isLocked = candidate.isLocked === true;
   const thinkingLevel = toNullablePersonaThinkingLevel(candidate.thinkingLevel);
   const voiceFx = toNullableVoiceFx(candidate.voiceFx);
+  const lastCallEnd = sanitizeCallEndRecord(candidate.lastCallEnd);
 
   return {
     id,
@@ -328,6 +332,7 @@ function sanitizePersona(raw: unknown, index: number): Persona | null {
     mode: normalizePersonaMode(candidate.mode),
     ...(thinkingLevel ? { thinkingLevel } : {}),
     ...(voiceFx ? { voiceFx } : {}),
+    ...(lastCallEnd ? { lastCallEnd } : {}),
     systemInstruction,
     captions,
     resumptionHandle:
@@ -530,6 +535,12 @@ export function updatePersonaInStore(
             ? toNullableVoiceFx(persona.voiceFx)
             : toNullableVoiceFx(patch.voiceFx)
           : toNullableVoiceFx(persona.voiceFx);
+      const nextLastCallEnd =
+        'lastCallEnd' in patch
+          ? patch.lastCallEnd === undefined
+            ? sanitizeCallEndRecord(persona.lastCallEnd)
+            : sanitizeCallEndRecord(patch.lastCallEnd)
+          : sanitizeCallEndRecord(persona.lastCallEnd);
       const nextIsLocked =
         typeof patch.isLocked === 'boolean' ? patch.isLocked : Boolean(persona.isLocked);
 
@@ -636,6 +647,11 @@ export function updatePersonaInStore(
         updated.voiceFx = nextVoiceFx;
       } else {
         delete updated.voiceFx;
+      }
+      if (nextLastCallEnd) {
+        updated.lastCallEnd = nextLastCallEnd;
+      } else {
+        delete updated.lastCallEnd;
       }
       return updated;
     }),
