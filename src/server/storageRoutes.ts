@@ -3335,7 +3335,11 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       let globalMemoryContent = '';
       let aboutYouProfile = sanitizeAboutYouProfile(null);
       let personaMemoryContent = '';
-      let recentSummaries: Array<{ summary: string; createdAt?: string | null }> = [];
+      let recentSummaries: Array<{
+        summary: string;
+        startedAt?: string | null;
+        createdAt?: string | null;
+      }> = [];
       let historyItems: TextChatHistoryItem[] = [];
       let lastMessageAt: Date | number | string | null = null;
       let continuityBlocks: string[] = [];
@@ -3603,10 +3607,19 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         if (Array.isArray(memCtx.recentSummaries)) {
           recentSummaries = memCtx.recentSummaries
             .filter(
-              (s): s is { summary: string; createdAt?: string | null } =>
+              (s): s is Record<string, unknown> =>
                 Boolean(s && typeof s === 'object' && typeof (s as Record<string, unknown>).summary === 'string')
             )
-            .slice(0, DEFAULT_MAX_INJECTED_SUMMARIES);
+            .slice(0, DEFAULT_MAX_INJECTED_SUMMARIES)
+            .map((s) => ({
+              summary: String(s.summary),
+              ...(typeof s.startedAt === 'string' && s.startedAt.trim()
+                ? { startedAt: s.startedAt.trim() }
+                : {}),
+              ...(typeof s.createdAt === 'string' && s.createdAt.trim()
+                ? { createdAt: s.createdAt.trim() }
+                : {}),
+            }));
         }
         if (Array.isArray(body.history)) {
           historyItems = body.history as TextChatHistoryItem[];

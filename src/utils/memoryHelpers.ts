@@ -270,14 +270,20 @@ export function sanitizeTranscriptForConsolidation(
   return cleaned.slice(-Math.max(1, maxLines));
 }
 
-function formatSummaryDateTag(createdAt?: string | null): string {
-  if (!createdAt) return '';
-  const ms = Date.parse(createdAt);
+/**
+ * Formats an ISO timestamp into a local calendar `YYYY-MM-DD` tag for injected Call Recaps,
+ * respecting an explicit IANA `timeZone` when provided and falling back to local system time
+ * (never UTC slicing, which shifts evening local calls to the next day).
+ */
+export function formatSummaryDateTag(iso?: string | null, timeZone?: string): string {
+  if (!iso) return '';
+  const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return '';
-  const d = new Date(ms);
-  const yyyy = d.getUTCFullYear();
-  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
-  const dd = String(d.getUTCDate()).padStart(2, '0');
+  const safeTimeZone = isValidIanaTimeZone(timeZone) ? timeZone.trim() : undefined;
+  const { year, month, day } = getCalendarPartsInZone(new Date(ms), safeTimeZone);
+  const yyyy = String(year).padStart(4, '0');
+  const mm = String(month).padStart(2, '0');
+  const dd = String(day).padStart(2, '0');
   return `${yyyy}-${mm}-${dd}`;
 }
 
@@ -2571,6 +2577,7 @@ export function buildMemoryInjectionPreview(
             return {
               id: typeof item?.id === 'string' && item.id.trim() ? item.id.trim() : null,
               summary: sanitizeMemoryText(item?.summary, MAX_CALL_SUMMARY_CHARS).replace(/\n+/g, ' '),
+              startedAt: item?.startedAt ?? null,
               createdAt: item?.createdAt ?? null,
               ts: Number.isFinite(createdTs) ? createdTs : startedTs,
               dedupTs: Number.isFinite(createdTs) ? createdTs : startedTs,
@@ -2610,7 +2617,7 @@ export function buildMemoryInjectionPreview(
     summariesForPrompt.length > 0
       ? summariesForPrompt.map((item, idx) => {
           const newestIndex = hasTimestamps ? summariesForPrompt.length - 1 : 0;
-          const dateTag = formatSummaryDateTag(item.createdAt);
+          const dateTag = formatSummaryDateTag(item.startedAt ?? item.createdAt, input.timeZone);
           const newestTag = idx === newestIndex ? '(Most recent) ' : '';
           return dateTag ? `- ${newestTag}[${dateTag}] ${item.summary}` : `- ${newestTag}${item.summary}`;
         })

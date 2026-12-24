@@ -94,6 +94,7 @@ import type { PersonaMemorySnapshot } from '../utils/memoryHistory';
 import {
   deriveMidCallRefreshDisplay,
   formatLastWipeSummary,
+  formatLatestCoveredSummaryClock,
   formatShortClockTime,
 } from '../utils/callContextStatus';
 import type { LiveCompressionStats } from '../utils/callContextStatus';
@@ -1251,7 +1252,7 @@ export function MemoryDrawer({
         <div
           role="tablist"
           aria-label="Memory layers"
-          className="grid shrink-0 grid-cols-4 gap-1 border-b border-hairline bg-sidebar px-3 py-2 sm:px-4"
+          className="grid shrink-0 grid-cols-4 gap-1 border-b border-hairline bg-sidebar px-2.5 py-2 sm:px-3"
         >
           <button
             type="button"
@@ -1259,13 +1260,13 @@ export function MemoryDrawer({
             data-testid="memory-tab-persona"
             aria-selected={activeTab === 'persona'}
             onClick={() => setActiveTab('persona')}
-            className={`inline-flex min-w-0 items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] font-medium transition-colors sm:gap-1.5 sm:px-2.5 sm:text-xs ${
+            className={`inline-flex min-w-0 items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[11px] font-medium whitespace-nowrap transition-colors sm:px-1.5 sm:text-xs ${
               activeTab === 'persona'
                 ? 'bg-[#23263A] text-[#E0E4FF] shadow-sm'
                 : 'text-[#949BA4] hover:bg-elevated hover:text-[#F2F3F5]'
             }`}
           >
-            <User className="hidden h-3.5 w-3.5 shrink-0 sm:inline-block" aria-hidden="true" />
+            <User className="hidden h-3 w-3 shrink-0 sm:inline-block" aria-hidden="true" />
             <span className="truncate">Persona</span>
             {personaItems.length > 0 && (
               <span className="shrink-0 rounded-full bg-elevated-2 px-1 py-0.5 font-mono text-[9.5px] leading-none tabular-nums text-[#DBDEE1] sm:px-1.5 sm:text-[10px]">
@@ -1280,13 +1281,13 @@ export function MemoryDrawer({
             data-testid="memory-tab-global"
             aria-selected={activeTab === 'global'}
             onClick={() => setActiveTab('global')}
-            className={`inline-flex min-w-0 items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] font-medium transition-colors sm:gap-1.5 sm:px-2.5 sm:text-xs ${
+            className={`inline-flex min-w-0 items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[11px] font-medium whitespace-nowrap transition-colors sm:px-1.5 sm:text-xs ${
               activeTab === 'global'
                 ? 'bg-[#23263A] text-[#E0E4FF] shadow-sm'
                 : 'text-[#949BA4] hover:bg-elevated hover:text-[#F2F3F5]'
             }`}
           >
-            <Globe className="hidden h-3.5 w-3.5 shrink-0 sm:inline-block" aria-hidden="true" />
+            <Globe className="hidden h-3 w-3 shrink-0 sm:inline-block" aria-hidden="true" />
             <span className="truncate">Global</span>
             {globalItems.length > 0 && (
               <span className="shrink-0 rounded-full bg-elevated-2 px-1 py-0.5 font-mono text-[9.5px] leading-none tabular-nums text-[#DBDEE1] sm:px-1.5 sm:text-[10px]">
@@ -1301,13 +1302,13 @@ export function MemoryDrawer({
             data-testid="memory-tab-today"
             aria-selected={activeTab === 'today'}
             onClick={() => setActiveTab('today')}
-            className={`inline-flex min-w-0 items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] font-medium transition-colors sm:gap-1.5 sm:px-2.5 sm:text-xs ${
+            className={`inline-flex min-w-0 items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[11px] font-medium whitespace-nowrap transition-colors sm:px-1.5 sm:text-xs ${
               activeTab === 'today'
                 ? 'bg-[#23263A] text-[#E0E4FF] shadow-sm'
                 : 'text-[#949BA4] hover:bg-elevated hover:text-[#F2F3F5]'
             }`}
           >
-            <Sun className="hidden h-3.5 w-3.5 shrink-0 sm:inline-block" aria-hidden="true" />
+            <Sun className="hidden h-3 w-3 shrink-0 sm:inline-block" aria-hidden="true" />
             <span className="truncate">Today</span>
             {activeTodayArc.beats.length > 0 && (
               <span className="shrink-0 rounded-full bg-elevated-2 px-1 py-0.5 font-mono text-[9.5px] leading-none tabular-nums text-[#DBDEE1] sm:px-1.5 sm:text-[10px]">
@@ -1322,13 +1323,13 @@ export function MemoryDrawer({
             data-testid="memory-tab-recaps"
             aria-selected={activeTab === 'summaries'}
             onClick={() => setActiveTab('summaries')}
-            className={`inline-flex min-w-0 items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] font-medium transition-colors sm:gap-1.5 sm:px-2.5 sm:text-xs ${
+            className={`inline-flex min-w-0 items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[11px] font-medium whitespace-nowrap transition-colors sm:px-1.5 sm:text-xs ${
               activeTab === 'summaries'
                 ? 'bg-[#23263A] text-[#E0E4FF] shadow-sm'
                 : 'text-[#949BA4] hover:bg-elevated hover:text-[#F2F3F5]'
             }`}
           >
-            <Clock className="hidden h-3.5 w-3.5 shrink-0 sm:inline-block" aria-hidden="true" />
+            <Clock className="hidden h-3 w-3 shrink-0 sm:inline-block" aria-hidden="true" />
             <span className="truncate">Recaps</span>
             {summaries.length > 0 && (
               <span className="shrink-0 rounded-full bg-elevated-2 px-1 py-0.5 font-mono text-[9.5px] leading-none tabular-nums text-[#DBDEE1] sm:px-1.5 sm:text-[10px]">
@@ -3327,6 +3328,17 @@ export function MemoryDrawer({
               const arcCutoffClock = injectionPreview.todayArcWakingDayStartedAt
                 ? formatShortClockTime(Date.parse(injectionPreview.todayArcWakingDayStartedAt))
                 : '';
+              const latestCoveredClock = formatLatestCoveredSummaryClock(
+                summaryBuckets.coveredByTodayArc
+              );
+              const coveredSubtitle =
+                arcCutoffClock && latestCoveredClock && arcCutoffClock !== latestCoveredClock
+                  ? `since ${arcCutoffClock} · latest ${latestCoveredClock}`
+                  : latestCoveredClock
+                    ? `latest ${latestCoveredClock}`
+                    : arcCutoffClock
+                      ? `since ${arcCutoffClock}`
+                      : '';
               const coveredByArcTooltip = arcCutoffClock
                 ? `Today's Arc covers calls from ${arcCutoffClock} onward, so this recap isn't injected separately.`
                 : "Today's Arc covers today's calls, so this recap isn't injected separately.";
@@ -3634,10 +3646,19 @@ export function MemoryDrawer({
                                   aria-hidden="true"
                                 />
                               )}
-                              <span className="truncate">
-                                Covered by Today&apos;s Arc (
-                                {summaryBuckets.coveredByTodayArc.length})
-                                {arcCutoffClock ? ` · since ${arcCutoffClock}` : ''}
+                              <span className="min-w-0 flex-1">
+                                <span className="block truncate">
+                                  Covered by Today&apos;s Arc (
+                                  {summaryBuckets.coveredByTodayArc.length})
+                                </span>
+                                {coveredSubtitle && (
+                                  <span
+                                    data-testid="recaps-covered-by-arc-times"
+                                    className="mt-0.5 block font-mono text-[10px] font-normal leading-tight tabular-nums text-[#8B909A]"
+                                  >
+                                    {coveredSubtitle}
+                                  </span>
+                                )}
                               </span>
                             </button>
 

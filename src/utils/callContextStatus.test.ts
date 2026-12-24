@@ -6,8 +6,13 @@ import {
   deriveMidCallRefreshDisplay,
   diffMemoryInjectionPreviews,
   formatCompactWipeAge,
+  formatLatestCoveredSummaryClock,
   formatLastWipeSummary,
 } from './callContextStatus.ts';
+import {
+  buildMemoryInjectionPreview,
+  formatSummaryDateTag,
+} from './memoryHelpers.ts';
 import type { MemoryInjectionPreviewResult } from './memoryHelpers.ts';
 
 function makePreview(
@@ -292,4 +297,108 @@ test('computeAnchoredPopoverPosition opens below top-header trigger and clamps c
   assert.equal(bottom.placement, 'above');
   assert.ok(bottom.top < 820);
   assert.equal(bottom.left, 1200 - 368);
+});
+
+test('formatSummaryDateTag respects local IANA timezone across UTC midnight rollover', () => {
+  // Dec 23 7:02 PM EST = Dec 24 00:02 UTC; Dec 23 7:51 PM EST = Dec 24 00:51 UTC
+  const dec23Evening1 = '2026-12-24T00:02:00.000Z';
+  const dec23Evening2 = '2026-12-24T00:51:00.000Z';
+
+  assert.equal(formatSummaryDateTag(dec23Evening1, 'America/New_York'), '2026-12-23');
+  assert.equal(formatSummaryDateTag(dec23Evening2, 'America/New_York'), '2026-12-23');
+  assert.equal(formatSummaryDateTag(dec23Evening1, 'UTC'), '2026-12-24');
+  assert.equal(formatSummaryDateTag(dec23Evening1, 'Asia/Tokyo'), '2026-12-24');
+
+  // Dec 23 2:00 PM EST = Dec 23 19:00 UTC = Dec 24 04:00 JST
+  const dec23AfternoonUtc = '2026-12-23T19:00:00.000Z';
+  assert.equal(formatSummaryDateTag(dec23AfternoonUtc, 'America/New_York'), '2026-12-23');
+  assert.equal(formatSummaryDateTag(dec23AfternoonUtc, 'Asia/Tokyo'), '2026-12-24');
+
+  // Empty or invalid timestamps safely return ''
+  assert.equal(formatSummaryDateTag(null, 'America/New_York'), '');
+  assert.equal(formatSummaryDateTag('not-a-date', 'America/New_York'), '');
+});
+
+test('buildMemoryInjectionPreview stamps Call Recaps using local date and prefers startedAt over createdAt', () => {
+  const preview = buildMemoryInjectionPreview({
+    now: '2026-12-24T11:50:00.000Z', // Dec 24 6:50 AM EST
+    timeZone: 'America/New_York',
+    memoryEnabled: true,
+    useGlobalMemory: false,
+    injectRecaps: true,
+    todayArcEnabled: false,
+    recentSummaries: [
+      {
+        id: 'call-1',
+        summary: 'Evening call 1 at 7:02 PM EST.',
+        startedAt: '2026-12-24T00:02:00.000Z', // Dec 23 7:02 PM EST
+        createdAt: '2026-12-24T00:25:00.000Z', // Dec 23 7:25 PM EST
+      },
+      {
+        id: 'call-2',
+        summary: 'Cross-midnight call started 11:50 PM EST.',
+        startedAt: '2026-12-24T04:50:00.000Z', // Dec 23 11:50 PM EST
+        createdAt: '2026-12-24T05:15:00.000Z', // Dec 24 12:15 AM EST
+      },
+      {
+        id: 'call-3',
+        summary: 'Legacy recap without startedAt at 7:51 PM EST.',
+        startedAt: null,
+        createdAt: '2026-12-24T00:51:00.000Z', // Dec 23 7:51 PM EST
+      },
+    ],
+  });
+
+  assert.equal(preview.recapLines.length, 3);
+  assert.ok(preview.recapLines.some((line) => line.includes('[2026-12-23] Evening call 1')));
+  assert.ok(
+    preview.recapLines.some((line) => line.includes('[2026-12-23] Legacy recap without startedAt'))
+  );
+  assert.ok(
+    preview.recapLines.some((line) =>
+      line.includes('(Most recent) [2026-12-23] Cross-midnight call started 11:50 PM EST.')
+    )
+  );
+  assert.ok(!preview.recapLines.some((line) => line.includes('[2026-12-24]')));
+});
+
+test('formatLatestCoveredSummaryClock finds latest call time regardless of array order', () => {
+  assert.equal(formatLatestCoveredSummaryClock([], 'America/New_York'), '');
+  assert.equal(formatLatestCoveredSummaryClock(null, 'America/New_York'), '');
+
+  // Unordered FilteredCallSummaryItem-shaped entries
+  const latestWrapped = formatLatestCoveredSummaryClock(
+    [
+      {
+        summary: {
+          startedAt: '2026-12-23T20:07:00.000Z', // 3:07 PM EST
+          createdAt: '2026-12-23T20:45:00.000Z',
+        },
+      },
+      {
+        summary: {
+          startedAt: '2026-12-24T00:51:00.000Z', // 7:51 PM EST (latest)
+          createdAt: '2026-12-24T02:36:00.000Z',
+        },
+      },
+      {
+        summary: {
+          startedAt: null,
+          createdAt: '2026-12-24T00:02:00.000Z', // 7:02 PM EST (fallback to createdAt)
+        },
+      },
+    ],
+    'America/New_York'
+  );
+  assert.equal(latestWrapped, '7:51 PM');
+
+  // Direct CallSummaryEntry-shaped entries
+  const latestDirect = formatLatestCoveredSummaryClock(
+    [
+      { startedAt: '2026-12-24T00:02:00.000Z', createdAt: '2026-12-24T00:20:00.000Z' },
+      { startedAt: null, createdAt: '2026-12-24T00:51:00.000Z' },
+    ],
+    'America/New_York'
+  );
+  assert.equal(latestDirect, '7:51 PM');
 });

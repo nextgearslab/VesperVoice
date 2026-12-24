@@ -172,6 +172,42 @@ export function formatShortClockTime(atMs: number | null | undefined, timeZone?:
   }
 }
 
+export interface CoveredSummaryTimestampLike {
+  startedAt?: string | null;
+  createdAt?: string | null;
+}
+
+/**
+ * Returns the formatted local short clock time (e.g. "7:51 PM") of the latest call recap
+ * covered by Today's Arc (preferring `startedAt ?? createdAt` to match the Call Journal card),
+ * scanning all items so it is order-independent.
+ */
+export function formatLatestCoveredSummaryClock(
+  entries:
+    | ReadonlyArray<CoveredSummaryTimestampLike | { summary: CoveredSummaryTimestampLike }>
+    | null
+    | undefined,
+  timeZone?: string
+): string {
+  if (!Array.isArray(entries) || entries.length === 0) return '';
+  let latestMs: number | null = null;
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const item =
+      'summary' in entry && entry.summary && typeof entry.summary === 'object'
+        ? entry.summary
+        : (entry as CoveredSummaryTimestampLike);
+    const iso = item.startedAt ?? item.createdAt;
+    if (!iso) continue;
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) continue;
+    if (latestMs === null || ms > latestMs) {
+      latestMs = ms;
+    }
+  }
+  return latestMs !== null ? formatShortClockTime(latestMs, timeZone) : '';
+}
+
 /**
  * Formats elapsed time since the last compression wipe or session reset into compact
  * single-token forms: "<1m", "4m", "1h", "1h 5m".
