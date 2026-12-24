@@ -71,11 +71,13 @@ import { createEmptyLiveCompressionStats } from '../utils/callContextStatus';
 import type { LiveCompressionStats } from '../utils/callContextStatus';
 import {
   captureSingleScreenFrame,
+  hasVisionCropChanged,
   loadLiveVisionCadence,
   sanitizeLiveVisionCadence,
   saveLiveVisionCadence,
   ScreenWatchController,
 } from '../utils/imageFrame';
+import { detectHasMultipleVideoInputs } from '../utils/visionCamera';
 import type {
   CameraFacingMode,
   LiveVisionCadenceSec,
@@ -288,6 +290,7 @@ export interface UseLiveVoiceCallResult {
   watchStream: MediaStream | null;
   watchTrackLabel: string;
   cameraFacingMode: CameraFacingMode;
+  hasMultipleCameras: boolean;
   lastSentFrame: TransmittedVisionFrame | null;
   skippedVisionFrames: number;
   inputAnalyser: AnalyserNode | null;
@@ -465,6 +468,7 @@ export function useLiveVoiceCall({
   const [watchStream, setWatchStream] = useState<MediaStream | null>(null);
   const [watchTrackLabel, setWatchTrackLabel] = useState('');
   const [cameraFacingMode, setCameraFacingMode] = useState<CameraFacingMode>('user');
+  const [hasMultipleCameras, setHasMultipleCameras] = useState(false);
   const [lastSentFrame, setLastSentFrame] = useState<TransmittedVisionFrame | null>(null);
   const [skippedVisionFrames, setSkippedVisionFrames] = useState(0);
   const [inputAnalyser, setInputAnalyser] = useState<AnalyserNode | null>(null);
@@ -1303,17 +1307,38 @@ export function useLiveVoiceCall({
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, [requestWakeLock]);
 
+  const refreshCameraAvailability = useCallback(async () => {
+    const multi = await detectHasMultipleVideoInputs();
+    setHasMultipleCameras(multi);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const syncDevices = () => {
+      void detectHasMultipleVideoInputs().then((multi) => {
+        if (active) {
+          setHasMultipleCameras(multi);
+        }
+      });
+    };
+    syncDevices();
+    const mediaDevices = typeof navigator !== 'undefined' ? navigator.mediaDevices : null;
+    if (mediaDevices && typeof mediaDevices.addEventListener === 'function') {
+      mediaDevices.addEventListener('devicechange', syncDevices);
+      return () => {
+        active = false;
+        mediaDevices.removeEventListener('devicechange', syncDevices);
+      };
+    }
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const setVisionCropRect = useCallback(
     (next: NormalizedCropRect | null) => {
       const prev = visionCropRectRef.current;
-      const changed =
-        prev === null
-          ? next !== null
-          : next === null ||
-            prev.x !== next.x ||
-            prev.y !== next.y ||
-            prev.w !== next.w ||
-            prev.h !== next.h;
+      const changed = hasVisionCropChanged(prev, next);
       visionCropRectRef.current = next;
       setVisionCropRectState(next);
       if (changed) {
@@ -3638,6 +3663,7 @@ export function useLiveVoiceCall({
         if (isCamera) {
           cameraFacingModeRef.current = controller.getFacingMode();
           setCameraFacingMode(controller.getFacingMode());
+          void refreshCameraAvailability();
         }
       } catch (err) {
         clearWatchUiState();
@@ -3670,7 +3696,7 @@ export function useLiveVoiceCall({
         }
       }
     },
-    [clearWatchUiState, logActivityEvent, pushNotice, resetWatchCountdown, sendImageFrame]
+    [clearWatchUiState, logActivityEvent, pushNotice, refreshCameraAvailability, resetWatchCountdown, sendImageFrame]
   );
 
   const toggleWatchScreen = useCallback(async (): Promise<void> => {
@@ -3764,6 +3790,7 @@ export function useLiveVoiceCall({
       setCameraFacingMode(nextFacing);
       setWatchStream(controller.getStream());
       setWatchTrackLabel(controller.getTrackLabel());
+      void refreshCameraAvailability();
       logActivityEvent(
         'vision',
         nextFacing === 'environment' ? 'Switched to rear camera' : 'Switched to front camera'
@@ -3786,7 +3813,7 @@ export function useLiveVoiceCall({
         visionTransitionSourceRef.current = null;
       }
     }
-  }, [clearWatchUiState, logActivityEvent, pushNotice]);
+  }, [clearWatchUiState, logActivityEvent, pushNotice, refreshCameraAvailability]);
 
   const clearError = useCallback(() => {
     setErrorMessage(null);
@@ -3857,6 +3884,7 @@ export function useLiveVoiceCall({
     watchStream,
     watchTrackLabel,
     cameraFacingMode,
+    hasMultipleCameras,
     lastSentFrame,
     skippedVisionFrames,
     inputAnalyser,

@@ -614,6 +614,29 @@ export function translateCropRect(
 }
 
 /**
+ * Builds a stable string fingerprint for an optional crop rect so deduplication logic
+ * can immediately detect any applied, adjusted, or reset crop region.
+ */
+export function getVisionCropFingerprint(cropRect?: NormalizedCropRect | null): string {
+  if (!cropRect) return 'full';
+  const w = clamp01(cropRect.w);
+  const h = clamp01(cropRect.h);
+  const x = Math.max(0, Math.min(1 - w, clamp01(cropRect.x)));
+  const y = Math.max(0, Math.min(1 - h, clamp01(cropRect.y)));
+  return `${x.toFixed(4)},${y.toFixed(4)},${w.toFixed(4)},${h.toFixed(4)}`;
+}
+
+/**
+ * Returns true whenever a crop rect was applied, adjusted, or reset compared to `prev`.
+ */
+export function hasVisionCropChanged(
+  prev: NormalizedCropRect | null | undefined,
+  next: NormalizedCropRect | null | undefined
+): boolean {
+  return getVisionCropFingerprint(prev) !== getVisionCropFingerprint(next);
+}
+
+/**
  * Converts an optional normalized crop rect (0..1) into integer source pixels
  * strictly clamped within `videoW × videoH`.
  */
@@ -887,6 +910,7 @@ export class ScreenWatchController {
   private diffCanvas: HTMLCanvasElement | null = null;
   private diffCtx: CanvasRenderingContext2D | null = null;
   private lastSentLuma: Uint8Array | null = null;
+  private lastSentCropFingerprint: string | null = null;
   private consecutiveSkips = 0;
   private totalSkipped = 0;
   private forceNextFrameFlag = false;
@@ -942,6 +966,7 @@ export class ScreenWatchController {
   forceNextFrame(): void {
     const reset = resetVisionDedupState();
     this.lastSentLuma = reset.prevLuma;
+    this.lastSentCropFingerprint = null;
     this.consecutiveSkips = reset.consecutiveSkips;
     this.forceNextFrameFlag = reset.forceNextFrame;
   }
@@ -1078,6 +1103,7 @@ export class ScreenWatchController {
         initialCrop
       );
       this.lastSentLuma = initialLuma;
+      this.lastSentCropFingerprint = getVisionCropFingerprint(initialCrop);
       this.consecutiveSkips = 0;
       this.forceNextFrameFlag = false;
       runtime.onFrame(firstFrame, emitAsFirstFrame, emitAsFirstFrame ? 'initial' : 'forced');
@@ -1105,6 +1131,15 @@ export class ScreenWatchController {
       }
       try {
         const cropRect = this.activeOptions?.getCropRect?.() ?? runtime.getCropRect?.() ?? null;
+        const nextCropFingerprint = getVisionCropFingerprint(cropRect);
+        const cropChangedSinceLastSend =
+          this.lastSentCropFingerprint !== null &&
+          nextCropFingerprint !== this.lastSentCropFingerprint;
+        if (cropChangedSinceLastSend) {
+          this.lastSentLuma = null;
+          this.consecutiveSkips = 0;
+          this.forceNextFrameFlag = true;
+        }
         const nextLuma = this.sampleVideoLuma(this.video, cropRect);
         if (nextLuma) {
           const activeIntervalMs = this.activeOptions?.intervalMs ?? runtime.intervalMs;
@@ -1142,6 +1177,7 @@ export class ScreenWatchController {
             cropRect
           );
           this.lastSentLuma = nextLuma;
+          this.lastSentCropFingerprint = nextCropFingerprint;
           this.consecutiveSkips = 0;
           this.forceNextFrameFlag = false;
           runtime.onFrame(frame, false, decision.reason);
@@ -1155,6 +1191,7 @@ export class ScreenWatchController {
           runtime.quality,
           cropRect
         );
+        this.lastSentCropFingerprint = nextCropFingerprint;
         this.consecutiveSkips = 0;
         this.forceNextFrameFlag = false;
         runtime.onFrame(frame, false, this.lastSentLuma ? 'forced' : 'initial');
@@ -1310,6 +1347,7 @@ export class ScreenWatchController {
     this.activeOptions = null;
     this.activeTickFn = null;
     this.lastSentLuma = null;
+    this.lastSentCropFingerprint = null;
     this.consecutiveSkips = 0;
     this.totalSkipped = 0;
     this.forceNextFrameFlag = false;

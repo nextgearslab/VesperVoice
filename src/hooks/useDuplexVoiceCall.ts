@@ -57,6 +57,7 @@ import {
   captureSingleScreenFrame,
   ScreenWatchController,
 } from '../utils/imageFrame';
+import { detectHasMultipleVideoInputs } from '../utils/visionCamera';
 import type {
   CameraFacingMode,
   TransmittedVisionFrame,
@@ -125,6 +126,7 @@ export interface UseDuplexVoiceCallResult {
   watchStream: MediaStream | null;
   watchTrackLabel: string;
   cameraFacingMode: CameraFacingMode;
+  hasMultipleCameras: boolean;
   lastSentFrame: TransmittedVisionFrame | null;
   skippedVisionFrames: number;
   inputAnalyser: AnalyserNode | null;
@@ -200,6 +202,7 @@ export function useDuplexVoiceCall({
   const [watchStream, setWatchStream] = useState<MediaStream | null>(null);
   const [watchTrackLabel, setWatchTrackLabel] = useState('');
   const [cameraFacingMode, setCameraFacingMode] = useState<CameraFacingMode>('user');
+  const [hasMultipleCameras, setHasMultipleCameras] = useState(false);
   const [lastSentFrame, setLastSentFrame] = useState<TransmittedVisionFrame | null>(null);
   const [skippedVisionFrames, setSkippedVisionFrames] = useState(0);
   const [inputAnalyser, setInputAnalyser] = useState<AnalyserNode | null>(null);
@@ -1511,6 +1514,34 @@ export function useDuplexVoiceCall({
     }
   }, [logActivityEvent, pushNotice, sendImageFrame]);
 
+  const refreshCameraAvailability = useCallback(async () => {
+    const multi = await detectHasMultipleVideoInputs();
+    setHasMultipleCameras(multi);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const syncDevices = () => {
+      void detectHasMultipleVideoInputs().then((multi) => {
+        if (active) {
+          setHasMultipleCameras(multi);
+        }
+      });
+    };
+    syncDevices();
+    const mediaDevices = typeof navigator !== 'undefined' ? navigator.mediaDevices : null;
+    if (mediaDevices && typeof mediaDevices.addEventListener === 'function') {
+      mediaDevices.addEventListener('devicechange', syncDevices);
+      return () => {
+        active = false;
+        mediaDevices.removeEventListener('devicechange', syncDevices);
+      };
+    }
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const startVisionWatch = useCallback(
     async (source: VisionWatchSource, facingMode: CameraFacingMode = cameraFacingModeRef.current): Promise<void> => {
       if (!callActiveRef.current || statusRef.current !== 'connected') {
@@ -1597,6 +1628,7 @@ export function useDuplexVoiceCall({
         if (isCamera) {
           cameraFacingModeRef.current = controller.getFacingMode();
           setCameraFacingMode(controller.getFacingMode());
+          void refreshCameraAvailability();
         }
       } catch (err) {
         clearWatchUiState();
@@ -1637,7 +1669,7 @@ export function useDuplexVoiceCall({
         }
       }
     },
-    [clearWatchUiState, logActivityEvent, pushNotice, sendImageFrame]
+    [clearWatchUiState, logActivityEvent, pushNotice, refreshCameraAvailability, sendImageFrame]
   );
 
   const toggleWatchScreen = useCallback(async (): Promise<void> => {
@@ -1733,6 +1765,7 @@ export function useDuplexVoiceCall({
       setCameraFacingMode(nextFacing);
       setWatchStream(controller.getStream());
       setWatchTrackLabel(controller.getTrackLabel());
+      void refreshCameraAvailability();
       logActivityEvent(
         'vision',
         nextFacing === 'environment' ? 'Switched to rear camera' : 'Switched to front camera'
@@ -1755,7 +1788,7 @@ export function useDuplexVoiceCall({
         visionTransitionSourceRef.current = null;
       }
     }
-  }, [clearWatchUiState, logActivityEvent, pushNotice]);
+  }, [clearWatchUiState, logActivityEvent, pushNotice, refreshCameraAvailability]);
 
   const clearError = useCallback(() => {
     setErrorMessage(null);
@@ -1783,6 +1816,7 @@ export function useDuplexVoiceCall({
     watchStream,
     watchTrackLabel,
     cameraFacingMode,
+    hasMultipleCameras,
     lastSentFrame,
     skippedVisionFrames,
     inputAnalyser,

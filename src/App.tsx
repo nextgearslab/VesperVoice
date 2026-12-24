@@ -20,7 +20,6 @@ import {
   RefreshCw,
   Settings,
   SlidersHorizontal,
-  SwitchCamera,
   Video,
   VideoOff,
   Volume2,
@@ -1485,6 +1484,9 @@ export default function App() {
   const watchStream = isDuplexMode ? duplexCall.watchStream : liveCall.watchStream;
   const watchTrackLabel = isDuplexMode ? duplexCall.watchTrackLabel : liveCall.watchTrackLabel;
   const cameraFacingMode = isDuplexMode ? duplexCall.cameraFacingMode : liveCall.cameraFacingMode;
+  const hasMultipleCameras = isDuplexMode
+    ? duplexCall.hasMultipleCameras
+    : liveCall.hasMultipleCameras;
   const lastSentFrame = isDuplexMode ? duplexCall.lastSentFrame : liveCall.lastSentFrame;
   const skippedVisionFrames = isDuplexMode
     ? duplexCall.skippedVisionFrames
@@ -8290,6 +8292,7 @@ export default function App() {
                   watchStream={watchStream}
                   watchTrackLabel={watchTrackLabel}
                   cameraFacingMode={cameraFacingMode}
+                  hasMultipleCameras={hasMultipleCameras}
                   highThinkingWarning={
                     !isDuplexMode && liveCall.activeThinkingLevel === 'high'
                   }
@@ -8694,7 +8697,9 @@ export default function App() {
                   aria-label={isWatchingCamera ? 'Stop camera share' : 'Share camera'}
                   title={
                     isWatchingCamera
-                      ? `Sharing ${cameraFacingMode === 'environment' ? 'rear' : 'front'} camera — click to stop`
+                      ? hasMultipleCameras
+                        ? `Sharing ${cameraFacingMode === 'environment' ? 'rear' : 'front'} camera — click to stop`
+                        : 'Sharing camera — click to stop'
                       : isDuplexMode
                         ? 'Share camera at 1 FPS (768px JPEG)'
                         : 'Share camera at 0.125 FPS (1 frame every 8s)'
@@ -8718,18 +8723,6 @@ export default function App() {
                     </>
                   )}
                 </button>
-
-                {isWatchingCamera && (
-                  <button
-                    type="button"
-                    onClick={() => void flipWatchCamera()}
-                    aria-label="Flip front and rear camera"
-                    title={`Flip camera (currently ${cameraFacingMode === 'environment' ? 'rear' : 'front'})`}
-                    className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-hairline bg-elevated text-[#DBDEE1] transition-colors duration-150 hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] shrink-0"
-                  >
-                    <SwitchCamera className="h-4 w-4" aria-hidden="true" />
-                  </button>
-                )}
 
                 {/* Manual Reconnect */}
                 <button
