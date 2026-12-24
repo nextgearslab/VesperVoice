@@ -639,6 +639,12 @@ test('injectedSummaryIds matches exact recaps in composed prompt when Today Arc 
     todayArc,
   });
   assert.deepEqual(withArc.injectedSummaryIds, ['sum_839am', 'sum_1000am']);
+  assert.deepEqual(withArc.excludedByTodayArcSummaryIds, ['sum_144pm']);
+  assert.equal(withArc.todayArcWakingDayStartedAt, todayArc.wakingDayStartedAt);
+  assert.equal(
+    withArc.injectedSummaryIds.some((id) => withArc.excludedByTodayArcSummaryIds.includes(id)),
+    false
+  );
   assert.equal(withArc.recapCount, 2);
   assert.equal(withArc.recapLines.length, withArc.injectedSummaryIds.length);
   assert.ok(!withArc.memoryBlock.includes('Afternoon call: reviewed sidebar spacing'));
@@ -668,6 +674,8 @@ test('injectedSummaryIds matches exact recaps in composed prompt when Today Arc 
     },
   });
   assert.deepEqual(withoutArc.injectedSummaryIds, ['sum_839am', 'sum_1000am', 'sum_144pm']);
+  assert.deepEqual(withoutArc.excludedByTodayArcSummaryIds, []);
+  assert.equal(withoutArc.todayArcWakingDayStartedAt, null);
   assert.equal(withoutArc.recapCount, 3);
   assert.equal(withoutArc.recapLines.length, withoutArc.injectedSummaryIds.length);
   assert.ok(withoutArc.memoryBlock.includes('Afternoon call: reviewed sidebar spacing'));
@@ -675,13 +683,23 @@ test('injectedSummaryIds matches exact recaps in composed prompt when Today Arc 
   assert.ok(withoutArc.memoryBlock.includes('Early morning call: mapped out priorities'));
   assert.ok(!withoutArc.memoryBlock.includes('Yesterday call: talked about sci-fi movies'));
 
-  // 3) Recaps off or Memory off -> empty injectedSummaryIds
+  // 3) Recaps off, Today's Arc off, or Memory off -> truthful empty IDs
   const recapsOff = buildMemoryInjectionPreview({
     ...baseInput,
     todayArc,
     injectRecaps: false,
   });
   assert.deepEqual(recapsOff.injectedSummaryIds, []);
+  assert.deepEqual(recapsOff.excludedByTodayArcSummaryIds, []);
+
+  const arcDisabled = buildMemoryInjectionPreview({
+    ...baseInput,
+    todayArc,
+    todayArcEnabled: false,
+  });
+  assert.deepEqual(arcDisabled.injectedSummaryIds, ['sum_839am', 'sum_1000am', 'sum_144pm']);
+  assert.deepEqual(arcDisabled.excludedByTodayArcSummaryIds, []);
+  assert.equal(arcDisabled.todayArcWakingDayStartedAt, null);
 
   const memoryOff = buildMemoryInjectionPreview({
     ...baseInput,
@@ -689,4 +707,6 @@ test('injectedSummaryIds matches exact recaps in composed prompt when Today Arc 
     memoryEnabled: false,
   });
   assert.deepEqual(memoryOff.injectedSummaryIds, []);
+  assert.deepEqual(memoryOff.excludedByTodayArcSummaryIds, []);
+  assert.equal(memoryOff.todayArcWakingDayStartedAt, null);
 });

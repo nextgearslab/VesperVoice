@@ -2472,6 +2472,8 @@ export interface MemoryInjectionPreviewResult {
   recapLines: string[];
   recapCount: number;
   injectedSummaryIds: string[];
+  excludedByTodayArcSummaryIds: string[];
+  todayArcWakingDayStartedAt: string | null;
   memoryBlock: string;
   personaWords: number;
   globalWords: number;
@@ -2503,6 +2505,8 @@ export function buildMemoryInjectionPreview(
       recapLines: [],
       recapCount: 0,
       injectedSummaryIds: [],
+      excludedByTodayArcSummaryIds: [],
+      todayArcWakingDayStartedAt: null,
       memoryBlock: '',
       personaWords: 0,
       globalWords: 0,
@@ -2557,6 +2561,7 @@ export function buildMemoryInjectionPreview(
   // turn is never duplicated alongside Today's Arc) and cap remaining prior-day recaps to 2.
   const effectiveMaxSummaries = hasActiveTodayArc ? Math.min(maxSummaries, 2) : maxSummaries;
 
+  const excludedByTodayArcSummaryIds: string[] = [];
   const validSummaries =
     shouldInjectRecaps && Array.isArray(input.recentSummaries)
       ? input.recentSummaries
@@ -2579,6 +2584,9 @@ export function buildMemoryInjectionPreview(
               Number.isFinite(item.dedupTs) &&
               item.dedupTs >= wakingDayStartMs
             ) {
+              if (item.id) {
+                excludedByTodayArcSummaryIds.push(item.id);
+              }
               return false;
             }
             return true;
@@ -2621,6 +2629,8 @@ export function buildMemoryInjectionPreview(
       recapLines: [],
       recapCount: 0,
       injectedSummaryIds: [],
+      excludedByTodayArcSummaryIds: [],
+      todayArcWakingDayStartedAt: null,
       memoryBlock: '',
       personaWords: 0,
       globalWords: 0,
@@ -2674,6 +2684,8 @@ export function buildMemoryInjectionPreview(
     recapLines,
     recapCount: recapLines.length,
     injectedSummaryIds,
+    excludedByTodayArcSummaryIds,
+    todayArcWakingDayStartedAt: hasActiveTodayArc ? activeTodayArc.wakingDayStartedAt : null,
     memoryBlock,
     personaWords,
     globalWords,

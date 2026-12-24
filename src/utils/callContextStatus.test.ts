@@ -38,6 +38,8 @@ function makePreview(
     recapLines,
     recapCount: recapLines.length,
     injectedSummaryIds: [],
+    excludedByTodayArcSummaryIds: [],
+    todayArcWakingDayStartedAt: null,
     memoryBlock,
     personaWords: 4,
     globalWords: 4,
