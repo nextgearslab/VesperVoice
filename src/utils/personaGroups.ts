@@ -18,14 +18,16 @@ export interface SidebarPersonaSection<T extends Persona = Persona> {
   label: string;
   kind: 'pinned' | 'group' | 'ungrouped';
   personas: T[];
+  /** True when the active live voice call belongs to a persona inside this section. */
+  hasActiveCall: boolean;
 }
 
 export interface SidebarSectionsResult<T extends Persona = Persona> {
   /** True when at least one persona in the full list has a `groupName`. */
   hasAnyGroups: boolean;
-  /** The currently active voice-call persona (kept at top untouched when groups are active). */
-  activeCallPersona: T | null;
-  /** Grouped sections (populated when `hasAnyGroups` is true). */
+  /** Section key containing the active live call persona (null when idle or flat). */
+  activeCallSectionKey: string | null;
+  /** Grouped sections (populated when `hasAnyGroups` is true; active-call persona stays in its home section). */
   sections: SidebarPersonaSection<T>[];
   /** Flat sorted list (used cleanly when `hasAnyGroups` is false). */
   flatPersonas: T[];
@@ -118,8 +120,9 @@ export function saveCollapsedGroups(
 /**
  * Builds the sidebar presentation model:
  * - If no persona in `allPersonas` has a `groupName`, returns `hasAnyGroups: false` with a flat sorted list.
- * - Otherwise keeps the active call persona at top untouched, puts `Pinned` first,
- *   buckets named groups case-insensitively alphabetically, and puts `Ungrouped` last.
+ * - Otherwise puts `Pinned` first, buckets named groups case-insensitively alphabetically,
+ *   and puts `Ungrouped` last — NEVER hoisting the active-call persona out of its home folder.
+ *   Each section exposes `hasActiveCall` so collapsed folder headers can show a subtle indicator.
  */
 export function buildSidebarSections<T extends Persona>(
   filteredPersonas: readonly T[],
@@ -138,32 +141,22 @@ export function buildSidebarSections<T extends Persona>(
   if (!hasAnyGroups) {
     return {
       hasAnyGroups: false,
-      activeCallPersona: null,
+      activeCallSectionKey: null,
       sections: [],
       flatPersonas: sorted,
     };
   }
 
-  let activeCallPersona: T | null = null;
-  const remaining: T[] = [];
-
-  for (const persona of sorted) {
-    const isLive =
-      Boolean(options.isCallActive) &&
-      Boolean(options.callPersonaId) &&
-      persona.id === options.callPersonaId;
-    if (isLive && !activeCallPersona) {
-      activeCallPersona = persona;
-    } else {
-      remaining.push(persona);
-    }
-  }
+  const liveCallId =
+    Boolean(options.isCallActive) && Boolean(options.callPersonaId)
+      ? options.callPersonaId!
+      : null;
 
   const pinnedList: T[] = [];
   const ungroupedList: T[] = [];
   const groupBuckets = new Map<string, { key: string; label: string; personas: T[] }>();
 
-  for (const persona of remaining) {
+  for (const persona of sorted) {
     if (persona.pinned) {
       pinnedList.push(persona);
       continue;
@@ -191,8 +184,20 @@ export function buildSidebarSections<T extends Persona>(
   );
 
   const sections: SidebarPersonaSection<T>[] = [];
+  let activeCallSectionKey: string | null = null;
+
+  const pushSection = (section: Omit<SidebarPersonaSection<T>, 'hasActiveCall'>) => {
+    const hasActiveCall = Boolean(
+      liveCallId && section.personas.some((p) => p.id === liveCallId)
+    );
+    if (hasActiveCall && activeCallSectionKey === null) {
+      activeCallSectionKey = section.key;
+    }
+    sections.push({ ...section, hasActiveCall });
+  };
+
   if (pinnedList.length > 0) {
-    sections.push({
+    pushSection({
       key: PINNED_SECTION_KEY,
       label: 'Pinned',
       kind: 'pinned',
@@ -200,7 +205,7 @@ export function buildSidebarSections<T extends Persona>(
     });
   }
   for (const group of sortedGroups) {
-    sections.push({
+    pushSection({
       key: group.key,
       label: group.label,
       kind: 'group',
@@ -208,7 +213,7 @@ export function buildSidebarSections<T extends Persona>(
     });
   }
   if (ungroupedList.length > 0) {
-    sections.push({
+    pushSection({
       key: UNGROUPED_SECTION_KEY,
       label: 'Ungrouped',
       kind: 'ungrouped',
@@ -218,7 +223,7 @@ export function buildSidebarSections<T extends Persona>(
 
   return {
     hasAnyGroups: true,
-    activeCallPersona,
+    activeCallSectionKey,
     sections,
     flatPersonas: sorted,
   };

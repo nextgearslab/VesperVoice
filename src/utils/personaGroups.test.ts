@@ -109,14 +109,14 @@ test('buildSidebarSections keeps flat list when no persona has a groupName', () 
   });
   assert.equal(result.hasAnyGroups, false);
   assert.equal(result.sections.length, 0);
-  assert.equal(result.activeCallPersona, null);
+  assert.equal(result.activeCallSectionKey, null);
   assert.equal(result.flatPersonas.length, 2);
 });
 
-test('buildSidebarSections separates active call, Pinned, case-insensitive groups, and Ungrouped', () => {
+test('buildSidebarSections keeps active-call persona inside its home folder without shrinking folder counts', () => {
   const personas = [
     makePersona({ id: 'call', name: 'Devin Live', groupName: 'Serious', lastMessageAt: '2026-12-20T10:00:00Z' }),
-    makePersona({ id: 'pin1', name: 'Maya', pinned: true, groupName: 'Serious' }),
+    makePersona({ id: 'pin1', name: 'Maya', pinned: true, groupName: 'Serious', isLocked: true }),
     makePersona({ id: 's1', name: 'Coach', groupName: 'Serious' }),
     makePersona({ id: 's2', name: 'Analyst', groupName: 'serious' }),
     makePersona({ id: 't1', name: 'Tester', groupName: 'Tests' }),
@@ -130,20 +130,31 @@ test('buildSidebarSections separates active call, Pinned, case-insensitive group
   });
 
   assert.equal(result.hasAnyGroups, true);
-  assert.equal(result.activeCallPersona?.id, 'call');
+  assert.equal(result.activeCallSectionKey, 'serious');
   assert.deepEqual(
     result.sections.map((s) => ({
       key: s.key,
       kind: s.kind,
+      hasActiveCall: s.hasActiveCall,
       ids: s.personas.map((p) => p.id),
     })),
     [
-      { key: PINNED_SECTION_KEY, kind: 'pinned', ids: ['pin1'] },
-      { key: 'serious', kind: 'group', ids: ['s1', 's2'] },
-      { key: 'tests', kind: 'group', ids: ['t1'] },
-      { key: UNGROUPED_SECTION_KEY, kind: 'ungrouped', ids: ['u1'] },
+      { key: PINNED_SECTION_KEY, kind: 'pinned', hasActiveCall: false, ids: ['pin1'] },
+      { key: 'serious', kind: 'group', hasActiveCall: true, ids: ['call', 's1', 's2'] },
+      { key: 'tests', kind: 'group', hasActiveCall: false, ids: ['t1'] },
+      { key: UNGROUPED_SECTION_KEY, kind: 'ungrouped', hasActiveCall: false, ids: ['u1'] },
     ]
   );
+
+  // Also verify locked pinned persona stays inside Pinned with hasActiveCall: true
+  const pinnedCallResult = buildSidebarSections(personas, {
+    allPersonas: personas,
+    callPersonaId: 'pin1',
+    isCallActive: true,
+  });
+  assert.equal(pinnedCallResult.activeCallSectionKey, PINNED_SECTION_KEY);
+  assert.equal(pinnedCallResult.sections[0].hasActiveCall, true);
+  assert.deepEqual(pinnedCallResult.sections[0].personas.map((p) => p.id), ['pin1']);
 });
 
 test('filterPersonasByQuery matches name, groupName, sidebarNote, and voiceName', () => {

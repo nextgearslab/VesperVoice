@@ -9,6 +9,7 @@ import {
   getCallEndReasonLabel,
   getCallEndRecapBadgeLabel,
   isAbnormalCallEndReason,
+  matchTrailingCallEndedDivider,
   mergeCallEndRecord,
   normalizeCallEndReason,
   sanitizeCallEndDetail,
@@ -284,5 +285,113 @@ test('Live 1 and Duplex 1 end-reason classifiers map codes and categories accura
   assert.deepEqual(
     classifyDuplexSessionEndReason({ category: 'generic', code: 1006 }),
     { reason: 'network_dropped', detail: 'code 1006' }
+  );
+});
+
+test('matchTrailingCallEndedDivider matches trailing Call ended divider within 2m window', () => {
+  const endedIso = '2026-12-24T19:48:12.000Z';
+  const captions = [
+    { id: 'u1', speaker: 'user', kind: 'message', text: 'Okay.', createdAt: '2026-12-24T19:48:00.000Z' },
+    {
+      id: 'div-end',
+      speaker: 'system',
+      kind: 'divider',
+      text: 'Call ended · 1h 4m · 2:48 PM',
+      createdAt: '2026-12-24T19:48:10.000Z',
+    },
+  ];
+
+  const matched = matchTrailingCallEndedDivider(captions, {
+    reason: 'user_ended',
+    endedAt: endedIso,
+    durationSec: 3840,
+    mode: 'live',
+  });
+  assert.ok(matched);
+  assert.equal(matched.dividerId, 'div-end');
+  assert.equal(matched.reasonLabel, 'Ended by you');
+  assert.equal(matched.detailLabel, null);
+  assert.equal(matched.isAbnormal, false);
+
+  // Abnormal upstream_closed includes compact detail & abnormal flag
+  const abnormalMatch = matchTrailingCallEndedDivider(captions, {
+    reason: 'upstream_closed',
+    detail: 'code 1011 · Internal error',
+    endedAt: '2026-12-24T19:49:30.000Z', // 80s delta <= 2m window
+    durationSec: 3840,
+    mode: 'live',
+  });
+  assert.ok(abnormalMatch);
+  assert.equal(abnormalMatch.dividerId, 'div-end');
+  assert.equal(abnormalMatch.reasonLabel, 'Google upstream closed');
+  assert.equal(abnormalMatch.detailLabel, 'code 1011 · Internal error');
+  assert.equal(abnormalMatch.isAbnormal, true);
+});
+
+test('matchTrailingCallEndedDivider returns null when newer messages exist, divider is absent, or timestamp delta > 2m', () => {
+  const endedAt = '2026-12-24T19:48:12.000Z';
+  const callEnd: CallEndRecord = {
+    reason: 'tab_closed',
+    endedAt,
+    durationSec: 600,
+    mode: 'live',
+  };
+
+  // Empty chat (0-turn drop)
+  assert.equal(matchTrailingCallEndedDivider([], callEnd), null);
+
+  // Abrupt tab close where no Call ended divider was written
+  assert.equal(
+    matchTrailingCallEndedDivider(
+      [{ id: 'm1', speaker: 'model', kind: 'message', text: 'Hey', createdAt: endedAt }],
+      callEnd
+    ),
+    null
+  );
+
+  // Newer text DM arrived after the Call ended divider
+  assert.equal(
+    matchTrailingCallEndedDivider(
+      [
+        { id: 'div-end', speaker: 'system', kind: 'divider', text: 'Call ended · 10m · 2:48 PM', createdAt: endedAt },
+        { id: 'u2', speaker: 'user', kind: 'message', text: 'Sorry closed my tab', createdAt: '2026-12-24T19:49:00.000Z' },
+      ],
+      callEnd
+    ),
+    null
+  );
+
+  // Previous Call ended divider is older than 2 minutes from a later abrupt drop
+  assert.equal(
+    matchTrailingCallEndedDivider(
+      [
+        {
+          id: 'div-old',
+          speaker: 'system',
+          kind: 'divider',
+          text: 'Call ended · 10m · 2:40 PM',
+          createdAt: '2026-12-24T19:40:00.000Z',
+        },
+      ],
+      callEnd
+    ),
+    null
+  );
+
+  // Non-"Call ended" divider (e.g., Memory loaded) never matches
+  assert.equal(
+    matchTrailingCallEndedDivider(
+      [
+        {
+          id: 'div-mem',
+          speaker: 'system',
+          kind: 'divider',
+          text: 'Memory loaded from previous call',
+          createdAt: endedAt,
+        },
+      ],
+      callEnd
+    ),
+    null
   );
 });

@@ -974,21 +974,17 @@ export const PersonaSidebar = memo(function PersonaSidebar({
           sidebarModel.flatPersonas.map(renderPersonaRow)
         ) : (
           <div className="space-y-1.5">
-            {sidebarModel.activeCallPersona && (
-              <div className="space-y-0.5">
-                {renderPersonaRow(sidebarModel.activeCallPersona)}
-              </div>
-            )}
-
             {sidebarModel.sections.map((section) => {
               const isCollapsed = !isSearching && collapsedGroups.has(section.key);
               const isDropTarget =
                 section.kind !== 'pinned' && dropTargetKey === section.key;
               const isNamedGroup = section.kind === 'group';
+              const showCollapsedActiveCall = isCollapsed && section.hasActiveCall;
               return (
                 <div
                   key={section.key}
                   data-testid={`sidebar-section-${section.key}`}
+                  data-has-active-call={section.hasActiveCall ? 'true' : 'false'}
                   className="space-y-0.5"
                 >
                   <div
@@ -1029,7 +1025,9 @@ export const PersonaSidebar = memo(function PersonaSidebar({
                     className={`group/header flex items-center gap-0.5 rounded-md transition-all ${
                       isDropTarget
                         ? 'bg-[#5865F2]/20 ring-2 ring-[#5865F2]/80 ring-inset'
-                        : 'hover:bg-white/[0.04]'
+                        : showCollapsedActiveCall
+                          ? 'bg-[#15221B]/55 hover:bg-[#192A21]/80'
+                          : 'hover:bg-white/[0.04]'
                     }`}
                   >
                     <button
@@ -1040,7 +1038,9 @@ export const PersonaSidebar = memo(function PersonaSidebar({
                       className={`flex min-w-0 flex-1 items-center gap-1 rounded-md px-1.5 py-1 text-left text-[10px] font-semibold tracking-wider uppercase transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-1px] focus-visible:outline-[#5865F2] ${
                         isDropTarget
                           ? 'text-[#DCE1FF]'
-                          : 'text-[#7E8594] hover:text-[#DBDEE1]'
+                          : showCollapsedActiveCall
+                            ? 'text-[#C8EBD4] hover:text-white'
+                            : 'text-[#7E8594] hover:text-[#DBDEE1]'
                       }`}
                     >
                       {isCollapsed ? (
@@ -1052,6 +1052,22 @@ export const PersonaSidebar = memo(function PersonaSidebar({
                       <span className="ml-0.5 shrink-0 font-mono text-[10px] font-medium tabular-nums text-[#5D626E]">
                         {section.personas.length}
                       </span>
+                      {showCollapsedActiveCall && (
+                        <span
+                          data-testid={`sidebar-section-in-call-${section.key}`}
+                          title="Active voice call in this folder — click to expand"
+                          className="ml-auto inline-flex shrink-0 items-center gap-1 rounded-full border border-[#23A55A]/40 bg-[#23A55A]/15 px-1.5 py-0.5 text-[9px] font-semibold leading-none tracking-normal normal-case text-[#57F287] whitespace-nowrap"
+                        >
+                          <span
+                            aria-hidden="true"
+                            className="relative flex h-1.5 w-1.5 items-center justify-center"
+                          >
+                            <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#57F287] opacity-60" />
+                            <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-[#57F287]" />
+                          </span>
+                          <span>In Call</span>
+                        </span>
+                      )}
                     </button>
 
                     {isNamedGroup && (

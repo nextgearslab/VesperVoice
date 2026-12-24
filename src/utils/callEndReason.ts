@@ -553,6 +553,101 @@ export function formatCallEndFooter(
   };
 }
 
+/** Max timestamp delta between a trailing `Call ended` divider and `lastCallEnd.endedAt` to merge them. */
+export const TRAILING_CALL_ENDED_MATCH_WINDOW_MS = 2 * 60 * 1000;
+
+export interface TrailingCallEndedCaptionLike {
+  id: string;
+  speaker?: string;
+  kind?: string;
+  text?: string;
+  timestamp?: number;
+  createdAt?: string;
+}
+
+export interface TrailingCallEndedMatch {
+  dividerId: string;
+  reasonLabel: string;
+  detailLabel: string | null;
+  isAbnormal: boolean;
+  tooltip: string;
+}
+
+/**
+ * Checks whether the very last entry in `captions` is a `Call ended` divider corresponding to
+ * `lastCallEnd` (within `maxDiffMs`, default 2 minutes). When matched, the UI merges the
+ * end reason directly into that trailing divider and suppresses the separate `Last call ended`
+ * footer so there is zero duplication.
+ *
+ * Returns `null` if:
+ * - `lastCallEnd` is absent or `captions` is empty
+ * - newer messages arrived after the `Call ended` divider
+ * - the trailing entry is not a `Call ended` divider
+ * - timestamps differ by more than `maxDiffMs` (e.g., an abrupt later tab close / server restart
+ *   that never wrote a new `Call ended` divider)
+ */
+export function matchTrailingCallEndedDivider(
+  captions: readonly TrailingCallEndedCaptionLike[],
+  lastCallEnd: CallEndRecord | null | undefined,
+  options: { maxDiffMs?: number } = {}
+): TrailingCallEndedMatch | null {
+  if (!lastCallEnd || captions.length === 0) return null;
+
+  const last = captions[captions.length - 1];
+  if (!last) return null;
+
+  const isDivider = last.kind === 'divider' || last.speaker === 'system';
+  const text = typeof last.text === 'string' ? last.text.trim() : '';
+  if (!isDivider || !text.startsWith('Call ended')) {
+    return null;
+  }
+
+  const endedAtMs = Date.parse(lastCallEnd.endedAt);
+  const dividerMs =
+    typeof last.createdAt === 'string' && Number.isFinite(Date.parse(last.createdAt))
+      ? Date.parse(last.createdAt)
+      : typeof last.timestamp === 'number' && Number.isFinite(last.timestamp)
+        ? last.timestamp
+        : NaN;
+
+  if (!Number.isFinite(endedAtMs) || !Number.isFinite(dividerMs)) {
+    return null;
+  }
+
+  const maxDiffMs =
+    typeof options.maxDiffMs === 'number' &&
+    Number.isFinite(options.maxDiffMs) &&
+    options.maxDiffMs >= 0
+      ? options.maxDiffMs
+      : TRAILING_CALL_ENDED_MATCH_WINDOW_MS;
+
+  if (Math.abs(dividerMs - endedAtMs) > maxDiffMs) {
+    return null;
+  }
+
+  const reasonLabel = getCallEndReasonLabel(lastCallEnd.reason);
+  const cleanDetail = sanitizeCallEndDetail(lastCallEnd.detail);
+  const showDetailInline =
+    Boolean(cleanDetail) &&
+    (lastCallEnd.reason === 'upstream_closed' ||
+      lastCallEnd.reason === 'error' ||
+      lastCallEnd.reason === 'heartbeat_timeout');
+  const detailLabel =
+    showDetailInline && cleanDetail
+      ? cleanDetail.length > 56
+        ? `${cleanDetail.slice(0, 55).trimEnd()}…`
+        : cleanDetail
+      : null;
+
+  return {
+    dividerId: last.id,
+    reasonLabel,
+    detailLabel,
+    isAbnormal: isAbnormalCallEndReason(lastCallEnd.reason),
+    tooltip: cleanDetail ? `${reasonLabel} · ${cleanDetail}` : reasonLabel,
+  };
+}
+
 /**
  * Classifies a fatal Live 1 server error / close into an honest CallEndReason + concise detail.
  */

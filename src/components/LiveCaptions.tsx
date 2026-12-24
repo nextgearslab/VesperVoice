@@ -42,7 +42,7 @@ import type {
   ReactNode,
 } from 'react';
 import type { CallStatus } from '../hooks/useLiveVoiceCall';
-import { formatCallEndFooter } from '../utils/callEndReason';
+import { formatCallEndFooter, matchTrailingCallEndedDivider } from '../utils/callEndReason';
 import {
   cancelCaptionDeleteConfirm,
   computeDistanceFromBottom,
@@ -1175,6 +1175,26 @@ export const LiveCaptions = memo(function LiveCaptions({
     if (status !== 'idle' || !persona.lastCallEnd) return null;
     return formatCallEndFooter(persona.lastCallEnd, { timeZone: resolveClientTimeZone() });
   }, [persona.lastCallEnd, status]);
+
+  const matchedTrailingDivider = useMemo(() => {
+    if (
+      status !== 'idle' ||
+      isFiltering ||
+      showRemoteSearchResults ||
+      isViewingHistoricalJump ||
+      !persona.lastCallEnd
+    ) {
+      return null;
+    }
+    return matchTrailingCallEndedDivider(displayedCaptions, persona.lastCallEnd);
+  }, [
+    displayedCaptions,
+    isFiltering,
+    isViewingHistoricalJump,
+    persona.lastCallEnd,
+    showRemoteSearchResults,
+    status,
+  ]);
 
   const timelineItems = useMemo(
     () => groupCaptionsWithDayDividers(filteredCaptions),
@@ -3094,31 +3114,63 @@ export const LiveCaptions = memo(function LiveCaptions({
 
                 const dividerTimeLabel = formatCaptionTime(entryTs);
                 const dividerHasClockSuffix = entry.text.endsWith(dividerTimeLabel);
+                const mergedCallEnd =
+                  matchedTrailingDivider && matchedTrailingDivider.dividerId === entry.id
+                    ? matchedTrailingDivider
+                    : null;
 
                 return (
                   <div
                     key={entry.id}
                     role="separator"
-                    className="flex items-center gap-3 py-1 text-xs text-[#6D717A]"
+                    data-testid={mergedCallEnd ? 'call-ended-divider-merged' : undefined}
+                    title={mergedCallEnd?.tooltip}
+                    className="flex min-w-0 items-center gap-3 py-1 text-xs text-[#6D717A]"
                   >
-                    <span className="h-px flex-1 bg-white/[0.06]" aria-hidden="true" />
-                    <span className="shrink-0 whitespace-nowrap">
-                      {entry.text}
-                      {!dividerHasClockSuffix && (
+                    <span className="h-px min-w-4 flex-1 bg-white/[0.06]" aria-hidden="true" />
+                    <span
+                      className={
+                        mergedCallEnd
+                          ? 'flex max-w-full flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5 text-center leading-snug'
+                          : 'shrink-0 whitespace-nowrap'
+                      }
+                    >
+                      <span>
+                        {entry.text}
+                        {!dividerHasClockSuffix && (
+                          <>
+                            <span aria-hidden="true" className="mx-1.5">
+                              ·
+                            </span>
+                            <time
+                              dateTime={entry.createdAt ?? new Date(entryTs).toISOString()}
+                              className="font-mono tabular-nums"
+                            >
+                              {dividerTimeLabel}
+                            </time>
+                          </>
+                        )}
+                      </span>
+                      {mergedCallEnd && (
                         <>
-                          <span aria-hidden="true" className="mx-1.5">
+                          <span aria-hidden="true" className="text-white/20">
                             ·
                           </span>
-                          <time
-                            dateTime={entry.createdAt ?? new Date(entryTs).toISOString()}
-                            className="font-mono tabular-nums"
+                          <span
+                            className={
+                              mergedCallEnd.isAbnormal
+                                ? 'text-[#DFC48E]/90'
+                                : 'text-[#8B909A]'
+                            }
                           >
-                            {dividerTimeLabel}
-                          </time>
+                            {mergedCallEnd.detailLabel
+                              ? `${mergedCallEnd.reasonLabel} (${mergedCallEnd.detailLabel})`
+                              : mergedCallEnd.reasonLabel}
+                          </span>
                         </>
                       )}
                     </span>
-                    <span className="h-px flex-1 bg-white/[0.06]" aria-hidden="true" />
+                    <span className="h-px min-w-4 flex-1 bg-white/[0.06]" aria-hidden="true" />
                   </div>
                 );
               }
@@ -3869,6 +3921,7 @@ export const LiveCaptions = memo(function LiveCaptions({
               !isFiltering &&
               !showRemoteSearchResults &&
               !isViewingHistoricalJump &&
+              !matchedTrailingDivider &&
               lastCallEndFooter && (
                 <div
                   data-testid="last-call-end-footer"
