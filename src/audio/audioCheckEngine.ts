@@ -2,11 +2,14 @@ import { computeRmsLevel } from '../utils/audioCodec';
 import { formatMicError } from '../utils/audioDevices';
 import {
   buildMicAudioConstraints,
+  measureByteTimeDomainLevels,
+  measureFloatTimeDomainLevels,
   readMicTrackSettings,
   sanitizeMicProcessingSettings,
 } from '../utils/micAudioSettings';
 import type {
   ActiveMicCaptureSnapshot,
+  MicMeterSample,
   MicProcessingSettings,
 } from '../utils/micAudioSettings';
 import {
@@ -14,11 +17,25 @@ import {
   pickSupportedRecorderMimeType,
 } from '../utils/micTest';
 
+function readAnalyserSample(
+  analyser: AnalyserNode,
+  floatBuffer: Float32Array<ArrayBuffer>,
+  byteBuffer: Uint8Array<ArrayBuffer>
+): MicMeterSample {
+  if (typeof analyser.getFloatTimeDomainData === 'function') {
+    analyser.getFloatTimeDomainData(floatBuffer);
+    return measureFloatTimeDomainLevels(floatBuffer);
+  }
+  analyser.getByteTimeDomainData(byteBuffer);
+  return measureByteTimeDomainLevels(byteBuffer);
+}
+
 export interface MicTestStartOptions {
   deviceId?: string;
   micProcessing?: MicProcessingSettings;
   loopback: boolean;
   onLevel: (level: number) => void;
+  onMeter?: (sample: MicMeterSample) => void;
 }
 
 export interface MicRecordingStartOptions {
@@ -26,6 +43,7 @@ export interface MicRecordingStartOptions {
   micProcessing?: MicProcessingSettings;
   maxDurationMs?: number;
   onLevel: (level: number) => void;
+  onMeter?: (sample: MicMeterSample) => void;
   onElapsed: (elapsedMs: number) => void;
   onAutoStopped: (clip: { blob: Blob; mimeType: string; durationMs: number }) => void;
   onError: (message: string) => void;
@@ -123,7 +141,7 @@ export class AudioCheckEngine {
 
     const source = ctx.createMediaStreamSource(stream);
     const analyser = ctx.createAnalyser();
-    analyser.fftSize = 256;
+    analyser.fftSize = 1024;
     analyser.smoothingTimeConstant = 0.65;
 
     const loopbackGain = ctx.createGain();
@@ -140,11 +158,18 @@ export class AudioCheckEngine {
     this.loopbackGain = loopbackGain;
     this.onLevelCb = options.onLevel;
 
-    const buffer = new Float32Array(analyser.fftSize);
+    const floatBuffer = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
+    const byteBuffer = new Uint8Array(new ArrayBuffer(analyser.fftSize));
     const tick = () => {
       if (gen !== this.micGeneration || !this.micAnalyser || !this.onLevelCb) return;
-      this.micAnalyser.getFloatTimeDomainData(buffer);
-      this.onLevelCb(computeRmsLevel(buffer));
+      if (options.onMeter) {
+        const sample = readAnalyserSample(this.micAnalyser, floatBuffer, byteBuffer);
+        options.onMeter(sample);
+        this.onLevelCb(Math.max(0, Math.min(1, sample.rms * 4.5)));
+      } else {
+        this.micAnalyser.getFloatTimeDomainData(floatBuffer);
+        this.onLevelCb(computeRmsLevel(floatBuffer));
+      }
       this.meterRafId = window.requestAnimationFrame(tick);
     };
     this.meterRafId = window.requestAnimationFrame(tick);
@@ -389,7 +414,7 @@ export class AudioCheckEngine {
 
     const source = ctx.createMediaStreamSource(stream);
     const analyser = ctx.createAnalyser();
-    analyser.fftSize = 256;
+    analyser.fftSize = 1024;
     analyser.smoothingTimeConstant = 0.65;
     source.connect(analyser);
 
@@ -462,12 +487,19 @@ export class AudioCheckEngine {
       }
     };
 
-    // Start live RMS meter loop
-    const buffer = new Float32Array(analyser.fftSize);
+    // Start live RMS/peak meter loop
+    const floatBuffer = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
+    const byteBuffer = new Uint8Array(new ArrayBuffer(analyser.fftSize));
     const tick = () => {
       if (gen !== this.recGeneration || !this.recAnalyser || !this.recOnLevelCb) return;
-      this.recAnalyser.getFloatTimeDomainData(buffer);
-      this.recOnLevelCb(computeRmsLevel(buffer));
+      if (options.onMeter) {
+        const sample = readAnalyserSample(this.recAnalyser, floatBuffer, byteBuffer);
+        options.onMeter(sample);
+        this.recOnLevelCb(Math.max(0, Math.min(1, sample.rms * 4.5)));
+      } else {
+        this.recAnalyser.getFloatTimeDomainData(floatBuffer);
+        this.recOnLevelCb(computeRmsLevel(floatBuffer));
+      }
       this.recMeterRafId = window.requestAnimationFrame(tick);
     };
     this.recMeterRafId = window.requestAnimationFrame(tick);

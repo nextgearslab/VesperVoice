@@ -282,3 +282,151 @@ export function summarizeAppliedMicTrackSettings(
   }
   return parts.join(' · ');
 }
+
+export type MicMeterZone = 'idle' | 'good' | 'loud' | 'clip';
+
+export interface MicMeterSample {
+  /** Raw linear RMS amplitude in `[0, 1]`. */
+  rms: number;
+  /** Raw linear absolute peak amplitude in `[0, 1]`. */
+  peak: number;
+}
+
+export interface MicMeterReading {
+  /** Perceptual dBFS meter fill in `[0, 100]` (`-60 dBFS` -> `0%`, `0 dBFS` -> `100%`). */
+  percent: number;
+  /** RMS level in dBFS clamped to `[-60, 0]`. */
+  dbfs: number;
+  /** Peak level in dBFS clamped to `[-60, 0]`. */
+  peakDbfs: number;
+  /** Color zone matching DAW / voice loudness expectations. */
+  zone: MicMeterZone;
+}
+
+export const MIC_METER_FLOOR_DBFS = -60;
+export const MIC_METER_LOUD_PERCENT = 78;
+export const MIC_METER_CLIP_PERCENT = 92;
+export const MIC_METER_CLIP_PEAK_DBFS = -2;
+export const MIC_METER_ATTACK_FACTOR = 0.72;
+export const MIC_METER_DECAY_DB_PER_SEC = 42;
+
+export function linearAmplitudeToDbfs(
+  amplitude: number,
+  floorDbfs: number = MIC_METER_FLOOR_DBFS
+): number {
+  if (!Number.isFinite(amplitude) || amplitude <= 0) return floorDbfs;
+  const db = 20 * Math.log10(amplitude);
+  if (!Number.isFinite(db)) return floorDbfs;
+  return Math.max(floorDbfs, Math.min(0, db));
+}
+
+export function dbfsToMeterPercent(
+  dbfs: number,
+  floorDbfs: number = MIC_METER_FLOOR_DBFS
+): number {
+  if (!Number.isFinite(dbfs) || dbfs <= floorDbfs) return 0;
+  if (dbfs >= 0) return 100;
+  const span = Math.abs(floorDbfs);
+  if (span <= 0) return 0;
+  return Math.max(0, Math.min(100, Math.round(((dbfs - floorDbfs) / span) * 100)));
+}
+
+/**
+ * Converts raw linear RMS (and optional peak) amplitude into a perceptual dBFS meter
+ * reading clamped at `-60 dBFS` (`0%`) to `0 dBFS` (`100%`).
+ * - `-30 dBFS` ≈ `50%` (quiet speech)
+ * - `-20` to `-12 dBFS` ≈ `67%–80%` (normal clear speech)
+ * - `-6` to `-1 dBFS` ≈ `90%–98%` (hot / clipping)
+ */
+export function computeMicMeterReading(rms: number, peak?: number): MicMeterReading {
+  const safeRms = Number.isFinite(rms) && rms > 0 ? Math.min(1, rms) : 0;
+  const safePeak =
+    typeof peak === 'number' && Number.isFinite(peak) && peak > 0
+      ? Math.min(1, peak)
+      : safeRms;
+
+  const dbfs = linearAmplitudeToDbfs(safeRms);
+  const peakDbfs = linearAmplitudeToDbfs(Math.max(safeRms, safePeak));
+  const percent = dbfsToMeterPercent(dbfs);
+
+  let zone: MicMeterZone = 'idle';
+  if (percent >= MIC_METER_CLIP_PERCENT || peakDbfs >= MIC_METER_CLIP_PEAK_DBFS) {
+    zone = 'clip';
+  } else if (percent >= MIC_METER_LOUD_PERCENT) {
+    zone = 'loud';
+  } else if (percent > 0) {
+    zone = 'good';
+  }
+
+  return {
+    percent,
+    dbfs: Math.round(dbfs * 10) / 10,
+    peakDbfs: Math.round(peakDbfs * 10) / 10,
+    zone,
+  };
+}
+
+/** Computes raw linear RMS and peak amplitude from normalized float time-domain samples. */
+export function measureFloatTimeDomainLevels(samples: Float32Array): MicMeterSample {
+  if (samples.length === 0) return { rms: 0, peak: 0 };
+  let sumSq = 0;
+  let peak = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    const s = samples[i];
+    sumSq += s * s;
+    const abs = Math.abs(s);
+    if (abs > peak) peak = abs;
+  }
+  return {
+    rms: Math.min(1, Math.sqrt(sumSq / samples.length)),
+    peak: Math.min(1, peak),
+  };
+}
+
+/** Computes raw linear RMS and peak amplitude from unsigned byte time-domain samples. */
+export function measureByteTimeDomainLevels(samples: Uint8Array): MicMeterSample {
+  if (samples.length === 0) return { rms: 0, peak: 0 };
+  let sumSq = 0;
+  let peak = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    const s = (samples[i] - 128) / 128;
+    sumSq += s * s;
+    const abs = Math.abs(s);
+    if (abs > peak) peak = abs;
+  }
+  return {
+    rms: Math.min(1, Math.sqrt(sumSq / samples.length)),
+    peak: Math.min(1, peak),
+  };
+}
+
+/**
+ * Applies snappy attack and smooth DAW-style decay in dBFS space so the meter stays
+ * responsive on 60Hz desktop and 120Hz mobile displays alike.
+ */
+export function smoothMicMeterDbfs(
+  previousDbfs: number,
+  targetDbfs: number,
+  dtMs: number
+): number {
+  const prev = Number.isFinite(previousDbfs)
+    ? Math.max(MIC_METER_FLOOR_DBFS, Math.min(0, previousDbfs))
+    : MIC_METER_FLOOR_DBFS;
+  const target = Number.isFinite(targetDbfs)
+    ? Math.max(MIC_METER_FLOOR_DBFS, Math.min(0, targetDbfs))
+    : MIC_METER_FLOOR_DBFS;
+  if (target >= prev) {
+    return prev + (target - prev) * MIC_METER_ATTACK_FACTOR;
+  }
+  const safeDt = Number.isFinite(dtMs) && dtMs > 0 ? Math.min(100, dtMs) : 16.67;
+  const maxDropDb = (MIC_METER_DECAY_DB_PER_SEC * safeDt) / 1000;
+  return Math.max(target, prev - maxDropDb);
+}
+
+/** Compact calm readout for the meter row, e.g. `-14 dB` or `Silent`. */
+export function formatMicMeterDbfs(dbfs: number): string {
+  if (!Number.isFinite(dbfs) || dbfs <= MIC_METER_FLOOR_DBFS + 0.5) {
+    return 'Silent';
+  }
+  return `${Math.round(Math.min(0, dbfs))} dB`;
+}

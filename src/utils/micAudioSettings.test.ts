@@ -2,19 +2,27 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildMicAudioConstraints,
+  computeMicMeterReading,
+  dbfsToMeterPercent,
   DEFAULT_MIC_PROCESSING_SETTINGS,
   diffAppliedMicProcessing,
+  formatMicMeterDbfs,
   formatMicProcessingSummary,
   formatMicSampleRate,
   isDefaultMicProcessing,
   isRawMicProcessing,
+  linearAmplitudeToDbfs,
   loadMicProcessingSettings,
+  measureByteTimeDomainLevels,
+  measureFloatTimeDomainLevels,
+  MIC_METER_FLOOR_DBFS,
   MIC_PROCESSING_STORAGE_KEY,
   micProcessingEquals,
   RAW_MIC_PROCESSING_SETTINGS,
   readMicTrackSettings,
   sanitizeMicProcessingSettings,
   saveMicProcessingSettings,
+  smoothMicMeterDbfs,
   snapshotMicTrackSettings,
   summarizeAppliedMicTrackSettings,
 } from './micAudioSettings';
@@ -287,4 +295,82 @@ test('summarizeAppliedMicTrackSettings is honest about applied values and overri
     ['echoCancellation', 'noiseSuppression']
   );
   assert.deepEqual(diffAppliedMicProcessing(null, { echoCancellation: true }), []);
+});
+
+const dbToLin = (db: number) => Math.pow(10, db / 20);
+
+test('computeMicMeterReading maps silence, speech, loud, and clipping dBFS accurately', () => {
+  const silence = computeMicMeterReading(0, 0);
+  assert.equal(silence.percent, 0);
+  assert.equal(silence.dbfs, MIC_METER_FLOOR_DBFS);
+  assert.equal(silence.zone, 'idle');
+
+  const belowFloor = computeMicMeterReading(dbToLin(-80), dbToLin(-80));
+  assert.equal(belowFloor.percent, 0);
+  assert.equal(belowFloor.zone, 'idle');
+
+  const quiet = computeMicMeterReading(dbToLin(-30), dbToLin(-24));
+  assert.equal(quiet.percent, 50);
+  assert.equal(quiet.dbfs, -30);
+  assert.equal(quiet.zone, 'good');
+
+  const normal = computeMicMeterReading(dbToLin(-15), dbToLin(-8));
+  assert.equal(normal.percent, 75);
+  assert.equal(normal.dbfs, -15);
+  assert.equal(normal.zone, 'good');
+
+  const loud = computeMicMeterReading(dbToLin(-6), dbToLin(-4));
+  assert.equal(loud.percent, 90);
+  assert.equal(loud.dbfs, -6);
+  assert.equal(loud.zone, 'loud');
+
+  const hotRms = computeMicMeterReading(dbToLin(-1), dbToLin(-1));
+  assert.equal(hotRms.percent, 98);
+  assert.equal(hotRms.zone, 'clip');
+
+  const zero = computeMicMeterReading(1, 1);
+  assert.equal(zero.percent, 100);
+  assert.equal(zero.dbfs, 0);
+  assert.equal(zero.zone, 'clip');
+
+  // Hot peak >= -2 dBFS triggers clip zone even when RMS is in the normal speech range
+  const transientClip = computeMicMeterReading(dbToLin(-18), dbToLin(-1.5));
+  assert.equal(transientClip.percent, 70);
+  assert.equal(transientClip.zone, 'clip');
+
+  assert.equal(linearAmplitudeToDbfs(Number.NaN), MIC_METER_FLOOR_DBFS);
+  assert.equal(dbfsToMeterPercent(-20), 67);
+  assert.equal(dbfsToMeterPercent(-12), 80);
+});
+
+test('measureFloatTimeDomainLevels and measureByteTimeDomainLevels return raw RMS & peak', () => {
+  assert.deepEqual(measureFloatTimeDomainLevels(new Float32Array()), { rms: 0, peak: 0 });
+  const fl = measureFloatTimeDomainLevels(new Float32Array([0.5, -0.5, 0.5, -0.5]));
+  assert.ok(Math.abs(fl.rms - 0.5) < 1e-6);
+  assert.ok(Math.abs(fl.peak - 0.5) < 1e-6);
+
+  assert.deepEqual(measureByteTimeDomainLevels(new Uint8Array()), { rms: 0, peak: 0 });
+  const bytes = measureByteTimeDomainLevels(new Uint8Array([128 + 64, 128 - 64]));
+  assert.ok(Math.abs(bytes.rms - 0.5) < 1e-6);
+  assert.ok(Math.abs(bytes.peak - 0.5) < 1e-6);
+});
+
+test('smoothMicMeterDbfs attacks snappily and decays smoothly', () => {
+  const attacked = smoothMicMeterDbfs(-60, -15, 16.67);
+  assert.ok(attacked > -30 && attacked < -15);
+
+  const decayed = smoothMicMeterDbfs(-15, -60, 100);
+  assert.ok(decayed > -25 && decayed < -15);
+
+  // Never overshoots below target
+  assert.equal(smoothMicMeterDbfs(-15, -16, 100), -16);
+  // Clamps cleanly at floor
+  assert.equal(smoothMicMeterDbfs(-60, -90, 16.67), MIC_METER_FLOOR_DBFS);
+});
+
+test('formatMicMeterDbfs displays Silent at floor and rounded dB otherwise', () => {
+  assert.equal(formatMicMeterDbfs(-60), 'Silent');
+  assert.equal(formatMicMeterDbfs(-59.7), 'Silent');
+  assert.equal(formatMicMeterDbfs(-14.2), '-14 dB');
+  assert.equal(formatMicMeterDbfs(0), '0 dB');
 });

@@ -55,19 +55,30 @@ import {
 import type { MergeImportResult } from '../utils/backupTransfer';
 import { computeHonestMessageCounts, formatMessageCount } from '../utils/captions';
 import {
+  computeMicMeterReading,
+  dbfsToMeterPercent,
   DEFAULT_MIC_PROCESSING_SETTINGS,
   diffAppliedMicProcessing,
+  formatMicMeterDbfs,
   formatMicProcessingSummary,
   isDefaultMicProcessing,
   isRawMicProcessing,
+  MIC_METER_CLIP_PEAK_DBFS,
+  MIC_METER_CLIP_PERCENT,
+  MIC_METER_FLOOR_DBFS,
+  MIC_METER_LOUD_PERCENT,
   MIC_PROCESSING_SHORT_LABELS,
   micProcessingEquals,
   RAW_MIC_PROCESSING_SETTINGS,
   sanitizeMicProcessingSettings,
+  smoothMicMeterDbfs,
   summarizeAppliedMicTrackSettings,
 } from '../utils/micAudioSettings';
 import type {
   ActiveMicCaptureSnapshot,
+  MicMeterReading,
+  MicMeterSample,
+  MicMeterZone,
   MicProcessingKey,
   MicProcessingSettings,
 } from '../utils/micAudioSettings';
@@ -305,6 +316,15 @@ export function SettingsDrawer({
   const [isTestingMic, setIsTestingMic] = useState(false);
   const [hearMyself, setHearMyself] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
+  const [micMeterReading, setMicMeterReading] = useState<MicMeterReading>({
+    percent: 0,
+    dbfs: MIC_METER_FLOOR_DBFS,
+    peakDbfs: MIC_METER_FLOOR_DBFS,
+    zone: 'idle',
+  });
+  const smoothedMeterDbfsRef = useRef<number>(MIC_METER_FLOOR_DBFS);
+  const smoothedPeakDbfsRef = useRef<number>(MIC_METER_FLOOR_DBFS);
+  const lastMeterFrameAtRef = useRef<number | null>(null);
   const [testMicCapture, setTestMicCapture] = useState<ActiveMicCaptureSnapshot | null>(null);
   const [isPlayingTone, setIsPlayingTone] = useState(false);
   const [audioCheckError, setAudioCheckError] = useState<string | null>(null);
@@ -385,16 +405,69 @@ export function SettingsDrawer({
     [applyMicTestMuteEvent, stopPlayback]
   );
 
+  const resetMicMeter = useCallback(() => {
+    smoothedMeterDbfsRef.current = MIC_METER_FLOOR_DBFS;
+    smoothedPeakDbfsRef.current = MIC_METER_FLOOR_DBFS;
+    lastMeterFrameAtRef.current = null;
+    setMicLevel(0);
+    setMicMeterReading((prev) =>
+      prev.percent === 0 && prev.zone === 'idle' && prev.dbfs === MIC_METER_FLOOR_DBFS
+        ? prev
+        : {
+            percent: 0,
+            dbfs: MIC_METER_FLOOR_DBFS,
+            peakDbfs: MIC_METER_FLOOR_DBFS,
+            zone: 'idle',
+          }
+    );
+  }, []);
+
+  const handleMicMeterSample = useCallback((sample: MicMeterSample) => {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const dtMs =
+      lastMeterFrameAtRef.current === null ? 16.67 : Math.max(0, Math.min(100, now - lastMeterFrameAtRef.current));
+    lastMeterFrameAtRef.current = now;
+
+    const raw = computeMicMeterReading(sample.rms, sample.peak);
+    const nextDbfs = smoothMicMeterDbfs(smoothedMeterDbfsRef.current, raw.dbfs, dtMs);
+    const nextPeakDbfs = smoothMicMeterDbfs(smoothedPeakDbfsRef.current, raw.peakDbfs, dtMs);
+    smoothedMeterDbfsRef.current = nextDbfs;
+    smoothedPeakDbfsRef.current = nextPeakDbfs;
+
+    const percent = dbfsToMeterPercent(nextDbfs);
+    let zone: MicMeterZone = 'idle';
+    if (percent >= MIC_METER_CLIP_PERCENT || nextPeakDbfs >= MIC_METER_CLIP_PEAK_DBFS) {
+      zone = 'clip';
+    } else if (percent >= MIC_METER_LOUD_PERCENT) {
+      zone = 'loud';
+    } else if (percent > 0) {
+      zone = 'good';
+    }
+    const roundedDbfs = Math.round(nextDbfs * 10) / 10;
+    const roundedPeakDbfs = Math.round(nextPeakDbfs * 10) / 10;
+
+    setMicMeterReading((prev) => {
+      if (
+        prev.percent === percent &&
+        prev.zone === zone &&
+        Math.round(prev.dbfs) === Math.round(roundedDbfs)
+      ) {
+        return prev;
+      }
+      return { percent, dbfs: roundedDbfs, peakDbfs: roundedPeakDbfs, zone };
+    });
+  }, []);
+
   const stopMicHardware = useCallback(() => {
     micTestOpSeqRef.current += 1;
     audioCheckRef.current?.stopAll();
     setIsTestingMic(false);
     setIsRecordingMic(false);
-    setMicLevel(0);
+    resetMicMeter();
     setTestMicCapture(null);
     setIsPlayingTone(false);
     setRecordingElapsedMs(0);
-  }, []);
+  }, [resetMicMeter]);
 
   const cleanupAllMedia = useCallback(() => {
     stopMicHardware();
@@ -795,6 +868,7 @@ export function SettingsDrawer({
         onLevel: (level) => {
           setMicLevel(level);
         },
+        onMeter: handleMicMeterSample,
       });
       // Close/tab-switch/supersede guard while getUserMedia was pending
       if (
@@ -805,7 +879,7 @@ export function SettingsDrawer({
         engine.stopMicTest();
         if (opSeq === micTestOpSeqRef.current) {
           setIsTestingMic(false);
-          setMicLevel(0);
+          resetMicMeter();
           setTestMicCapture(null);
           applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
         }
@@ -818,7 +892,7 @@ export function SettingsDrawer({
       if (opSeq !== micTestOpSeqRef.current) return;
       audioCheckRef.current?.stopMicTest();
       setIsTestingMic(false);
-      setMicLevel(0);
+      resetMicMeter();
       setTestMicCapture(null);
       applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
       const baseMsg = err instanceof Error ? err.message : 'Could not access microphone.';
@@ -831,7 +905,7 @@ export function SettingsDrawer({
       micTestOpSeqRef.current += 1;
       audioCheckRef.current?.stopMicTest();
       setIsTestingMic(false);
-      setMicLevel(0);
+      resetMicMeter();
       setTestMicCapture(null);
       applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
       return;
@@ -854,7 +928,7 @@ export function SettingsDrawer({
     setMicRecordError(null);
     clearRecordedClip(false);
     setIsTestingMic(false);
-    setMicLevel(0);
+    resetMicMeter();
     setTestMicCapture(null);
     setRecordingElapsedMs(0);
 
@@ -875,16 +949,17 @@ export function SettingsDrawer({
         micProcessing: draftMicProcessing,
         maxDurationMs: MIC_TEST_MAX_DURATION_MS,
         onLevel: (level) => setMicLevel(level),
+        onMeter: handleMicMeterSample,
         onElapsed: (elapsedMs) => setRecordingElapsedMs(elapsedMs),
         onAutoStopped: (clip) => {
           setIsRecordingMic(false);
-          setMicLevel(0);
+          resetMicMeter();
           setTestMicCapture(null);
           attachAndPlayClip(clip, true);
         },
         onError: (msg) => {
           setIsRecordingMic(false);
-          setMicLevel(0);
+          resetMicMeter();
           setTestMicCapture(null);
           setMicRecordError(msg);
           if (micTestMuteStateRef.current.phase === 'recording') {
@@ -901,7 +976,7 @@ export function SettingsDrawer({
         engine.cancelMicRecording();
         if (opSeq === micTestOpSeqRef.current) {
           setIsRecordingMic(false);
-          setMicLevel(0);
+          resetMicMeter();
           setTestMicCapture(null);
           applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
         }
@@ -914,7 +989,7 @@ export function SettingsDrawer({
       if (opSeq !== micTestOpSeqRef.current) return;
       audioCheckRef.current?.cancelMicRecording();
       setIsRecordingMic(false);
-      setMicLevel(0);
+      resetMicMeter();
       setTestMicCapture(null);
       applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
       const baseMsg = err instanceof Error ? err.message : 'Could not start recording.';
@@ -926,7 +1001,7 @@ export function SettingsDrawer({
     const engine = audioCheckRef.current;
     if (!engine) return;
     setIsRecordingMic(false);
-    setMicLevel(0);
+    resetMicMeter();
     setTestMicCapture(null);
     const clip = await engine.stopMicRecording();
     if (!isOpenRef.current || activeTabRef.current !== 'voice') {
@@ -959,7 +1034,7 @@ export function SettingsDrawer({
       micTestOpSeqRef.current += 1;
       audioCheckRef.current?.cancelMicRecording();
       setIsRecordingMic(false);
-      setMicLevel(0);
+      resetMicMeter();
       setTestMicCapture(null);
       setRecordingElapsedMs(0);
       applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
@@ -977,7 +1052,7 @@ export function SettingsDrawer({
       micTestOpSeqRef.current += 1;
       audioCheckRef.current?.cancelMicRecording();
       setIsRecordingMic(false);
-      setMicLevel(0);
+      resetMicMeter();
       setTestMicCapture(null);
       setRecordingElapsedMs(0);
       applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
@@ -1003,7 +1078,7 @@ export function SettingsDrawer({
       audioCheckRef.current?.stopAll();
       setIsTestingMic(false);
       setIsRecordingMic(false);
-      setMicLevel(0);
+      resetMicMeter();
       setTestMicCapture(null);
       setRecordingElapsedMs(0);
       applyMicTestMuteEvent({ type: 'stop', isCallActive: isCallActiveRef.current });
@@ -1171,9 +1246,24 @@ export function SettingsDrawer({
     draftMicDeviceId.length > 0 &&
     !audioDevices.some((device) => device.deviceId === draftMicDeviceId);
 
-  const meterPercent = Math.min(100, Math.round(micLevel * 100));
+  const meterPercent = isTestingMic || isRecordingMic
+    ? micMeterReading.percent
+    : Math.min(100, Math.round(micLevel * 100));
+  const meterZone: MicMeterZone = micMeterReading.zone;
   const meterFillColor =
-    meterPercent > 82 ? 'bg-[#DA373C]' : meterPercent > 58 ? 'bg-[#F0B232]' : 'bg-[#23A55A]';
+    meterZone === 'clip'
+      ? 'bg-[#DA373C]'
+      : meterZone === 'loud'
+        ? 'bg-[#F0B232]'
+        : 'bg-[#23A55A]';
+  const meterDbfsTextColor =
+    meterZone === 'clip'
+      ? 'text-[#F2797D]'
+      : meterZone === 'loud'
+        ? 'text-[#FCE4B3]'
+        : meterZone === 'good'
+          ? 'text-[#7DD3A0]'
+          : 'text-[#8B909A]';
 
   const recordProgressPct = Math.min(
     100,
@@ -2524,21 +2614,34 @@ export function SettingsDrawer({
                       </p>
                     )}
 
-                    {/* Shared RMS Level Meter */}
-                    <div className="space-y-1">
+                    {/* Perceptual dBFS Level Meter */}
+                    <div className="flex items-center gap-2.5">
                       <div
                         role="meter"
                         aria-label="Microphone input level"
                         aria-valuemin={0}
                         aria-valuemax={100}
                         aria-valuenow={meterPercent}
-                        className="h-2 w-full overflow-hidden rounded-full bg-elevated-2"
+                        aria-valuetext={
+                          isTestingMic || isRecordingMic
+                            ? formatMicMeterDbfs(micMeterReading.dbfs)
+                            : `${meterPercent}%`
+                        }
+                        className="h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-elevated-2"
                       >
                         <div
-                          className={`h-full rounded-full transition-[width] duration-75 ${meterFillColor}`}
+                          className={`h-full rounded-full transition-[width,background-color] duration-75 ${meterFillColor}`}
                           style={{ width: `${meterPercent}%` }}
                         />
                       </div>
+                      {(isTestingMic || isRecordingMic) && (
+                        <span
+                          data-testid="mic-meter-dbfs-readout"
+                          className={`w-12 shrink-0 text-right font-mono text-[11px] tabular-nums ${meterDbfsTextColor}`}
+                        >
+                          {formatMicMeterDbfs(micMeterReading.dbfs)}
+                        </span>
+                      )}
                     </div>
 
                     {audioCheckError && (
