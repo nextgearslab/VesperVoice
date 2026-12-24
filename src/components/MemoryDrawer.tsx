@@ -1,9 +1,11 @@
 import {
   ArrowLeft,
+  ArrowRight,
   Brain,
   Calendar,
   Check,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   Clock,
   Copy,
@@ -21,6 +23,7 @@ import {
   Save,
   Search,
   Sparkles,
+  Sun,
   Trash2,
   User,
   X,
@@ -59,6 +62,7 @@ import {
   MAX_PERSONA_MEMORY_WORDS,
   parseBirthdayInput,
   parseMemoryBulletItems,
+  partitionCallSummaryBuckets,
   removeMemoryBulletItem,
   removeMemoryItemById,
   resolveCallSummaryJumpState,
@@ -73,6 +77,7 @@ import {
 import type {
   AboutYouProfile,
   CallSummaryEntry,
+  FilteredCallSummaryItem,
   GlobalMemoryState,
   MemoryItem,
   PersonaMemoryFilterMode,
@@ -102,7 +107,7 @@ import type {
 } from '../utils/todayArc';
 import type { Persona } from '../utils/personaStorage';
 
-type MemoryTab = 'persona' | 'global' | 'summaries';
+type MemoryTab = 'persona' | 'global' | 'today' | 'summaries';
 
 type InlineEditTarget =
   | { layer: 'persona'; id: string }
@@ -259,7 +264,7 @@ export function MemoryDrawer({
   const [searchQuery, setSearchQuery] = useState('');
   const [personaFilterMode, setPersonaFilterMode] = useState<PersonaMemoryFilterMode>('all');
   const [personaSortMode, setPersonaSortMode] = useState<PersonaMemorySortMode>('default');
-  const [recapsInjectedOnly, setRecapsInjectedOnly] = useState(false);
+  const [coveredByArcExpanded, setCoveredByArcExpanded] = useState(false);
   const [isInjectionPreviewOpen, setIsInjectionPreviewOpen] = useState(false);
   const [editingTarget, setEditingTarget] = useState<InlineEditTarget | null>(null);
   const [editingDraft, setEditingDraft] = useState('');
@@ -293,7 +298,7 @@ export function MemoryDrawer({
     setSearchQuery('');
     setPersonaFilterMode('all');
     setPersonaSortMode('default');
-    setRecapsInjectedOnly(false);
+    setCoveredByArcExpanded(false);
     setIsInjectionPreviewOpen(false);
     setShowPersonaHistory(false);
     setExpandedSnapshotIds({});
@@ -305,12 +310,6 @@ export function MemoryDrawer({
     setEditingHint(null);
     setExportMenuOpen(false);
   }, [persona.id]);
-
-  useEffect(() => {
-    if (personaMemory.memoryEnabled === false || !personaMemory.injectRecaps) {
-      setRecapsInjectedOnly(false);
-    }
-  }, [personaMemory.memoryEnabled, personaMemory.injectRecaps]);
 
   useEffect(() => {
     if (!exportMenuOpen) return;
@@ -378,6 +377,7 @@ export function MemoryDrawer({
       setSearchQuery('');
       setPersonaFilterMode('all');
       setPersonaSortMode('default');
+      setCoveredByArcExpanded(false);
       setIsInjectionPreviewOpen(false);
       setShowPersonaHistory(false);
       setExpandedSnapshotIds({});
@@ -524,24 +524,15 @@ export function MemoryDrawer({
     () => filterCallSummaries(summaries, searchQuery),
     [summaries, searchQuery]
   );
-  const displayedSummaries = useMemo(() => {
-    if (
-      !recapsInjectedOnly ||
-      personaMemory.memoryEnabled === false ||
-      !personaMemory.injectRecaps
-    ) {
-      return filteredSummaries;
-    }
-    return filteredSummaries.filter(({ summary }) =>
-      injectedSummaryIdSet.has(summary.id.trim())
-    );
-  }, [
-    filteredSummaries,
-    injectedSummaryIdSet,
-    personaMemory.injectRecaps,
-    personaMemory.memoryEnabled,
-    recapsInjectedOnly,
-  ]);
+  const summaryBuckets = useMemo(
+    () =>
+      partitionCallSummaryBuckets(
+        filteredSummaries,
+        injectedSummaryIdSet,
+        excludedByArcSummaryIdSet
+      ),
+    [filteredSummaries, injectedSummaryIdSet, excludedByArcSummaryIdSet]
+  );
   const missingProfileSyncPreview = useMemo(
     () => syncAboutYouToGlobalMemory(globalMemory.content, profileDraft),
     [globalMemory.content, profileDraft]
@@ -580,10 +571,12 @@ export function MemoryDrawer({
 
   const searchPlaceholder =
     activeTab === 'persona'
-      ? `Search ${persona.name}'s memories...`
+      ? 'Search persona memories...'
       : activeTab === 'global'
-        ? 'Search Global memory & About You...'
-        : 'Search call recaps...';
+        ? 'Search global memories...'
+        : activeTab === 'today'
+          ? "Search Today's Arc beats..."
+          : 'Search call recaps...';
 
   const activeSearchCountLabel =
     activeTab === 'persona'
@@ -592,9 +585,9 @@ export function MemoryDrawer({
         ? `${filteredGlobalItems.length} of ${globalItems.length}${
             matchedAboutYouFields.length > 0 ? ' + Profile' : ''
           }`
-        : `${displayedSummaries.length + filteredTodayArcBeats.length} of ${
-            summaries.length + activeTodayArc.beats.length
-          }`;
+        : activeTab === 'today'
+          ? `${filteredTodayArcBeats.length} of ${activeTodayArc.beats.length}`
+          : `${filteredSummaries.length} of ${summaries.length}`;
 
   const handleClearSearch = () => {
     setSearchQuery('');
@@ -1258,23 +1251,24 @@ export function MemoryDrawer({
         <div
           role="tablist"
           aria-label="Memory layers"
-          className="grid shrink-0 grid-cols-3 gap-1 border-b border-hairline bg-sidebar px-4 py-2"
+          className="grid shrink-0 grid-cols-4 gap-1 border-b border-hairline bg-sidebar px-3 py-2 sm:px-4"
         >
           <button
             type="button"
             role="tab"
+            data-testid="memory-tab-persona"
             aria-selected={activeTab === 'persona'}
             onClick={() => setActiveTab('persona')}
-            className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
+            className={`inline-flex min-w-0 items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] font-medium transition-colors sm:gap-1.5 sm:px-2.5 sm:text-xs ${
               activeTab === 'persona'
                 ? 'bg-[#23263A] text-[#E0E4FF] shadow-sm'
                 : 'text-[#949BA4] hover:bg-elevated hover:text-[#F2F3F5]'
             }`}
           >
-            <User className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <User className="hidden h-3.5 w-3.5 shrink-0 sm:inline-block" aria-hidden="true" />
             <span className="truncate">Persona</span>
             {personaItems.length > 0 && (
-              <span className="rounded-full bg-elevated-2 px-1.5 py-0.5 font-mono text-[10px] leading-none text-[#DBDEE1]">
+              <span className="shrink-0 rounded-full bg-elevated-2 px-1 py-0.5 font-mono text-[9.5px] leading-none tabular-nums text-[#DBDEE1] sm:px-1.5 sm:text-[10px]">
                 {personaItems.length}
               </span>
             )}
@@ -1283,18 +1277,19 @@ export function MemoryDrawer({
           <button
             type="button"
             role="tab"
+            data-testid="memory-tab-global"
             aria-selected={activeTab === 'global'}
             onClick={() => setActiveTab('global')}
-            className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
+            className={`inline-flex min-w-0 items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] font-medium transition-colors sm:gap-1.5 sm:px-2.5 sm:text-xs ${
               activeTab === 'global'
                 ? 'bg-[#23263A] text-[#E0E4FF] shadow-sm'
                 : 'text-[#949BA4] hover:bg-elevated hover:text-[#F2F3F5]'
             }`}
           >
-            <Globe className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <Globe className="hidden h-3.5 w-3.5 shrink-0 sm:inline-block" aria-hidden="true" />
             <span className="truncate">Global</span>
             {globalItems.length > 0 && (
-              <span className="rounded-full bg-elevated-2 px-1.5 py-0.5 font-mono text-[10px] leading-none text-[#DBDEE1]">
+              <span className="shrink-0 rounded-full bg-elevated-2 px-1 py-0.5 font-mono text-[9.5px] leading-none tabular-nums text-[#DBDEE1] sm:px-1.5 sm:text-[10px]">
                 {globalItems.length}
               </span>
             )}
@@ -1303,18 +1298,40 @@ export function MemoryDrawer({
           <button
             type="button"
             role="tab"
+            data-testid="memory-tab-today"
+            aria-selected={activeTab === 'today'}
+            onClick={() => setActiveTab('today')}
+            className={`inline-flex min-w-0 items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] font-medium transition-colors sm:gap-1.5 sm:px-2.5 sm:text-xs ${
+              activeTab === 'today'
+                ? 'bg-[#23263A] text-[#E0E4FF] shadow-sm'
+                : 'text-[#949BA4] hover:bg-elevated hover:text-[#F2F3F5]'
+            }`}
+          >
+            <Sun className="hidden h-3.5 w-3.5 shrink-0 sm:inline-block" aria-hidden="true" />
+            <span className="truncate">Today</span>
+            {activeTodayArc.beats.length > 0 && (
+              <span className="shrink-0 rounded-full bg-elevated-2 px-1 py-0.5 font-mono text-[9.5px] leading-none tabular-nums text-[#DBDEE1] sm:px-1.5 sm:text-[10px]">
+                {activeTodayArc.beats.length}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            data-testid="memory-tab-recaps"
             aria-selected={activeTab === 'summaries'}
             onClick={() => setActiveTab('summaries')}
-            className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
+            className={`inline-flex min-w-0 items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] font-medium transition-colors sm:gap-1.5 sm:px-2.5 sm:text-xs ${
               activeTab === 'summaries'
                 ? 'bg-[#23263A] text-[#E0E4FF] shadow-sm'
                 : 'text-[#949BA4] hover:bg-elevated hover:text-[#F2F3F5]'
             }`}
           >
-            <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <Clock className="hidden h-3.5 w-3.5 shrink-0 sm:inline-block" aria-hidden="true" />
             <span className="truncate">Recaps</span>
             {summaries.length > 0 && (
-              <span className="rounded-full bg-elevated-2 px-1.5 py-0.5 font-mono text-[10px] leading-none text-[#DBDEE1]">
+              <span className="shrink-0 rounded-full bg-elevated-2 px-1 py-0.5 font-mono text-[9.5px] leading-none tabular-nums text-[#DBDEE1] sm:px-1.5 sm:text-[10px]">
                 {summaries.length}
               </span>
             )}
@@ -2989,556 +3006,705 @@ export function MemoryDrawer({
                 )}
               </div>
             </div>
-          ) : (
-            <div role="tabpanel" className="space-y-3.5">
-              {/* Today's Arc (Waking-Day Rolling Timeline) */}
-              <section
-                aria-label="Today's Arc"
-                data-testid="today-arc-section"
-                className="space-y-2.5 rounded-xl border border-hairline bg-[#131417] p-3.5"
-              >
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <h3 className="text-xs font-semibold text-[#F2F3F5]">Today&apos;s Arc</h3>
-                      <span
-                        data-testid="today-arc-beat-count"
-                        className="rounded-full bg-elevated-2 px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums text-[#DBDEE1]"
-                      >
-                        {activeTodayArc.beats.length}{' '}
-                        {activeTodayArc.beats.length === 1 ? 'beat' : 'beats'}
-                      </span>
-                      <span className="rounded-full border border-hairline bg-canvas px-1.5 py-0.5 text-[10px] leading-none text-[#8B909A]">
-                        Resets after 5h idle
-                      </span>
+          ) : activeTab === 'today' ? (
+            (() => {
+              const wakingDayStartIso =
+                injectionPreview.todayArcWakingDayStartedAt ?? activeTodayArc.wakingDayStartedAt;
+              const wakingDayStartClock = wakingDayStartIso
+                ? formatShortClockTime(Date.parse(wakingDayStartIso))
+                : '';
+              const todayArcEstimatedTokens =
+                injectionPreview.todayArcLines.length > 0
+                  ? Math.ceil(injectionPreview.todayArcLines.join('\n').length / 4)
+                  : 0;
+              const isTodayArcInjected = memoryEnabled && todayArcEnabled;
+
+              return (
+                <div role="tabpanel" className="space-y-3.5">
+                  {!memoryEnabled && (
+                    <div className="rounded-lg border border-[#F0B232]/40 bg-[#262014] px-3 py-2 text-xs text-[#FCE4B3]">
+                      <strong>Memory: Off</strong> for {persona.name}. Enable{' '}
+                      <em>Memory Enabled</em> on the Persona tab to inject Today&apos;s Arc.
                     </div>
-                    <p className="mt-1 text-[11px] leading-snug text-[#80848E]">
-                      {!memoryEnabled
-                        ? `Memory: Off for ${persona.name} — Today's Arc is paused.`
-                        : todayArcEnabled
-                          ? 'Waking-day timeline injected quietly at Start Call & Text DM. Builds automatically during long calls.'
-                          : "Paused — enable to keep a rolling timeline across today's calls."}
-                    </p>
-                  </div>
+                  )}
 
-                  <button
-                    type="button"
-                    role="switch"
-                    disabled={!memoryEnabled || !onToggleTodayArcEnabled}
-                    aria-checked={memoryEnabled && todayArcEnabled}
-                    aria-label="Enable Today's Arc"
-                    data-testid="toggle-today-arc-enabled"
-                    onClick={() => void handleToggleTodayArcClick()}
-                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
-                      memoryEnabled && todayArcEnabled ? 'bg-[#23A55A]' : 'bg-white/[0.12]'
-                    }`}
+                  {/* Today's Arc (Waking-Day Rolling Timeline) */}
+                  <section
+                    aria-label="Today's Arc"
+                    data-testid="today-arc-section"
+                    className="space-y-2.5 rounded-xl border border-hairline bg-[#131417] p-3.5"
                   >
-                    <span
-                      className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                        memoryEnabled && todayArcEnabled ? 'translate-x-6' : 'translate-x-1'
-                      }`}
-                    />
-                  </button>
-                </div>
-
-                {/* Mid-call compression re-anchor toggle (Live 1 only, opt-in) */}
-                {onToggleTodayArcMidCallRefresh && (
-                  <div
-                    className={`flex flex-wrap items-center justify-between gap-2 border-t border-hairline/70 pt-2 transition-opacity ${
-                      !memoryEnabled || !todayArcEnabled ? 'opacity-45' : ''
-                    }`}
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-[11px] font-medium text-[#DBDEE1]">
-                          Mid-call refresh
-                        </span>
-                        <span className="rounded bg-elevated-2 px-1.5 py-0.5 font-mono text-[9px] leading-none text-[#9BA6FA]">
-                          Live 1 only
-                        </span>
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <h3 className="text-xs font-semibold text-[#F2F3F5]">
+                            Today&apos;s Arc
+                          </h3>
+                          <span
+                            data-testid="today-arc-beat-count"
+                            className="rounded-full bg-elevated-2 px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums text-[#DBDEE1]"
+                          >
+                            {activeTodayArc.beats.length}{' '}
+                            {activeTodayArc.beats.length === 1 ? 'beat' : 'beats'}
+                          </span>
+                        </div>
+                        <p
+                          data-testid="today-arc-waking-day-line"
+                          className="mt-1 font-mono text-[10.5px] leading-snug text-[#B5BAC1]"
+                        >
+                          {activeTodayArc.beats.length > 0 && wakingDayStartClock
+                            ? `Waking day since ${wakingDayStartClock} · resets after 5h idle`
+                            : 'Starts on your next call · resets after 5h idle'}
+                        </p>
+                        <p className="mt-1 text-[11px] leading-snug text-[#80848E]">
+                          {!memoryEnabled
+                            ? `Memory: Off for ${persona.name} — Today's Arc is paused.`
+                            : todayArcEnabled
+                              ? 'Waking-day timeline injected quietly at Start Call & Text DM. Builds automatically during long calls.'
+                              : "Paused — enable to keep a rolling timeline across today's calls."}
+                        </p>
                       </div>
-                      <p className="mt-0.5 text-[10px] leading-snug text-[#80848E]">
-                        {persona.mode === 'duplex' || isActivePersonaDuplex
-                          ? 'Silently re-anchors Live 1 calls after 14k→8k compression (not used on Duplex 1).'
-                          : 'Silently re-anchors after 14k→8k compression when idle so hour-1 context stays fresh.'}
-                      </p>
-                    </div>
 
-                    <button
-                      type="button"
-                      role="switch"
-                      disabled={!memoryEnabled || !todayArcEnabled}
-                      aria-checked={memoryEnabled && todayArcEnabled && todayArcMidCallRefreshEnabled}
-                      aria-label="Mid-call refresh after Live 1 compression"
-                      data-testid="toggle-today-arc-mid-call-refresh"
-                      onClick={() => void handleToggleTodayArcMidCallRefreshClick()}
-                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
-                        memoryEnabled && todayArcEnabled && todayArcMidCallRefreshEnabled
-                          ? 'bg-[#5865F2]'
-                          : 'bg-white/[0.12]'
-                      }`}
-                    >
-                      <span
-                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
-                          memoryEnabled && todayArcEnabled && todayArcMidCallRefreshEnabled
-                            ? 'translate-x-4.5'
-                            : 'translate-x-1'
+                      <button
+                        type="button"
+                        role="switch"
+                        disabled={!memoryEnabled || !onToggleTodayArcEnabled}
+                        aria-checked={memoryEnabled && todayArcEnabled}
+                        aria-label="Enable Today's Arc"
+                        data-testid="toggle-today-arc-enabled"
+                        onClick={() => void handleToggleTodayArcClick()}
+                        className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
+                          memoryEnabled && todayArcEnabled ? 'bg-[#23A55A]' : 'bg-white/[0.12]'
                         }`}
-                      />
-                    </button>
-                  </div>
-                )}
-
-                {isActivePersonaInCall &&
-                  !isActivePersonaDuplex &&
-                  (() => {
-                    const lastWipeSummaryText = formatLastWipeSummary(liveCompressionStats);
-                    const hasRefreshActivity =
-                      Boolean(liveArcRefreshStatus && liveArcRefreshStatus.status !== 'idle') ||
-                      Boolean(liveArcRefreshStatus?.refreshedAtMs);
-                    if (!hasRefreshActivity && !lastWipeSummaryText) return null;
-                    const refreshDisplay = deriveMidCallRefreshDisplay({
-                      isLive1: true,
-                      memoryEnabled,
-                      todayArcEnabled,
-                      midCallRefreshEnabled: todayArcMidCallRefreshEnabled,
-                      refreshStatus: liveArcRefreshStatus,
-                      lastWipeAtMs: liveCompressionStats?.lastWipe?.atMs ?? null,
-                    });
-                    return (
-                      <div
-                        data-testid="today-arc-mid-call-status"
-                        className="space-y-1 rounded-lg border border-[#5865F2]/30 bg-[#1A1D30] px-2.5 py-1.5 font-mono text-[10px] leading-snug text-[#C5CCFF]"
                       >
-                        {lastWipeSummaryText && (
-                          <div className="text-[#FCE4B3]">{lastWipeSummaryText}</div>
-                        )}
-                        {hasRefreshActivity && (
-                          <div
-                            className={
-                              refreshDisplay.tone === 'amber'
-                                ? 'text-[#F6C860]'
-                                : refreshDisplay.tone === 'good'
-                                  ? 'text-[#7BF2A4]'
-                                  : 'text-[#C5CCFF]'
-                            }
-                          >
-                            Mid-call refresh: {refreshDisplay.label}
-                            {refreshDisplay.detail ? ` · ${refreshDisplay.detail}` : ''}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })()}
+                        <span
+                          className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                            memoryEnabled && todayArcEnabled ? 'translate-x-6' : 'translate-x-1'
+                          }`}
+                        />
+                      </button>
+                    </div>
 
-                {activeTodayArc.beats.length > 0 && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline/70 pt-2">
-                    <span className="font-mono text-[10px] text-[#80848E]">
-                      {memoryEnabled && todayArcEnabled
-                        ? `Injected · ~${Math.ceil(
-                            injectionPreview.todayArcLines.join('\n').length / 4
-                          )} tok`
-                        : 'Saved only (not injected)'}
-                    </span>
-
-                    {onClearTodayArc && (
-                      <div className="flex flex-wrap items-center gap-1">
-                        {confirmClearTodayArc ? (
-                          <>
-                            <button
-                              type="button"
-                              data-testid="confirm-clear-today-arc"
-                              disabled={clearingTodayArc}
-                              onClick={() => void handleClearTodayArcClick()}
-                              className="inline-flex h-6 items-center gap-1 rounded-md border border-[#DA373C]/60 bg-[#2E1A1C] px-2 text-[11px] font-semibold text-[#F8B4B7] transition-colors hover:bg-[#3B2023] disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                            >
-                              {clearingTodayArc ? (
-                                <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                              ) : (
-                                <Trash2 className="h-3 w-3" aria-hidden="true" />
-                              )}
-                              <span>Clear Today?</span>
-                            </button>
-                            <button
-                              type="button"
-                              aria-label="Cancel clear Today's Arc"
-                              onClick={() => setConfirmClearTodayArc(false)}
-                              className="flex h-6 w-6 items-center justify-center rounded-md border border-hairline bg-elevated text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                            >
-                              <X className="h-3 w-3" aria-hidden="true" />
-                            </button>
-                          </>
-                        ) : (
-                          <button
-                            type="button"
-                            data-testid="clear-today-arc"
-                            disabled={clearingTodayArc}
-                            onClick={() => void handleClearTodayArcClick()}
-                            className="inline-flex h-6 items-center gap-1 rounded-md border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#B5BAC1] transition-colors hover:border-[#DA373C]/45 hover:bg-[#2E1A1C] hover:text-[#F8B4B7] disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                          >
-                            <Trash2 className="h-3 w-3" aria-hidden="true" />
-                            <span>Clear Today</span>
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {activeTodayArc.beats.length === 0 ? (
-                  <div
-                    data-testid="today-arc-empty"
-                    className="rounded-lg border border-dashed border-hairline bg-canvas/70 px-3 py-3 text-[11px] leading-relaxed text-[#80848E]"
-                  >
-                    No waking-day beats yet. Checkpoints save automatically every ~55 turns mid-call
-                    or at call end (8+ turns).
-                  </div>
-                ) : isFiltering && filteredTodayArcBeats.length === 0 ? (
-                  <p className="rounded-lg border border-dashed border-hairline bg-canvas/60 px-3 py-2 text-[11px] text-[#80848E]">
-                    No beats in Today&apos;s Arc match &ldquo;{trimmedSearch}&rdquo;.
-                  </p>
-                ) : (
-                  <ul className="space-y-1.5" data-testid="today-arc-beats-list">
-                    {filteredTodayArcBeats.map((beat) => (
-                      <li
-                        key={beat.id}
-                        data-testid={`today-arc-beat-${beat.id}`}
-                        className="group flex items-start justify-between gap-2 rounded-lg border border-hairline bg-canvas/80 px-2.5 py-2 text-xs leading-relaxed text-[#E3E5E8]"
+                    {/* Mid-call compression re-anchor toggle (Live 1 only, opt-in) */}
+                    {onToggleTodayArcMidCallRefresh && (
+                      <div
+                        className={`flex flex-wrap items-center justify-between gap-2 border-t border-hairline/70 pt-2 transition-opacity ${
+                          !memoryEnabled || !todayArcEnabled ? 'opacity-45' : ''
+                        }`}
                       >
                         <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-1.5 text-[10px] leading-none text-[#8B909A]">
-                            <span className="font-mono font-medium tabular-nums text-[#B4BDFF]">
-                              {renderHighlightedText(beat.timeLabel, trimmedSearch)}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[11px] font-medium text-[#DBDEE1]">
+                              Mid-call refresh
                             </span>
-                            {beat.turnCount > 0 && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span className="font-mono tabular-nums">
-                                  {beat.turnCount} turns
-                                </span>
-                              </>
-                            )}
-                            {beat.compacted && (
-                              <span className="rounded bg-[#5865F2]/18 px-1.5 py-0.5 text-[9px] font-medium text-[#C5CCFF]">
-                                Compacted
-                              </span>
-                            )}
+                            <span className="rounded bg-elevated-2 px-1.5 py-0.5 font-mono text-[9px] leading-none text-[#9BA6FA]">
+                              Live 1 only
+                            </span>
                           </div>
-                          <p className="mt-1 break-words text-xs leading-relaxed text-[#DBDEE1]">
-                            {renderHighlightedText(beat.summary, trimmedSearch)}
+                          <p className="mt-0.5 text-[10px] leading-snug text-[#80848E]">
+                            {persona.mode === 'duplex' || isActivePersonaDuplex
+                              ? 'Silently re-anchors Live 1 calls after 14k→8k compression (not used on Duplex 1).'
+                              : 'Silently re-anchors after 14k→8k compression when idle so hour-1 context stays fresh.'}
                           </p>
                         </div>
 
-                        {onDeleteTodayArcBeat && (
+                        <button
+                          type="button"
+                          role="switch"
+                          disabled={!memoryEnabled || !todayArcEnabled}
+                          aria-checked={
+                            memoryEnabled && todayArcEnabled && todayArcMidCallRefreshEnabled
+                          }
+                          aria-label="Mid-call refresh after Live 1 compression"
+                          data-testid="toggle-today-arc-mid-call-refresh"
+                          onClick={() => void handleToggleTodayArcMidCallRefreshClick()}
+                          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
+                            memoryEnabled && todayArcEnabled && todayArcMidCallRefreshEnabled
+                              ? 'bg-[#5865F2]'
+                              : 'bg-white/[0.12]'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                              memoryEnabled && todayArcEnabled && todayArcMidCallRefreshEnabled
+                                ? 'translate-x-4.5'
+                                : 'translate-x-1'
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    )}
+
+                    {isActivePersonaInCall &&
+                      !isActivePersonaDuplex &&
+                      (() => {
+                        const lastWipeSummaryText = formatLastWipeSummary(liveCompressionStats);
+                        const hasRefreshActivity =
+                          Boolean(liveArcRefreshStatus && liveArcRefreshStatus.status !== 'idle') ||
+                          Boolean(liveArcRefreshStatus?.refreshedAtMs);
+                        if (!hasRefreshActivity && !lastWipeSummaryText) return null;
+                        const refreshDisplay = deriveMidCallRefreshDisplay({
+                          isLive1: true,
+                          memoryEnabled,
+                          todayArcEnabled,
+                          midCallRefreshEnabled: todayArcMidCallRefreshEnabled,
+                          refreshStatus: liveArcRefreshStatus,
+                          lastWipeAtMs: liveCompressionStats?.lastWipe?.atMs ?? null,
+                        });
+                        return (
+                          <div
+                            data-testid="today-arc-mid-call-status"
+                            className="space-y-1 rounded-lg border border-[#5865F2]/30 bg-[#1A1D30] px-2.5 py-1.5 font-mono text-[10px] leading-snug text-[#C5CCFF]"
+                          >
+                            {lastWipeSummaryText && (
+                              <div className="text-[#FCE4B3]">{lastWipeSummaryText}</div>
+                            )}
+                            {hasRefreshActivity && (
+                              <div
+                                className={
+                                  refreshDisplay.tone === 'amber'
+                                    ? 'text-[#F6C860]'
+                                    : refreshDisplay.tone === 'good'
+                                      ? 'text-[#7BF2A4]'
+                                      : 'text-[#C5CCFF]'
+                                }
+                              >
+                                Mid-call refresh: {refreshDisplay.label}
+                                {refreshDisplay.detail ? ` · ${refreshDisplay.detail}` : ''}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline/70 pt-2">
+                      <span
+                        data-testid="today-arc-injection-status"
+                        className={`font-mono text-[10.5px] tabular-nums ${
+                          isTodayArcInjected
+                            ? activeTodayArc.beats.length > 0
+                              ? 'text-[#7BF2A4]'
+                              : 'text-[#8B909A]'
+                            : 'text-[#F0B232]'
+                        }`}
+                      >
+                        {isTodayArcInjected
+                          ? `Injected · ~${todayArcEstimatedTokens} tok`
+                          : 'Paused / Off'}
+                      </span>
+
+                      {activeTodayArc.beats.length > 0 && onClearTodayArc && (
+                        <div className="flex flex-wrap items-center gap-1">
+                          {confirmClearTodayArc ? (
+                            <>
+                              <button
+                                type="button"
+                                data-testid="confirm-clear-today-arc"
+                                disabled={clearingTodayArc}
+                                onClick={() => void handleClearTodayArcClick()}
+                                className="inline-flex h-6 items-center gap-1 rounded-md border border-[#DA373C]/60 bg-[#2E1A1C] px-2 text-[11px] font-semibold text-[#F8B4B7] transition-colors hover:bg-[#3B2023] disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                              >
+                                {clearingTodayArc ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                                ) : (
+                                  <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                )}
+                                <span>Clear Today?</span>
+                              </button>
+                              <button
+                                type="button"
+                                aria-label="Cancel clear Today's Arc"
+                                onClick={() => setConfirmClearTodayArc(false)}
+                                className="flex h-6 w-6 items-center justify-center rounded-md border border-hairline bg-elevated text-[#949BA4] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                              >
+                                <X className="h-3 w-3" aria-hidden="true" />
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              data-testid="clear-today-arc"
+                              disabled={clearingTodayArc}
+                              onClick={() => void handleClearTodayArcClick()}
+                              className="inline-flex h-6 items-center gap-1 rounded-md border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#B5BAC1] transition-colors hover:border-[#DA373C]/45 hover:bg-[#2E1A1C] hover:text-[#F8B4B7] disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                            >
+                              <Trash2 className="h-3 w-3" aria-hidden="true" />
+                              <span>Clear Today</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {activeTodayArc.beats.length === 0 ? (
+                      <div
+                        data-testid="today-arc-empty"
+                        className="rounded-lg border border-dashed border-hairline bg-canvas/70 px-3 py-4 text-center text-[11px] leading-relaxed text-[#80848E]"
+                      >
+                        No waking-day beats yet. Checkpoints save automatically every ~55 turns
+                        mid-call or at call end (8+ turns).
+                      </div>
+                    ) : isFiltering && filteredTodayArcBeats.length === 0 ? (
+                      <div
+                        data-testid="today-arc-no-matches"
+                        className="flex flex-col items-center justify-center rounded-lg border border-dashed border-hairline bg-canvas/60 px-4 py-5 text-center"
+                      >
+                        <Search className="h-4 w-4 text-[#6D717A]" aria-hidden="true" />
+                        <p className="mt-2 text-xs font-medium text-[#B5BAC1]">
+                          No beats in Today&apos;s Arc match &ldquo;{trimmedSearch}&rdquo;
+                        </p>
+                        <button
+                          type="button"
+                          onClick={handleClearSearch}
+                          className="mt-2.5 inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2.5 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                        >
+                          <X className="h-3 w-3" aria-hidden="true" />
+                          <span>Clear search</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <ul className="space-y-1.5" data-testid="today-arc-beats-list">
+                        {filteredTodayArcBeats.map((beat) => (
+                          <li
+                            key={beat.id}
+                            data-testid={`today-arc-beat-${beat.id}`}
+                            className="group flex items-start justify-between gap-2 rounded-lg border border-hairline bg-canvas/80 px-2.5 py-2 text-xs leading-relaxed text-[#E3E5E8]"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5 text-[10px] leading-none text-[#8B909A]">
+                                <span className="font-mono font-medium tabular-nums text-[#B4BDFF]">
+                                  {renderHighlightedText(beat.timeLabel, trimmedSearch)}
+                                </span>
+                                {beat.turnCount > 0 && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="font-mono tabular-nums">
+                                      {beat.turnCount} turns
+                                    </span>
+                                  </>
+                                )}
+                                {beat.compacted && (
+                                  <span className="rounded bg-[#5865F2]/18 px-1.5 py-0.5 text-[9px] font-medium text-[#C5CCFF]">
+                                    Compacted
+                                  </span>
+                                )}
+                              </div>
+                              <p className="mt-1 break-words text-xs leading-relaxed text-[#DBDEE1]">
+                                {renderHighlightedText(beat.summary, trimmedSearch)}
+                              </p>
+                            </div>
+
+                            {onDeleteTodayArcBeat && (
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteTodayArcBeatClick(beat.id)}
+                                disabled={deletingArcBeatId === beat.id}
+                                aria-label={`Delete Today's Arc beat: ${beat.summary}`}
+                                title="Remove this beat"
+                                data-testid={`delete-today-arc-beat-${beat.id}`}
+                                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[#6D717A] transition-colors hover:bg-[#2E1A1C] hover:text-[#F2797D] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                              >
+                                {deletingArcBeatId === beat.id ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                                ) : (
+                                  <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                )}
+                              </button>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </section>
+                </div>
+              );
+            })()
+          ) : (
+            (() => {
+              const isRecapsInjectionActive = memoryEnabled && personaMemory.injectRecaps;
+              const isTodayArcCoveringCalls =
+                isRecapsInjectionActive && injectionPreview.todayArcBeatCount > 0;
+              const arcCutoffClock = injectionPreview.todayArcWakingDayStartedAt
+                ? formatShortClockTime(Date.parse(injectionPreview.todayArcWakingDayStartedAt))
+                : '';
+              const coveredByArcTooltip = arcCutoffClock
+                ? `Today's Arc covers calls from ${arcCutoffClock} onward, so this recap isn't injected separately.`
+                : "Today's Arc covers today's calls, so this recap isn't injected separately.";
+              const showInjectedSection =
+                (isRecapsInjectionActive && !isFiltering) || summaryBuckets.injected.length > 0;
+              const showCoveredByArcSection = summaryBuckets.coveredByTodayArc.length > 0;
+              const isCoveredByArcOpen = isFiltering ? true : coveredByArcExpanded;
+              const showArchiveSection = summaryBuckets.archive.length > 0;
+              const archiveReasonLabel = !isRecapsInjectionActive
+                ? 'Recaps injection is off'
+                : isTodayArcCoveringCalls
+                  ? 'Older than the top 2 injected recaps'
+                  : `Older than the top ${DEFAULT_MAX_INJECTED_SUMMARIES} injected recaps`;
+
+              const renderSummaryCard = (
+                entry: FilteredCallSummaryItem,
+                bucket: 'injected' | 'covered' | 'archive'
+              ) => {
+                const { summary: item, dateLabel, modeLabel } = entry;
+                const durationBadge = formatCallJournalDuration(item.durationSeconds);
+                const jumpState = resolveCallSummaryJumpState(item, {
+                  isSyncedMode,
+                  loadedCaptionIds,
+                });
+                const displayDateIso = item.startedAt ?? item.createdAt;
+                const canJumpToStart = Boolean(
+                  jumpState.canJump && item.startMessageId && onJumpToCallStart
+                );
+
+                return (
+                  <li
+                    key={item.id}
+                    data-testid={`call-summary-card-${item.id}`}
+                    className={`group rounded-xl border p-3.5 transition-colors ${
+                      bucket === 'injected'
+                        ? 'border-[#23A55A]/25 bg-[#121815] hover:border-[#23A55A]/45'
+                        : 'border-hairline bg-[#131417] hover:border-white/[0.1]'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#80848E]">
+                        <time
+                          dateTime={displayDateIso}
+                          title={new Date(displayDateIso).toLocaleString()}
+                          className="font-medium text-[#B5BAC1]"
+                        >
+                          {renderHighlightedText(dateLabel, trimmedSearch)}
+                        </time>
+                        <span aria-hidden="true">·</span>
+                        <span
+                          className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none ${
+                            item.mode === 'duplex'
+                              ? 'bg-[#5865F2]/20 text-[#B4BDFF]'
+                              : 'bg-elevated-2 text-[#B5BAC1]'
+                          }`}
+                        >
+                          {renderHighlightedText(modeLabel, trimmedSearch)}
+                        </span>
+                        {durationBadge && (
+                          <span
+                            data-testid={`call-summary-duration-${item.id}`}
+                            className="inline-flex items-center gap-1 rounded-full border border-hairline bg-elevated px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums text-[#C5C9D0]"
+                          >
+                            <Clock className="h-2.5 w-2.5 text-[#8B909A]" aria-hidden="true" />
+                            <span>{renderHighlightedText(durationBadge, trimmedSearch)}</span>
+                          </span>
+                        )}
+                        {item.messageCount > 0 && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>{item.messageCount} turns</span>
+                          </>
+                        )}
+                        {bucket === 'injected' && (
+                          <span
+                            data-testid={`call-summary-injected-${item.id}`}
+                            title="Included in next Start Call memory"
+                            className="rounded bg-[#23A55A]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#57F287]"
+                          >
+                            Injected
+                          </span>
+                        )}
+                        {bucket === 'covered' && (
+                          <span
+                            data-testid={`call-summary-covered-by-arc-${item.id}`}
+                            title={coveredByArcTooltip}
+                            className="rounded border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 text-[10px] font-medium text-[#8B909A]"
+                          >
+                            Covered by Arc
+                          </span>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteSummaryClick(item.id)}
+                        disabled={deletingSummaryId === item.id}
+                        aria-label="Delete call summary"
+                        title="Delete this call summary"
+                        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[#6D717A] transition-colors hover:bg-[#2E1A1C] hover:text-[#F2797D] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                      >
+                        {deletingSummaryId === item.id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                      </button>
+                    </div>
+
+                    <p className="mt-2 text-xs leading-relaxed text-[#DBDEE1]">
+                      {renderHighlightedText(item.summary, trimmedSearch)}
+                    </p>
+
+                    {(canJumpToStart || jumpState.unavailableReason === 'deleted') && (
+                      <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-hairline/70 pt-2">
+                        {canJumpToStart ? (
                           <button
                             type="button"
-                            onClick={() => void handleDeleteTodayArcBeatClick(beat.id)}
-                            disabled={deletingArcBeatId === beat.id}
-                            aria-label={`Delete Today's Arc beat: ${beat.summary}`}
-                            title="Remove this beat"
-                            data-testid={`delete-today-arc-beat-${beat.id}`}
-                            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[#6D717A] transition-colors hover:bg-[#2E1A1C] hover:text-[#F2797D] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                            data-testid={`jump-to-call-start-${item.id}`}
+                            onClick={() => {
+                              const anchorId = item.startMessageId;
+                              if (!anchorId) return;
+                              onClose();
+                              void onJumpToCallStart?.(persona.id, anchorId);
+                            }}
+                            title="Jump to the opening message of this call"
+                            className="inline-flex h-6 items-center gap-1 rounded-md border border-[#5865F2]/35 bg-[#5865F2]/12 px-2 text-[11px] font-medium text-[#C5CCFF] transition-colors hover:border-[#5865F2]/60 hover:bg-[#5865F2]/25 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
                           >
-                            {deletingArcBeatId === beat.id ? (
-                              <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                            ) : (
-                              <Trash2 className="h-3 w-3" aria-hidden="true" />
-                            )}
+                            <CornerDownRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            <span>Jump to Call</span>
                           </button>
+                        ) : (
+                          <span
+                            data-testid={`jump-to-call-unavailable-${item.id}`}
+                            className="text-[11px] text-[#6D717A]"
+                          >
+                            Opening message deleted
+                          </span>
                         )}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </section>
+                      </div>
+                    )}
+                  </li>
+                );
+              };
 
-              <div className="flex flex-wrap items-start justify-between gap-2.5 rounded-xl border border-hairline bg-[#131417] px-3.5 py-2.5">
-                <div className="min-w-0 flex-1 space-y-1.5">
-                  <p className="text-xs leading-relaxed text-[#949BA4]">
-                    {!memoryEnabled ? (
-                      <>
-                        <strong className="text-[#FCE4B3]">Memory: Off</strong> — recaps are kept as
-                        call history only.
-                      </>
-                    ) : personaMemory.injectRecaps ? (
-                      injectionPreview.todayArcBeatCount > 0 ? (
+              return (
+                <div role="tabpanel" className="space-y-3.5">
+                  <div
+                    data-testid="recaps-toggle-bar"
+                    className="flex flex-wrap items-start justify-between gap-2.5 rounded-xl border border-hairline bg-[#131417] px-3.5 py-2.5"
+                  >
+                    <p className="min-w-0 flex-1 text-xs leading-relaxed text-[#949BA4]">
+                      {!memoryEnabled ? (
                         <>
-                          Same-day calls are covered by Today&apos;s Arc · up to{' '}
-                          <strong className="text-[#DBDEE1]">2</strong> prior recaps are injected at
-                          Start Call.
+                          <strong className="text-[#FCE4B3]">Memory: Off</strong> — Recap injection
+                          is OFF · 0 injected (history kept for search &amp; Jump to Call).
                         </>
+                      ) : !personaMemory.injectRecaps ? (
+                        <>
+                          Recap injection is <strong className="text-[#DBDEE1]">OFF</strong> · 0
+                          injected (history kept for search &amp; Jump to Call).
+                        </>
+                      ) : isTodayArcCoveringCalls ? (
+                        arcCutoffClock ? (
+                          <>
+                            Up to <strong className="text-[#DBDEE1]">2</strong> prior recaps
+                            injected (calls from{' '}
+                            <span className="font-mono text-[#DBDEE1]">{arcCutoffClock}</span>{' '}
+                            onward are covered by Today&apos;s Arc).
+                          </>
+                        ) : (
+                          <>
+                            Up to <strong className="text-[#DBDEE1]">2</strong> prior recaps
+                            injected (today&apos;s calls are covered by Today&apos;s Arc).
+                          </>
+                        )
                       ) : (
                         <>
                           Up to{' '}
                           <strong className="text-[#DBDEE1]">
                             {DEFAULT_MAX_INJECTED_SUMMARIES}
                           </strong>{' '}
-                          latest recaps are injected at Start Call.
+                          most recent recaps injected at Start Call.
                         </>
-                      )
-                    ) : (
-                      <>
-                        Saved as call history only. Toggle on to inject recaps into calls alongside
-                        persona facts.
-                      </>
-                    )}
-                  </p>
+                      )}
+                    </p>
 
-                  {memoryEnabled && personaMemory.injectRecaps && (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <button
-                        type="button"
-                        data-testid="recaps-injected-filter-pill"
-                        aria-pressed={recapsInjectedOnly}
-                        disabled={
-                          !recapsInjectedOnly && injectionPreview.injectedSummaryIds.length === 0
-                        }
-                        onClick={() => setRecapsInjectedOnly((prev) => !prev)}
-                        title={
-                          recapsInjectedOnly
-                            ? 'Showing injected recaps only — click to show all recaps'
-                            : 'Filter recaps to only those injected at Start Call'
-                        }
-                        className={`inline-flex h-6 items-center gap-1 rounded-full border px-2 font-mono text-[10px] font-medium tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#5865F2] whitespace-nowrap ${
-                          recapsInjectedOnly
-                            ? 'border-[#23A55A]/55 bg-[#23A55A]/20 text-[#7BF2A4] hover:bg-[#23A55A]/28'
-                            : injectionPreview.injectedSummaryIds.length > 0
-                              ? 'border-[#23A55A]/30 bg-[#15241B]/75 text-[#7BF2A4] hover:border-[#23A55A]/55 hover:bg-[#1A3022]'
-                              : 'border-hairline bg-canvas/70 text-[#80848E]'
+                    <button
+                      type="button"
+                      role="switch"
+                      disabled={!memoryEnabled}
+                      aria-checked={memoryEnabled && personaMemory.injectRecaps}
+                      aria-label="Include Call Recaps in calls"
+                      onClick={() => void handleToggleInjectRecaps()}
+                      className={`relative mt-0.5 inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
+                        memoryEnabled && personaMemory.injectRecaps
+                          ? 'bg-[#5865F2]'
+                          : 'bg-white/[0.12]'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                          memoryEnabled && personaMemory.injectRecaps
+                            ? 'translate-x-6'
+                            : 'translate-x-1'
                         }`}
-                      >
-                        <span>
-                          {recapsInjectedOnly
-                            ? `Injected only (${injectionPreview.injectedSummaryIds.length})`
-                            : `${injectionPreview.injectedSummaryIds.length} injected`}
-                        </span>
-                        {recapsInjectedOnly && (
-                          <X className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
-                        )}
-                      </button>
+                      />
+                    </button>
+                  </div>
 
-                      {injectionPreview.excludedByTodayArcSummaryIds.length > 0 && (
-                        <span
-                          data-testid="recaps-covered-by-arc-count"
-                          className="font-mono text-[10px] tabular-nums text-[#80848E] whitespace-nowrap"
+                  {summaries.length === 0 && !isFiltering ? (
+                    <div className="flex min-h-[180px] flex-col items-center justify-center rounded-xl border border-dashed border-hairline bg-[#131417] px-5 py-8 text-center">
+                      <Clock className="h-6 w-6 text-[#6D717A]" aria-hidden="true" />
+                      <p className="mt-2.5 text-sm font-medium text-[#B5BAC1]">
+                        No call recaps yet
+                      </p>
+                      <p className="mt-1 max-w-xs text-xs leading-relaxed text-[#80848E]">
+                        Finish a call with 2+ turns or click <strong>Consolidate Now</strong> on
+                        the Persona tab to save a crisp 1-sentence recap.
+                      </p>
+                    </div>
+                  ) : filteredSummaries.length === 0 ? (
+                    <div
+                      data-testid="call-summaries-no-matches"
+                      className="flex min-h-[160px] flex-col items-center justify-center rounded-xl border border-dashed border-hairline bg-[#131417] px-5 py-8 text-center"
+                    >
+                      <Search className="h-5 w-5 text-[#6D717A]" aria-hidden="true" />
+                      <p className="mt-2 text-xs font-medium text-[#B5BAC1]">
+                        No matches for &ldquo;{trimmedSearch}&rdquo;
+                      </p>
+                      <div className="mt-2.5 flex flex-wrap items-center justify-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={handleClearSearch}
+                          className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2.5 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
                         >
-                          · {injectionPreview.excludedByTodayArcSummaryIds.length} covered by Arc
-                        </span>
+                          <X className="h-3 w-3" aria-hidden="true" />
+                          <span>Clear search</span>
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-3.5" data-testid="call-summaries-list">
+                      {/* Bucket 1: Injected at Start Call (pinned on top) */}
+                      {showInjectedSection && (
+                        <section
+                          aria-label="Injected at Start Call"
+                          data-testid="recaps-bucket-injected"
+                          className="space-y-2.5 rounded-xl border border-[#23A55A]/30 bg-[#0F1913]/75 p-3"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                aria-hidden="true"
+                                className="h-2 w-2 shrink-0 rounded-full bg-[#57F287]"
+                              />
+                              <h3 className="text-xs font-semibold text-[#7BF2A4]">
+                                Injected at Start Call ({summaryBuckets.injected.length})
+                              </h3>
+                            </div>
+                          </div>
+
+                          {summaryBuckets.injected.length > 0 ? (
+                            <ul className="space-y-2" data-testid="call-summaries-injected-list">
+                              {summaryBuckets.injected.map((entry) =>
+                                renderSummaryCard(entry, 'injected')
+                              )}
+                            </ul>
+                          ) : (
+                            <p
+                              data-testid="recaps-injected-empty-note"
+                              className="text-xs leading-relaxed text-[#94A89B]"
+                            >
+                              {isTodayArcCoveringCalls && arcCutoffClock
+                                ? `No prior recaps before ${arcCutoffClock} to inject.`
+                                : 'No prior recaps to inject.'}
+                            </p>
+                          )}
+                        </section>
+                      )}
+
+                      {/* Bucket 2: Covered by Today's Arc (collapsible, collapsed by default) */}
+                      {showCoveredByArcSection && (
+                        <section
+                          aria-label="Covered by Today's Arc"
+                          data-testid="recaps-bucket-covered-by-arc"
+                          className="overflow-hidden rounded-xl border border-hairline bg-[#131417]/90"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
+                            <button
+                              type="button"
+                              aria-expanded={isCoveredByArcOpen}
+                              data-testid="recaps-covered-by-arc-toggle"
+                              onClick={() => setCoveredByArcExpanded((open) => !open)}
+                              className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-xs font-medium text-[#B5BAC1] transition-colors hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                            >
+                              {isCoveredByArcOpen ? (
+                                <ChevronDown
+                                  className="h-3.5 w-3.5 shrink-0 text-[#8B909A]"
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <ChevronRight
+                                  className="h-3.5 w-3.5 shrink-0 text-[#8B909A]"
+                                  aria-hidden="true"
+                                />
+                              )}
+                              <span className="truncate">
+                                Covered by Today&apos;s Arc (
+                                {summaryBuckets.coveredByTodayArc.length})
+                                {arcCutoffClock ? ` · since ${arcCutoffClock}` : ''}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              data-testid="recaps-view-today-button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setActiveTab('today');
+                              }}
+                              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#5865F2]/35 bg-[#5865F2]/12 px-2 py-0.5 text-[11px] font-medium whitespace-nowrap text-[#C5CCFF] transition-colors hover:border-[#5865F2]/60 hover:bg-[#5865F2]/25 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                            >
+                              <span>View Today</span>
+                              <ArrowRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            </button>
+                          </div>
+
+                          {isCoveredByArcOpen && (
+                            <div className="border-t border-hairline/70 p-2.5">
+                              <ul
+                                className="space-y-2"
+                                data-testid="call-summaries-covered-list"
+                              >
+                                {summaryBuckets.coveredByTodayArc.map((entry) =>
+                                  renderSummaryCard(entry, 'covered')
+                                )}
+                              </ul>
+                            </div>
+                          )}
+                        </section>
+                      )}
+
+                      {/* Bucket 3: Archive · Not Injected */}
+                      {showArchiveSection && (
+                        <section
+                          aria-label="Archive — Not Injected"
+                          data-testid="recaps-bucket-archive"
+                          className={`space-y-2.5 ${
+                            showInjectedSection || showCoveredByArcSection
+                              ? 'border-t border-hairline pt-3.5'
+                              : ''
+                          }`}
+                        >
+                          <div className="space-y-0.5 px-0.5">
+                            <h3 className="text-xs font-semibold text-[#B5BAC1]">
+                              Archive · Not Injected ({summaryBuckets.archive.length})
+                            </h3>
+                            <p
+                              data-testid="recaps-archive-reason"
+                              className="text-[11px] text-[#80848E]"
+                            >
+                              {archiveReasonLabel}
+                            </p>
+                          </div>
+
+                          <ul className="space-y-2.5" data-testid="call-summaries-archive-list">
+                            {summaryBuckets.archive.map((entry) =>
+                              renderSummaryCard(entry, 'archive')
+                            )}
+                          </ul>
+                        </section>
                       )}
                     </div>
                   )}
                 </div>
-
-                <button
-                  type="button"
-                  role="switch"
-                  disabled={!memoryEnabled}
-                  aria-checked={memoryEnabled && personaMemory.injectRecaps}
-                  aria-label="Include Call Recaps in calls"
-                  onClick={() => void handleToggleInjectRecaps()}
-                  className={`relative mt-0.5 inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
-                    memoryEnabled && personaMemory.injectRecaps
-                      ? 'bg-[#5865F2]'
-                      : 'bg-white/[0.12]'
-                  }`}
-                >
-                  <span
-                    className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                      memoryEnabled && personaMemory.injectRecaps
-                        ? 'translate-x-6'
-                        : 'translate-x-1'
-                    }`}
-                  />
-                </button>
-              </div>
-
-              {summaries.length === 0 && !isFiltering ? (
-                <div className="flex min-h-[180px] flex-col items-center justify-center rounded-xl border border-dashed border-hairline bg-[#131417] px-5 py-8 text-center">
-                  <Clock className="h-6 w-6 text-[#6D717A]" aria-hidden="true" />
-                  <p className="mt-2.5 text-sm font-medium text-[#B5BAC1]">No call recaps yet</p>
-                  <p className="mt-1 max-w-xs text-xs leading-relaxed text-[#80848E]">
-                    Finish a call with 2+ turns or click <strong>Consolidate Now</strong> on the
-                    Persona tab to save a crisp 1-sentence recap.
-                  </p>
-                </div>
-              ) : displayedSummaries.length === 0 ? (
-                <div
-                  data-testid="call-summaries-no-matches"
-                  className="flex min-h-[160px] flex-col items-center justify-center rounded-xl border border-dashed border-hairline bg-[#131417] px-5 py-8 text-center"
-                >
-                  <Search className="h-5 w-5 text-[#6D717A]" aria-hidden="true" />
-                  <p className="mt-2 text-xs font-medium text-[#B5BAC1]">
-                    {isFiltering && recapsInjectedOnly
-                      ? `No injected recaps match "${trimmedSearch}"`
-                      : recapsInjectedOnly
-                        ? 'No recaps are currently injected at Start Call'
-                        : `No matches for "${trimmedSearch}"`}
-                  </p>
-                  <div className="mt-2.5 flex flex-wrap items-center justify-center gap-1.5">
-                    {isFiltering && (
-                      <button
-                        type="button"
-                        onClick={handleClearSearch}
-                        className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2.5 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                      >
-                        <X className="h-3 w-3" aria-hidden="true" />
-                        <span>Clear search</span>
-                      </button>
-                    )}
-                    {recapsInjectedOnly && (
-                      <button
-                        type="button"
-                        data-testid="recaps-show-all-button"
-                        onClick={() => setRecapsInjectedOnly(false)}
-                        className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-elevated px-2.5 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:bg-elevated-2 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                      >
-                        <span>Show all recaps</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ) : (
-                <ul className="space-y-2.5" data-testid="call-summaries-list">
-                  {(() => {
-                    const arcCutoffClock = injectionPreview.todayArcWakingDayStartedAt
-                      ? formatShortClockTime(
-                          Date.parse(injectionPreview.todayArcWakingDayStartedAt)
-                        )
-                      : '';
-                    const coveredByArcTooltip = arcCutoffClock
-                      ? `Today's Arc covers calls from ${arcCutoffClock} onward, so this recap isn't injected separately.`
-                      : "Today's Arc covers today's calls, so this recap isn't injected separately.";
-
-                    return displayedSummaries.map(({ summary: item, dateLabel, modeLabel }) => {
-                      const durationBadge = formatCallJournalDuration(item.durationSeconds);
-                      const jumpState = resolveCallSummaryJumpState(item, {
-                        isSyncedMode,
-                        loadedCaptionIds,
-                      });
-                      const displayDateIso = item.startedAt ?? item.createdAt;
-                      const canJumpToStart = Boolean(
-                        jumpState.canJump && item.startMessageId && onJumpToCallStart
-                      );
-                      const normalizedId = item.id.trim();
-                      const isSummaryInjected = injectedSummaryIdSet.has(normalizedId);
-                      const isCoveredByArc =
-                        !isSummaryInjected && excludedByArcSummaryIdSet.has(normalizedId);
-
-                      return (
-                        <li
-                          key={item.id}
-                          data-testid={`call-summary-card-${item.id}`}
-                          className="group rounded-xl border border-hairline bg-[#131417] p-3.5 transition-colors hover:border-white/[0.1]"
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#80848E]">
-                              <time
-                                dateTime={displayDateIso}
-                                title={new Date(displayDateIso).toLocaleString()}
-                                className="font-medium text-[#B5BAC1]"
-                              >
-                                {renderHighlightedText(dateLabel, trimmedSearch)}
-                              </time>
-                              <span aria-hidden="true">·</span>
-                              <span
-                                className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none ${
-                                  item.mode === 'duplex'
-                                    ? 'bg-[#5865F2]/20 text-[#B4BDFF]'
-                                    : 'bg-elevated-2 text-[#B5BAC1]'
-                                }`}
-                              >
-                                {renderHighlightedText(modeLabel, trimmedSearch)}
-                              </span>
-                              {durationBadge && (
-                                <span
-                                  data-testid={`call-summary-duration-${item.id}`}
-                                  className="inline-flex items-center gap-1 rounded-full border border-hairline bg-elevated px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums text-[#C5C9D0]"
-                                >
-                                  <Clock className="h-2.5 w-2.5 text-[#8B909A]" aria-hidden="true" />
-                                  <span>{renderHighlightedText(durationBadge, trimmedSearch)}</span>
-                                </span>
-                              )}
-                              {item.messageCount > 0 && (
-                                <>
-                                  <span aria-hidden="true">·</span>
-                                  <span>{item.messageCount} turns</span>
-                                </>
-                              )}
-                              {isSummaryInjected && (
-                                <span
-                                  data-testid={`call-summary-injected-${item.id}`}
-                                  title="Included in next Start Call memory"
-                                  className="rounded bg-[#23A55A]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#57F287]"
-                                >
-                                  Injected
-                                </span>
-                              )}
-                              {isCoveredByArc && (
-                                <span
-                                  data-testid={`call-summary-covered-by-arc-${item.id}`}
-                                  title={coveredByArcTooltip}
-                                  className="rounded border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 text-[10px] font-medium text-[#8B909A]"
-                                >
-                                  Covered by Arc
-                                </span>
-                              )}
-                            </div>
-
-                            <button
-                              type="button"
-                              onClick={() => void handleDeleteSummaryClick(item.id)}
-                              disabled={deletingSummaryId === item.id}
-                              aria-label="Delete call summary"
-                              title="Delete this call summary"
-                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[#6D717A] transition-colors hover:bg-[#2E1A1C] hover:text-[#F2797D] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                            >
-                              {deletingSummaryId === item.id ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                              ) : (
-                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                              )}
-                            </button>
-                          </div>
-
-                          <p className="mt-2 text-xs leading-relaxed text-[#DBDEE1]">
-                            {renderHighlightedText(item.summary, trimmedSearch)}
-                          </p>
-
-                          {(canJumpToStart || jumpState.unavailableReason === 'deleted') && (
-                            <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-hairline/70 pt-2">
-                              {canJumpToStart ? (
-                                <button
-                                  type="button"
-                                  data-testid={`jump-to-call-start-${item.id}`}
-                                  onClick={() => {
-                                    const anchorId = item.startMessageId;
-                                    if (!anchorId) return;
-                                    onClose();
-                                    void onJumpToCallStart?.(persona.id, anchorId);
-                                  }}
-                                  title="Jump to the opening message of this call"
-                                  className="inline-flex h-6 items-center gap-1 rounded-md border border-[#5865F2]/35 bg-[#5865F2]/12 px-2 text-[11px] font-medium text-[#C5CCFF] transition-colors hover:border-[#5865F2]/60 hover:bg-[#5865F2]/25 hover:text-white focus-visible:outline-2 focus-visible:outline-[#5865F2]"
-                                >
-                                  <CornerDownRight className="h-3 w-3 shrink-0" aria-hidden="true" />
-                                  <span>Jump to Call</span>
-                                </button>
-                              ) : (
-                                <span
-                                  data-testid={`jump-to-call-unavailable-${item.id}`}
-                                  className="text-[11px] text-[#6D717A]"
-                                >
-                                  Opening message deleted
-                                </span>
-                              )}
-                            </div>
-                          )}
-                        </li>
-                      );
-                    });
-                  })()}
-                </ul>
-              )}
-            </div>
+              );
+            })()
           )}
         </div>
       </aside>

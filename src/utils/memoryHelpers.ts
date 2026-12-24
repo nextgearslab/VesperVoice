@@ -3312,4 +3312,48 @@ export function filterCallSummaries(
   });
 }
 
+export interface PartitionedCallSummaryBuckets<T extends { summary: Pick<CallSummaryEntry, 'id'> }> {
+  injected: T[];
+  coveredByTodayArc: T[];
+  archive: T[];
+}
+
+/**
+ * Partitions filtered Call Recaps into 3 mutually exclusive buckets driven strictly by
+ * `buildMemoryInjectionPreview()` IDs while preserving input (newest-first) order:
+ * 1. `injected`: recaps included at Start Call
+ * 2. `coveredByTodayArc`: same-waking-day recaps excluded because Today's Arc covers them
+ * 3. `archive`: remaining historical recaps not injected
+ */
+export function partitionCallSummaryBuckets<T extends { summary: Pick<CallSummaryEntry, 'id'> }>(
+  items: ReadonlyArray<T>,
+  injectedSummaryIds: ReadonlySet<string> | ReadonlyArray<string>,
+  excludedByTodayArcSummaryIds: ReadonlySet<string> | ReadonlyArray<string>
+): PartitionedCallSummaryBuckets<T> {
+  const injectedSet =
+    injectedSummaryIds instanceof Set ? injectedSummaryIds : new Set(injectedSummaryIds);
+  const excludedSet =
+    excludedByTodayArcSummaryIds instanceof Set
+      ? excludedByTodayArcSummaryIds
+      : new Set(excludedByTodayArcSummaryIds);
+
+  const injected: T[] = [];
+  const coveredByTodayArc: T[] = [];
+  const archive: T[] = [];
+
+  for (const item of items) {
+    const normalizedId = item.summary.id.trim();
+    if (normalizedId && injectedSet.has(normalizedId)) {
+      injected.push(item);
+    } else if (normalizedId && excludedSet.has(normalizedId)) {
+      coveredByTodayArc.push(item);
+    } else {
+      archive.push(item);
+    }
+  }
+
+  return { injected, coveredByTodayArc, archive };
+}
+
+
 

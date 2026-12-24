@@ -12,6 +12,7 @@ import {
   findMatchingAboutYouFields,
   formatCallSummaryDateLabel,
   parseMemoryBulletItems,
+  partitionCallSummaryBuckets,
   removeMemoryBulletItem,
   removeMemoryItemById,
   sortMemoryItemsForDisplay,
@@ -378,5 +379,169 @@ test('filterAndSortPersonaMemoryItems supports pinned/unpinned filters and menti
   assert.deepEqual(
     SAMPLE_PERSONA_ITEMS.map((item) => item.id),
     snapshotIds
+  );
+});
+
+test('partitionCallSummaryBuckets splits recaps into Injected, Covered by Today Arc, and Archive cleanly', () => {
+  const summaries: CallSummaryEntry[] = [
+    {
+      id: 'today_2',
+      personaId: 'p1',
+      mode: 'live',
+      summary: 'Second call today about synth patches.',
+      durationSeconds: 900,
+      messageCount: 20,
+      createdAt: '2026-12-20T22:15:00.000Z',
+    },
+    {
+      id: 'today_1',
+      personaId: 'p1',
+      mode: 'live',
+      summary: 'First call today about camera angles.',
+      durationSeconds: 600,
+      messageCount: 14,
+      createdAt: '2026-12-20T20:45:00.000Z',
+    },
+    {
+      id: 'prior_1',
+      personaId: 'p1',
+      mode: 'live',
+      summary: 'Yesterday evening hangout.',
+      durationSeconds: 1200,
+      messageCount: 28,
+      createdAt: '2026-12-19T23:00:00.000Z',
+    },
+    {
+      id: 'prior_2',
+      personaId: 'p1',
+      mode: 'duplex',
+      summary: 'Two days ago Duplex test.',
+      durationSeconds: 420,
+      messageCount: 10,
+      createdAt: '2026-12-18T21:00:00.000Z',
+    },
+    {
+      id: 'prior_3',
+      personaId: 'p1',
+      mode: 'live',
+      summary: 'Three days ago older archive call.',
+      durationSeconds: 500,
+      messageCount: 12,
+      createdAt: '2026-12-17T21:00:00.000Z',
+    },
+  ];
+
+  const now = new Date('2026-12-20T22:30:00.000Z');
+  const todayArc = {
+    personaId: 'p1',
+    beats: [
+      {
+        id: 'arc_1',
+        timeLabel: '3:07–4:15 PM',
+        startedAt: '2026-12-20T20:07:00.000Z',
+        endedAt: '2026-12-20T21:15:00.000Z',
+        summary: 'Tested camera angles and synth patches.',
+        turnCount: 34,
+        createdAt: '2026-12-20T21:15:00.000Z',
+      },
+    ],
+    wakingDayStartedAt: '2026-12-20T20:07:00.000Z',
+    lastActivityAt: '2026-12-20T22:15:00.000Z',
+    lastSummarizedMessageId: 'm_last',
+    lastSummarizedCreatedAt: '2026-12-20T22:15:00.000Z',
+    updatedAt: '2026-12-20T22:15:00.000Z',
+  };
+
+  // Case 1: Today's Arc ON + Recaps ON -> top 2 prior injected, 2 same-day covered by Arc, 1 archive
+  const withArcPreview = buildMemoryInjectionPreview({
+    now,
+    timeZone: 'America/New_York',
+    memoryEnabled: true,
+    useGlobalMemory: false,
+    injectRecaps: true,
+    todayArcEnabled: true,
+    todayArc,
+    recentSummaries: summaries,
+  });
+  const allFiltered = filterCallSummaries(summaries, '', { timeZone: 'America/New_York' });
+  const withArcBuckets = partitionCallSummaryBuckets(
+    allFiltered,
+    withArcPreview.injectedSummaryIds,
+    withArcPreview.excludedByTodayArcSummaryIds
+  );
+  assert.deepEqual(
+    withArcBuckets.injected.map((e) => e.summary.id),
+    ['prior_1', 'prior_2']
+  );
+  assert.deepEqual(
+    withArcBuckets.coveredByTodayArc.map((e) => e.summary.id),
+    ['today_2', 'today_1']
+  );
+  assert.deepEqual(
+    withArcBuckets.archive.map((e) => e.summary.id),
+    ['prior_3']
+  );
+
+  // Case 2: Search query matching one covered-by-Arc item and one archive item
+  const searchFiltered = filterCallSummaries(summaries, 'synth', { timeZone: 'America/New_York' });
+  const searchBuckets = partitionCallSummaryBuckets(
+    searchFiltered,
+    withArcPreview.injectedSummaryIds,
+    withArcPreview.excludedByTodayArcSummaryIds
+  );
+  assert.deepEqual(searchBuckets.injected, []);
+  assert.deepEqual(
+    searchBuckets.coveredByTodayArc.map((e) => e.summary.id),
+    ['today_2']
+  );
+  assert.deepEqual(searchBuckets.archive, []);
+
+  // Case 3: Today's Arc OFF + Recaps ON -> top 3 most recent injected, 0 covered, 2 archive
+  const noArcPreview = buildMemoryInjectionPreview({
+    now,
+    timeZone: 'America/New_York',
+    memoryEnabled: true,
+    useGlobalMemory: false,
+    injectRecaps: true,
+    todayArcEnabled: false,
+    todayArc,
+    recentSummaries: summaries,
+  });
+  const noArcBuckets = partitionCallSummaryBuckets(
+    allFiltered,
+    noArcPreview.injectedSummaryIds,
+    noArcPreview.excludedByTodayArcSummaryIds
+  );
+  assert.deepEqual(
+    noArcBuckets.injected.map((e) => e.summary.id),
+    ['today_2', 'today_1', 'prior_1']
+  );
+  assert.deepEqual(noArcBuckets.coveredByTodayArc, []);
+  assert.deepEqual(
+    noArcBuckets.archive.map((e) => e.summary.id),
+    ['prior_2', 'prior_3']
+  );
+
+  // Case 4: Recaps injection OFF -> 0 injected, 0 covered, all 5 in Archive
+  const recapsOffPreview = buildMemoryInjectionPreview({
+    now,
+    timeZone: 'America/New_York',
+    memoryEnabled: true,
+    useGlobalMemory: false,
+    injectRecaps: false,
+    todayArcEnabled: true,
+    todayArc,
+    recentSummaries: summaries,
+  });
+  const recapsOffBuckets = partitionCallSummaryBuckets(
+    allFiltered,
+    recapsOffPreview.injectedSummaryIds,
+    recapsOffPreview.excludedByTodayArcSummaryIds
+  );
+  assert.deepEqual(recapsOffBuckets.injected, []);
+  assert.deepEqual(recapsOffBuckets.coveredByTodayArc, []);
+  assert.deepEqual(
+    recapsOffBuckets.archive.map((e) => e.summary.id),
+    ['today_2', 'today_1', 'prior_1', 'prior_2', 'prior_3']
   );
 });
