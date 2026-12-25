@@ -17,6 +17,7 @@ import {
   verifyPassword,
 } from './cryptoUtils.ts';
 import { validatePasswordChange } from '../utils/userProfile.ts';
+import { SlidingWindowRateLimiter } from '../utils/serverHardening.ts';
 import { getPool, isDbConfigured, isDbConnected } from './db.ts';
 
 export const SESSION_COOKIE_NAME = 'vesper_session';
@@ -31,6 +32,42 @@ const lastActiveWriteCache = new Map<string, number>();
 const PASSWORD_CHANGE_WINDOW_MS = 15 * 60_000;
 const PASSWORD_CHANGE_MAX_ATTEMPTS = 8;
 const passwordChangeAttempts = new Map<string, { count: number; resetAt: number }>();
+
+const AUTH_RATE_WINDOW_MS = 15 * 60_000;
+const loginIpLimiter = new SlidingWindowRateLimiter({
+  windowMs: AUTH_RATE_WINDOW_MS,
+  maxAttempts: 15,
+});
+const loginUsernameLimiter = new SlidingWindowRateLimiter({
+  windowMs: AUTH_RATE_WINDOW_MS,
+  maxAttempts: 8,
+});
+const registerIpLimiter = new SlidingWindowRateLimiter({
+  windowMs: AUTH_RATE_WINDOW_MS,
+  maxAttempts: 10,
+});
+const lockedPersonaPasswordLimiter = new SlidingWindowRateLimiter({
+  windowMs: AUTH_RATE_WINDOW_MS,
+  maxAttempts: 10,
+});
+
+function resolveClientIpKey(req: Request): string {
+  const ip = typeof req.ip === 'string' && req.ip.trim().length > 0 ? req.ip.trim() : '';
+  if (ip) return ip;
+  const remote = req.socket?.remoteAddress?.trim() ?? '';
+  return remote || 'unknown';
+}
+
+export function checkLockedPersonaPasswordRateLimit(userId: string): {
+  allowed: boolean;
+  retryAfterSec?: number;
+} {
+  return lockedPersonaPasswordLimiter.checkAndRecord(userId);
+}
+
+export function resetLockedPersonaPasswordRateLimit(userId: string): void {
+  lockedPersonaPasswordLimiter.reset(userId);
+}
 
 function checkPasswordChangeRateLimit(userId: string): { allowed: boolean; retryAfterSec?: number } {
   const now = Date.now();
@@ -445,6 +482,15 @@ export function createAuthRouter(): express.Router {
       return;
     }
 
+    const ipRate = registerIpLimiter.checkAndRecord(resolveClientIpKey(req));
+    if (!ipRate.allowed) {
+      res.setHeader('Retry-After', String(ipRate.retryAfterSec));
+      res.status(429).json({
+        error: 'Too many registration attempts. Please wait a few minutes and try again.',
+      });
+      return;
+    }
+
     const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
     const validation = validateCredentials(body.username, body.password);
     if (!validation.ok) {
@@ -606,6 +652,25 @@ export function createAuthRouter(): express.Router {
       return;
     }
 
+    const ipRate = loginIpLimiter.checkAndRecord(resolveClientIpKey(req));
+    if (!ipRate.allowed) {
+      res.setHeader('Retry-After', String(ipRate.retryAfterSec));
+      res.status(429).json({
+        error: 'Too many sign-in attempts. Please wait a few minutes and try again.',
+      });
+      return;
+    }
+
+    const normalizedUsername = username.toLowerCase();
+    const userRate = loginUsernameLimiter.checkAndRecord(normalizedUsername);
+    if (!userRate.allowed) {
+      res.setHeader('Retry-After', String(userRate.retryAfterSec));
+      res.status(429).json({
+        error: 'Too many sign-in attempts for this account. Please wait a few minutes and try again.',
+      });
+      return;
+    }
+
     try {
       const pool = getPool();
       const result = await pool.query<{
@@ -618,7 +683,7 @@ export function createAuthRouter(): express.Router {
          FROM users
          WHERE LOWER(username) = $1
          LIMIT 1`,
-        [username.toLowerCase()]
+        [normalizedUsername]
       );
 
       const userRow = result.rows[0];
@@ -628,6 +693,7 @@ export function createAuthRouter(): express.Router {
         return;
       }
 
+      loginUsernameLimiter.reset(normalizedUsername);
       const rawToken = await createSessionForUser(userRow.id);
       lastActiveWriteCache.set(userRow.id, Date.now());
       await pool

@@ -287,6 +287,7 @@ import {
   upsertVoiceFxCustomPreset,
 } from './utils/voiceFx';
 import type { VoiceFxConfig, VoiceFxCustomPreset } from './utils/voiceFx';
+import { hasProtectedLockedPersonaFieldChange } from './utils/serverHardening';
 import {
   deleteCustomTemplateFromList,
   loadLocalCustomTemplates,
@@ -766,10 +767,11 @@ export default function App() {
   }>({ open: false, initialGroupName: null, mode: 'assign' });
   const [passwordConfirmState, setPasswordConfirmState] = useState<{
     open: boolean;
-    action: 'delete_persona' | 'clear_chat' | 'full_reset' | 'unlock_persona';
+    action: 'delete_persona' | 'clear_chat' | 'full_reset' | 'unlock_persona' | 'edit_persona';
     personaId: string;
     personaName: string;
     messageCount: number;
+    pendingEditDraft?: PersonaDraftInput | null;
     error: string | null;
     isSubmitting: boolean;
   }>({
@@ -778,6 +780,7 @@ export default function App() {
     personaId: '',
     personaName: '',
     messageCount: 0,
+    pendingEditDraft: null,
     error: null,
     isSubmitting: false,
   });
@@ -4021,114 +4024,216 @@ export default function App() {
     [authEnabled, authUser, dbHydrated, pushToast]
   );
 
+  const applyPersonaEditLocally = useCallback(
+    (
+      editingId: string,
+      normalizedDraft: PersonaDraftInput,
+      dbResponse?: Awaited<ReturnType<typeof updateDbPersona>> | null
+    ) => {
+      const prevPersona = personaStoreRef.current.personas.find((p) => p.id === editingId) ?? null;
+      const trimmedNextName = normalizedDraft.name.trim();
+      const renamedFrom =
+        prevPersona && trimmedNextName && prevPersona.name !== trimmedNextName
+          ? prevPersona.name
+          : null;
+      const modeChanged =
+        Boolean(prevPersona) &&
+        normalizedDraft.mode !== undefined &&
+        normalizedDraft.mode !== prevPersona?.mode;
+      const instructionChanged =
+        Boolean(prevPersona) &&
+        normalizedDraft.systemInstruction !== prevPersona?.systemInstruction;
+      const thinkingLevelChanged =
+        Boolean(prevPersona) &&
+        normalizePersonaThinkingLevel(normalizedDraft.thinkingLevel) !==
+          normalizePersonaThinkingLevel(prevPersona?.thinkingLevel);
+      const isEditingActiveLiveCall =
+        isCallActive && activeCallPersonaId === editingId && !isDuplexMode && !modeChanged;
+
+      // Cancel any pending debounced dock FX write so it can't overwrite this explicit modal save.
+      cancelPendingVoiceFxSave(editingId);
+      setLiveVoiceFxPreview((prev) => (prev && prev.personaId === editingId ? null : prev));
+      if (
+        shouldEndCallOnPersonaMutation(isCallActive, activeCallPersonaId, {
+          type: 'edit_persona_mode',
+          targetPersonaId: editingId,
+          modeChanged,
+        })
+      ) {
+        endCall();
+      }
+      if (isCallActive && activeCallPersonaId === editingId && !modeChanged) {
+        const nextFx = resolveVoiceFx(normalizedDraft.voiceFx);
+        if (isDuplexMode) {
+          duplexCall.setVoiceFxImmediate(nextFx);
+        } else {
+          liveCall.setVoiceFxImmediate(nextFx);
+        }
+      }
+      setPersonaStore((prev) =>
+        updatePersonaInStore(
+          prev,
+          editingId,
+          thinkingLevelChanged
+            ? {
+                ...normalizedDraft,
+                resumptionHandle: null,
+                ...(dbResponse?.createdAt && prevPersona && !prevPersona.createdAt
+                  ? { createdAt: dbResponse.createdAt }
+                  : {}),
+              }
+            : {
+                ...normalizedDraft,
+                ...(dbResponse?.createdAt && prevPersona && !prevPersona.createdAt
+                  ? { createdAt: dbResponse.createdAt }
+                  : {}),
+              }
+        )
+      );
+      if (isEditingActiveLiveCall && thinkingLevelChanged) {
+        showToast('Thinking level saved — end & restart the call to apply.');
+      }
+
+      if (dbResponse?.memoryUpdated && (dbResponse.memory || dbResponse.summaries)) {
+        setMemoryStore((prev) => {
+          const prevBundle = getPersonaMemoryBundle(prev, editingId);
+          return {
+            ...prev,
+            byPersona: {
+              ...prev.byPersona,
+              [editingId]: {
+                memory: dbResponse.memory
+                  ? { ...prevBundle.memory, ...dbResponse.memory }
+                  : prevBundle.memory,
+                summaries: dbResponse.summaries ?? prevBundle.summaries,
+              },
+            },
+          };
+        });
+      } else if (renamedFrom) {
+        // Optimistically rewrite standalone references to the old name in local memory/recaps
+        setMemoryStore((prev) => {
+          const prevBundle = getPersonaMemoryBundle(prev, editingId);
+          const existingItems = resolveMemoryItems(
+            prevBundle.memory.items,
+            prevBundle.memory.content,
+            prevBundle.memory.updatedAt
+          );
+          const rewrittenItems = rewritePersonaNameInMemoryItems(
+            existingItems,
+            renamedFrom,
+            trimmedNextName
+          );
+          const nextMemContent =
+            existingItems.length > 0
+              ? rewrittenItems.content
+              : rewritePersonaNameInMemoryText(
+                  prevBundle.memory.content,
+                  renamedFrom,
+                  trimmedNextName
+                );
+          const nextSummaries = prevBundle.summaries.map((s) => ({
+            ...s,
+            summary: rewritePersonaNameInMemoryText(s.summary, renamedFrom, trimmedNextName),
+          }));
+          const changed =
+            rewrittenItems.changed ||
+            nextMemContent !== prevBundle.memory.content ||
+            nextSummaries.some((s, idx) => s.summary !== prevBundle.summaries[idx]?.summary);
+          if (!changed) return prev;
+          return {
+            ...prev,
+            byPersona: {
+              ...prev.byPersona,
+              [editingId]: {
+                memory: {
+                  ...prevBundle.memory,
+                  content: nextMemContent,
+                  items: rewrittenItems.items,
+                },
+                summaries: nextSummaries,
+              },
+            },
+          };
+        });
+      }
+
+      if (
+        shouldSyncLiveInstructionOnEdit({
+          isCallActive,
+          callPersonaId: activeCallPersonaId,
+          editedPersonaId: editingId,
+          modeChanged,
+          instructionChanged,
+          renamed: Boolean(renamedFrom),
+        })
+      ) {
+        const latestBundle = getPersonaMemoryBundle(memoryStoreRef.current, editingId);
+        syncLiveSystemInstruction(
+          composeSystemInstructionWithMemory({
+            baseInstruction: normalizedDraft.systemInstruction,
+            personaName: trimmedNextName || prevPersona?.name,
+            now: new Date(),
+            timeZone: resolveClientTimeZone(),
+            memoryEnabled: latestBundle.memory.memoryEnabled,
+            globalMemory: memoryStoreRef.current.global.content,
+            aboutYouProfile: memoryStoreRef.current.global.profile,
+            personaMemory: latestBundle.memory.content,
+            useGlobalMemory: latestBundle.memory.useGlobalMemory,
+            injectRecaps: latestBundle.memory.injectRecaps,
+            recentSummaries: latestBundle.summaries,
+          })
+        );
+      }
+    },
+    [
+      activeCallPersonaId,
+      cancelPendingVoiceFxSave,
+      duplexCall,
+      endCall,
+      isCallActive,
+      isDuplexMode,
+      liveCall,
+      showToast,
+      syncLiveSystemInstruction,
+    ]
+  );
+
   const handleSavePersonaModal = useCallback(
     (draft: PersonaDraftInput, editingId: string | null) => {
       if (editingId) {
         const prevPersona = personaStoreRef.current.personas.find((p) => p.id === editingId) ?? null;
-        const trimmedNextName = draft.name.trim();
-        const renamedFrom =
-          prevPersona && trimmedNextName && prevPersona.name !== trimmedNextName
-            ? prevPersona.name
-            : null;
-        const modeChanged =
-          Boolean(prevPersona) && draft.mode !== undefined && draft.mode !== prevPersona?.mode;
-        const instructionChanged =
-          Boolean(prevPersona) && draft.systemInstruction !== prevPersona?.systemInstruction;
-        const thinkingLevelChanged =
-          Boolean(prevPersona) &&
-          normalizePersonaThinkingLevel(draft.thinkingLevel) !==
-            normalizePersonaThinkingLevel(prevPersona?.thinkingLevel);
         const voiceFxPatch = serializePersonaVoiceFxPatch(draft.voiceFx);
-        const isEditingActiveLiveCall =
-          isCallActive &&
-          activeCallPersonaId === editingId &&
-          !isDuplexMode &&
-          !modeChanged;
-        // Cancel any pending debounced dock FX write so it can't overwrite this explicit modal save.
-        cancelPendingVoiceFxSave(editingId);
-        setLiveVoiceFxPreview((prev) => (prev && prev.personaId === editingId ? null : prev));
-        if (
-          shouldEndCallOnPersonaMutation(isCallActive, activeCallPersonaId, {
-            type: 'edit_persona_mode',
-            targetPersonaId: editingId,
-            modeChanged,
-          })
-        ) {
-          endCall();
-        }
         const normalizedDraft: PersonaDraftInput = {
           ...draft,
           ...serializePersonaThinkingLevelPatch(draft.thinkingLevel),
           ...voiceFxPatch,
         };
-        if (isCallActive && activeCallPersonaId === editingId && !modeChanged) {
-          const nextFx = resolveVoiceFx(voiceFxPatch.voiceFx);
-          if (isDuplexMode) {
-            duplexCall.setVoiceFxImmediate(nextFx);
-          } else {
-            liveCall.setVoiceFxImmediate(nextFx);
-          }
-        }
-        setPersonaStore((prev) =>
-          updatePersonaInStore(
-            prev,
-            editingId,
-            thinkingLevelChanged
-              ? { ...normalizedDraft, resumptionHandle: null }
-              : normalizedDraft
-          )
-        );
-        if (isEditingActiveLiveCall && thinkingLevelChanged) {
-          showToast('Thinking level saved — end & restart the call to apply.');
+
+        // Locked persona protection: require account password when saving changes to
+        // protected identity/prompt fields (lock-safe fields like groupName, sidebarNote,
+        // voiceFx, thinkingLevel save immediately with zero password prompt).
+        if (
+          prevPersona?.isLocked &&
+          authEnabled &&
+          authUser &&
+          dbHydrated &&
+          hasProtectedLockedPersonaFieldChange(prevPersona, normalizedDraft)
+        ) {
+          setPasswordConfirmState({
+            open: true,
+            action: 'edit_persona',
+            personaId: prevPersona.id,
+            personaName: prevPersona.name,
+            messageCount: 0,
+            pendingEditDraft: normalizedDraft,
+            error: null,
+            isSubmitting: false,
+          });
+          return;
         }
 
-        // Optimistically rewrite standalone references to the old name in local memory/recaps
-        if (renamedFrom) {
-          setMemoryStore((prev) => {
-            const prevBundle = getPersonaMemoryBundle(prev, editingId);
-            const existingItems = resolveMemoryItems(
-              prevBundle.memory.items,
-              prevBundle.memory.content,
-              prevBundle.memory.updatedAt
-            );
-            const rewrittenItems = rewritePersonaNameInMemoryItems(
-              existingItems,
-              renamedFrom,
-              trimmedNextName
-            );
-            const nextMemContent =
-              existingItems.length > 0
-                ? rewrittenItems.content
-                : rewritePersonaNameInMemoryText(
-                    prevBundle.memory.content,
-                    renamedFrom,
-                    trimmedNextName
-                  );
-            const nextSummaries = prevBundle.summaries.map((s) => ({
-              ...s,
-              summary: rewritePersonaNameInMemoryText(s.summary, renamedFrom, trimmedNextName),
-            }));
-            const changed =
-              rewrittenItems.changed ||
-              nextMemContent !== prevBundle.memory.content ||
-              nextSummaries.some((s, idx) => s.summary !== prevBundle.summaries[idx]?.summary);
-            if (!changed) return prev;
-            return {
-              ...prev,
-              byPersona: {
-                ...prev.byPersona,
-                [editingId]: {
-                  memory: {
-                    ...prevBundle.memory,
-                    content: nextMemContent,
-                    items: rewrittenItems.items,
-                  },
-                  summaries: nextSummaries,
-                },
-              },
-            };
-          });
-        }
+        applyPersonaEditLocally(editingId, normalizedDraft);
 
         if (authEnabled && authUser && dbHydrated) {
           void updateDbPersona(editingId, normalizedDraft)
@@ -4156,33 +4261,6 @@ export default function App() {
             })
             .catch(() => {});
         }
-        if (
-          shouldSyncLiveInstructionOnEdit({
-            isCallActive,
-            callPersonaId: activeCallPersonaId,
-            editedPersonaId: editingId,
-            modeChanged,
-            instructionChanged,
-            renamed: Boolean(renamedFrom),
-          })
-        ) {
-          const latestBundle = getPersonaMemoryBundle(memoryStoreRef.current, editingId);
-          syncLiveSystemInstruction(
-            composeSystemInstructionWithMemory({
-              baseInstruction: draft.systemInstruction,
-              personaName: trimmedNextName || prevPersona?.name,
-              now: new Date(),
-              timeZone: resolveClientTimeZone(),
-              memoryEnabled: latestBundle.memory.memoryEnabled,
-              globalMemory: memoryStoreRef.current.global.content,
-              aboutYouProfile: memoryStoreRef.current.global.profile,
-              personaMemory: latestBundle.memory.content,
-              useGlobalMemory: latestBundle.memory.useGlobalMemory,
-              injectRecaps: latestBundle.memory.injectRecaps,
-              recentSummaries: latestBundle.summaries,
-            })
-          );
-        }
       } else {
         const next = createPersonaInStore(personaStoreRef.current, draft);
         const createdPersona = next.personas[next.personas.length - 1] ?? null;
@@ -4194,20 +4272,7 @@ export default function App() {
         }
       }
     },
-    [
-      activeCallPersonaId,
-      authEnabled,
-      authUser,
-      cancelPendingVoiceFxSave,
-      dbHydrated,
-      duplexCall,
-      endCall,
-      isCallActive,
-      isDuplexMode,
-      liveCall,
-      showToast,
-      syncLiveSystemInstruction,
-    ]
+    [applyPersonaEditLocally, authEnabled, authUser, dbHydrated]
   );
 
   const handleRequestClonePersona = useCallback((persona: Persona) => {
@@ -4925,14 +4990,22 @@ export default function App() {
 
   const handlePasswordConfirmSubmit = useCallback(
     async (password: string) => {
-      const { action, personaId, personaName } = passwordConfirmState;
+      const { action, personaId, personaName, pendingEditDraft } = passwordConfirmState;
       if (!personaId) return;
       const isDbSynced = authEnabled && authUser && dbHydrated;
 
       setPasswordConfirmState((prev) => ({ ...prev, isSubmitting: true, error: null }));
 
       try {
-        if (action === 'unlock_persona') {
+        if (action === 'edit_persona') {
+          if (!pendingEditDraft) return;
+          let dbRes: Awaited<ReturnType<typeof updateDbPersona>> | null = null;
+          if (isDbSynced) {
+            dbRes = await updateDbPersona(personaId, { ...pendingEditDraft, password });
+          }
+          applyPersonaEditLocally(personaId, pendingEditDraft, dbRes);
+          showToast(`Saved changes to ${pendingEditDraft.name.trim() || personaName}.`);
+        } else if (action === 'unlock_persona') {
           if (isDbSynced) {
             await updateDbPersona(personaId, { isLocked: false, password });
           }
@@ -4994,6 +5067,7 @@ export default function App() {
         setPasswordConfirmState((prev) => ({
           ...prev,
           open: false,
+          pendingEditDraft: null,
           error: null,
           isSubmitting: false,
         }));
@@ -5010,6 +5084,7 @@ export default function App() {
       }
     },
     [
+      applyPersonaEditLocally,
       authEnabled,
       authUser,
       dbHydrated,
@@ -5493,7 +5568,7 @@ export default function App() {
             return extras ? { ...p, ...extras } : p;
           });
 
-        await bulkImportToDb({
+        const importResponse = await bulkImportToDb({
           personas: importedPersonas,
           activePersonaId: result.nextState.activePersonaId,
           ...(result.kind === 'full' && result.globalMemory
@@ -5552,7 +5627,15 @@ export default function App() {
           setPersonaStore(result.nextState);
         }
 
-        showToast(formatImportToastMessage(result));
+        const skippedLocked = Array.isArray(importResponse.skippedLockedPersonas)
+          ? importResponse.skippedLockedPersonas
+          : [];
+        const baseToast = formatImportToastMessage(result);
+        showToast(
+          skippedLocked.length > 0
+            ? `${baseToast} (Skipped locked: ${skippedLocked.join(', ')})`
+            : baseToast
+        );
         return;
       }
 
@@ -9199,39 +9282,49 @@ export default function App() {
       <PasswordConfirmModal
         isOpen={passwordConfirmState.open}
         title={
-          passwordConfirmState.action === 'unlock_persona'
-            ? 'Unlock Persona'
-            : passwordConfirmState.action === 'delete_persona'
-              ? 'Delete Locked Persona'
-              : passwordConfirmState.action === 'full_reset'
-                ? 'Full Reset Locked Persona'
-                : 'Clear Chat (Locked Persona)'
+          passwordConfirmState.action === 'edit_persona'
+            ? 'Save Changes to Locked Persona'
+            : passwordConfirmState.action === 'unlock_persona'
+              ? 'Unlock Persona'
+              : passwordConfirmState.action === 'delete_persona'
+                ? 'Delete Locked Persona'
+                : passwordConfirmState.action === 'full_reset'
+                  ? 'Full Reset Locked Persona'
+                  : 'Clear Chat (Locked Persona)'
         }
         actionLabel={
-          passwordConfirmState.action === 'unlock_persona'
-            ? 'Unlock Persona'
-            : passwordConfirmState.action === 'delete_persona'
-              ? 'Delete Persona'
-              : passwordConfirmState.action === 'full_reset'
-                ? 'Confirm Full Reset'
-                : 'Clear Chat'
+          passwordConfirmState.action === 'edit_persona'
+            ? 'Save Changes'
+            : passwordConfirmState.action === 'unlock_persona'
+              ? 'Unlock Persona'
+              : passwordConfirmState.action === 'delete_persona'
+                ? 'Delete Persona'
+                : passwordConfirmState.action === 'full_reset'
+                  ? 'Confirm Full Reset'
+                  : 'Clear Chat'
         }
         personaName={passwordConfirmState.personaName}
         description={
-          passwordConfirmState.action === 'unlock_persona'
-            ? 'Enter your account password to remove the lock and re-enable delete/reset controls.'
-            : passwordConfirmState.action === 'delete_persona'
-              ? 'This permanently removes the persona, all chat history, pins, and persona memory.'
-              : passwordConfirmState.action === 'full_reset'
-                ? 'This wipes the visible transcript, persona memory notes, and call recaps. Global Memory and prompt stay intact.'
-                : 'This clears the visible transcript only. Persona prompt and saved memory stay intact.'
+          passwordConfirmState.action === 'edit_persona'
+            ? 'Enter your account password to save prompt, voice, mode, or identity changes to this locked persona.'
+            : passwordConfirmState.action === 'unlock_persona'
+              ? 'Enter your account password to remove the lock and re-enable delete/reset controls.'
+              : passwordConfirmState.action === 'delete_persona'
+                ? 'This permanently removes the persona, all chat history, pins, and persona memory.'
+                : passwordConfirmState.action === 'full_reset'
+                  ? 'This wipes the visible transcript, persona memory notes, and call recaps. Global Memory and prompt stay intact.'
+                  : 'This clears the visible transcript only. Persona prompt and saved memory stay intact.'
         }
         messageCount={
-          passwordConfirmState.action === 'unlock_persona'
+          passwordConfirmState.action === 'unlock_persona' ||
+          passwordConfirmState.action === 'edit_persona'
             ? undefined
             : passwordConfirmState.messageCount
         }
-        destructive={passwordConfirmState.action !== 'unlock_persona'}
+        destructive={
+          passwordConfirmState.action !== 'unlock_persona' &&
+          passwordConfirmState.action !== 'edit_persona'
+        }
         requirePassword={Boolean(authEnabled && authUser && dbHydrated)}
         error={passwordConfirmState.error}
         isSubmitting={passwordConfirmState.isSubmitting}
@@ -9240,6 +9333,7 @@ export default function App() {
           setPasswordConfirmState((prev) => ({
             ...prev,
             open: false,
+            pendingEditDraft: null,
             error: null,
             isSubmitting: false,
           }))

@@ -220,6 +220,7 @@ export interface SemanticIndexerService {
   isEnabled(): boolean;
   invalidateUserCache(userId: string): void;
   scheduleUserSemanticAutoIndex(userId: string): void;
+  shutdown(): void;
   getStatus(
     pool: pg.Pool,
     userId: string,
@@ -254,6 +255,20 @@ export function createSemanticIndexer(): SemanticIndexerService {
   const firstPendingAtByUser = new Map<string, number>();
   const backoffUntilByUser = new Map<string, number>();
   let activeJob: ActiveIndexJob | null = null;
+  let isShuttingDown = false;
+  const shutdownAbortController = new AbortController();
+
+  function shutdown(): void {
+    isShuttingDown = true;
+    for (const timer of autoIndexTimerByUser.values()) {
+      clearTimeout(timer);
+    }
+    autoIndexTimerByUser.clear();
+    firstPendingAtByUser.clear();
+    if (!shutdownAbortController.signal.aborted) {
+      shutdownAbortController.abort();
+    }
+  }
 
   function clearScheduledAutoIndex(userId: string): void {
     const existing = autoIndexTimerByUser.get(userId);
@@ -265,7 +280,7 @@ export function createSemanticIndexer(): SemanticIndexerService {
   }
 
   function scheduleUserSemanticAutoIndex(userId: string): void {
-    if (!userId || !getActiveEmbedConfig() || !isDbConfigured() || !isDbConnected()) {
+    if (isShuttingDown || !userId || !getActiveEmbedConfig() || !isDbConfigured() || !isDbConnected()) {
       return;
     }
 
@@ -292,7 +307,7 @@ export function createSemanticIndexer(): SemanticIndexerService {
       firstPendingAtByUser.delete(userId);
 
       const config = getActiveEmbedConfig();
-      if (!config || !isDbConfigured() || !isDbConnected()) {
+      if (isShuttingDown || !config || !isDbConfigured() || !isDbConnected()) {
         return;
       }
 
@@ -532,7 +547,7 @@ export function createSemanticIndexer(): SemanticIndexerService {
     let embeddedTotal = 0;
 
     try {
-      while (true) {
+      while (!isShuttingDown) {
         const whereClauses: string[] = [
           'm.user_id = $1',
           `m.role IN ('user', 'model')`,
@@ -602,8 +617,12 @@ export function createSemanticIndexer(): SemanticIndexerService {
         if (preparedBatch.length > 0) {
           const vectors = await embedTextsWithOllama(
             config,
-            preparedBatch.map((item) => item.text)
+            preparedBatch.map((item) => item.text),
+            shutdownAbortController.signal
           );
+          if (isShuttingDown) {
+            break;
+          }
           await upsertEmbeddingBatch(
             pool,
             userId,
@@ -633,6 +652,9 @@ export function createSemanticIndexer(): SemanticIndexerService {
         );
       }
     } catch (err) {
+      if (isShuttingDown || shutdownAbortController.signal.aborted) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       lastErrorByUser.set(userId, msg);
       if (
@@ -658,6 +680,7 @@ export function createSemanticIndexer(): SemanticIndexerService {
     },
     invalidateUserCache,
     scheduleUserSemanticAutoIndex,
+    shutdown,
 
     async getStatus(
       pool: pg.Pool,

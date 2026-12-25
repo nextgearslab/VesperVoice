@@ -1053,6 +1053,7 @@ export async function bulkImportToDb(payload: {
   importedTodayArcs?: number;
   importedPins?: number;
   importedGlobalMemory?: boolean;
+  skippedLockedPersonas?: string[];
   createdAtById?: Record<string, string>;
 }> {
   return apiJson<{
@@ -1064,6 +1065,7 @@ export async function bulkImportToDb(payload: {
     importedTodayArcs?: number;
     importedPins?: number;
     importedGlobalMemory?: boolean;
+    skippedLockedPersonas?: string[];
     createdAtById?: Record<string, string>;
   }>(
     '/api/import',

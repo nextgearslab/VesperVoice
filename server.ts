@@ -97,6 +97,7 @@ import {
 } from './src/utils/memoryHelpers.ts';
 import { normalizePersonaThinkingLevel } from './src/utils/personaStorage.ts';
 import type { PersonaThinkingLevel } from './src/utils/personaStorage.ts';
+import { isAllowedWsOrigin, redactSensitiveErrorText } from './src/utils/serverHardening.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -324,6 +325,8 @@ type ClientMessage =
 
 const LIVE_WS_HEARTBEAT_INTERVAL_MS = 30_000;
 const LIVE_WS_HEARTBEAT_MAX_MISSED = 2;
+const LIVE_WS_START_TIMEOUT_MS = 30_000;
+const LIVE_UPSTREAM_SETUP_TIMEOUT_MS = 20_000;
 
 interface TrackedLiveSession {
   userId: string | null;
@@ -360,6 +363,8 @@ function attachLiveBridge(
   let alreadyConnectedRetryCount = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let goAwayTimer: ReturnType<typeof setTimeout> | null = null;
+  let setupTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  let startTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let missedPongs = 0;
   let goAwayPending = false;
@@ -533,9 +538,35 @@ function attachLiveBridge(
   };
   activeLiveSessions.add(trackedSession);
 
+  startTimeoutTimer = setTimeout(() => {
+    startTimeoutTimer = null;
+    if (!hasStartedCall && !userEnded && clientWs.readyState === WebSocket.OPEN) {
+      cleanupAll();
+      try {
+        clientWs.close(1008, 'Start timeout');
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }, LIVE_WS_START_TIMEOUT_MS);
+
   clientWs.on('pong', () => {
     missedPongs = 0;
   });
+
+  const clearSetupTimeout = () => {
+    if (setupTimeoutTimer) {
+      clearTimeout(setupTimeoutTimer);
+      setupTimeoutTimer = null;
+    }
+  };
+
+  const clearStartTimeout = () => {
+    if (startTimeoutTimer) {
+      clearTimeout(startTimeoutTimer);
+      startTimeoutTimer = null;
+    }
+  };
 
   const clearTimers = () => {
     if (reconnectTimer) {
@@ -546,6 +577,7 @@ function attachLiveBridge(
       clearTimeout(goAwayTimer);
       goAwayTimer = null;
     }
+    clearSetupTimeout();
   };
 
   const closeSessionQuietly = (session: Session | null) => {
@@ -584,6 +616,7 @@ function attachLiveBridge(
   const cleanupAll = () => {
     userEnded = true;
     clearTimers();
+    clearStartTimeout();
     stopHeartbeatTimer();
     pendingAudioChunks.length = 0;
     const prev = activeSession;
@@ -743,6 +776,7 @@ function attachLiveBridge(
     let finalizedConnected = false;
     let appliedFreshSeed = false;
     let fallbackTriggered = false;
+    let setupTimedOut = false;
 
     let resolveThisSessionClose: (() => void) | null = null;
     const thisSessionClosePromise = new Promise<void>((resolve) => {
@@ -754,25 +788,32 @@ function attachLiveBridge(
       fn?.();
     };
 
-    const triggerResumptionRetrySameHandle = (reason: string) => {
-      if (fallbackTriggered) return;
-      fallbackTriggered = true;
-      alreadyConnectedRetryCount += 1;
+    const detachCurrentActiveSession = () => {
+      const prev = activeSession;
+      const prevResolve = resolveActiveSessionClose;
       activeSession = null;
       activeSessionClosePromise = null;
       resolveActiveSessionClose = null;
       modelSpeaking = false;
+      closeSessionQuietly(prev);
+      prevResolve?.();
+    };
+
+    const triggerResumptionRetrySameHandle = (reason: string) => {
+      if (fallbackTriggered) return;
+      fallbackTriggered = true;
+      clearSetupTimeout();
+      alreadyConnectedRetryCount += 1;
+      detachCurrentActiveSession();
       scheduleReconnect(reason, true, false, ALREADY_CONNECTED_RETRY_DELAY_MS);
     };
 
     const triggerResumptionFallback = (reason: string) => {
       if (fallbackTriggered) return;
       fallbackTriggered = true;
+      clearSetupTimeout();
       alreadyConnectedRetryCount = 0;
-      activeSession = null;
-      activeSessionClosePromise = null;
-      resolveActiveSessionClose = null;
-      modelSpeaking = false;
+      detachCurrentActiveSession();
       scheduleReconnect(reason, true, true);
     };
 
@@ -842,23 +883,43 @@ function attachLiveBridge(
       });
     };
 
+    clearSetupTimeout();
+    setupTimeoutTimer = setTimeout(() => {
+      setupTimeoutTimer = null;
+      if (
+        myGen !== sessionGeneration ||
+        settledSetup ||
+        userEnded ||
+        fallbackTriggered ||
+        clientWs.readyState !== WebSocket.OPEN
+      ) {
+        return;
+      }
+      setupTimedOut = true;
+      sessionGeneration += 1;
+      detachCurrentActiveSession();
+      markThisSessionClosed();
+      scheduleReconnect('connect_timeout', false, false);
+    }, LIVE_UPSTREAM_SETUP_TIMEOUT_MS);
+
     try {
       const nextSession = await client.live.connect({
         model,
         config,
         callbacks: {
           onopen: () => {
-            if (myGen !== sessionGeneration || userEnded) {
+            if (myGen !== sessionGeneration || userEnded || setupTimedOut) {
               return;
             }
           },
           onmessage: (message: LiveServerMessage) => {
-            if (myGen !== sessionGeneration || userEnded) {
+            if (myGen !== sessionGeneration || userEnded || setupTimedOut) {
               return;
             }
 
             if (message.setupComplete) {
               settledSetup = true;
+              clearSetupTimeout();
               isReconnecting = false;
               reconnectAttempt = 0;
               alreadyConnectedRetryCount = 0;
@@ -1046,7 +1107,7 @@ function attachLiveBridge(
             }
           },
           onerror: (errEvent) => {
-            if (myGen !== sessionGeneration || userEnded) {
+            if (myGen !== sessionGeneration || userEnded || setupTimedOut) {
               return;
             }
             const errMessage =
@@ -1073,12 +1134,20 @@ function attachLiveBridge(
               return;
             }
             if (isFatalLiveError(undefined, errMessage)) {
-              const fatalMsg = errMessage || 'Invalid API key or Gemini Live configuration error.';
-              setAuthoritativeEnd('upstream_closed', fatalMsg, null);
-              void persistCallEndOnce('upstream_closed', fatalMsg, null, 'live_ws_upstream_error');
+              clearSetupTimeout();
+              const safeFatalMsg =
+                redactSensitiveErrorText(errMessage, 220) ||
+                'Invalid API key or Gemini Live configuration error.';
+              setAuthoritativeEnd('upstream_closed', safeFatalMsg, null);
+              void persistCallEndOnce(
+                'upstream_closed',
+                safeFatalMsg,
+                null,
+                'live_ws_upstream_error'
+              );
               sendJson(clientWs, {
                 type: 'error',
-                message: fatalMsg,
+                message: safeFatalMsg,
                 endReason: 'upstream_closed',
                 fatal: true,
               });
@@ -1088,22 +1157,24 @@ function attachLiveBridge(
           onclose: (closeEvent) => {
             // Always resolve close waiter even when this generation was intentionally superseded
             markThisSessionClosed();
-            if (myGen !== sessionGeneration || userEnded) {
+            if (myGen !== sessionGeneration || userEnded || setupTimedOut) {
               return;
             }
+            clearSetupTimeout();
             const code = closeEvent?.code;
-            const reason = closeEvent?.reason ?? '';
+            const rawReason = closeEvent?.reason ?? '';
+            const reason = redactSensitiveErrorText(rawReason, 220);
 
             const failureAction = decideResumptionFailureAction({
               attemptingResumeWithHandle,
               settledSetup,
               code,
-              reason,
+              reason: rawReason,
               alreadyConnectedRetryCount,
               shouldFallbackToFresh: shouldFallbackToFreshSession(
                 attemptingResumeWithHandle && !settledSetup,
                 code,
-                reason
+                rawReason
               ),
             });
 
@@ -1136,7 +1207,7 @@ function attachLiveBridge(
               return;
             }
 
-            if (isFatalLiveError(code, reason)) {
+            if (isFatalLiveError(code, rawReason)) {
               const readable =
                 reason ||
                 (code === 1008
@@ -1192,7 +1263,7 @@ function attachLiveBridge(
         },
       });
 
-      if (myGen !== sessionGeneration || userEnded) {
+      if (myGen !== sessionGeneration || userEnded || setupTimedOut) {
         closeSessionQuietly(nextSession);
         markThisSessionClosed();
         return;
@@ -1203,24 +1274,28 @@ function attachLiveBridge(
       resolveActiveSessionClose = markThisSessionClosed;
 
       if (settledSetup) {
+        clearSetupTimeout();
         finalizeConnectedSession(nextSession);
       }
     } catch (err) {
       markThisSessionClosed();
-      if (myGen !== sessionGeneration || userEnded || fallbackTriggered) {
+      if (myGen !== sessionGeneration || userEnded || fallbackTriggered || setupTimedOut) {
         return;
       }
-      const message = err instanceof Error ? err.message : 'Failed to connect to Gemini Live.';
+      clearSetupTimeout();
+      const rawMessage = err instanceof Error ? err.message : 'Failed to connect to Gemini Live.';
+      const safeMessage =
+        redactSensitiveErrorText(rawMessage, 220) || 'Failed to connect to Gemini Live.';
 
       const failureAction = decideResumptionFailureAction({
         attemptingResumeWithHandle,
         settledSetup,
-        reason: message,
+        reason: rawMessage,
         alreadyConnectedRetryCount,
         shouldFallbackToFresh: shouldFallbackToFreshSession(
           attemptingResumeWithHandle,
           undefined,
-          message
+          rawMessage
         ),
       });
       if (failureAction === 'retry_same_handle') {
@@ -1232,12 +1307,12 @@ function attachLiveBridge(
         return;
       }
 
-      if (isFatalLiveError(undefined, message)) {
-        setAuthoritativeEnd('upstream_closed', message, null);
-        void persistCallEndOnce('upstream_closed', message, null, 'live_ws_connect_fatal');
+      if (isFatalLiveError(undefined, rawMessage)) {
+        setAuthoritativeEnd('upstream_closed', safeMessage, null);
+        void persistCallEndOnce('upstream_closed', safeMessage, null, 'live_ws_connect_fatal');
         sendJson(clientWs, {
           type: 'error',
-          message,
+          message: safeMessage,
           endReason: 'upstream_closed',
           fatal: true,
         });
@@ -1247,11 +1322,11 @@ function attachLiveBridge(
       if (isSilentResume || latestResumptionHandle) {
         scheduleReconnect('connect_retry', false, false);
       } else {
-        setAuthoritativeEnd('error', message, null);
-        void persistCallEndOnce('error', message, null, 'live_ws_connect_error');
+        setAuthoritativeEnd('error', safeMessage, null);
+        void persistCallEndOnce('error', safeMessage, null, 'live_ws_connect_error');
         sendJson(clientWs, {
           type: 'error',
-          message,
+          message: safeMessage,
           endReason: 'error',
           fatal: true,
         });
@@ -1270,6 +1345,8 @@ function attachLiveBridge(
     }
 
     if (parsed.type === 'start') {
+      clearTimers();
+      clearStartTimeout();
       userEnded = false;
       isReconnecting = false;
       reconnectAttempt = 0;
@@ -1800,7 +1877,9 @@ async function startServer(): Promise<void> {
         return;
       }
       res.status(500).json({
-        error: rawMessage || 'Could not generate voice preview. Please try again.',
+        error:
+          redactSensitiveErrorText(rawMessage, 180) ||
+          'Could not generate voice preview. Please try again.',
       });
     }
   });
@@ -1966,6 +2045,8 @@ async function startServer(): Promise<void> {
   // Admin-only control panel routes (requireAuth + requireAdmin -> 403 for non-admins)
   app.use('/api/admin', requireAuth, requireAdmin, createAdminRouter());
 
+  const storageShutdownHooks: Array<() => void> = [];
+
   // Protected Postgres persistence & sync endpoints (/api/personas*, /api/memory*, /api/settings, /api/import, /api/usage*, /api/stats)
   app.use(
     '/api',
@@ -1978,6 +2059,9 @@ async function startServer(): Promise<void> {
             session.markExternalCallEnd(reason, detail ?? null);
           }
         }
+      },
+      onRegisterShutdown: (hook) => {
+        storageShutdownHooks.push(hook);
       },
     })
   );
@@ -1998,7 +2082,11 @@ async function startServer(): Promise<void> {
   }
 
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 2 * 1024 * 1024,
+    perMessageDeflate: false,
+  });
   const duplexWss = new WebSocketServer({
     noServer: true,
     maxPayload: 2 * 1024 * 1024,
@@ -2011,35 +2099,74 @@ async function startServer(): Promise<void> {
   >();
 
   server.on('upgrade', (request, socket, head) => {
-    const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
+    let url: URL;
+    try {
+      url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
+    } catch {
+      if (!socket.destroyed) {
+        socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+      }
+      return;
+    }
+
     if (url.pathname !== '/ws/live' && url.pathname !== '/ws/duplex') {
       socket.destroy();
       return;
     }
 
-    void (async () => {
-      const authResult = await authenticateWsUpgrade(request);
-      if (!authResult.ok) {
-        const status = authResult.statusCode ?? 401;
-        const statusText = status === 503 ? 'Service Unavailable' : 'Unauthorized';
-        socket.write(`HTTP/1.1 ${status} ${statusText}\r\nConnection: close\r\n\r\n`);
+    if (
+      !isAllowedWsOrigin({
+        originHeader: request.headers.origin,
+        hostHeader: request.headers.host,
+        forwardedHostHeader: request.headers['x-forwarded-host'],
+        isProduction: IS_PRODUCTION,
+      })
+    ) {
+      if (!socket.destroyed) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
         socket.destroy();
-        return;
       }
+      return;
+    }
 
-      wsAuthContext.set(request, {
-        userId: authResult.user?.id ?? null,
-        fallbackCustomApiKey: authResult.fallbackCustomApiKey,
-      });
+    void (async () => {
+      try {
+        const authResult = await authenticateWsUpgrade(request);
+        if (socket.destroyed) {
+          return;
+        }
+        if (!authResult.ok) {
+          const status = authResult.statusCode ?? 401;
+          const statusText = status === 503 ? 'Service Unavailable' : 'Unauthorized';
+          socket.write(`HTTP/1.1 ${status} ${statusText}\r\nConnection: close\r\n\r\n`);
+          socket.destroy();
+          return;
+        }
 
-      if (url.pathname === '/ws/live') {
-        wss.handleUpgrade(request, socket, head, (ws) => {
-          wss.emit('connection', ws, request);
+        wsAuthContext.set(request, {
+          userId: authResult.user?.id ?? null,
+          fallbackCustomApiKey: authResult.fallbackCustomApiKey,
         });
-      } else {
-        duplexWss.handleUpgrade(request, socket, head, (ws) => {
-          duplexWss.emit('connection', ws, request);
-        });
+
+        if (url.pathname === '/ws/live') {
+          wss.handleUpgrade(request, socket, head, (ws) => {
+            wss.emit('connection', ws, request);
+          });
+        } else {
+          duplexWss.handleUpgrade(request, socket, head, (ws) => {
+            duplexWss.emit('connection', ws, request);
+          });
+        }
+      } catch {
+        if (!socket.destroyed) {
+          try {
+            socket.write('HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n');
+          } catch {
+            // Ignore write errors on closing socket
+          }
+          socket.destroy();
+        }
       }
     })();
   });
@@ -2069,6 +2196,15 @@ async function startServer(): Promise<void> {
 
     shutdownPromise = (async () => {
       const persistTasks: Promise<unknown>[] = [];
+
+      // 0. Cancel background semantic indexer timers & in-flight Ollama embed requests
+      for (const hook of storageShutdownHooks) {
+        try {
+          hook();
+        } catch {
+          // Ignore shutdown hook errors
+        }
+      }
 
       // 1. Cleanly close all tracked Live 1 WS sessions with close code 1012 (NO fatal client abort)
       //    so clients seamlessly auto-reconnect across brief container swaps (`update.sh`).
@@ -2149,11 +2285,25 @@ async function startServer(): Promise<void> {
         new Promise((resolve) => setTimeout(resolve, 4000)),
       ]);
 
+      try {
+        wss.close();
+      } catch {
+        // Ignore WS server close errors
+      }
+      try {
+        duplexWss.close();
+      } catch {
+        // Ignore Duplex WS server close errors
+      }
+
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
+        if (typeof server.closeIdleConnections === 'function') {
+          server.closeIdleConnections();
+        }
         setTimeout(resolve, 1000);
       });
-      await closeDatabase();
+      await closeDatabase(2000);
       process.exit(0);
     })();
   };

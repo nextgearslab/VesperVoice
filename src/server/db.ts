@@ -431,6 +431,7 @@ export async function initDatabase(): Promise<{ configured: boolean; connected: 
     max: 10,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 10_000,
+    statement_timeout: 30_000,
   });
 
   nextPool.on('error', (err) => {
@@ -466,11 +467,20 @@ export async function initDatabase(): Promise<{ configured: boolean; connected: 
   }
 }
 
-export async function closeDatabase(): Promise<void> {
+export async function closeDatabase(timeoutMs = 2_000): Promise<void> {
   dbConnected = false;
   if (pool) {
     const closing = pool;
     pool = null;
-    await closing.end().catch(() => {});
+    const boundedMs = Math.max(250, Math.floor(timeoutMs));
+    await Promise.race([
+      closing.end().catch(() => {}),
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, boundedMs);
+        if (typeof timer.unref === 'function') {
+          timer.unref();
+        }
+      }),
+    ]);
   }
 }

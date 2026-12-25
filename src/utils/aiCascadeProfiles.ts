@@ -7,6 +7,7 @@ import {
   resolveOllamaFallbackConfig,
 } from './textChatCascade.ts';
 import type { CascadeErrorCategory, ClassifiedCascadeError } from './textChatCascade.ts';
+import { redactSensitiveErrorText } from './serverHardening.ts';
 
 export type AiCascadeProfile = 'text_dm' | 'persona_gen' | 'memory_bg';
 export type AiProvider = 'gemini' | 'ollama';
@@ -200,7 +201,7 @@ export function formatHumanReadableAiError(
   }
 
   if (category === 'bad_request') {
-    const clean = stripNestedJsonNoise(classified.rawMessage);
+    const clean = redactSensitiveErrorText(stripNestedJsonNoise(classified.rawMessage), 160);
     if (clean && clean.length <= 160 && !clean.includes('{')) {
       return clean;
     }
@@ -227,7 +228,7 @@ export function formatHumanReadableAiError(
     return 'Gemini is temporarily unavailable. Please try again in a moment.';
   }
 
-  const cleanFallback = stripNestedJsonNoise(classified.rawMessage);
+  const cleanFallback = redactSensitiveErrorText(stripNestedJsonNoise(classified.rawMessage), 140);
   if (cleanFallback && cleanFallback.length <= 140 && !cleanFallback.includes('{')) {
     return cleanFallback;
   }

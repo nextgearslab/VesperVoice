@@ -9,8 +9,19 @@ import {
   normalizeLiveModelId,
 } from '../constants/defaultPrompt.ts';
 import { AVATAR_COLOR_OPTIONS, isValidVoiceName } from '../constants/personas.ts';
-import { getUserDecryptedApiKey, touchUserLastActive } from './auth.ts';
+import {
+  checkLockedPersonaPasswordRateLimit,
+  getUserDecryptedApiKey,
+  resetLockedPersonaPasswordRateLimit,
+  touchUserLastActive,
+} from './auth.ts';
 import type { RequestWithAuth } from './auth.ts';
+import {
+  hasProtectedLockedPersonaFieldChange,
+  MAX_MESSAGE_BATCH_COUNT,
+  redactSensitiveErrorText,
+  validateImportPayloadBounds,
+} from '../utils/serverHardening.ts';
 import {
   decryptSecret,
   encryptSecret,
@@ -268,6 +279,7 @@ export interface StorageRouterOptions {
     endedAt: string;
     startedAt?: string | null;
   }) => void;
+  onRegisterShutdown?: (hook: () => void) => void;
 }
 
 interface PersonaRow {
@@ -817,6 +829,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
   const todayArcMutationEpochByKey = new Map<string, number>();
   const textChatCooldowns = new ModelCooldownTracker();
   const semanticIndexer = createSemanticIndexer();
+  options.onRegisterShutdown?.(() => {
+    semanticIndexer.shutdown();
+  });
 
   function bumpTodayArcMutationEpoch(lockKey: string): void {
     todayArcMutationEpochByKey.set(lockKey, (todayArcMutationEpochByKey.get(lockKey) ?? 0) + 1);
@@ -1054,7 +1069,13 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     actionLabel: string
   ): Promise<
     | { ok: true }
-    | { ok: false; status: 423; code: 'PERSONA_LOCKED' | 'INVALID_PASSWORD'; error: string }
+    | {
+        ok: false;
+        status: 423 | 429;
+        code: 'PERSONA_LOCKED' | 'INVALID_PASSWORD' | 'RATE_LIMITED';
+        error: string;
+        retryAfterSec?: number;
+      }
   > {
     if (typeof rawPassword !== 'string' || rawPassword.length === 0) {
       return {
@@ -1062,6 +1083,17 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         status: 423,
         code: 'PERSONA_LOCKED',
         error: `This persona is locked. Enter your password to ${actionLabel}.`,
+      };
+    }
+
+    const rate = checkLockedPersonaPasswordRateLimit(userId);
+    if (!rate.allowed) {
+      return {
+        ok: false,
+        status: 429,
+        code: 'RATE_LIMITED',
+        error: 'Too many password attempts. Please wait a few minutes and try again.',
+        retryAfterSec: rate.retryAfterSec,
       };
     }
 
@@ -1079,6 +1111,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         error: 'Incorrect password. Please try again.',
       };
     }
+    resetLockedPersonaPasswordRateLimit(userId);
     return { ok: true };
   }
 
@@ -1209,6 +1242,18 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
     try {
       const pool = getPool();
+      const existingLockRes = await pool.query<{ is_locked: boolean }>(
+        'SELECT is_locked FROM personas WHERE user_id = $1 AND id = $2 LIMIT 1',
+        [auth.userId, clean.id]
+      );
+      if (existingLockRes.rows[0]?.is_locked) {
+        res.status(423).json({
+          error: 'This persona is locked. Enter your password or unlock it before overwriting.',
+          code: 'PERSONA_LOCKED',
+        });
+        return;
+      }
+
       const insertRes = await pool.query<{ created_at: Date | string; is_locked: boolean }>(
         `INSERT INTO personas (id, user_id, name, avatar_color, avatar_icon, avatar_image_url, group_name, sidebar_note, vibe_prompt, is_locked, thinking_level, voice_fx, voice_name, mode, system_instruction, sort_order, pinned, created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15, $16, $17, COALESCE($18::timestamptz, NOW()))
@@ -1338,20 +1383,6 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const isLockedProvided = typeof body.isLocked === 'boolean';
       const nextIsLocked = isLockedProvided ? (body.isLocked as boolean) : existingLocked;
 
-      // Require password ONLY when explicitly unlocking (true -> false)
-      if (existingLocked && isLockedProvided && nextIsLocked === false) {
-        const verify = await verifyUserPasswordForLockedAction(
-          pool,
-          auth.userId,
-          body.password,
-          'unlock this persona'
-        );
-        if (!verify.ok) {
-          res.status(verify.status).json({ error: verify.error, code: verify.code });
-          return;
-        }
-      }
-
       const nextName =
         typeof body.name === 'string' && body.name.trim()
           ? body.name.trim().slice(0, 60)
@@ -1424,6 +1455,50 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           ? Math.floor(body.sortOrder)
           : existing.sort_order;
       const nextPinned = typeof body.pinned === 'boolean' ? body.pinned : Boolean(existing.pinned);
+
+      // Require password when unlocking (true -> false) OR modifying protected identity/prompt fields
+      // on an is_locked = true persona. Lock-safe fields (pinned, groupName, sidebarNote, sortOrder,
+      // voiceFx, thinkingLevel, isLocked: true) remain zero-prompt.
+      if (existingLocked) {
+        const isUnlocking = isLockedProvided && nextIsLocked === false;
+        const isProtectedEdit = hasProtectedLockedPersonaFieldChange(
+          {
+            name: existing.name,
+            systemInstruction: existing.system_instruction,
+            voiceName: existing.voice_name,
+            mode: existing.mode,
+            avatarColor: existing.avatar_color,
+            avatarIcon: sanitizeAvatarIcon(existing.avatar_icon),
+            avatarImageUrl: sanitizeAvatarImageUrl(existing.avatar_image_url),
+            vibePrompt: normalizePersonaVibePrompt(existing.vibe_prompt),
+          },
+          {
+            name: nextName,
+            systemInstruction: nextInstruction,
+            voiceName: nextVoice,
+            mode: nextMode,
+            avatarColor: nextColor,
+            avatarIcon: nextAvatarIcon,
+            avatarImageUrl: nextAvatarImageUrl,
+            vibePrompt: nextVibePrompt,
+          }
+        );
+        if (isUnlocking || isProtectedEdit) {
+          const verify = await verifyUserPasswordForLockedAction(
+            pool,
+            auth.userId,
+            body.password,
+            isUnlocking ? 'unlock this persona' : 'save prompt or identity changes'
+          );
+          if (!verify.ok) {
+            if (verify.status === 429 && verify.retryAfterSec) {
+              res.setHeader('Retry-After', String(verify.retryAfterSec));
+            }
+            res.status(verify.status).json({ error: verify.error, code: verify.code });
+            return;
+          }
+        }
+      }
 
       // Keep last_message_at strictly message-driven; only bump updated_at when non-pin fields change
       const hasContentChange =
@@ -1918,6 +1993,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           'delete this persona'
         );
         if (!verify.ok) {
+          if (verify.status === 429 && verify.retryAfterSec) {
+            res.setHeader('Retry-After', String(verify.retryAfterSec));
+          }
           res.status(verify.status).json({ error: verify.error, code: verify.code });
           return;
         }
@@ -2683,6 +2761,13 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
     const rawItems = Array.isArray(body.messages) ? body.messages : [body];
 
+    if (rawItems.length > MAX_MESSAGE_BATCH_COUNT) {
+      res.status(400).json({
+        error: `Too many messages in a single request (max ${MAX_MESSAGE_BATCH_COUNT}).`,
+      });
+      return;
+    }
+
     const sanitized = rawItems
       .map((item, idx) => sanitizeMessageInput(item, idx))
       .filter((item): item is NonNullable<typeof item> => item !== null);
@@ -2854,6 +2939,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
           'clear chat history'
         );
         if (!verify.ok) {
+          if (verify.status === 429 && verify.retryAfterSec) {
+            res.setHeader('Retry-After', String(verify.retryAfterSec));
+          }
           res.status(verify.status).json({ error: verify.error, code: verify.code });
           return;
         }
@@ -3966,7 +4054,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
               );
               logSummary(400, 'none');
               res.status(400).json({
-                error: classified.rawMessage || 'Invalid request payload.',
+                error:
+                  redactSensitiveErrorText(classified.rawMessage, 180) ||
+                  'Invalid request payload.',
               });
               return;
             }
@@ -4324,7 +4414,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       }
       logSummary(500, 'none');
       res.status(500).json({
-        error: rawMessage || 'Could not send message. Please try again.',
+        error:
+          redactSensitiveErrorText(rawMessage, 180) ||
+          'Could not send message. Please try again.',
       });
     }
   });
@@ -4375,6 +4467,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         );
         if (!verify.ok) {
           await client.query('ROLLBACK');
+          if (verify.status === 429 && verify.retryAfterSec) {
+            res.setHeader('Retry-After', String(verify.retryAfterSec));
+          }
           res.status(verify.status).json({ error: verify.error, code: verify.code });
           return;
         }
@@ -4742,7 +4837,20 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
       const [messagesRes, memRes, summariesRes, arcRes, pinsRes, globalRes, settingsRes] =
         await Promise.all([
           pool.query<MessageRow>(
-            `SELECT id, persona_id, role, text, image_data_url, input_mode, has_image, meta_json, turn_metrics, created_at
+            `SELECT
+               id,
+               persona_id,
+               role,
+               text,
+               CASE
+                 WHEN image_data_url IS NOT NULL AND LENGTH(image_data_url) <= 250000 THEN image_data_url
+                 ELSE NULL
+               END AS image_data_url,
+               input_mode,
+               (has_image OR image_data_url IS NOT NULL) AS has_image,
+               meta_json,
+               turn_metrics,
+               created_at
              FROM messages
              WHERE user_id = $1 ${personaFilterSql}
              ORDER BY created_at ASC, id ASC`,
@@ -4980,8 +5088,9 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
 
     const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
     const rawPersonas = Array.isArray(body.personas) ? body.personas : [];
-    if (rawPersonas.length === 0) {
-      res.status(400).json({ error: 'No personas provided to import.' });
+    const boundsCheck = validateImportPayloadBounds(rawPersonas);
+    if (!boundsCheck.ok) {
+      res.status(400).json({ error: boundsCheck.error });
       return;
     }
 
@@ -4989,6 +5098,13 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+
+      const existingLockedRes = await client.query<{ id: string; name: string }>(
+        'SELECT id, name FROM personas WHERE user_id = $1 AND is_locked = true',
+        [auth.userId]
+      );
+      const lockedPersonasById = new Map(existingLockedRes.rows.map((row) => [row.id, row.name]));
+      const skippedLockedPersonas: string[] = [];
 
       let importedPersonas = 0;
       let importedMessages = 0;
@@ -5005,6 +5121,10 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         const rawPersona = rawPersonas[i];
         const cleanPersona = sanitizePersonaInput(rawPersona, i);
         if (!cleanPersona) continue;
+        if (lockedPersonasById.has(cleanPersona.id)) {
+          skippedLockedPersonas.push(lockedPersonasById.get(cleanPersona.id) || cleanPersona.name);
+          continue;
+        }
         const rawPersonaObj =
           rawPersona && typeof rawPersona === 'object'
             ? (rawPersona as Record<string, unknown>)
@@ -5318,6 +5438,7 @@ export function createStorageRouter(options: StorageRouterOptions = {}): express
         importedTodayArcs,
         importedPins,
         importedGlobalMemory,
+        skippedLockedPersonas,
         createdAtById,
       });
     } catch {
