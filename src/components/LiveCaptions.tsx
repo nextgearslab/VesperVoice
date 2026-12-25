@@ -6,14 +6,12 @@ import {
   Check,
   ChevronDown,
   Copy,
-  CornerDownRight,
   CornerUpLeft,
   Eraser,
   ExternalLink,
   Eye,
   Globe,
   History,
-  Image as ImageIcon,
   ImagePlus,
   Info,
   Loader2,
@@ -57,16 +55,14 @@ import {
   INITIAL_CAPTION_ACTION_STATE,
   isCaptionActionsRevealed,
   isDividerEntry,
+  parseInlineFormatting,
   resolveCaptionDeleteClick,
   resolveCaptionTimestamp,
   shouldPauseAutoScrollOnScroll,
   shouldResumeAutoScrollOnScroll,
   shouldToggleCaptionActionsOnBubbleTap,
   splitCaptionBlocks,
-  splitTextByHighlightQuery,
-  stripInlineFormatting,
   toggleCaptionActionReveal,
-  tokenizeInlineFormattingWithHighlight,
 } from '../utils/captions';
 import {
   applyMentionSuggestion,
@@ -74,7 +70,7 @@ import {
   getActiveMentionTrigger,
 } from '../utils/cameoMentions';
 import type { CaptionCameoSpeaker } from '../utils/cameoMentions';
-import type { CaptionActionState, CaptionEntry, HighlightedInlineToken } from '../utils/captions';
+import type { CaptionActionState, CaptionEntry, InlineTextToken } from '../utils/captions';
 import type { ContextWindowBoundaryResult } from '../utils/contextWindow';
 import {
   hasCustomUserProfileAppearance,
@@ -83,20 +79,15 @@ import {
 import type { UserProfileAppearance } from '../utils/userProfile';
 import { sanitizeCaptionLinkPreview } from '../utils/linkPreview';
 import {
-  buildSearchSnippet,
-  DEFAULT_SEARCH_LIMIT,
   formatJumpBannerDate,
   formatLocalDateInputValue,
-  formatSearchResultTimestamp,
   getPresetAnchorDateValue,
   isCurrentDateAnchorRequest,
-  MIN_SEARCH_QUERY_LENGTH,
   parseStrictCalendarDate,
 } from '../utils/messageSearch';
 import type {
   DateAnchorPreset,
   HistoricalJumpViewState,
-  MessageSearchResultItem,
 } from '../utils/messageSearch';
 import { resolveClientTimeZone } from '../utils/memoryHelpers';
 import type { StagedMomentRecall } from '../utils/momentRecall';
@@ -109,7 +100,6 @@ import type { Persona } from '../utils/personaStorage';
 import { isPinnableCaption } from '../utils/pinnedMessages';
 import type { PinnedMessageEntry } from '../utils/pinnedMessages';
 import type { VoiceEngineMode } from '../utils/settingsStorage';
-import { searchDbMessages } from '../utils/syncClient';
 import { canSubmitComposerMessage } from '../utils/textChat';
 import type { ComposerChannelMode } from '../utils/textChat';
 import { formatTextChatModelLabel } from '../utils/textChatCascade';
@@ -128,31 +118,18 @@ import type { TranscriptLightboxImage } from './TranscriptImageLightbox';
 import { TurnInfoPopover } from './TurnInfoPopover';
 import { hasDisplayableTurnMetrics } from '../utils/turnMetrics';
 
-function renderHighlightedSegments(token: HighlightedInlineToken, tokenIdx: number): ReactNode {
-  const children = token.segments.map((seg, segIdx) =>
-    seg.matched ? (
-      <mark
-        key={`${tokenIdx}-${segIdx}`}
-        className="rounded bg-[#5865F2]/40 px-0.5 text-white"
-      >
-        {seg.text}
-      </mark>
-    ) : (
-      <span key={`${tokenIdx}-${segIdx}`}>{seg.text}</span>
-    )
-  );
-
+function renderInlineToken(token: InlineTextToken, tokenIdx: number): ReactNode {
   if (token.type === 'bold') {
     return (
       <strong key={tokenIdx} className="font-semibold text-[#F8F9FA]">
-        {children}
+        {token.text}
       </strong>
     );
   }
   if (token.type === 'italic') {
     return (
       <em key={tokenIdx} className="italic text-[#ECEEF1]">
-        {children}
+        {token.text}
       </em>
     );
   }
@@ -162,11 +139,11 @@ function renderHighlightedSegments(token: HighlightedInlineToken, tokenIdx: numb
         key={tokenIdx}
         className="rounded border border-white/[0.07] bg-white/[0.07] px-1.5 py-0.5 font-mono text-[0.86em] text-[#C5CCFF]"
       >
-        {children}
+        {token.text}
       </code>
     );
   }
-  return <span key={tokenIdx}>{children}</span>;
+  return <span key={tokenIdx}>{token.text}</span>;
 }
 
 function prefersReducedMotion(): boolean {
@@ -551,16 +528,15 @@ interface LiveCaptionsProps {
   hasOlderMessages?: boolean;
   isLoadingOlderMessages?: boolean;
   onLoadOlderMessages?: () => Promise<boolean> | void;
-  isSyncedMode?: boolean;
   historicalJumpView?: HistoricalJumpViewState | null;
   isLoadingJumpView?: boolean;
   jumpHighlight?: JumpHighlightTarget | null;
+  onOpenSearch?: (personaId: string) => void;
   onJumpToMessage?: (personaId: string, messageId: string) => Promise<void> | void;
   onJumpToDateAnchor?: (
     personaId: string,
     anchor: { edge: 'oldest' } | { date: string }
   ) => Promise<{ found: boolean; message?: string }> | void;
-  onRecallSearchMessage?: (item: MessageSearchResultItem) => Promise<void> | void;
   onExitHistoricalJumpView?: () => void;
   status: CallStatus;
   voiceMode?: VoiceEngineMode;
@@ -711,13 +687,12 @@ export const LiveCaptions = memo(function LiveCaptions({
   hasOlderMessages,
   isLoadingOlderMessages = false,
   onLoadOlderMessages,
-  isSyncedMode = false,
   historicalJumpView = null,
   isLoadingJumpView = false,
   jumpHighlight = null,
+  onOpenSearch,
   onJumpToMessage,
   onJumpToDateAnchor,
-  onRecallSearchMessage,
   onExitHistoricalJumpView,
   status,
   voiceMode = 'live1',
@@ -764,7 +739,6 @@ export const LiveCaptions = memo(function LiveCaptions({
   const contentWrapperRef = useRef<HTMLDivElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const resetMenuContainerRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const codeCopyTimerRef = useRef<number | null>(null);
@@ -838,8 +812,6 @@ export const LiveCaptions = memo(function LiveCaptions({
     });
   }, []);
   const mentionListboxId = useId();
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [searchQuery, setSearchQuery] = useState('');
   const [copiedCaptionId, setCopiedCaptionId] = useState<string | null>(null);
   const [openTurnInfoCaptionId, setOpenTurnInfoCaptionId] = useState<string | null>(null);
   const [captionActionState, setCaptionActionState] = useState<CaptionActionState>(
@@ -853,17 +825,6 @@ export const LiveCaptions = memo(function LiveCaptions({
     x: number;
     y: number;
   } | null>(null);
-  const [remoteSearchActive, setRemoteSearchActive] = useState(false);
-  const [remoteSearchQuery, setRemoteSearchQuery] = useState('');
-  const [remoteSearchResults, setRemoteSearchResults] = useState<MessageSearchResultItem[]>([]);
-  const [remoteSearchTotal, setRemoteSearchTotal] = useState(0);
-  const [remoteSearchHasMore, setRemoteSearchHasMore] = useState(false);
-  const [remoteSearchLoading, setRemoteSearchLoading] = useState(false);
-  const [remoteSearchLoadingMore, setRemoteSearchLoadingMore] = useState(false);
-  const [remoteSearchError, setRemoteSearchError] = useState<string | null>(null);
-  const remoteSearchAbortRef = useRef<AbortController | null>(null);
-  const [recallingSearchId, setRecallingSearchId] = useState<string | null>(null);
-  const [failedSearchImageIds, setFailedSearchImageIds] = useState<Record<string, true>>({});
   const [datePopoverOpen, setDatePopoverOpen] = useState(false);
   const [customJumpDate, setCustomJumpDate] = useState('');
   const [dateJumpBusy, setDateJumpBusy] = useState(false);
@@ -979,116 +940,8 @@ export const LiveCaptions = memo(function LiveCaptions({
     viewedPersonaId: persona.id,
     viewedPersonaName: personaName,
   });
-  const trimmedSearch = searchQuery.trim();
-  const isFiltering = trimmedSearch.length > 0;
-  const isFilteringRef = useRef(isFiltering);
-  isFilteringRef.current = isFiltering;
-  const canRunFullHistorySearch =
-    isSyncedMode && hasOlderToLoad && trimmedSearch.length >= MIN_SEARCH_QUERY_LENGTH;
-  const showRemoteSearchResults = remoteSearchActive && remoteSearchQuery === trimmedSearch;
-
-  const filteredCaptions = useMemo(() => {
-    if (!isFiltering) return displayedCaptions;
-    const needle = trimmedSearch.toLowerCase();
-    return displayedCaptions.filter(
-      (entry) =>
-        !isDividerEntry(entry) &&
-        (entry.text.toLowerCase().includes(needle) ||
-          stripInlineFormatting(entry.text).toLowerCase().includes(needle) ||
-          Boolean(entry.cameoSpeaker?.name.toLowerCase().includes(needle)) ||
-          Boolean(entry.linkPreview?.title.toLowerCase().includes(needle)) ||
-          Boolean(entry.linkPreview?.description.toLowerCase().includes(needle)) ||
-          Boolean(entry.linkPreview?.domain.toLowerCase().includes(needle)))
-    );
-  }, [displayedCaptions, isFiltering, trimmedSearch]);
-
-  const clearRemoteSearch = useCallback(() => {
-    remoteSearchAbortRef.current?.abort();
-    remoteSearchAbortRef.current = null;
-    setRemoteSearchActive(false);
-    setRemoteSearchQuery('');
-    setRemoteSearchResults([]);
-    setRemoteSearchTotal(0);
-    setRemoteSearchHasMore(false);
-    setRemoteSearchLoading(false);
-    setRemoteSearchLoadingMore(false);
-    setRemoteSearchError(null);
-    setRecallingSearchId(null);
-    setFailedSearchImageIds({});
-  }, []);
-
-  const runRemotePersonaSearch = useCallback(
-    async (offset: number, append: boolean) => {
-      const q = searchQuery.trim();
-      if (!isSyncedMode || q.length < MIN_SEARCH_QUERY_LENGTH) return;
-
-      remoteSearchAbortRef.current?.abort();
-      const controller = new AbortController();
-      remoteSearchAbortRef.current = controller;
-
-      setRemoteSearchActive(true);
-      setRemoteSearchQuery(q);
-      setRemoteSearchError(null);
-      if (append) {
-        setRemoteSearchLoadingMore(true);
-      } else {
-        setRemoteSearchLoading(true);
-      }
-
-      try {
-        const res = await searchDbMessages(
-          {
-            q,
-            personaId: persona.id,
-            limit: DEFAULT_SEARCH_LIMIT,
-            offset,
-          },
-          { signal: controller.signal }
-        );
-        if (controller.signal.aborted) return;
-
-        setRemoteSearchResults((prev) => {
-          if (!append) return res.results;
-          const seen = new Set(prev.map((r) => r.id));
-          const next = [...prev];
-          for (const item of res.results) {
-            if (!seen.has(item.id)) {
-              seen.add(item.id);
-              next.push(item);
-            }
-          }
-          return next;
-        });
-        setRemoteSearchTotal(res.totalMatches);
-        setRemoteSearchHasMore(res.hasMore);
-      } catch (err) {
-        if (controller.signal.aborted) return;
-        setRemoteSearchError(
-          err instanceof Error ? err.message : 'Full-history search failed. Please try again.'
-        );
-      } finally {
-        if (!controller.signal.aborted) {
-          setRemoteSearchLoading(false);
-          setRemoteSearchLoadingMore(false);
-        }
-      }
-    },
-    [isSyncedMode, persona.id, searchQuery]
-  );
-
-  const closeSearch = useCallback(() => {
-    setSearchQuery('');
-    setSearchOpen(false);
-    setDatePopoverOpen(false);
-    setDateJumpStatus(null);
-    clearRemoteSearch();
-  }, [clearRemoteSearch]);
-
   const handleDateAnchorSelect = useCallback(
-    async (
-      anchor: { edge: 'oldest' } | { date: string },
-      options?: { closeSearchOnFound?: boolean }
-    ) => {
+    async (anchor: { edge: 'oldest' } | { date: string }) => {
       if (!onJumpToDateAnchor || dateJumpBusy) return;
       if ('date' in anchor && !parseStrictCalendarDate(anchor.date)) {
         setDateJumpStatus('Enter a valid date (YYYY-MM-DD).');
@@ -1121,9 +974,6 @@ export const LiveCaptions = memo(function LiveCaptions({
         }
         setDatePopoverOpen(false);
         setDateJumpStatus(null);
-        if (options?.closeSearchOnFound) {
-          closeSearch();
-        }
       } catch (err) {
         if (!isCurrent()) return;
         setDateJumpStatus(
@@ -1135,7 +985,7 @@ export const LiveCaptions = memo(function LiveCaptions({
         }
       }
     },
-    [closeSearch, dateJumpBusy, onJumpToDateAnchor, persona.id]
+    [dateJumpBusy, onJumpToDateAnchor, persona.id]
   );
 
   const handlePresetDateJump = useCallback(
@@ -1146,23 +996,9 @@ export const LiveCaptions = memo(function LiveCaptions({
         resolveClientTimeZone()
       );
       setCustomJumpDate(targetDate);
-      void handleDateAnchorSelect({ date: targetDate }, { closeSearchOnFound: true });
+      void handleDateAnchorSelect({ date: targetDate });
     },
     [handleDateAnchorSelect]
-  );
-
-  const handleRecallFromInChatSearch = useCallback(
-    async (item: MessageSearchResultItem) => {
-      if (!onRecallSearchMessage || recallingSearchId) return;
-      setRecallingSearchId(item.id);
-      try {
-        await onRecallSearchMessage(item);
-        closeSearch();
-      } finally {
-        setRecallingSearchId((curr) => (curr === item.id ? null : curr));
-      }
-    },
-    [closeSearch, onRecallSearchMessage, recallingSearchId]
   );
 
   const pinnedMessageIdSet = useMemo(
@@ -1177,28 +1013,15 @@ export const LiveCaptions = memo(function LiveCaptions({
   }, [persona.lastCallEnd, status]);
 
   const matchedTrailingDivider = useMemo(() => {
-    if (
-      status !== 'idle' ||
-      isFiltering ||
-      showRemoteSearchResults ||
-      isViewingHistoricalJump ||
-      !persona.lastCallEnd
-    ) {
+    if (status !== 'idle' || isViewingHistoricalJump || !persona.lastCallEnd) {
       return null;
     }
     return matchTrailingCallEndedDivider(displayedCaptions, persona.lastCallEnd);
-  }, [
-    displayedCaptions,
-    isFiltering,
-    isViewingHistoricalJump,
-    persona.lastCallEnd,
-    showRemoteSearchResults,
-    status,
-  ]);
+  }, [displayedCaptions, isViewingHistoricalJump, persona.lastCallEnd, status]);
 
   const timelineItems = useMemo(
-    () => groupCaptionsWithDayDividers(filteredCaptions),
-    [filteredCaptions]
+    () => groupCaptionsWithDayDividers(displayedCaptions),
+    [displayedCaptions]
   );
 
   const scrollToBottomNow = useCallback((behavior: 'smooth' | 'auto') => {
@@ -1226,7 +1049,7 @@ export const LiveCaptions = memo(function LiveCaptions({
       }
       scrollRafRef.current = window.requestAnimationFrame(() => {
         scrollRafRef.current = null;
-        if (!followEnabledRef.current || isFilteringRef.current || isViewingHistoricalJumpRef.current) return;
+        if (!followEnabledRef.current || isViewingHistoricalJumpRef.current) return;
         scrollToBottomNow(behavior);
       });
     },
@@ -1302,13 +1125,10 @@ export const LiveCaptions = memo(function LiveCaptions({
   useEffect(() => {
     dateJumpRequestIdRef.current += 1;
     setDateJumpBusy(false);
-    setSearchOpen(false);
-    setSearchQuery('');
     setDatePopoverOpen(false);
     setDateJumpStatus(null);
     setCustomJumpDate('');
-    clearRemoteSearch();
-  }, [clearRemoteSearch, persona.id, personaName]);
+  }, [persona.id, personaName]);
 
   // Intercept Escape in capture phase while the Jump-to-Date popover is open so
   // pressing Escape (including while focused on <input type="date">) closes ONLY the popover.
@@ -1343,17 +1163,11 @@ export const LiveCaptions = memo(function LiveCaptions({
   }, [datePopoverOpen]);
 
   useEffect(() => {
-    if (remoteSearchActive && trimmedSearch !== remoteSearchQuery) {
-      clearRemoteSearch();
-    }
-  }, [clearRemoteSearch, remoteSearchActive, remoteSearchQuery, trimmedSearch]);
-
-  useEffect(() => {
-    if (showRemoteSearchResults || isViewingHistoricalJump) {
+    if (isViewingHistoricalJump) {
       setOpenTurnInfoCaptionId(null);
       setCaptionActionState(dismissCaptionActions());
     }
-  }, [isViewingHistoricalJump, showRemoteSearchResults]);
+  }, [isViewingHistoricalJump]);
 
   const hasOpenCaptionActions =
     captionActionState.activeActionCaptionId !== null ||
@@ -1423,12 +1237,9 @@ export const LiveCaptions = memo(function LiveCaptions({
 
     handledJumpSeqRef.current = activeJumpTargetForPersona.seq;
 
-    // Ensure any active in-chat search filter is cleared so the target caption is in the DOM
-    setSearchOpen(false);
-    setSearchQuery('');
+    // Close date popover cleanly if open
     setDatePopoverOpen(false);
     setDateJumpStatus(null);
-    clearRemoteSearch();
 
     // Pause Follow so live auto-scroll doesn't immediately yank the viewport back to the bottom
     followEnabledRef.current = false;
@@ -1478,13 +1289,7 @@ export const LiveCaptions = memo(function LiveCaptions({
         window.cancelAnimationFrame(rafId2);
       }
     };
-  }, [activeJumpTargetForPersona, clearRemoteSearch, displayedCaptions]);
-
-  useEffect(() => {
-    if (searchOpen) {
-      searchInputRef.current?.focus();
-    }
-  }, [searchOpen]);
+  }, [activeJumpTargetForPersona, displayedCaptions]);
 
   useEffect(() => {
     return () => {
@@ -1501,7 +1306,6 @@ export const LiveCaptions = memo(function LiveCaptions({
         window.clearTimeout(pulseTimerRef.current);
       }
       dateJumpRequestIdRef.current += 1;
-      remoteSearchAbortRef.current?.abort();
     };
   }, []);
 
@@ -1830,7 +1634,7 @@ export const LiveCaptions = memo(function LiveCaptions({
 
   // Continuously follow new turns, streaming deltas, typing indicator, and call dividers when Follow is ON
   useEffect(() => {
-    if (!followEnabled || isFiltering || isViewingHistoricalJump || isLoadingJumpView) return;
+    if (!followEnabled || isViewingHistoricalJump || isLoadingJumpView) return;
     const el = scrollContainerRef.current;
     if (!el) return;
     const now = performance.now();
@@ -1849,7 +1653,6 @@ export const LiveCaptions = memo(function LiveCaptions({
     isTextChatSending,
     typingTarget,
     followEnabled,
-    isFiltering,
     isLoadingJumpView,
     isViewingHistoricalJump,
     scheduleScrollToBottom,
@@ -1860,7 +1663,6 @@ export const LiveCaptions = memo(function LiveCaptions({
     if (
       layoutPinKey === undefined ||
       !followEnabledRef.current ||
-      isFilteringRef.current ||
       isViewingHistoricalJumpRef.current ||
       isLoadingJumpView
     ) {
@@ -1878,7 +1680,7 @@ export const LiveCaptions = memo(function LiveCaptions({
     if (!scrollEl && !contentEl) return;
 
     const observer = new ResizeObserver(() => {
-      if (followEnabledRef.current && !isFilteringRef.current && !isViewingHistoricalJumpRef.current) {
+      if (followEnabledRef.current && !isViewingHistoricalJumpRef.current) {
         scheduleScrollToBottom('auto');
       }
     });
@@ -1888,10 +1690,10 @@ export const LiveCaptions = memo(function LiveCaptions({
     return () => {
       observer.disconnect();
     };
-  }, [hasTranscript, isFiltering, isViewingHistoricalJump, scheduleScrollToBottom]);
+  }, [hasTranscript, isViewingHistoricalJump, scheduleScrollToBottom]);
 
   const handleThumbnailLoad = useCallback(() => {
-    if (followEnabledRef.current && !isFilteringRef.current && !isViewingHistoricalJumpRef.current) {
+    if (followEnabledRef.current && !isViewingHistoricalJumpRef.current) {
       scheduleScrollToBottom('auto');
     }
   }, [scheduleScrollToBottom]);
@@ -1990,9 +1792,7 @@ export const LiveCaptions = memo(function LiveCaptions({
       {(hasTranscript || hasPersonaMemory || visionFrameCount > 0 || pinnedCount > 0) && (
         <div
           data-testid="transcript-toolbar"
-          className={`flex min-h-[40px] shrink-0 items-center justify-between gap-x-2 gap-y-1.5 border-b border-hairline px-1 pb-2 sm:px-2 ${
-            searchOpen ? 'flex-wrap' : 'flex-nowrap'
-          }`}
+          className="flex min-h-[40px] shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-b border-hairline px-1 pb-2 sm:flex-nowrap sm:px-2"
         >
           <div className="flex min-w-0 shrink-0 items-center gap-x-2 gap-y-0.5 text-xs font-medium text-[#8B909A]">
             <span className="whitespace-nowrap">Transcript</span>
@@ -2024,9 +1824,7 @@ export const LiveCaptions = memo(function LiveCaptions({
 
           <div
             data-testid="transcript-toolbar-actions"
-            className={`ml-auto flex min-w-0 items-center justify-end gap-1 ${
-              searchOpen ? 'max-w-full flex-wrap' : 'flex-nowrap'
-            }`}
+            className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1 sm:flex-nowrap"
           >
             {/* Persistent Auto-scroll / Follow Toggle */}
             {hasTranscript && (
@@ -2112,220 +1910,146 @@ export const LiveCaptions = memo(function LiveCaptions({
               </button>
             )}
 
-            {searchOpen ? (
-              <div className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1">
-                <div className="flex min-w-0 max-w-full items-center gap-1 rounded-full border border-hairline bg-elevated px-2.5 py-0.5">
-                  <Search className="h-3.5 w-3.5 shrink-0 text-[#6E737E]" aria-hidden="true" />
-                  <input
-                    ref={searchInputRef}
-                    type="text"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Escape') {
-                        if (datePopoverOpen) return;
-                        closeSearch();
-                      } else if (e.key === 'Enter' && canRunFullHistorySearch) {
-                        e.preventDefault();
-                        void runRemotePersonaSearch(0, false);
-                      }
-                    }}
-                    placeholder="Search transcript..."
-                    aria-label="Search captions"
-                    autoComplete="off"
-                    spellCheck={false}
-                    className="min-w-0 w-28 bg-transparent py-0.5 text-xs text-[#F2F3F5] placeholder-[#6E737E] focus:outline-none sm:w-44"
-                  />
-                  {isFiltering && (
-                    <span
-                      data-testid="caption-search-count"
-                      className="shrink-0 font-mono text-[11px] tabular-nums text-[#9BA6FA]"
-                    >
-                      {showRemoteSearchResults ? remoteSearchTotal : filteredCaptions.length}
-                    </span>
-                  )}
-                  <button
-                    type="button"
-                    onClick={closeSearch}
-                    aria-label="Close caption search"
-                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[#8B909A] hover:bg-white/[0.08] hover:text-white"
-                  >
-                    <X className="h-3 w-3" aria-hidden="true" />
-                  </button>
-                </div>
-
-                {onJumpToDateAnchor && (
-                  <div ref={datePopoverContainerRef} className="relative shrink-0">
-                    <button
-                      ref={dateTriggerButtonRef}
-                      type="button"
-                      onClick={() => {
-                        setDatePopoverOpen((prev) => {
-                          const next = !prev;
-                          if (next) setDateJumpStatus(null);
-                          return next;
-                        });
-                      }}
-                      aria-expanded={datePopoverOpen}
-                      aria-haspopup="dialog"
-                      data-testid="jump-to-date-trigger"
-                      title="Jump to first message or specific date"
-                      className={`inline-flex h-7 items-center gap-1 rounded-full border px-2 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
-                        datePopoverOpen
-                          ? 'border-[#5865F2]/55 bg-[#5865F2]/25 text-[#E5E8FF]'
-                          : 'border-hairline bg-elevated text-[#B5BAC1] hover:border-[#5865F2]/40 hover:bg-[#5865F2]/15 hover:text-white'
-                      }`}
-                    >
-                      {dateJumpBusy ? (
-                        <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                      ) : (
-                        <Calendar className="h-3 w-3 text-[#9BA6FA]" aria-hidden="true" />
-                      )}
-                      <span>Jump</span>
-                    </button>
-
-                    {datePopoverOpen && (
-                      <div
-                        role="dialog"
-                        aria-label="Jump to date"
-                        data-testid="jump-to-date-popover"
-                        className="absolute right-0 top-full z-40 mt-1.5 w-60 max-w-[calc(100vw-2rem)] rounded-xl border border-hairline bg-sidebar p-2 shadow-[0_16px_40px_rgba(0,0,0,0.65)]"
-                      >
-                        <div className="grid grid-cols-2 gap-1">
-                          <button
-                            type="button"
-                            disabled={dateJumpBusy}
-                            onClick={() =>
-                              void handleDateAnchorSelect(
-                                { edge: 'oldest' },
-                                { closeSearchOnFound: true }
-                              )
-                            }
-                            data-testid="jump-preset-oldest"
-                            className="col-span-2 flex h-7 items-center justify-center gap-1.5 rounded-lg border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:border-[#5865F2]/45 hover:bg-[#5865F2]/20 hover:text-white disabled:opacity-50 whitespace-nowrap"
-                          >
-                            <History className="h-3 w-3 text-[#9BA6FA]" aria-hidden="true" />
-                            <span>First message</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={dateJumpBusy}
-                            onClick={() => handlePresetDateJump('yesterday')}
-                            data-testid="jump-preset-yesterday"
-                            className="h-7 rounded-lg border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#B5BAC1] transition-colors hover:border-[#5865F2]/40 hover:bg-elevated-2 hover:text-white disabled:opacity-50 whitespace-nowrap"
-                          >
-                            Yesterday
-                          </button>
-                          <button
-                            type="button"
-                            disabled={dateJumpBusy}
-                            onClick={() => handlePresetDateJump('7d')}
-                            data-testid="jump-preset-7d"
-                            className="h-7 rounded-lg border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#B5BAC1] transition-colors hover:border-[#5865F2]/40 hover:bg-elevated-2 hover:text-white disabled:opacity-50 whitespace-nowrap"
-                          >
-                            7d ago
-                          </button>
-                          <button
-                            type="button"
-                            disabled={dateJumpBusy}
-                            onClick={() => handlePresetDateJump('30d')}
-                            data-testid="jump-preset-30d"
-                            className="col-span-2 h-7 rounded-lg border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#B5BAC1] transition-colors hover:border-[#5865F2]/40 hover:bg-elevated-2 hover:text-white disabled:opacity-50 whitespace-nowrap"
-                          >
-                            30d ago
-                          </button>
-                        </div>
-
-                        <div className="my-2 h-px bg-hairline" aria-hidden="true" />
-
-                        <label className="block text-[10px] font-medium uppercase tracking-wide text-[#80848E]">
-                          Go to date
-                        </label>
-                        <div className="mt-1 flex items-center gap-1.5">
-                          <input
-                            type="date"
-                            value={customJumpDate}
-                            max={formatLocalDateInputValue(new Date(), resolveClientTimeZone())}
-                            onChange={(e) => {
-                              setCustomJumpDate(e.target.value);
-                              if (dateJumpStatus) setDateJumpStatus(null);
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' && parseStrictCalendarDate(customJumpDate)) {
-                                e.preventDefault();
-                                void handleDateAnchorSelect(
-                                  { date: customJumpDate },
-                                  { closeSearchOnFound: true }
-                                );
-                              }
-                            }}
-                            data-testid="jump-to-date-input"
-                            aria-label="Select date to jump to"
-                            className="h-7 min-w-0 flex-1 rounded-lg border border-hairline bg-canvas px-2 text-[11px] text-[#F2F3F5] [color-scheme:dark] focus:border-[#5865F2]/60 focus:outline-none"
-                          />
-                          <button
-                            type="button"
-                            disabled={dateJumpBusy || !parseStrictCalendarDate(customJumpDate)}
-                            onClick={() =>
-                              void handleDateAnchorSelect(
-                                { date: customJumpDate },
-                                { closeSearchOnFound: true }
-                              )
-                            }
-                            data-testid="jump-to-date-go"
-                            className="inline-flex h-7 shrink-0 items-center justify-center rounded-lg bg-[#5865F2] px-2.5 text-[11px] font-semibold text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:opacity-45"
-                          >
-                            Go
-                          </button>
-                        </div>
-
-                        {dateJumpStatus && (
-                          <p
-                            role="status"
-                            data-testid="jump-to-date-status"
-                            className="mt-1.5 text-[11px] leading-snug text-[#F2A679]"
-                          >
-                            {dateJumpStatus}
-                          </p>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {canRunFullHistorySearch && (
-                  <button
-                    type="button"
-                    onClick={() => void runRemotePersonaSearch(0, false)}
-                    disabled={remoteSearchLoading}
-                    data-testid="search-all-history-button"
-                    title={`Search all ${formatMessageCount(totalSpokenCount)} messages in ${personaName}'s full Postgres history`}
-                    className={`inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
-                      showRemoteSearchResults
-                        ? 'border-[#5865F2]/55 bg-[#5865F2]/25 text-[#E5E8FF]'
-                        : 'border-[#5865F2]/40 bg-[#5865F2]/15 text-[#C5CCFF] hover:bg-[#5865F2]/25 hover:text-white'
-                    }`}
-                  >
-                    {remoteSearchLoading ? (
-                      <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <History className="h-3 w-3" aria-hidden="true" />
-                    )}
-                    <span>Search all {formatMessageCount(totalSpokenCount)}</span>
-                  </button>
-                )}
-              </div>
-            ) : (
+            {onOpenSearch && hasTranscript && (
               <button
                 type="button"
-                onClick={() => setSearchOpen(true)}
-                disabled={spokenCount === 0}
-                aria-label="Search captions"
-                title="Search transcript"
-                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[#8B909A] transition-colors hover:bg-white/[0.06] hover:text-[#F2F3F5] disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+                onClick={() => onOpenSearch(persona.id)}
+                disabled={totalSpokenCount === 0}
+                data-testid="transcript-search-button"
+                aria-label={`Search ${personaName}'s full history`}
+                title={`Search ${personaName}'s full history`}
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-hairline bg-white/[0.03] text-[#8B909A] transition-colors hover:border-[#5865F2]/40 hover:bg-[#5865F2]/15 hover:text-[#D8DCFF] disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
               >
                 <Search className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
+            )}
+
+            {onJumpToDateAnchor && hasTranscript && (
+              <div ref={datePopoverContainerRef} className="relative shrink-0">
+                <button
+                  ref={dateTriggerButtonRef}
+                  type="button"
+                  onClick={() => {
+                    setDatePopoverOpen((prev) => {
+                      const next = !prev;
+                      if (next) setDateJumpStatus(null);
+                      return next;
+                    });
+                  }}
+                  disabled={totalSpokenCount === 0}
+                  aria-expanded={datePopoverOpen}
+                  aria-haspopup="dialog"
+                  aria-label={`Jump to date in ${personaName}'s history`}
+                  data-testid="jump-to-date-trigger"
+                  title="Jump to first message or specific date"
+                  className={`inline-flex h-7 items-center gap-1 rounded-lg border px-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] sm:px-2 ${
+                    datePopoverOpen
+                      ? 'border-[#5865F2]/55 bg-[#5865F2]/25 text-[#E5E8FF]'
+                      : 'border-hairline bg-white/[0.03] text-[#B5BAC1] hover:border-[#5865F2]/40 hover:bg-[#5865F2]/15 hover:text-white'
+                  }`}
+                >
+                  {dateJumpBusy ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Calendar className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                  )}
+                  <span className="hidden sm:inline">Jump</span>
+                </button>
+
+                {datePopoverOpen && (
+                  <div
+                    role="dialog"
+                    aria-label="Jump to date"
+                    data-testid="jump-to-date-popover"
+                    className="absolute right-0 top-full z-40 mt-1.5 w-60 max-w-[calc(100vw-2rem)] rounded-xl border border-hairline bg-sidebar p-2 shadow-[0_16px_40px_rgba(0,0,0,0.65)]"
+                  >
+                    <div className="grid grid-cols-2 gap-1">
+                      <button
+                        type="button"
+                        disabled={dateJumpBusy}
+                        onClick={() => void handleDateAnchorSelect({ edge: 'oldest' })}
+                        data-testid="jump-preset-oldest"
+                        className="col-span-2 flex h-7 items-center justify-center gap-1.5 rounded-lg border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#DBDEE1] transition-colors hover:border-[#5865F2]/45 hover:bg-[#5865F2]/20 hover:text-white disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <History className="h-3 w-3 text-[#9BA6FA]" aria-hidden="true" />
+                        <span>First message</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={dateJumpBusy}
+                        onClick={() => handlePresetDateJump('yesterday')}
+                        data-testid="jump-preset-yesterday"
+                        className="h-7 rounded-lg border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#B5BAC1] transition-colors hover:border-[#5865F2]/40 hover:bg-elevated-2 hover:text-white disabled:opacity-50 whitespace-nowrap"
+                      >
+                        Yesterday
+                      </button>
+                      <button
+                        type="button"
+                        disabled={dateJumpBusy}
+                        onClick={() => handlePresetDateJump('7d')}
+                        data-testid="jump-preset-7d"
+                        className="h-7 rounded-lg border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#B5BAC1] transition-colors hover:border-[#5865F2]/40 hover:bg-elevated-2 hover:text-white disabled:opacity-50 whitespace-nowrap"
+                      >
+                        7d ago
+                      </button>
+                      <button
+                        type="button"
+                        disabled={dateJumpBusy}
+                        onClick={() => handlePresetDateJump('30d')}
+                        data-testid="jump-preset-30d"
+                        className="col-span-2 h-7 rounded-lg border border-hairline bg-elevated px-2 text-[11px] font-medium text-[#B5BAC1] transition-colors hover:border-[#5865F2]/40 hover:bg-elevated-2 hover:text-white disabled:opacity-50 whitespace-nowrap"
+                      >
+                        30d ago
+                      </button>
+                    </div>
+
+                    <div className="my-2 h-px bg-hairline" aria-hidden="true" />
+
+                    <label className="block text-[10px] font-medium uppercase tracking-wide text-[#80848E]">
+                      Go to date
+                    </label>
+                    <div className="mt-1 flex items-center gap-1.5">
+                      <input
+                        type="date"
+                        value={customJumpDate}
+                        max={formatLocalDateInputValue(new Date(), resolveClientTimeZone())}
+                        onChange={(e) => {
+                          setCustomJumpDate(e.target.value);
+                          if (dateJumpStatus) setDateJumpStatus(null);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && parseStrictCalendarDate(customJumpDate)) {
+                            e.preventDefault();
+                            void handleDateAnchorSelect({ date: customJumpDate });
+                          }
+                        }}
+                        data-testid="jump-to-date-input"
+                        aria-label="Select date to jump to"
+                        className="h-7 min-w-0 flex-1 rounded-lg border border-hairline bg-canvas px-2 text-[11px] text-[#F2F3F5] [color-scheme:dark] focus:border-[#5865F2]/60 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={dateJumpBusy || !parseStrictCalendarDate(customJumpDate)}
+                        onClick={() => void handleDateAnchorSelect({ date: customJumpDate })}
+                        data-testid="jump-to-date-go"
+                        className="inline-flex h-7 shrink-0 items-center justify-center rounded-lg bg-[#5865F2] px-2.5 text-[11px] font-semibold text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        Go
+                      </button>
+                    </div>
+
+                    {dateJumpStatus && (
+                      <p
+                        role="status"
+                        data-testid="jump-to-date-status"
+                        className="mt-1.5 text-[11px] leading-snug text-[#F2A679]"
+                      >
+                        {dateJumpStatus}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
             )}
 
             <div ref={resetMenuContainerRef} className="relative shrink-0">
@@ -2521,225 +2245,7 @@ export const LiveCaptions = memo(function LiveCaptions({
           </div>
         )}
 
-        {showRemoteSearchResults ? (
-          <div data-testid="full-history-search-results" className="space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#5865F2]/30 bg-[#141724]/90 px-3 py-2 text-xs">
-              <div className="flex min-w-0 items-center gap-2 text-[#C5CCFF]">
-                <History className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
-                <span className="truncate">
-                  {remoteSearchLoading
-                    ? `Searching all ${formatMessageCount(totalSpokenCount)} messages for "${trimmedSearch}"...`
-                    : `Full history: ${formatMessageCount(remoteSearchTotal)} ${remoteSearchTotal === 1 ? 'match' : 'matches'} for "${trimmedSearch}"`}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={clearRemoteSearch}
-                className="shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium text-[#949BA4] transition-colors hover:bg-white/[0.07] hover:text-white"
-              >
-                Back to loaded filter
-              </button>
-            </div>
-
-            {remoteSearchError && (
-              <div
-                role="alert"
-                className="rounded-xl border border-[#DA373C]/45 bg-[#2A1719] px-3 py-2 text-xs text-[#F8D0D2]"
-              >
-                {remoteSearchError}
-              </div>
-            )}
-
-            {!remoteSearchLoading && !remoteSearchError && remoteSearchResults.length === 0 ? (
-              <div className="flex min-h-[140px] flex-col items-center justify-center gap-2 text-center">
-                <p className="text-sm text-[#80848E]">
-                  No messages in {personaName}&rsquo;s full history match &ldquo;{trimmedSearch}&rdquo;
-                </p>
-                <button
-                  type="button"
-                  onClick={closeSearch}
-                  className="rounded-md px-2.5 py-1 text-xs font-medium text-[#9BA6FA] transition-colors hover:bg-[#232428] hover:text-white"
-                >
-                  Clear search
-                </button>
-              </div>
-            ) : (
-              <div className="space-y-1.5">
-                {remoteSearchResults.map((item) => {
-                  const snippet = buildSearchSnippet(item.text, trimmedSearch, {
-                    maxLength: 185,
-                    contextBefore: 60,
-                  });
-                  const isModel = item.role === 'model';
-                  const speakerLabel = isModel ? personaName : 'You';
-                  const timeLabel = formatSearchResultTimestamp(item.createdAt);
-                  const showThumbnail = Boolean(
-                    item.imageUrl && !failedSearchImageIds[item.id]
-                  );
-                  const isRecalling = recallingSearchId === item.id;
-                  const parsedCreatedAtMs = Date.parse(item.createdAt);
-                  const timestampMs = Number.isFinite(parsedCreatedAtMs)
-                    ? parsedCreatedAtMs
-                    : Date.now();
-
-                  return (
-                    <div
-                      key={item.id}
-                      role="group"
-                      data-testid={`inchat-history-result-${item.id}`}
-                      className="group flex w-full items-start justify-between gap-2.5 rounded-xl border border-hairline bg-elevated/70 px-3 py-2.5 text-left transition-colors hover:border-[#5865F2]/40 hover:bg-elevated sm:gap-3"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            closeSearch();
-                            void onJumpToMessage?.(persona.id, item.id);
-                          }}
-                          className="block w-full min-w-0 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
-                        >
-                          <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                            <span
-                              style={
-                                isModel
-                                  ? { color: getReadablePersonaAccentColor(persona.avatarColor) }
-                                  : undefined
-                              }
-                              className={`font-semibold ${isModel ? '' : 'text-[#F2F3F5]'}`}
-                            >
-                              {speakerLabel}
-                            </span>
-                            {item.hasImage && (
-                              <span className="inline-flex items-center gap-1 rounded-full border border-[#5865F2]/30 bg-[#5865F2]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#C5CCFF]">
-                                <ImageIcon className="h-2.5 w-2.5" aria-hidden="true" />
-                                <span>Image</span>
-                              </span>
-                            )}
-                            {timeLabel && (
-                              <time
-                                dateTime={item.createdAt}
-                                title={new Date(item.createdAt).toLocaleString()}
-                                className="font-mono text-[11px] tabular-nums text-[#6D717A]"
-                              >
-                                {timeLabel}
-                              </time>
-                            )}
-                          </div>
-                          <p className="mt-1 line-clamp-2 break-words text-[13px] leading-relaxed text-[#DBDEE1]">
-                            {snippet.segments.length > 0 ? (
-                              snippet.segments.map((seg, idx) =>
-                                seg.matched ? (
-                                  <mark
-                                    key={idx}
-                                    className="rounded bg-[#5865F2]/40 px-0.5 text-white"
-                                  >
-                                    {seg.text}
-                                  </mark>
-                                ) : (
-                                  <span key={idx}>{seg.text}</span>
-                                )
-                              )
-                            ) : (
-                              <span className="italic text-[#80848E]">Shared an image</span>
-                            )}
-                          </p>
-                        </button>
-
-                        {showThumbnail && item.imageUrl && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setLightboxImage({
-                                src: item.imageUrl!,
-                                captionLabel: snippet.snippet || 'Shared image',
-                                speakerLabel: `${personaName} · ${speakerLabel}`,
-                                timestampMs,
-                              })
-                            }
-                            aria-label={`View image from ${speakerLabel}`}
-                            title="Click to enlarge image"
-                            data-testid={`inchat-history-thumb-${item.id}`}
-                            className="mt-2 block h-12 w-20 shrink-0 overflow-hidden rounded-lg border border-hairline bg-canvas transition-all hover:border-[#5865F2]/70 hover:ring-2 hover:ring-[#5865F2]/30 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] sm:h-14 sm:w-24"
-                          >
-                            <img
-                              src={item.imageUrl}
-                              alt={snippet.snippet || 'Shared message image'}
-                              loading="lazy"
-                              decoding="async"
-                              onError={() => {
-                                setFailedSearchImageIds((prev) =>
-                                  prev[item.id] ? prev : { ...prev, [item.id]: true }
-                                );
-                              }}
-                              className="h-full w-full object-cover"
-                            />
-                          </button>
-                        )}
-                      </div>
-
-                      <div className="mt-0.5 flex shrink-0 flex-col items-end gap-1.5 sm:flex-row sm:items-center">
-                        {!isDuplexLocked && onRecallSearchMessage && (
-                          <button
-                            type="button"
-                            onClick={() => void handleRecallFromInChatSearch(item)}
-                            disabled={Boolean(recallingSearchId)}
-                            aria-label={`Recall message from ${speakerLabel}`}
-                            title="Stage this moment as recall context"
-                            data-testid={`inchat-history-recall-${item.id}`}
-                            className="inline-flex items-center gap-1 rounded-lg border border-hairline bg-sidebar px-2 py-1 text-[11px] font-medium text-[#C5CCFF] transition-colors hover:border-[#5865F2]/55 hover:bg-[#5865F2]/25 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] disabled:cursor-wait disabled:opacity-60 whitespace-nowrap"
-                          >
-                            {isRecalling ? (
-                              <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                            ) : (
-                              <CornerUpLeft className="h-3 w-3" aria-hidden="true" />
-                            )}
-                            <span>Recall</span>
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            closeSearch();
-                            void onJumpToMessage?.(persona.id, item.id);
-                          }}
-                          aria-label={`Jump to message in ${personaName}`}
-                          data-testid={`inchat-history-jump-${item.id}`}
-                          className="inline-flex items-center gap-1 rounded-lg border border-hairline bg-sidebar px-2 py-1 text-[11px] font-medium text-[#B5BAC1] transition-colors hover:border-[#5865F2]/50 hover:bg-[#5865F2]/20 hover:text-white group-hover:border-[#5865F2]/40 group-hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap"
-                        >
-                          <CornerDownRight className="h-3 w-3" aria-hidden="true" />
-                          <span>Jump</span>
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-
-                {remoteSearchHasMore && (
-                  <div className="flex justify-center pt-1.5 pb-1">
-                    <button
-                      type="button"
-                      onClick={() => void runRemotePersonaSearch(remoteSearchResults.length, true)}
-                      disabled={remoteSearchLoadingMore}
-                      data-testid="inchat-history-load-more"
-                      className="inline-flex h-8 items-center gap-2 rounded-full border border-hairline bg-elevated px-3.5 text-xs font-medium text-[#C5CCFF] transition-colors hover:border-[#5865F2]/45 hover:bg-[#5865F2]/15 hover:text-white disabled:cursor-wait disabled:opacity-65 whitespace-nowrap"
-                    >
-                      {remoteSearchLoadingMore ? (
-                        <>
-                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#9BA6FA]" aria-hidden="true" />
-                          <span>Loading more...</span>
-                        </>
-                      ) : (
-                        <span>
-                          Load more results ({formatMessageCount(Math.max(0, remoteSearchTotal - remoteSearchResults.length))} remaining)
-                        </span>
-                      )}
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        ) : displayedCaptions.length === 0 ? (
+        {displayedCaptions.length === 0 ? (
           <div className="flex min-h-full items-center justify-center py-4">
             <div
               data-testid="persona-welcome-card"
@@ -2905,32 +2411,6 @@ export const LiveCaptions = memo(function LiveCaptions({
               )}
             </div>
           </div>
-        ) : timelineItems.length === 0 ? (
-          <div className="flex h-full min-h-[140px] flex-col items-center justify-center gap-2.5 text-center">
-            <p className="text-sm text-[#80848E]">
-              No loaded captions match &ldquo;{trimmedSearch}&rdquo;
-            </p>
-            <div className="flex flex-wrap items-center justify-center gap-2">
-              {canRunFullHistorySearch && (
-                <button
-                  type="button"
-                  onClick={() => void runRemotePersonaSearch(0, false)}
-                  disabled={remoteSearchLoading}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-[#5865F2]/45 bg-[#5865F2]/20 px-3 py-1 text-xs font-medium text-[#D8DCFF] transition-colors hover:bg-[#5865F2]/30 hover:text-white"
-                >
-                  <History className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Search all {formatMessageCount(totalSpokenCount)} messages</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setSearchQuery('')}
-                className="rounded-md px-2.5 py-1 text-xs font-medium text-[#9BA6FA] transition-colors hover:bg-[#232428] hover:text-white"
-              >
-                Clear search
-              </button>
-            </div>
-          </div>
         ) : (
           <div ref={contentWrapperRef} className="space-y-4">
             {isViewingHistoricalJump && (
@@ -2949,7 +2429,7 @@ export const LiveCaptions = memo(function LiveCaptions({
                 <span className="h-px flex-1 bg-white/[0.06]" aria-hidden="true" />
               </div>
             )}
-            {!isViewingHistoricalJump && hasOlderToLoad && onLoadOlderMessages && !isFiltering && (
+            {!isViewingHistoricalJump && hasOlderToLoad && onLoadOlderMessages && (
               <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5 pb-1">
                 <button
                   type="button"
@@ -3196,7 +2676,6 @@ export const LiveCaptions = memo(function LiveCaptions({
                 ? (liveCameoPersona?.avatarImageUrl ?? null)
                 : persona.avatarImageUrl;
               const showContextBoundaryBefore =
-                !isFiltering &&
                 !isViewingHistoricalJump &&
                 contextBoundary !== null &&
                 contextBoundary.beforeCaptionId === entry.id;
@@ -3455,7 +2934,6 @@ export const LiveCaptions = memo(function LiveCaptions({
                       <div className="mt-1 space-y-1.5 text-[15px] leading-relaxed text-[#DBDEE1]">
                         {(() => {
                           const blocks = splitCaptionBlocks(entry.text);
-                          const highlightQuery = isFiltering ? trimmedSearch : '';
                           if (blocks.length === 0) {
                             return !entry.isFinal ? (
                               <span
@@ -3521,21 +2999,7 @@ export const LiveCaptions = memo(function LiveCaptions({
                                   </div>
                                   <pre className="max-w-full overflow-x-auto px-3 py-2.5 font-mono text-[12.5px] leading-relaxed text-[#E3E7F0]">
                                     <code>
-                                      {highlightQuery
-                                        ? splitTextByHighlightQuery(block.code, highlightQuery).map(
-                                            (seg, segIdx) =>
-                                              seg.matched ? (
-                                                <mark
-                                                  key={segIdx}
-                                                  className="rounded bg-[#5865F2]/40 px-0.5 text-white"
-                                                >
-                                                  {seg.text}
-                                                </mark>
-                                              ) : (
-                                                <span key={segIdx}>{seg.text}</span>
-                                              )
-                                          )
-                                        : block.code}
+                                      {block.code}
                                       {isLastBlock && !entry.isFinal && (
                                         <span
                                           aria-hidden="true"
@@ -3553,10 +3017,9 @@ export const LiveCaptions = memo(function LiveCaptions({
                                 key={`${entry.id}-text-${blockIdx}`}
                                 className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
                               >
-                                {tokenizeInlineFormattingWithHighlight(
-                                  block.text,
-                                  highlightQuery
-                                ).map((token, tokenIdx) => renderHighlightedSegments(token, tokenIdx))}
+                                {parseInlineFormatting(block.text).map((token, tokenIdx) =>
+                                  renderInlineToken(token, tokenIdx)
+                                )}
                                 {isLastBlock && !entry.isFinal && (
                                   <span
                                     aria-hidden="true"
@@ -3605,39 +3068,11 @@ export const LiveCaptions = memo(function LiveCaptions({
                             />
                           </div>
                           <div className="mt-1 line-clamp-2 break-words text-[13px] font-semibold leading-snug text-[#F2F3F5] group-hover/link:text-white">
-                            {splitTextByHighlightQuery(
-                              safeLinkPreview.title,
-                              isFiltering ? trimmedSearch : ''
-                            ).map((seg, idx) =>
-                              seg.matched ? (
-                                <mark
-                                  key={idx}
-                                  className="rounded bg-[#5865F2]/40 px-0.5 text-white"
-                                >
-                                  {seg.text}
-                                </mark>
-                              ) : (
-                                <span key={idx}>{seg.text}</span>
-                              )
-                            )}
+                            {safeLinkPreview.title}
                           </div>
                           {safeLinkPreview.description && (
                             <p className="mt-0.5 line-clamp-2 break-words text-xs leading-relaxed text-[#949BA4]">
-                              {splitTextByHighlightQuery(
-                                safeLinkPreview.description,
-                                isFiltering ? trimmedSearch : ''
-                              ).map((seg, idx) =>
-                                seg.matched ? (
-                                  <mark
-                                    key={idx}
-                                    className="rounded bg-[#5865F2]/40 px-0.5 text-white"
-                                  >
-                                    {seg.text}
-                                  </mark>
-                                ) : (
-                                  <span key={idx}>{seg.text}</span>
-                                )
-                              )}
+                              {safeLinkPreview.description}
                             </p>
                           )}
                         </a>
@@ -3857,7 +3292,7 @@ export const LiveCaptions = memo(function LiveCaptions({
                 </Fragment>
               );
             })}
-            {isTextChatSending && !isFiltering && !isViewingHistoricalJump && (() => {
+            {isTextChatSending && !isViewingHistoricalJump && (() => {
               const liveTypingPersona = typingTarget
                 ? (personasById.get(typingTarget.personaId) ?? null)
                 : persona;
@@ -3918,8 +3353,6 @@ export const LiveCaptions = memo(function LiveCaptions({
               );
             })()}
             {status === 'idle' &&
-              !isFiltering &&
-              !showRemoteSearchResults &&
               !isViewingHistoricalJump &&
               !matchedTrailingDivider &&
               lastCallEndFooter && (
@@ -4009,9 +3442,7 @@ export const LiveCaptions = memo(function LiveCaptions({
           </div>
         ) : (
           !followEnabled &&
-          displayedCaptions.length > 0 &&
-          !isFiltering &&
-          !showRemoteSearchResults && (
+          displayedCaptions.length > 0 && (
             <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center">
               <button
                 type="button"

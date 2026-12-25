@@ -19,6 +19,8 @@ import {
   formatSearchResultTimestamp,
   MIN_SEARCH_QUERY_LENGTH,
   normalizeMessageSearchQuery,
+  resolveGlobalSearchOpenTransition,
+  resolveGlobalSearchPersonaScope,
   searchLocalPersonasMessages,
 } from '../utils/messageSearch';
 import type {
@@ -51,6 +53,8 @@ interface GlobalSearchModalProps {
   isOpen: boolean;
   isSyncedMode: boolean;
   personas: Persona[];
+  initialPersonaId?: string;
+  openSeq?: number;
   duplexLockedPersonaId?: string | null;
   initialSemanticStatus?: SemanticSearchStatusResponse | null;
   onSemanticStatusChange?: (status: SemanticSearchStatusResponse | null) => void;
@@ -76,6 +80,8 @@ export function GlobalSearchModal({
   isOpen,
   isSyncedMode,
   personas,
+  initialPersonaId = 'all',
+  openSeq = 0,
   duplexLockedPersonaId = null,
   initialSemanticStatus = null,
   onSemanticStatusChange,
@@ -83,9 +89,13 @@ export function GlobalSearchModal({
   onRecallMessage,
   onClose,
 }: GlobalSearchModalProps) {
+  const personaIds = useMemo(() => personas.map((p) => p.id), [personas]);
   const [searchMode, setSearchMode] = useState<SemanticSearchMode>('keyword');
   const [query, setQuery] = useState('');
-  const [personaFilter, setPersonaFilter] = useState<string>('all');
+  const [personaFilter, setPersonaFilter] = useState<string>(() =>
+    resolveGlobalSearchPersonaScope(initialPersonaId, personaIds)
+  );
+  const [appliedOpenSeq, setAppliedOpenSeq] = useState<number>(openSeq);
   const [roleFilter, setRoleFilter] = useState<MessageSearchRoleFilter>('all');
   const [hasImageOnly, setHasImageOnly] = useState(false);
 
@@ -98,13 +108,41 @@ export function GlobalSearchModal({
   const [hasSearched, setHasSearched] = useState(false);
 
   const [semanticStatus, setSemanticStatus] = useState<SemanticSearchStatusResponse | null>(
-    initialSemanticStatus
+    personaFilter === 'all' ? initialSemanticStatus : null
   );
   const [startingIndex, setStartingIndex] = useState(false);
   const [indexActionError, setIndexActionError] = useState<string | null>(null);
   const [recallingKey, setRecallingKey] = useState<string | null>(null);
   const [lightboxImage, setLightboxImage] = useState<TranscriptLightboxImage | null>(null);
   const [failedImageKeys, setFailedImageKeys] = useState<Record<string, true>>({});
+
+  // Synchronously apply requested persona scope on each open before committing to the DOM
+  // so stale cross-persona results can never flash across transcript 🔍 vs Ctrl+K reopens.
+  if (isOpen && openSeq !== appliedOpenSeq) {
+    setAppliedOpenSeq(openSeq);
+    const transition = resolveGlobalSearchOpenTransition({
+      requestedPersonaId: initialPersonaId,
+      availablePersonaIds: personaIds,
+      currentPersonaFilter: personaFilter,
+      currentQuery: query,
+    });
+    if (transition.nextPersonaFilter !== personaFilter) {
+      setPersonaFilter(transition.nextPersonaFilter);
+    }
+    if (transition.nextQuery !== query) {
+      setQuery(transition.nextQuery);
+    }
+    if (transition.shouldClearResults) {
+      setResults([]);
+      setTotalMatches(0);
+      setHasMore(false);
+      setError(null);
+      setHasSearched(false);
+      setLoading(false);
+      setLoadingMore(false);
+      setFailedImageKeys({});
+    }
+  }
 
   const onSemanticStatusChangeRef = useRef(onSemanticStatusChange);
   onSemanticStatusChangeRef.current = onSemanticStatusChange;
@@ -114,11 +152,16 @@ export function GlobalSearchModal({
       next:
         | SemanticSearchStatusResponse
         | null
-        | ((prev: SemanticSearchStatusResponse | null) => SemanticSearchStatusResponse | null)
+        | ((prev: SemanticSearchStatusResponse | null) => SemanticSearchStatusResponse | null),
+      scopePersonaId: string | null = null
     ) => {
       setSemanticStatus((prev) => {
         const resolved = typeof next === 'function' ? next(prev) : next;
-        onSemanticStatusChangeRef.current?.(resolved);
+        // Only propagate account-wide status back to App.tsx so persona-scoped counts
+        // never overwrite the global sidebar unindexed badge.
+        if (scopePersonaId === null) {
+          onSemanticStatusChangeRef.current?.(resolved);
+        }
         return resolved;
       });
     },
@@ -134,44 +177,58 @@ export function GlobalSearchModal({
   const wasIndexingRef = useRef(false);
 
   const sortedPersonas = useMemo(() => sortPersonasForSidebar(personas), [personas]);
-  const semanticEnabled = Boolean(isSyncedMode && semanticStatus?.enabled);
+  const scopedPersonaId = personaFilter === 'all' ? null : personaFilter;
+  const semanticEnabled = Boolean(
+    isSyncedMode && (semanticStatus?.enabled ?? initialSemanticStatus?.enabled)
+  );
   const effectiveSearchMode: SemanticSearchMode =
     semanticEnabled && searchMode === 'semantic' ? 'semantic' : 'keyword';
 
   // Reset persona filter if selected persona was deleted
   useEffect(() => {
     if (personaFilter !== 'all' && !personas.some((p) => p.id === personaFilter)) {
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
       setPersonaFilter('all');
+      setResults([]);
+      setTotalMatches(0);
+      setHasMore(false);
+      setError(null);
+      setHasSearched(false);
+      setFailedImageKeys({});
     }
   }, [personaFilter, personas]);
 
   // Reset semantic state when leaving synced mode
   useEffect(() => {
     if (!isSyncedMode) {
-      updateSemanticStatus(null);
+      updateSemanticStatus(null, null);
       setSearchMode('keyword');
       setIndexActionError(null);
     }
   }, [isSyncedMode, updateSemanticStatus]);
 
-  // Seed local semantic status from parent boot fetch when available
+  // Seed local semantic status from parent boot fetch when viewing All Personas
   useEffect(() => {
-    if (initialSemanticStatus && !semanticStatus) {
+    if (scopedPersonaId === null && initialSemanticStatus && !semanticStatus) {
       setSemanticStatus(initialSemanticStatus);
       wasIndexingRef.current = Boolean(initialSemanticStatus.isIndexing);
     }
-  }, [initialSemanticStatus, semanticStatus]);
+  }, [initialSemanticStatus, scopedPersonaId, semanticStatus]);
 
-  // Fetch semantic search capability & counts whenever the modal opens in synced mode
+  // Fetch semantic search capability & counts whenever the modal opens or persona scope changes
   useEffect(() => {
     if (!isOpen || !isSyncedMode) return;
     const controller = new AbortController();
     setIndexActionError(null);
 
-    void fetchSemanticSearchStatus({ signal: controller.signal })
+    void fetchSemanticSearchStatus({
+      personaId: scopedPersonaId,
+      signal: controller.signal,
+    })
       .then((status) => {
         if (controller.signal.aborted) return;
-        updateSemanticStatus(status);
+        updateSemanticStatus(status, scopedPersonaId);
         wasIndexingRef.current = Boolean(status.isIndexing);
         if (!status.enabled) {
           setSearchMode('keyword');
@@ -180,16 +237,16 @@ export function GlobalSearchModal({
       .catch(() => {
         if (controller.signal.aborted) return;
         // Gracefully stay on keyword search without surfacing noise on non-Ollama installs
-        updateSemanticStatus(null);
+        updateSemanticStatus(null, scopedPersonaId);
         setSearchMode('keyword');
       });
 
     return () => {
       controller.abort();
     };
-  }, [isOpen, isSyncedMode, updateSemanticStatus]);
+  }, [isOpen, isSyncedMode, scopedPersonaId, updateSemanticStatus]);
 
-  // Sync native top-layer <dialog>
+  // Sync native top-layer <dialog> and auto-focus search input on every open
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
@@ -218,7 +275,7 @@ export function GlobalSearchModal({
         }
       }
     }
-  }, [isOpen]);
+  }, [isOpen, openSeq]);
 
   const requestClose = useCallback(() => {
     const dialog = dialogRef.current;
@@ -342,15 +399,17 @@ export function GlobalSearchModal({
           setTotalMatches(res.totalMatches);
           setHasMore(false);
           setHasSearched(true);
-          updateSemanticStatus((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  indexedCount: res.indexedCount,
-                  totalCount: res.totalCount,
-                  model: res.model,
-                }
-              : prev
+          updateSemanticStatus(
+            (prev) =>
+              prev
+                ? {
+                    ...prev,
+                    indexedCount: res.indexedCount,
+                    totalCount: res.totalCount,
+                    model: res.model,
+                  }
+                : prev,
+            targetPersonaId
           );
           return;
         }
@@ -431,12 +490,15 @@ export function GlobalSearchModal({
       const controller = new AbortController();
       pollAbort = controller;
 
-      void fetchSemanticSearchStatus({ signal: controller.signal })
+      void fetchSemanticSearchStatus({
+        personaId: scopedPersonaId,
+        signal: controller.signal,
+      })
         .then((nextStatus) => {
           if (cancelled || controller.signal.aborted) return;
           const finishedIndexing = wasIndexingRef.current && !nextStatus.isIndexing;
           wasIndexingRef.current = Boolean(nextStatus.isIndexing);
-          updateSemanticStatus(nextStatus);
+          updateSemanticStatus(nextStatus, scopedPersonaId);
           if (
             finishedIndexing &&
             pollRefreshRef.current.effectiveSearchMode === 'semantic' &&
@@ -456,7 +518,7 @@ export function GlobalSearchModal({
       pollAbort?.abort();
       window.clearInterval(intervalId);
     };
-  }, [isOpen, isSemanticIndexing, isSyncedMode]);
+  }, [isOpen, isSemanticIndexing, isSyncedMode, scopedPersonaId, updateSemanticStatus]);
 
   // Debounce text typing (250ms keyword / 350ms semantic); trigger immediately on filter or mode toggles
   useEffect(() => {
@@ -510,21 +572,38 @@ export function GlobalSearchModal({
     [effectiveSearchMode]
   );
 
+  const handlePersonaFilterChange = useCallback((nextPersonaId: string) => {
+    activeAbortRef.current?.abort();
+    activeAbortRef.current = null;
+    setPersonaFilter(nextPersonaId);
+    setResults([]);
+    setTotalMatches(0);
+    setHasMore(false);
+    setError(null);
+    setHasSearched(false);
+    setLoading(false);
+    setLoadingMore(false);
+    setFailedImageKeys({});
+  }, []);
+
   const handleStartIndexing = useCallback(async () => {
     if (startingIndex || semanticStatus?.isIndexing) return;
     setStartingIndex(true);
     setIndexActionError(null);
     try {
-      const res = await startSemanticIndexing();
+      const res = await startSemanticIndexing({ personaId: scopedPersonaId });
       wasIndexingRef.current = Boolean(res.isIndexing);
-      updateSemanticStatus({
-        enabled: res.enabled,
-        model: res.model,
-        indexedCount: res.indexedCount,
-        totalCount: res.totalCount,
-        isIndexing: res.isIndexing,
-        lastError: res.lastError ?? null,
-      });
+      updateSemanticStatus(
+        {
+          enabled: res.enabled,
+          model: res.model,
+          indexedCount: res.indexedCount,
+          totalCount: res.totalCount,
+          isIndexing: res.isIndexing,
+          lastError: res.lastError ?? null,
+        },
+        scopedPersonaId
+      );
     } catch (err) {
       setIndexActionError(
         err instanceof Error ? err.message : 'Could not start semantic indexing.'
@@ -532,7 +611,7 @@ export function GlobalSearchModal({
     } finally {
       setStartingIndex(false);
     }
-  }, [semanticStatus?.isIndexing, startingIndex]);
+  }, [scopedPersonaId, semanticStatus?.isIndexing, startingIndex, updateSemanticStatus]);
 
   const handleJump = useCallback(
     (item: MessageSearchResultItem) => {
@@ -597,9 +676,11 @@ export function GlobalSearchModal({
       {isOpen && (
         <>
           {/* Search Input Header */}
-          <header className="flex items-center gap-2.5 border-b border-hairline bg-sidebar px-4 py-3">
+          <header className="flex items-center gap-2 border-b border-hairline bg-sidebar px-3 py-2.5 sm:gap-2.5 sm:px-4 sm:py-3">
             <h2 id={modalTitleId} className="sr-only">
-              Search all messages
+              {selectedPersonaName
+                ? `Search ${selectedPersonaName}'s messages`
+                : 'Search all messages'}
             </h2>
             {effectiveSearchMode === 'semantic' ? (
               <Sparkles className="h-4 w-4 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
@@ -613,13 +694,21 @@ export function GlobalSearchModal({
               onChange={(e) => setQuery(e.target.value)}
               placeholder={
                 effectiveSearchMode === 'semantic'
-                  ? 'Describe a moment, topic, or feeling...'
-                  : 'Search messages across all personas...'
+                  ? selectedPersonaName
+                    ? `Describe a moment with ${selectedPersonaName}...`
+                    : 'Describe a moment, topic, or feeling...'
+                  : selectedPersonaName
+                    ? `Search ${selectedPersonaName}'s full history...`
+                    : 'Search messages across all personas...'
               }
               aria-label={
                 effectiveSearchMode === 'semantic'
-                  ? 'Semantic search across all personas'
-                  : 'Search messages across all personas'
+                  ? selectedPersonaName
+                    ? `Semantic search in ${selectedPersonaName}`
+                    : 'Semantic search across all personas'
+                  : selectedPersonaName
+                    ? `Search messages in ${selectedPersonaName}`
+                    : 'Search messages across all personas'
               }
               data-testid="global-search-input"
               className="min-w-0 flex-1 bg-transparent text-sm text-[#F2F3F5] placeholder-[#6E737E] focus:outline-none"
@@ -652,8 +741,8 @@ export function GlobalSearchModal({
           </header>
 
           {/* Filter Pills Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline bg-sidebar/75 px-4 py-2.5">
-            <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline bg-sidebar/75 px-3 py-2 sm:px-4 sm:py-2.5">
+            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
               {semanticEnabled && (
                 <div
                   role="group"
@@ -708,10 +797,10 @@ export function GlobalSearchModal({
 
               <select
                 value={personaFilter}
-                onChange={(e) => setPersonaFilter(e.target.value)}
+                onChange={(e) => handlePersonaFilterChange(e.target.value)}
                 aria-label="Filter by persona"
                 data-testid="global-search-persona-filter"
-                className="h-7 max-w-[175px] rounded-lg border border-hairline bg-canvas px-2 text-xs font-medium text-[#DBDEE1] transition-colors hover:border-white/15 focus:border-[#5865F2]/60 focus:outline-none"
+                className="h-7 max-w-[155px] rounded-lg border border-hairline bg-canvas px-2 text-xs font-medium text-[#DBDEE1] transition-colors hover:border-white/15 focus:border-[#5865F2]/60 focus:outline-none sm:max-w-[185px]"
               >
                 <option value="all">All Personas ({personas.length})</option>
                 {sortedPersonas.map((p) => (
@@ -905,11 +994,20 @@ export function GlobalSearchModal({
                     <Search className="h-5 w-5" aria-hidden="true" />
                   </div>
                   <p className="text-sm font-medium text-[#DBDEE1]">
-                    Search full conversation history
+                    {selectedPersonaName
+                      ? `Search ${selectedPersonaName}'s full history`
+                      : 'Search full conversation history'}
                   </p>
                   <p className="max-w-sm text-xs leading-relaxed text-[#80848E]">
                     Type at least {MIN_SEARCH_QUERY_LENGTH} characters to search across{' '}
-                    {isSyncedMode ? 'all synced Postgres history' : 'all saved personas'}, or toggle{' '}
+                    {selectedPersonaName
+                      ? isSyncedMode
+                        ? `${selectedPersonaName}'s full synced Postgres history`
+                        : `${selectedPersonaName}'s saved history`
+                      : isSyncedMode
+                        ? 'all synced Postgres history'
+                        : 'all saved personas'}
+                    , or toggle{' '}
                     <strong className="font-medium text-[#B5BAC1]">Has Image</strong> to browse
                     shared screenshots and photos.
                   </p>

@@ -567,7 +567,15 @@ export default function App() {
   const [activityLogOpen, setActivityLogOpen] = useState(false);
   const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
   const [statsOpen, setStatsOpen] = useState(false);
-  const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
+  const [globalSearchState, setGlobalSearchState] = useState<{
+    open: boolean;
+    personaId: string;
+    openSeq: number;
+  }>({ open: false, personaId: 'all', openSeq: 0 });
+  const globalSearchOpen = globalSearchState.open;
+  const closeGlobalSearch = useCallback(() => {
+    setGlobalSearchState((prev) => (prev.open ? { ...prev, open: false } : prev));
+  }, []);
   const [shortcutsLegendOpen, setShortcutsLegendOpen] = useState(false);
   const [openedLazyModals, setOpenedLazyModals] = useState({
     persona: false,
@@ -3322,7 +3330,7 @@ export default function App() {
     setDbHydrationError(null);
     setMemoryDrawerOpen(false);
     setStatsOpen(false);
-    setGlobalSearchOpen(false);
+    closeGlobalSearch();
     setShortcutsLegendOpen(false);
     jumpRequestIdRef.current += 1;
     jumpAbortRef.current?.abort();
@@ -3642,7 +3650,7 @@ export default function App() {
       targetMessageId: string,
       options?: { source?: 'search' | 'pin' | 'call_journal' | 'date_anchor' }
     ) => {
-      setGlobalSearchOpen(false);
+      closeGlobalSearch();
       setPinsDialogOpen(false);
 
       const resolution = resolveJumpTargetMode({
@@ -6295,7 +6303,7 @@ export default function App() {
         return;
       }
 
-      setGlobalSearchOpen(false);
+      closeGlobalSearch();
       setPinsDialogOpen(false);
       exitHistoricalJumpView();
       switchViewedPersonaOnly(item.personaId);
@@ -6809,7 +6817,11 @@ export default function App() {
       }
 
       event.preventDefault();
-      setGlobalSearchOpen((open) => !open);
+      setGlobalSearchState((prev) =>
+        prev.open
+          ? { ...prev, open: false }
+          : { open: true, personaId: 'all', openSeq: prev.openSeq + 1 }
+      );
     };
 
     window.addEventListener('keydown', handleGlobalSearchShortcut);
@@ -7610,7 +7622,20 @@ export default function App() {
     [handleCallToggle, isBrowsingOtherDuringCall, isCallActive, modeSwitcherControl]
   );
 
-  const handleOpenGlobalSearch = useCallback(() => setGlobalSearchOpen(true), []);
+  const handleOpenGlobalSearch = useCallback(() => {
+    setGlobalSearchState((prev) => ({
+      open: true,
+      personaId: 'all',
+      openSeq: prev.openSeq + 1,
+    }));
+  }, []);
+  const handleOpenTranscriptSearch = useCallback((personaId: string) => {
+    setGlobalSearchState((prev) => ({
+      open: true,
+      personaId,
+      openSeq: prev.openSeq + 1,
+    }));
+  }, []);
   const handleOpenStats = useCallback(() => setStatsOpen(true), []);
   const handleOpenAdmin = useCallback(() => setAdminOpen(true), []);
   const handleCloseMobileSidebar = useCallback(() => setMobilePersonasOpen(false), []);
@@ -8405,13 +8430,12 @@ export default function App() {
                 onLoadOlderMessages={
                   isSyncedDbMode ? handleLoadActiveOlderMessages : undefined
                 }
-                isSyncedMode={isSyncedDbMode}
                 historicalJumpView={historicalJumpView}
                 isLoadingJumpView={isLoadingJumpView}
                 jumpHighlight={jumpHighlight}
+                onOpenSearch={handleOpenTranscriptSearch}
                 onJumpToMessage={handleJumpToMessage}
                 onJumpToDateAnchor={handleJumpToDateAnchor}
-                onRecallSearchMessage={handleRecallFromSearch}
                 onExitHistoricalJumpView={exitHistoricalJumpView}
                 status={isViewingCallPersona ? status : 'idle'}
                 voiceMode={isViewingCallPersona ? voiceMode : viewedVoiceMode}
@@ -8939,6 +8963,8 @@ export default function App() {
             isOpen={globalSearchOpen}
             isSyncedMode={isSyncedDbMode}
             personas={personaStore.personas}
+            initialPersonaId={globalSearchState.personaId}
+            openSeq={globalSearchState.openSeq}
             duplexLockedPersonaId={isCallActive && isDuplexMode ? activeCallPersonaId : null}
             initialSemanticStatus={isSyncedDbMode ? semanticStatus : null}
             onSemanticStatusChange={setSemanticStatus}
@@ -8946,7 +8972,7 @@ export default function App() {
               void handleJumpToMessage(personaId, messageId);
             }}
             onRecallMessage={handleRecallFromSearch}
-            onClose={() => setGlobalSearchOpen(false)}
+            onClose={closeGlobalSearch}
           />
         </Suspense>
       )}

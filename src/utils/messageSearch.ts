@@ -640,3 +640,69 @@ export function isCurrentDateAnchorRequest(input: {
     input.expectedPersonaId === input.currentPersonaId
   );
 }
+
+export interface GlobalSearchOpenTransitionInput {
+  requestedPersonaId?: string | null;
+  availablePersonaIds: readonly string[];
+  currentPersonaFilter: string;
+  currentQuery: string;
+}
+
+export interface GlobalSearchOpenTransitionResult {
+  nextPersonaFilter: string;
+  nextQuery: string;
+  scopeChanged: boolean;
+  shouldClearResults: boolean;
+}
+
+/**
+ * Resolves a requested initial persona scope for the unified Global Search Modal.
+ * Falls back cleanly to `'all'` when no specific persona is requested or the
+ * requested persona ID no longer exists in the workspace.
+ */
+export function resolveGlobalSearchPersonaScope(
+  requestedPersonaId: string | null | undefined,
+  availablePersonaIds: readonly string[]
+): string {
+  const trimmed = typeof requestedPersonaId === 'string' ? requestedPersonaId.trim() : '';
+  if (!trimmed || trimmed === 'all') {
+    return 'all';
+  }
+  return availablePersonaIds.includes(trimmed) ? trimmed : 'all';
+}
+
+/**
+ * Pure state transition applied whenever the unified Global Search Modal opens
+ * (from transcript `🔍` pre-scoped to the active persona, or from `Ctrl+K` /
+ * sidebar `Search chats` scoped to `'all'`).
+ *
+ * - Same scope reopen preserves the existing query so the user can jump back
+ *   and pick another match (the input is auto-selected for 1-keystroke overwrite).
+ * - Any scope change resets `query` to `''` and signals immediate result clearing
+ *   so stale cross-persona results can never flash.
+ */
+export function resolveGlobalSearchOpenTransition(
+  input: GlobalSearchOpenTransitionInput
+): GlobalSearchOpenTransitionResult {
+  const nextPersonaFilter = resolveGlobalSearchPersonaScope(
+    input.requestedPersonaId,
+    input.availablePersonaIds
+  );
+  const scopeChanged = nextPersonaFilter !== input.currentPersonaFilter;
+
+  if (scopeChanged) {
+    return {
+      nextPersonaFilter,
+      nextQuery: '',
+      scopeChanged: true,
+      shouldClearResults: true,
+    };
+  }
+
+  return {
+    nextPersonaFilter,
+    nextQuery: input.currentQuery,
+    scopeChanged: false,
+    shouldClearResults: false,
+  };
+}

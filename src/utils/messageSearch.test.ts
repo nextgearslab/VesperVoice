@@ -16,6 +16,8 @@ import {
   normalizeSearchRoleFilter,
   parseSearchBooleanParam,
   parseStrictCalendarDate,
+  resolveGlobalSearchOpenTransition,
+  resolveGlobalSearchPersonaScope,
   resolveJumpTargetMode,
   searchLocalPersonasMessages,
   shouldExitHistoricalJumpViewOnEvent,
@@ -416,5 +418,104 @@ test('isCurrentDateAnchorRequest rejects stale sequences and switched personas',
       currentPersonaId: '',
     }),
     false
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 6. Unified Search Modal Scope & Open/Reopen Transitions
+// ---------------------------------------------------------------------------
+
+test('resolveGlobalSearchPersonaScope validates persona IDs and falls back safely to all', () => {
+  const ids = ['maya', 'kai', 'marcus'];
+  assert.equal(resolveGlobalSearchPersonaScope('maya', ids), 'maya');
+  assert.equal(resolveGlobalSearchPersonaScope('  kai  ', ids), 'kai');
+  assert.equal(resolveGlobalSearchPersonaScope('all', ids), 'all');
+  assert.equal(resolveGlobalSearchPersonaScope('', ids), 'all');
+  assert.equal(resolveGlobalSearchPersonaScope(null, ids), 'all');
+  assert.equal(resolveGlobalSearchPersonaScope(undefined, ids), 'all');
+  assert.equal(resolveGlobalSearchPersonaScope('deleted-persona', ids), 'all');
+});
+
+test('resolveGlobalSearchOpenTransition preserves query on same-scope reopen and resets cleanly on scope change', () => {
+  const ids = ['maya', 'kai'];
+
+  // Opening Maya's transcript 🔍 from prior All Personas state -> switches to Maya, clears stale results & query
+  assert.deepEqual(
+    resolveGlobalSearchOpenTransition({
+      requestedPersonaId: 'maya',
+      availablePersonaIds: ids,
+      currentPersonaFilter: 'all',
+      currentQuery: 'old global query',
+    }),
+    {
+      nextPersonaFilter: 'maya',
+      nextQuery: '',
+      scopeChanged: true,
+      shouldClearResults: true,
+    }
+  );
+
+  // Reopening Maya's transcript 🔍 again while still scoped to Maya -> preserves query cleanly
+  assert.deepEqual(
+    resolveGlobalSearchOpenTransition({
+      requestedPersonaId: 'maya',
+      availablePersonaIds: ids,
+      currentPersonaFilter: 'maya',
+      currentQuery: 'booty theory',
+    }),
+    {
+      nextPersonaFilter: 'maya',
+      nextQuery: 'booty theory',
+      scopeChanged: false,
+      shouldClearResults: false,
+    }
+  );
+
+  // Closing Maya search then pressing Ctrl+K / clicking sidebar Search chats -> resets to All Personas with zero stale Maya results
+  assert.deepEqual(
+    resolveGlobalSearchOpenTransition({
+      requestedPersonaId: 'all',
+      availablePersonaIds: ids,
+      currentPersonaFilter: 'maya',
+      currentQuery: 'booty theory',
+    }),
+    {
+      nextPersonaFilter: 'all',
+      nextQuery: '',
+      scopeChanged: true,
+      shouldClearResults: true,
+    }
+  );
+
+  // Switching from Maya's transcript 🔍 to Kai's transcript 🔍 -> resets to Kai cleanly
+  assert.deepEqual(
+    resolveGlobalSearchOpenTransition({
+      requestedPersonaId: 'kai',
+      availablePersonaIds: ids,
+      currentPersonaFilter: 'maya',
+      currentQuery: 'booty theory',
+    }),
+    {
+      nextPersonaFilter: 'kai',
+      nextQuery: '',
+      scopeChanged: true,
+      shouldClearResults: true,
+    }
+  );
+
+  // If user opened Maya's 🔍, manually switched dropdown to All, closed, and clicked Maya's 🔍 again -> re-scopes to Maya cleanly
+  assert.deepEqual(
+    resolveGlobalSearchOpenTransition({
+      requestedPersonaId: 'maya',
+      availablePersonaIds: ids,
+      currentPersonaFilter: 'all',
+      currentQuery: 'booty theory',
+    }),
+    {
+      nextPersonaFilter: 'maya',
+      nextQuery: '',
+      scopeChanged: true,
+      shouldClearResults: true,
+    }
   );
 });
