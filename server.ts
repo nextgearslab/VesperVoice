@@ -2076,7 +2076,6 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    const distAssetsDir = path.join(distDir, 'assets');
     const indexHtmlPath = path.join(distDir, 'index.html');
     const NO_STORE_HTML_CACHE_CONTROL = 'no-cache, no-store, must-revalidate';
 
@@ -2084,17 +2083,19 @@ async function startServer(): Promise<void> {
     // return a clean 404 text/plain instead of falling through to index.html.
     app.use(
       '/assets',
-      express.static(distAssetsDir, {
+      express.static(path.join(distDir, 'assets'), {
         maxAge: '1y',
         immutable: true,
-      }),
-      (_req, res) => {
-        res.status(404).set('Cache-Control', 'no-store').type('text/plain').send('Asset not found');
-      }
+        fallthrough: true,
+      })
     );
+    app.use('/assets', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(404).type('text/plain').send('Asset not found');
+    });
 
-    // Serve remaining dist/ static files (manifest, icons, etc.). Disable directory index so
-    // root `/` always goes through the explicit no-store index.html handler below.
+    // Serve remaining dist/ static files (favicon, manifest.webmanifest, icons, etc.).
+    // Disable implicit directory index so `/` always passes through the no-store HTML handler.
     app.use(
       express.static(distDir, {
         index: false,
@@ -2106,13 +2107,25 @@ async function startServer(): Promise<void> {
       })
     );
 
-    app.get('/{*splat}', (req, res) => {
+    // Express 4/5-safe SPA fallback (immune to wildcard syntax quirks; always matches `/`)
+    app.use((req, res, next) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return next();
+      }
+      if (
+        req.path === '/api' ||
+        req.path.startsWith('/api/') ||
+        req.path === '/ws' ||
+        req.path.startsWith('/ws/')
+      ) {
+        return next();
+      }
       if (isStaticAssetRequestPath(req.path)) {
-        res.status(404).set('Cache-Control', 'no-store').type('text/plain').send('Asset not found');
-        return;
+        res.setHeader('Cache-Control', 'no-store');
+        return res.status(404).type('text/plain').send('Asset not found');
       }
       res.setHeader('Cache-Control', NO_STORE_HTML_CACHE_CONTROL);
-      res.sendFile(indexHtmlPath, { cacheControl: false });
+      return res.sendFile(indexHtmlPath, { cacheControl: false });
     });
   }
 
