@@ -36,6 +36,7 @@ import type {
 import { createPortal } from 'react-dom';
 import { ActiveCallMiniPanel } from './components/ActiveCallMiniPanel';
 import { ActivityLogDrawer } from './components/ActivityLogDrawer';
+import { LazyPanelErrorBoundary } from './components/AppErrorBoundary';
 import { AuthScreen } from './components/AuthScreen';
 import { CallDurationLabel } from './components/CallDurationLabel';
 import { CallPopoutPanel } from './components/CallPopoutPanel';
@@ -62,6 +63,7 @@ import { VoiceStage } from './components/VoiceStage';
 import { WorkspaceBootShell } from './components/WorkspaceBootShell';
 import { getCallDurationSeconds, subscribeCallDuration } from './utils/callDurationStore';
 import { selectDirtyPersonasForCaptionSync } from './utils/captionSyncCache';
+import { setChunkRecoveryActiveCall } from './utils/chunkRecovery';
 
 const AdminModal = lazy(() =>
   import('./components/AdminModal').then((m) => ({ default: m.AdminModal }))
@@ -1747,6 +1749,14 @@ export default function App() {
   });
 
   const isCallUnloadGuarded = shouldGuardBeforeUnload({ isCallActive, status });
+
+  // Prevent stale-chunk recovery from auto-reloading the tab while a live voice call is active
+  useEffect(() => {
+    setChunkRecoveryActiveCall(isCallActive);
+    return () => {
+      setChunkRecoveryActiveCall(false);
+    };
+  }, [isCallActive]);
 
   // Part 1 & 2: Mid-call tab-close / refresh guard (`beforeunload`) + `pagehide` beacon (`tab_closed`).
   // Strictly active ONLY while a Live 1 or Duplex 1 call is connecting, connected, reconnecting, or rolling over.
@@ -9101,86 +9111,107 @@ export default function App() {
       />
 
       {(openedLazyModals.settings || settingsOpen) && (
-        <Suspense fallback={null}>
-          <SettingsDrawer
-            isOpen={settingsOpen}
-            initialTab={settingsInitialTab}
-            customApiKey={customApiKey}
-            liveModel={liveModel}
-            micDeviceId={micDeviceId}
-            micProcessing={micProcessing}
-            activeMicCapture={activeMicCapture}
-            googleSearchEnabled={googleSearchEnabled}
-            pushToTalkEnabled={pushToTalkEnabled}
-            callChimesEnabled={callChimesEnabled}
-            alwaysShowTelemetry={alwaysShowTelemetry}
-            snowfallEnabled={snowfallEnabled}
-            muteKeepaliveEnabled={muteKeepaliveEnabled}
-            userProfile={userProfile}
-            authUser={authEnabled ? authUser : null}
-            personaStore={personaStore}
-            activePersona={activePersona}
-            isCallActive={isCallActive}
-            isCallMuted={isMuted}
-            onSetCallMuted={setCallMuted}
-            isSwitchingMic={isReconnectingMic}
-            onSwitchMicNow={handleSwitchMicNow}
-            authEnabled={authEnabled}
-            hasSavedServerApiKey={hasSavedServerApiKey}
-            savedApiKeyPreview={savedApiKeyPreview}
-            buildStamp={buildStamp}
-            onClearSavedServerApiKey={
-              authEnabled && authUser ? () => void handleClearSavedServerApiKey() : undefined
-            }
-            onEditActivePersona={() =>
-              setPersonaModalState({ open: true, editing: activePersona })
-            }
-            onClose={() => setSettingsOpen(false)}
-            onChangeLiveModel={handleChangeLiveModel}
-            onChangeMicDeviceId={handleChangeMicDeviceId}
-            onChangeMicProcessing={handleChangeMicProcessing}
-            onChangeCallPreferences={handleChangeCallPreferences}
-            onExportAllBackup={handleExportAllBackup}
-            onExportSingleBackup={handleExportSingleBackup}
-            onImportBackup={handleImportBackup}
-            onNotifyToast={showToast}
-            onSave={handleSaveSettings}
-          />
-        </Suspense>
+        <LazyPanelErrorBoundary
+          panelName="Settings"
+          isOpen={settingsOpen}
+          onClose={() => setSettingsOpen(false)}
+          resetKey={settingsOpen ? 'open' : 'closed'}
+        >
+          <Suspense fallback={null}>
+            <SettingsDrawer
+              isOpen={settingsOpen}
+              initialTab={settingsInitialTab}
+              customApiKey={customApiKey}
+              liveModel={liveModel}
+              micDeviceId={micDeviceId}
+              micProcessing={micProcessing}
+              activeMicCapture={activeMicCapture}
+              googleSearchEnabled={googleSearchEnabled}
+              pushToTalkEnabled={pushToTalkEnabled}
+              callChimesEnabled={callChimesEnabled}
+              alwaysShowTelemetry={alwaysShowTelemetry}
+              snowfallEnabled={snowfallEnabled}
+              muteKeepaliveEnabled={muteKeepaliveEnabled}
+              userProfile={userProfile}
+              authUser={authEnabled ? authUser : null}
+              personaStore={personaStore}
+              activePersona={activePersona}
+              isCallActive={isCallActive}
+              isCallMuted={isMuted}
+              onSetCallMuted={setCallMuted}
+              isSwitchingMic={isReconnectingMic}
+              onSwitchMicNow={handleSwitchMicNow}
+              authEnabled={authEnabled}
+              hasSavedServerApiKey={hasSavedServerApiKey}
+              savedApiKeyPreview={savedApiKeyPreview}
+              buildStamp={buildStamp}
+              onClearSavedServerApiKey={
+                authEnabled && authUser ? () => void handleClearSavedServerApiKey() : undefined
+              }
+              onEditActivePersona={() =>
+                setPersonaModalState({ open: true, editing: activePersona })
+              }
+              onClose={() => setSettingsOpen(false)}
+              onChangeLiveModel={handleChangeLiveModel}
+              onChangeMicDeviceId={handleChangeMicDeviceId}
+              onChangeMicProcessing={handleChangeMicProcessing}
+              onChangeCallPreferences={handleChangeCallPreferences}
+              onExportAllBackup={handleExportAllBackup}
+              onExportSingleBackup={handleExportSingleBackup}
+              onImportBackup={handleImportBackup}
+              onNotifyToast={showToast}
+              onSave={handleSaveSettings}
+            />
+          </Suspense>
+        </LazyPanelErrorBoundary>
       )}
 
       {(openedLazyModals.stats || statsOpen) && (
-        <Suspense fallback={null}>
-          <StatsModal
-            isOpen={statsOpen}
-            isSyncedMode={isSyncedDbMode}
-            personas={personaStore.personas}
-            memoryStore={memoryStore}
-            onStatsLoaded={handleStatsSnapshotLoaded}
-            onSelectPersona={handleSelectPersonaFromStats}
-            onClose={() => setStatsOpen(false)}
-          />
-        </Suspense>
+        <LazyPanelErrorBoundary
+          panelName="Stats & Insights"
+          isOpen={statsOpen}
+          onClose={() => setStatsOpen(false)}
+          resetKey={statsOpen ? 'open' : 'closed'}
+        >
+          <Suspense fallback={null}>
+            <StatsModal
+              isOpen={statsOpen}
+              isSyncedMode={isSyncedDbMode}
+              personas={personaStore.personas}
+              memoryStore={memoryStore}
+              onStatsLoaded={handleStatsSnapshotLoaded}
+              onSelectPersona={handleSelectPersonaFromStats}
+              onClose={() => setStatsOpen(false)}
+            />
+          </Suspense>
+        </LazyPanelErrorBoundary>
       )}
 
       {(openedLazyModals.globalSearch || globalSearchOpen) && (
-        <Suspense fallback={null}>
-          <GlobalSearchModal
-            isOpen={globalSearchOpen}
-            isSyncedMode={isSyncedDbMode}
-            personas={personaStore.personas}
-            initialPersonaId={globalSearchState.personaId}
-            openSeq={globalSearchState.openSeq}
-            duplexLockedPersonaId={isCallActive && isDuplexMode ? activeCallPersonaId : null}
-            initialSemanticStatus={isSyncedDbMode ? semanticStatus : null}
-            onSemanticStatusChange={setSemanticStatus}
-            onJumpToMessage={(personaId, messageId) => {
-              void handleJumpToMessage(personaId, messageId);
-            }}
-            onRecallMessage={handleRecallFromSearch}
-            onClose={closeGlobalSearch}
-          />
-        </Suspense>
+        <LazyPanelErrorBoundary
+          panelName="Global Search"
+          isOpen={globalSearchOpen}
+          onClose={closeGlobalSearch}
+          resetKey={globalSearchState.openSeq}
+        >
+          <Suspense fallback={null}>
+            <GlobalSearchModal
+              isOpen={globalSearchOpen}
+              isSyncedMode={isSyncedDbMode}
+              personas={personaStore.personas}
+              initialPersonaId={globalSearchState.personaId}
+              openSeq={globalSearchState.openSeq}
+              duplexLockedPersonaId={isCallActive && isDuplexMode ? activeCallPersonaId : null}
+              initialSemanticStatus={isSyncedDbMode ? semanticStatus : null}
+              onSemanticStatusChange={setSemanticStatus}
+              onJumpToMessage={(personaId, messageId) => {
+                void handleJumpToMessage(personaId, messageId);
+              }}
+              onRecallMessage={handleRecallFromSearch}
+              onClose={closeGlobalSearch}
+            />
+          </Suspense>
+        </LazyPanelErrorBoundary>
       )}
 
       <ShortcutsLegendDialog
@@ -9201,20 +9232,27 @@ export default function App() {
       />
 
       {(openedLazyModals.visionTimeline || visionTimelineOpen) && (
-        <Suspense fallback={null}>
-          <VisionTimelineDialog
-            isOpen={visionTimelineOpen}
-            personaName={activePersona.name}
-            frames={activePersonaVisionFrames}
-            isCallActive={activeVisionContextOptions.isCallActive}
-            sessionStartedAtMs={activeVisionContextOptions.sessionStartedAtMs}
-            lastCompressionAtMs={activeVisionContextOptions.lastCompressionAtMs}
-            onAttachFrame={isActivePersonaDuplexLocked ? undefined : handleAttachVisionFrame}
-            onNotifyToast={showToast}
-            onClearHistory={() => handleClearVisionHistory(activePersona.id, activePersona.name)}
-            onClose={() => setVisionTimelineOpen(false)}
-          />
-        </Suspense>
+        <LazyPanelErrorBoundary
+          panelName="Vision History"
+          isOpen={visionTimelineOpen}
+          onClose={() => setVisionTimelineOpen(false)}
+          resetKey={visionTimelineOpen ? 'open' : 'closed'}
+        >
+          <Suspense fallback={null}>
+            <VisionTimelineDialog
+              isOpen={visionTimelineOpen}
+              personaName={activePersona.name}
+              frames={activePersonaVisionFrames}
+              isCallActive={activeVisionContextOptions.isCallActive}
+              sessionStartedAtMs={activeVisionContextOptions.sessionStartedAtMs}
+              lastCompressionAtMs={activeVisionContextOptions.lastCompressionAtMs}
+              onAttachFrame={isActivePersonaDuplexLocked ? undefined : handleAttachVisionFrame}
+              onNotifyToast={showToast}
+              onClearHistory={() => handleClearVisionHistory(activePersona.id, activePersona.name)}
+              onClose={() => setVisionTimelineOpen(false)}
+            />
+          </Suspense>
+        </LazyPanelErrorBoundary>
       )}
 
       <PinnedMessagesDialog
@@ -9249,14 +9287,21 @@ export default function App() {
       />
 
       {authEnabled && authUser?.role === 'admin' && (openedLazyModals.admin || adminOpen) && (
-        <Suspense fallback={null}>
-          <AdminModal
-            isOpen={adminOpen}
-            onClose={() => setAdminOpen(false)}
-            onConfigChanged={(nextAllowed) => setAllowRegistration(nextAllowed)}
-            onNotifyToast={showToast}
-          />
-        </Suspense>
+        <LazyPanelErrorBoundary
+          panelName="Admin"
+          isOpen={adminOpen}
+          onClose={() => setAdminOpen(false)}
+          resetKey={adminOpen ? 'open' : 'closed'}
+        >
+          <Suspense fallback={null}>
+            <AdminModal
+              isOpen={adminOpen}
+              onClose={() => setAdminOpen(false)}
+              onConfigChanged={(nextAllowed) => setAllowRegistration(nextAllowed)}
+              onNotifyToast={showToast}
+            />
+          </Suspense>
+        </LazyPanelErrorBoundary>
       )}
 
       <ActivityLogDrawer
@@ -9267,114 +9312,128 @@ export default function App() {
       />
 
       {(openedLazyModals.memory || memoryDrawerOpen) && (
-        <Suspense fallback={null}>
-          <MemoryDrawer
-            isOpen={memoryDrawerOpen}
-            persona={activePersona}
-            globalMemory={memoryStore.global}
-            personaMemory={activeMemoryBundle.memory}
-            summaries={activeMemoryBundle.summaries}
-            todayArc={activeMemoryBundle.todayArc}
-            todayArcEnabled={todayArcEnabled}
-            todayArcMidCallRefreshEnabled={todayArcMidCallRefreshEnabled}
-            liveArcRefreshStatus={
-              isCallActive && !isDuplexMode && activeCallPersonaId === activePersona.id
-                ? liveCall.lastArcRefresh
-                : null
-            }
-            liveCompressionStats={
-              isCallActive && !isDuplexMode && activeCallPersonaId === activePersona.id
-                ? liveCall.compressionStats
-                : null
-            }
-            hasActiveSessionDrift={hasActiveSessionContextDrift}
-            isActivePersonaDuplex={
-              Boolean(isCallActive && activeCallPersonaId === activePersona.id && isDuplexMode)
-            }
-            snapshots={
-              isSyncedDbMode
-                ? (memoryHistoryByPersona[activePersona.id] ?? [])
-                : (activeMemoryBundle.snapshots ?? [])
-            }
-            isLoadingHistory={loadingMemoryHistoryPersonaId === activePersona.id}
-            isActivePersonaInCall={Boolean(isCallActive && activeCallPersonaId === activePersona.id)}
-            activeCallStartedAtMs={
-              isCallActive && activeCallPersonaId === activePersona.id
-                ? activeCallStartedAtMs
-                : null
-            }
-            isConsolidating={isActivePersonaConsolidating}
-            canConsolidate={canConsolidateActivePersona}
-            isLoading={loadingMemoryPersonaId === activePersona.id}
-            isSyncedMode={Boolean(authEnabled && authUser && dbHydrated)}
-            loadedCaptionIds={activePersonaLoadedCaptionIds}
-            onClose={() => setMemoryDrawerOpen(false)}
-            onSavePersonaMemory={handleSavePersonaMemory}
-            onSaveGlobalMemory={handleSaveGlobalMemory}
-            onDeleteSummary={handleDeleteCallSummary}
-            onToggleTodayArcEnabled={handleToggleTodayArcEnabled}
-            onToggleTodayArcMidCallRefresh={handleToggleTodayArcMidCallRefresh}
-            onDeleteTodayArcBeat={handleDeleteTodayArcBeat}
-            onClearTodayArc={handleClearTodayArc}
-            onConsolidateNow={handleConsolidateNow}
-            onRestoreSnapshot={handleRestorePersonaMemorySnapshot}
-            onJumpToCallStart={(personaId, startMessageId) => {
-              void handleJumpToMessage(personaId, startMessageId, { source: 'call_journal' });
-            }}
-            onNotifyToast={showToast}
-          />
-        </Suspense>
+        <LazyPanelErrorBoundary
+          panelName="Living Memory"
+          isOpen={memoryDrawerOpen}
+          onClose={() => setMemoryDrawerOpen(false)}
+          resetKey={memoryDrawerOpen ? 'open' : 'closed'}
+        >
+          <Suspense fallback={null}>
+            <MemoryDrawer
+              isOpen={memoryDrawerOpen}
+              persona={activePersona}
+              globalMemory={memoryStore.global}
+              personaMemory={activeMemoryBundle.memory}
+              summaries={activeMemoryBundle.summaries}
+              todayArc={activeMemoryBundle.todayArc}
+              todayArcEnabled={todayArcEnabled}
+              todayArcMidCallRefreshEnabled={todayArcMidCallRefreshEnabled}
+              liveArcRefreshStatus={
+                isCallActive && !isDuplexMode && activeCallPersonaId === activePersona.id
+                  ? liveCall.lastArcRefresh
+                  : null
+              }
+              liveCompressionStats={
+                isCallActive && !isDuplexMode && activeCallPersonaId === activePersona.id
+                  ? liveCall.compressionStats
+                  : null
+              }
+              hasActiveSessionDrift={hasActiveSessionContextDrift}
+              isActivePersonaDuplex={
+                Boolean(isCallActive && activeCallPersonaId === activePersona.id && isDuplexMode)
+              }
+              snapshots={
+                isSyncedDbMode
+                  ? (memoryHistoryByPersona[activePersona.id] ?? [])
+                  : (activeMemoryBundle.snapshots ?? [])
+              }
+              isLoadingHistory={loadingMemoryHistoryPersonaId === activePersona.id}
+              isActivePersonaInCall={Boolean(isCallActive && activeCallPersonaId === activePersona.id)}
+              activeCallStartedAtMs={
+                isCallActive && activeCallPersonaId === activePersona.id
+                  ? activeCallStartedAtMs
+                  : null
+              }
+              isConsolidating={isActivePersonaConsolidating}
+              canConsolidate={canConsolidateActivePersona}
+              isLoading={loadingMemoryPersonaId === activePersona.id}
+              isSyncedMode={Boolean(authEnabled && authUser && dbHydrated)}
+              loadedCaptionIds={activePersonaLoadedCaptionIds}
+              onClose={() => setMemoryDrawerOpen(false)}
+              onSavePersonaMemory={handleSavePersonaMemory}
+              onSaveGlobalMemory={handleSaveGlobalMemory}
+              onDeleteSummary={handleDeleteCallSummary}
+              onToggleTodayArcEnabled={handleToggleTodayArcEnabled}
+              onToggleTodayArcMidCallRefresh={handleToggleTodayArcMidCallRefresh}
+              onDeleteTodayArcBeat={handleDeleteTodayArcBeat}
+              onClearTodayArc={handleClearTodayArc}
+              onConsolidateNow={handleConsolidateNow}
+              onRestoreSnapshot={handleRestorePersonaMemorySnapshot}
+              onJumpToCallStart={(personaId, startMessageId) => {
+                void handleJumpToMessage(personaId, startMessageId, { source: 'call_journal' });
+              }}
+              onNotifyToast={showToast}
+            />
+          </Suspense>
+        </LazyPanelErrorBoundary>
       )}
 
       {(openedLazyModals.persona || personaModalState.open) && (
-        <Suspense fallback={null}>
-          <PersonaModal
-            isOpen={personaModalState.open}
-            editingPersona={personaModalState.editing}
-            initialTab={personaModalState.initialTab}
-            customTemplates={customTemplates}
-            existingPersonaNames={personaStore.personas.map((p) => p.name)}
-            existingGroupNames={collectUniqueGroupNames(personaStore.personas)}
-            activeCallInfo={
-              isCallActive && activeCallPersonaId
-                ? {
-                    personaId: activeCallPersonaId,
-                    isDuplex: isDuplexMode,
-                    activeThinkingLevel: liveCall.activeThinkingLevel,
-                  }
-                : null
-            }
-            customApiKey={customApiKey}
-            micDeviceId={micDeviceId}
-            micProcessing={micProcessing}
-            isCallMuted={isMuted}
-            onSetCallMuted={setCallMuted}
-            getActiveCallMicTrack={
-              isDuplexMode ? duplexCall.getActiveMicTrack : liveCall.getActiveMicTrack
-            }
-            ollamaAvailable={localLlm.ollamaAvailable}
-            ollamaModel={localLlm.ollamaModel}
-            personaStatsLabel={modalEditingPersonaStatsLabel}
-            onOpenPersonaStats={(targetPersona) => {
-              setPersonaModalState({ open: false, editing: null });
-              setPersonaStatsTargetId(targetPersona.id);
-              setPersonaStatsOpen(true);
-            }}
-            onClose={() => setPersonaModalState({ open: false, editing: null })}
-            onSave={handleSavePersonaModal}
-            onPreviewVoiceFx={handlePreviewVoiceFx}
-            customVoiceFxPresets={customVoiceFxPresets}
-            onSaveCustomVoiceFxPreset={handleSaveCustomVoiceFxPreset}
-            onDeleteCustomVoiceFxPreset={handleDeleteCustomVoiceFxPreset}
-            onApplyVoiceFxToAll={handleApplyVoiceFxToAll}
-            onToggleLockPersona={handleToggleLockPersona}
-            onSaveCustomTemplate={handleSaveCustomTemplate}
-            onDeleteCustomTemplate={handleDeleteCustomTemplate}
-            onExportMarkdown={handleExportPersonaMarkdown}
-            onRequestClonePersona={handleRequestClonePersona}
-            onNotifyToast={showToast}
-          />
-        </Suspense>
+        <LazyPanelErrorBoundary
+          panelName="Customize Persona"
+          isOpen={personaModalState.open}
+          onClose={() => setPersonaModalState({ open: false, editing: null })}
+          resetKey={personaModalState.open ? (personaModalState.editing?.id ?? 'new') : 'closed'}
+        >
+          <Suspense fallback={null}>
+            <PersonaModal
+              isOpen={personaModalState.open}
+              editingPersona={personaModalState.editing}
+              initialTab={personaModalState.initialTab}
+              customTemplates={customTemplates}
+              existingPersonaNames={personaStore.personas.map((p) => p.name)}
+              existingGroupNames={collectUniqueGroupNames(personaStore.personas)}
+              activeCallInfo={
+                isCallActive && activeCallPersonaId
+                  ? {
+                      personaId: activeCallPersonaId,
+                      isDuplex: isDuplexMode,
+                      activeThinkingLevel: liveCall.activeThinkingLevel,
+                    }
+                  : null
+              }
+              customApiKey={customApiKey}
+              micDeviceId={micDeviceId}
+              micProcessing={micProcessing}
+              isCallMuted={isMuted}
+              onSetCallMuted={setCallMuted}
+              getActiveCallMicTrack={
+                isDuplexMode ? duplexCall.getActiveMicTrack : liveCall.getActiveMicTrack
+              }
+              ollamaAvailable={localLlm.ollamaAvailable}
+              ollamaModel={localLlm.ollamaModel}
+              personaStatsLabel={modalEditingPersonaStatsLabel}
+              onOpenPersonaStats={(targetPersona) => {
+                setPersonaModalState({ open: false, editing: null });
+                setPersonaStatsTargetId(targetPersona.id);
+                setPersonaStatsOpen(true);
+              }}
+              onClose={() => setPersonaModalState({ open: false, editing: null })}
+              onSave={handleSavePersonaModal}
+              onPreviewVoiceFx={handlePreviewVoiceFx}
+              customVoiceFxPresets={customVoiceFxPresets}
+              onSaveCustomVoiceFxPreset={handleSaveCustomVoiceFxPreset}
+              onDeleteCustomVoiceFxPreset={handleDeleteCustomVoiceFxPreset}
+              onApplyVoiceFxToAll={handleApplyVoiceFxToAll}
+              onToggleLockPersona={handleToggleLockPersona}
+              onSaveCustomTemplate={handleSaveCustomTemplate}
+              onDeleteCustomTemplate={handleDeleteCustomTemplate}
+              onExportMarkdown={handleExportPersonaMarkdown}
+              onRequestClonePersona={handleRequestClonePersona}
+              onNotifyToast={showToast}
+            />
+          </Suspense>
+        </LazyPanelErrorBoundary>
       )}
 
       <ClonePersonaModal

@@ -97,6 +97,7 @@ import {
 } from './src/utils/memoryHelpers.ts';
 import { normalizePersonaThinkingLevel } from './src/utils/personaStorage.ts';
 import type { PersonaThinkingLevel } from './src/utils/personaStorage.ts';
+import { isStaticAssetRequestPath } from './src/utils/chunkRecovery.ts';
 import { isAllowedWsOrigin, redactSensitiveErrorText } from './src/utils/serverHardening.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -2075,9 +2076,43 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('/{*splat}', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+    const distAssetsDir = path.join(distDir, 'assets');
+    const indexHtmlPath = path.join(distDir, 'index.html');
+    const NO_STORE_HTML_CACHE_CONTROL = 'no-cache, no-store, must-revalidate';
+
+    // Serve Vite-hashed assets with immutable 1-year caching; missing /assets/* files
+    // return a clean 404 text/plain instead of falling through to index.html.
+    app.use(
+      '/assets',
+      express.static(distAssetsDir, {
+        maxAge: '1y',
+        immutable: true,
+      }),
+      (_req, res) => {
+        res.status(404).set('Cache-Control', 'no-store').type('text/plain').send('Asset not found');
+      }
+    );
+
+    // Serve remaining dist/ static files (manifest, icons, etc.). Disable directory index so
+    // root `/` always goes through the explicit no-store index.html handler below.
+    app.use(
+      express.static(distDir, {
+        index: false,
+        setHeaders: (res, filePath) => {
+          if (path.resolve(filePath) === indexHtmlPath) {
+            res.setHeader('Cache-Control', NO_STORE_HTML_CACHE_CONTROL);
+          }
+        },
+      })
+    );
+
+    app.get('/{*splat}', (req, res) => {
+      if (isStaticAssetRequestPath(req.path)) {
+        res.status(404).set('Cache-Control', 'no-store').type('text/plain').send('Asset not found');
+        return;
+      }
+      res.setHeader('Cache-Control', NO_STORE_HTML_CACHE_CONTROL);
+      res.sendFile(indexHtmlPath, { cacheControl: false });
     });
   }
 
