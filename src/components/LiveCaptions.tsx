@@ -559,6 +559,7 @@ interface LiveCaptionsProps {
   modeSwitcher?: ReactNode;
   composerAccessory?: ReactNode;
   hideComposer?: boolean;
+  useSafeAreaBottom?: boolean;
   hasPersonaMemory?: boolean;
   visionFrameCount?: number;
   onOpenVisionTimeline?: () => void;
@@ -715,6 +716,7 @@ export const LiveCaptions = memo(function LiveCaptions({
   modeSwitcher,
   composerAccessory,
   hideComposer = false,
+  useSafeAreaBottom = false,
   hasPersonaMemory = false,
   visionFrameCount = 0,
   onOpenVisionTimeline,
@@ -765,6 +767,31 @@ export const LiveCaptions = memo(function LiveCaptions({
   followEnabledRef.current = followEnabled;
   const pauseReasonRef = useRef(pauseReason);
   pauseReasonRef.current = pauseReason;
+
+  // Strictly reactive < sm (< 640px) viewport check for mobile-only placeholder copy
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return false;
+    }
+    return window.matchMedia('(max-width: 639px)').matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mql = window.matchMedia('(max-width: 639px)');
+    const handleChange = (event: MediaQueryListEvent) => {
+      setIsMobileViewport(event.matches);
+    };
+    setIsMobileViewport(mql.matches);
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', handleChange);
+      return () => mql.removeEventListener('change', handleChange);
+    }
+    mql.addListener(handleChange);
+    return () => mql.removeListener(handleChange);
+  }, []);
 
   const [lightboxImage, setLightboxImage] = useState<TranscriptLightboxImage | null>(null);
   const [resetMenuOpen, setResetMenuOpen] = useState(false);
@@ -1792,9 +1819,9 @@ export const LiveCaptions = memo(function LiveCaptions({
       {(hasTranscript || hasPersonaMemory || visionFrameCount > 0 || pinnedCount > 0) && (
         <div
           data-testid="transcript-toolbar"
-          className="flex min-h-[40px] shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-b border-hairline px-1 pb-2 sm:flex-nowrap sm:px-2"
+          className="flex min-h-[32px] shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-white/[0.04] px-1 pb-1.5 sm:min-h-[40px] sm:flex-nowrap sm:gap-y-1.5 sm:border-hairline sm:px-2 sm:pb-2"
         >
-          <div className="flex min-w-0 shrink-0 items-center gap-x-2 gap-y-0.5 text-xs font-medium text-[#8B909A]">
+          <div className="flex min-w-0 shrink-0 items-center gap-x-2 gap-y-0.5 text-[11px] font-medium text-[#767B86] sm:text-xs sm:text-[#8B909A]">
             <span className="whitespace-nowrap">Transcript</span>
             {spokenCount > 0 ? (
               <>
@@ -1824,7 +1851,7 @@ export const LiveCaptions = memo(function LiveCaptions({
 
           <div
             data-testid="transcript-toolbar-actions"
-            className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1 sm:flex-nowrap"
+            className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-0.5 sm:flex-nowrap sm:gap-1"
           >
             {/* Persistent Auto-scroll / Follow Toggle */}
             {hasTranscript && (
@@ -1845,8 +1872,8 @@ export const LiveCaptions = memo(function LiveCaptions({
                 }
                 className={`inline-flex h-7 items-center gap-1 rounded-lg border px-1.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:px-2 ${
                   followEnabled
-                    ? 'border-[#5865F2]/35 bg-[#5865F2]/15 text-[#C5CCFF] hover:bg-[#5865F2]/25'
-                    : 'border-hairline bg-white/[0.03] text-[#8B909A] hover:bg-white/[0.07] hover:text-[#F2F3F5]'
+                    ? 'border-transparent bg-[#5865F2]/10 text-[#A7B1FF] hover:bg-[#5865F2]/20 sm:border-[#5865F2]/35 sm:bg-[#5865F2]/15 sm:text-[#C5CCFF] sm:hover:bg-[#5865F2]/25'
+                    : 'border-transparent bg-transparent text-[#7D828C] hover:bg-white/[0.06] hover:text-[#F2F3F5] sm:border-hairline sm:bg-white/[0.03] sm:text-[#8B909A] sm:hover:bg-white/[0.07]'
                 }`}
               >
                 {followEnabled ? (
@@ -1865,7 +1892,7 @@ export const LiveCaptions = memo(function LiveCaptions({
                 data-testid="transcript-vision-timeline-button"
                 aria-label={`Open What It Saw timeline (${visionFrameCount} captured ${visionFrameCount === 1 ? 'frame' : 'frames'})`}
                 title={`View ${visionFrameCount} captured Watch/Camera ${visionFrameCount === 1 ? 'frame' : 'frames'} (RAM only)`}
-                className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-white/[0.03] px-1.5 text-xs font-medium text-[#B5BAC1] transition-colors hover:border-[#5865F2]/40 hover:bg-[#5865F2]/15 hover:text-[#D8DCFF] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:px-2"
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-transparent bg-transparent px-1.5 text-xs font-medium text-[#8B909A] transition-colors hover:bg-[#5865F2]/12 hover:text-[#D8DCFF] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:border-hairline sm:bg-white/[0.03] sm:px-2 sm:text-[#B5BAC1] sm:hover:border-[#5865F2]/40 sm:hover:bg-[#5865F2]/15"
               >
                 <Eye className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
                 <span className="hidden sm:inline">Vision</span>
@@ -1888,13 +1915,13 @@ export const LiveCaptions = memo(function LiveCaptions({
                 }
                 className={`inline-flex h-7 items-center gap-1 rounded-lg border px-1.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:px-2 ${
                   pinnedCount > 0
-                    ? 'border-[#F0B232]/35 bg-[#F0B232]/10 text-[#FCE4B3] hover:border-[#F0B232]/55 hover:bg-[#F0B232]/18'
-                    : 'border-hairline bg-white/[0.03] text-[#8B909A] hover:bg-white/[0.07] hover:text-[#F2F3F5]'
+                    ? 'border-transparent bg-[#F0B232]/10 text-[#F2D399] hover:bg-[#F0B232]/18 sm:border-[#F0B232]/35 sm:bg-[#F0B232]/10 sm:text-[#FCE4B3] sm:hover:border-[#F0B232]/55'
+                    : 'border-transparent bg-transparent text-[#7D828C] hover:bg-white/[0.06] hover:text-[#F2F3F5] sm:border-hairline sm:bg-white/[0.03] sm:text-[#8B909A] sm:hover:bg-white/[0.07]'
                 }`}
               >
                 <Pin
                   className={`h-3.5 w-3.5 shrink-0 ${
-                    pinnedCount > 0 ? 'text-[#F0B232]' : 'text-[#8B909A]'
+                    pinnedCount > 0 ? 'text-[#F0B232]' : 'text-[#7D828C] sm:text-[#8B909A]'
                   }`}
                   aria-hidden="true"
                 />
@@ -1918,7 +1945,7 @@ export const LiveCaptions = memo(function LiveCaptions({
                 data-testid="transcript-search-button"
                 aria-label={`Search ${personaName}'s full history`}
                 title={`Search ${personaName}'s full history`}
-                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-hairline bg-white/[0.03] text-[#8B909A] transition-colors hover:border-[#5865F2]/40 hover:bg-[#5865F2]/15 hover:text-[#D8DCFF] disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-transparent bg-transparent text-[#7D828C] transition-colors hover:bg-[#5865F2]/12 hover:text-[#D8DCFF] disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] sm:border-hairline sm:bg-white/[0.03] sm:text-[#8B909A] sm:hover:border-[#5865F2]/40 sm:hover:bg-[#5865F2]/15"
               >
                 <Search className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
@@ -1945,13 +1972,13 @@ export const LiveCaptions = memo(function LiveCaptions({
                   className={`inline-flex h-7 items-center gap-1 rounded-lg border px-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] sm:px-2 ${
                     datePopoverOpen
                       ? 'border-[#5865F2]/55 bg-[#5865F2]/25 text-[#E5E8FF]'
-                      : 'border-hairline bg-white/[0.03] text-[#B5BAC1] hover:border-[#5865F2]/40 hover:bg-[#5865F2]/15 hover:text-white'
+                      : 'border-transparent bg-transparent text-[#8B909A] hover:bg-[#5865F2]/12 hover:text-white sm:border-hairline sm:bg-white/[0.03] sm:text-[#B5BAC1] sm:hover:border-[#5865F2]/40 sm:hover:bg-[#5865F2]/15'
                   }`}
                 >
                   {dateJumpBusy ? (
                     <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
                   ) : (
-                    <Calendar className="h-3.5 w-3.5 shrink-0 text-[#9BA6FA]" aria-hidden="true" />
+                    <Calendar className="h-3.5 w-3.5 shrink-0 text-[#8B909A] sm:text-[#9BA6FA]" aria-hidden="true" />
                   )}
                   <span className="hidden sm:inline">Jump</span>
                 </button>
@@ -2071,7 +2098,7 @@ export const LiveCaptions = memo(function LiveCaptions({
                 className={`inline-flex h-7 items-center gap-1 rounded-lg px-1.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:px-2 ${
                   resetMenuOpen
                     ? 'bg-white/[0.08] text-[#F2F3F5]'
-                    : 'text-[#8B909A] hover:bg-white/[0.06] hover:text-[#F2F3F5]'
+                    : 'text-[#7D828C] hover:bg-white/[0.06] hover:text-[#F2F3F5] sm:text-[#8B909A]'
                 }`}
               >
                 <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -2233,7 +2260,7 @@ export const LiveCaptions = memo(function LiveCaptions({
           role="log"
           aria-live="polite"
           aria-relevant="additions text"
-          className="relative min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-1 py-4 [overflow-anchor:none] sm:px-2"
+          className="relative min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-1 pt-3 pb-4 [overflow-anchor:none] sm:px-2 sm:py-4"
         >
         {isLoadingJumpView && (
           <div
@@ -2412,7 +2439,7 @@ export const LiveCaptions = memo(function LiveCaptions({
             </div>
           </div>
         ) : (
-          <div ref={contentWrapperRef} className="space-y-4">
+          <div ref={contentWrapperRef} className="space-y-4 pb-12 sm:pb-0">
             {isViewingHistoricalJump && (
               <div
                 data-testid="historical-jump-context-header"
@@ -3395,7 +3422,7 @@ export const LiveCaptions = memo(function LiveCaptions({
         </div>
 
         {isViewingHistoricalJump ? (
-          <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center px-3">
+          <div className="pointer-events-none absolute inset-x-0 bottom-2 z-20 flex justify-center px-3 sm:bottom-3">
             <div
               data-testid="historical-jump-banner"
               className="animate-stage-reveal pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-2 rounded-full border border-[#5865F2]/50 bg-[#161926]/95 px-3.5 py-1.5 text-xs text-[#E5E8FF] shadow-[0_10px_28px_rgba(0,0,0,0.6)] backdrop-blur-md"
@@ -3443,7 +3470,7 @@ export const LiveCaptions = memo(function LiveCaptions({
         ) : (
           !followEnabled &&
           displayedCaptions.length > 0 && (
-            <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center">
+            <div className="pointer-events-none absolute inset-x-0 bottom-2 z-20 flex justify-center sm:bottom-3">
               <button
                 type="button"
                 onClick={jumpToLatest}
@@ -3465,7 +3492,13 @@ export const LiveCaptions = memo(function LiveCaptions({
 
       {/* Sleek Bottom Composer + Optional Idle Start / Switch Call Accessory */}
       {!hideComposer && (
-        <div className="shrink-0 pt-2">
+        <div
+          className={`shrink-0 border-t border-white/[0.06] pt-2 sm:border-t-0 sm:pt-2 sm:pb-0 ${
+            useSafeAreaBottom
+              ? 'pb-[max(0.75rem,env(safe-area-inset-bottom))]'
+              : ''
+          }`}
+        >
           {isBrowsingOtherDuringCall && confirmingSwitchCall ? (
             <div
               data-testid="composer-switch-confirm"
@@ -3565,7 +3598,7 @@ export const LiveCaptions = memo(function LiveCaptions({
                 </div>
               )}
 
-              <div className="vesper-frost-surface flex flex-col rounded-2xl border border-hairline bg-elevated/90 p-2 shadow-[0_8px_28px_rgba(0,0,0,0.28)] backdrop-blur-md sm:px-3 sm:py-2">
+              <div className="vesper-frost-surface flex flex-col rounded-2xl border border-hairline bg-elevated/90 px-2 py-1.5 shadow-[0_8px_28px_rgba(0,0,0,0.28)] backdrop-blur-md sm:px-3 sm:py-2">
               {slashHints.length > 0 && (
                 <div
                   data-testid="composer-slash-hints"
@@ -3774,7 +3807,7 @@ export const LiveCaptions = memo(function LiveCaptions({
                           ? 'Attach image (768px JPEG) or press Ctrl+V anywhere'
                           : 'Upload image (max 768px JPEG) or press Ctrl+V anywhere'
                       }
-                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#8B909A] transition-colors hover:bg-white/[0.07] hover:text-[#F2F3F5] disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-[#5865F2]"
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[#8B909A] transition-colors hover:bg-white/[0.07] hover:text-[#F2F3F5] disabled:cursor-not-allowed disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-[#5865F2] sm:h-8 sm:w-8"
                     >
                       <ImagePlus className="h-4 w-4" aria-hidden="true" />
                     </button>
@@ -3883,17 +3916,29 @@ export const LiveCaptions = memo(function LiveCaptions({
                       }}
                       disabled={!canCompose}
                       placeholder={
-                        stagedRecall
-                          ? `Reply about ${stagedRecall.whenLabel}, or click Remind ${personaName}...`
-                          : effectiveComposerMode === 'live_call'
-                            ? stagedImage
-                              ? `Add a note for ${personaName} or press Enter to send...`
-                              : 'Message, @mention a persona, paste a link, or Ctrl+V an image...'
-                            : isTextDmMode
+                        isMobileViewport
+                          ? stagedRecall
+                            ? `Reply about ${stagedRecall.whenLabel}...`
+                            : effectiveComposerMode === 'live_call'
+                              ? stagedImage
+                                ? `Add a note for ${personaName}...`
+                                : `Message ${personaName}...`
+                              : isTextDmMode
+                                ? stagedImage
+                                  ? `Add a note for ${personaName}...`
+                                  : `Message ${personaName}...`
+                                : 'Connecting...'
+                          : stagedRecall
+                            ? `Reply about ${stagedRecall.whenLabel}, or click Remind ${personaName}...`
+                            : effectiveComposerMode === 'live_call'
                               ? stagedImage
                                 ? `Add a note for ${personaName} or press Enter to send...`
-                                : `Message ${personaName}, @mention a persona, or Ctrl+V an image...`
-                              : 'Connecting to voice channel...'
+                                : 'Message, @mention a persona, paste a link, or Ctrl+V an image...'
+                              : isTextDmMode
+                                ? stagedImage
+                                  ? `Add a note for ${personaName} or press Enter to send...`
+                                  : `Message ${personaName}, @mention a persona, or Ctrl+V an image...`
+                                : 'Connecting to voice channel...'
                       }
                       aria-label={
                         isTextDmMode
@@ -3901,7 +3946,7 @@ export const LiveCaptions = memo(function LiveCaptions({
                           : 'Send text message to voice call'
                       }
                       data-testid="composer-textarea"
-                      className="min-h-[32px] max-h-[120px] min-w-0 flex-1 resize-none overflow-y-hidden bg-transparent py-1.5 text-sm leading-5 text-[#F2F3F5] placeholder-[#6E737E] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60 sm:max-h-[160px]"
+                      className="min-h-[36px] max-h-[120px] min-w-0 flex-1 resize-none overflow-y-hidden bg-transparent py-2 text-sm leading-5 text-[#F2F3F5] placeholder-[#6E737E] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60 sm:min-h-[32px] sm:max-h-[160px] sm:py-1.5"
                     />
 
                     {canCompose && (
@@ -3910,7 +3955,7 @@ export const LiveCaptions = memo(function LiveCaptions({
                         disabled={!canSubmit}
                         data-testid="composer-send-button"
                         aria-label={isTextChatSending ? 'Sending message...' : 'Send message'}
-                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#5865F2] text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-white/[0.06] disabled:text-[#6E737E] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+                        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#5865F2] text-white transition-colors hover:bg-[#4752C4] disabled:cursor-not-allowed disabled:bg-white/[0.06] disabled:text-[#6E737E] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] sm:h-8 sm:w-8"
                       >
                         {isTextChatSending ? (
                           <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -3923,18 +3968,30 @@ export const LiveCaptions = memo(function LiveCaptions({
                 )}
 
                 {(composerAccessory || (isBrowsingOtherDuringCall && showComposerSwitchCall)) && (
-                  <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-t border-hairline pt-2 sm:flex-nowrap sm:justify-end sm:gap-2 sm:border-t-0 sm:border-l sm:pt-0 sm:pl-2.5">
-                    {composerAccessory}
-                    {isBrowsingOtherDuringCall && showComposerSwitchCall && (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmingSwitchCall(true)}
-                        data-testid="composer-switch-call-button"
-                        className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-full border border-[#23A55A]/45 bg-[#182B20] px-3.5 text-xs font-semibold text-[#B8F5CC] transition-all hover:border-[#23A55A]/70 hover:bg-[#23A55A] hover:text-white active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap sm:text-sm"
-                      >
-                        <PhoneForwarded className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                        <span className="max-w-[180px] truncate">{switchPrompt.buttonLabel}</span>
-                      </button>
+                  <div
+                    className={
+                      isBrowsingOtherDuringCall && showComposerSwitchCall
+                        ? 'flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-t border-hairline pt-2 sm:flex-nowrap sm:justify-end sm:gap-2 sm:border-t-0 sm:border-l sm:pt-0 sm:pl-2.5'
+                        : 'hidden shrink-0 flex-wrap items-center justify-between gap-1.5 border-t border-hairline pt-2 sm:flex sm:flex-nowrap sm:justify-end sm:gap-2 sm:border-t-0 sm:border-l sm:pt-0 sm:pl-2.5'
+                    }
+                  >
+                    {isBrowsingOtherDuringCall && showComposerSwitchCall ? (
+                      <>
+                        {composerAccessory && (
+                          <div className="hidden sm:contents">{composerAccessory}</div>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setConfirmingSwitchCall(true)}
+                          data-testid="composer-switch-call-button"
+                          className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-full border border-[#23A55A]/45 bg-[#182B20] px-3.5 text-xs font-semibold text-[#B8F5CC] transition-all hover:border-[#23A55A]/70 hover:bg-[#23A55A] hover:text-white active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap sm:text-sm"
+                        >
+                          <PhoneForwarded className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span className="max-w-[180px] truncate">{switchPrompt.buttonLabel}</span>
+                        </button>
+                      </>
+                    ) : (
+                      composerAccessory
                     )}
                   </div>
                 )}

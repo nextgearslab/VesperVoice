@@ -14,6 +14,7 @@ import {
   MicOff,
   Monitor,
   MonitorOff,
+  MoreHorizontal,
   Phone,
   PhoneOff,
   PictureInPicture2,
@@ -44,6 +45,8 @@ import { GroupOrganizerModal } from './components/GroupOrganizerModal';
 import type { MessageSearchResultItem } from './utils/messageSearch';
 import { LiveCaptions } from './components/LiveCaptions';
 import type { JumpHighlightTarget, StagedTextChatImage } from './components/LiveCaptions';
+import { MobileHeaderMoreMenu } from './components/MobileHeaderMoreMenu';
+import type { MobileContextPillTone } from './components/MobileHeaderMoreMenu';
 import { PersonaAvatar } from './components/PersonaAvatar';
 import { PasswordConfirmModal } from './components/PasswordConfirmModal';
 import { PersonaSidebar } from './components/PersonaSidebar';
@@ -494,6 +497,8 @@ export default function App() {
   const [contextPreviewOpen, setContextPreviewOpen] = useState(false);
   const [contextPreviewOpenedAtMs, setContextPreviewOpenedAtMs] = useState<number>(() => Date.now());
   const [contextPreviewAnchorEl, setContextPreviewAnchorEl] = useState<HTMLElement | null>(null);
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
+  const mobileMoreButtonRef = useRef<HTMLButtonElement | null>(null);
   const [activeCallContextSnapshot, setActiveCallContextSnapshot] =
     useState<ActiveCallContextSnapshot | null>(null);
   const [sessionContextEventsState, setSessionContextEventsState] = useState<{
@@ -7561,6 +7566,7 @@ export default function App() {
 
   useEffect(() => {
     setContextPreviewOpen(false);
+    setMobileMoreOpen(false);
   }, [activePersona.id]);
 
   const activeSessionContextSnapshotForViewed = useMemo(
@@ -7592,7 +7598,16 @@ export default function App() {
     });
   }, []);
 
-  const contextPeekTrigger = useMemo(() => {
+  const handleOpenContextPreviewFromMobileMore = useCallback(() => {
+    const anchor = mobileMoreButtonRef.current;
+    if (anchor) {
+      setContextPreviewAnchorEl(anchor);
+    }
+    setContextPreviewOpenedAtMs(Date.now());
+    setContextPreviewOpen(true);
+  }, []);
+
+  const contextPeekMeta = useMemo(() => {
     const displayedPreview = activeSessionContextSnapshotForViewed
       ? activeSessionContextSnapshotForViewed.preview
       : activeContextInjectionPreview;
@@ -7629,6 +7644,16 @@ export default function App() {
             ? 'bg-[#F0B232]'
             : null;
 
+    const tone: MobileContextPillTone = isRefreshQueued
+      ? 'indigo'
+      : showAmberTone
+        ? 'amber'
+        : isRefreshedAfterWipe
+          ? 'emerald'
+          : isMemOff
+            ? 'muted'
+            : 'default';
+
     const triggerTitle = isViewingCallPersona
       ? isRefreshQueued
         ? 'Active call context (mid-call refresh queued)'
@@ -7638,6 +7663,37 @@ export default function App() {
             ? 'Active call context (live memory changed since Start Call)'
             : 'Inspect active call Living Memory & Today’s Arc snapshot'
       : 'Preview exact Living Memory injected at Start Call';
+
+    return {
+      compactTokLabel,
+      dotClass,
+      tone,
+      isRefreshQueued,
+      showAmberTone,
+      isRefreshedAfterWipe,
+      isMemOff,
+      triggerTitle,
+    };
+  }, [
+    activeContextInjectionPreview,
+    activeSessionContextSnapshotForViewed,
+    hasActiveSessionContextDrift,
+    isDuplexMode,
+    isViewingCallPersona,
+    liveCall.compressionStats.lastWipe?.atMs,
+    liveCall.lastArcRefresh,
+  ]);
+
+  const contextPeekTrigger = useMemo(() => {
+    const {
+      compactTokLabel,
+      dotClass,
+      isRefreshQueued,
+      showAmberTone,
+      isRefreshedAfterWipe,
+      isMemOff,
+      triggerTitle,
+    } = contextPeekMeta;
 
     return (
       <button
@@ -7672,17 +7728,7 @@ export default function App() {
         <span>{compactTokLabel}</span>
       </button>
     );
-  }, [
-    activeContextInjectionPreview,
-    activeSessionContextSnapshotForViewed,
-    contextPreviewOpen,
-    handleToggleContextPreview,
-    hasActiveSessionContextDrift,
-    isDuplexMode,
-    isViewingCallPersona,
-    liveCall.compressionStats.lastWipe?.atMs,
-    liveCall.lastArcRefresh,
-  ]);
+  }, [contextPeekMeta, contextPreviewOpen, handleToggleContextPreview]);
 
   const idleComposerAccessory = useMemo(
     () =>
@@ -7878,7 +7924,7 @@ export default function App() {
   const compactVolumeControl = (
     <div className="flex shrink-0 items-center gap-1">
       <div
-        className={`flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-2 transition-colors sm:px-2.5 ${
+        className={`flex h-8 shrink-0 items-center gap-1 rounded-full border px-1.5 transition-colors sm:gap-1.5 sm:px-2.5 ${
           isAiVolumeBoosted
             ? 'border-[#F0B232]/45 bg-[#261E0F]/80'
             : 'border-hairline bg-elevated'
@@ -7917,7 +7963,7 @@ export default function App() {
               : 'AI voice volume (0–150%). Double-click to snap to 100%.'
           }
           aria-label="AI voice volume"
-          className={`h-1 w-14 cursor-pointer sm:w-28 md:w-32 ${
+          className={`h-1 w-12 cursor-pointer sm:w-28 md:w-32 ${
             isAiVolumeBoosted ? 'accent-[#F0B232]' : 'accent-[#5865F2]'
           }`}
         />
@@ -8062,13 +8108,13 @@ export default function App() {
                   {activePersona.name}
                 </h1>
                 <p className="flex min-w-0 items-center gap-1.5 text-[11px] leading-tight text-[#8B909A]">
-                  <span className="truncate">{activePersona.voiceName}</span>
-                  <span aria-hidden="true" className="shrink-0 text-white/20">
+                  <span className="hidden truncate sm:inline">{activePersona.voiceName}</span>
+                  <span aria-hidden="true" className="hidden shrink-0 text-white/20 sm:inline">
                     ·
                   </span>
                   <span
                     data-testid="active-mode-badge"
-                    className={`shrink-0 whitespace-nowrap ${viewedIsDuplexMode ? 'font-medium text-[#B4BDFF]' : ''}`}
+                    className={`min-w-0 truncate whitespace-nowrap sm:shrink-0 ${viewedIsDuplexMode ? 'font-medium text-[#B4BDFF]' : ''}`}
                   >
                     {viewedIsDuplexMode ? 'Duplex 1' : 'Live 1'}
                   </span>
@@ -8122,7 +8168,7 @@ export default function App() {
               data-testid="header-customize-button"
               aria-label={`Customize ${activePersona.name}`}
               title={`Customize ${activePersona.name}`}
-              className="inline-flex h-8 w-8 shrink-0 items-center justify-center gap-1.5 rounded-full border border-hairline bg-white/[0.03] px-0 text-xs font-medium text-[#B5BAC1] transition-colors hover:bg-white/[0.08] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap sm:w-auto sm:px-2.5"
+              className="hidden h-8 w-8 shrink-0 items-center justify-center gap-1.5 rounded-full border border-hairline bg-white/[0.03] px-0 text-xs font-medium text-[#B5BAC1] transition-colors hover:bg-white/[0.08] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap sm:inline-flex sm:w-auto sm:px-2.5"
             >
               <SlidersHorizontal className="h-3.5 w-3.5 text-[#8B909A]" aria-hidden="true" />
               <span className="hidden sm:inline">Customize</span>
@@ -8155,12 +8201,26 @@ export default function App() {
               </span>
             </button>
 
-            {contextPeekTrigger}
+            <div className="hidden sm:contents">{contextPeekTrigger}</div>
           </div>
 
           {/* Right: Clean, Compact Icon-Button Toolbar */}
           <div className="flex shrink-0 items-center gap-1">
-            {/* Living Memory Button (shows clear "Memory: Off" badge when master toggle is disabled) */}
+            {/* Mobile-only Idle Emerald Call Button (kept physically away from bottom-right chat Send) */}
+            {!isCallActive && (
+              <button
+                type="button"
+                onClick={handleCallToggle}
+                data-testid="mobile-header-call-button"
+                aria-label={`Start voice call with ${activePersona.name}`}
+                className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-full bg-[#23A55A] px-3 text-xs font-semibold text-white shadow-[0_4px_14px_rgba(35,165,90,0.28)] transition-all hover:bg-[#1E8E4C] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap sm:hidden"
+              >
+                <Phone className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>Call</span>
+              </button>
+            )}
+
+            {/* Living Memory Button (shows clear "Memory: Off" badge on desktop, compact amber cue on mobile) */}
             <button
               type="button"
               onClick={() => setMemoryDrawerOpen(true)}
@@ -8182,7 +8242,7 @@ export default function App() {
               }
               className={`relative inline-flex h-9 shrink-0 items-center justify-center rounded-xl transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
                 !isActivePersonaMemoryEnabled
-                  ? 'gap-1.5 border border-[#F0B232]/40 bg-[#262014] px-2.5 text-xs font-medium text-[#FCE4B3] hover:bg-[#312919]'
+                  ? 'w-9 border border-[#F0B232]/40 bg-[#262014] text-xs font-medium text-[#FCE4B3] hover:bg-[#312919] sm:w-auto sm:gap-1.5 sm:px-2.5'
                   : memoryDrawerOpen
                     ? 'w-9 bg-[#5865F2]/20 text-[#C5CCFF]'
                     : 'w-9 text-[#8B909A] hover:bg-white/[0.07] hover:text-[#F2F3F5]'
@@ -8203,9 +8263,15 @@ export default function App() {
                 />
               )}
               {!isActivePersonaMemoryEnabled && (
-                <span data-testid="memory-off-badge" className="whitespace-nowrap">
-                  Memory: Off
-                </span>
+                <>
+                  <span data-testid="memory-off-badge" className="hidden whitespace-nowrap sm:inline">
+                    Memory: Off
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-2 right-2 h-1.5 w-1.5 rounded-full bg-[#F0B232] sm:hidden"
+                  />
+                </>
               )}
               {isActivePersonaMemoryEnabled && (hasActiveLivingMemory || isActivePersonaConsolidating) && (
                 <span
@@ -8219,7 +8285,38 @@ export default function App() {
               )}
             </button>
 
-            {/* Activity Log Drawer Toggle */}
+            {/* Mobile-only More (⋯) Menu Button */}
+            <button
+              ref={mobileMoreButtonRef}
+              type="button"
+              onClick={() => {
+                setMobileMoreOpen((open) => {
+                  const next = !open;
+                  if (next) setContextPreviewOpen(false);
+                  return next;
+                });
+              }}
+              aria-label="More options"
+              aria-haspopup="menu"
+              aria-expanded={mobileMoreOpen}
+              data-mobile-header-more-trigger="true"
+              data-testid="mobile-header-more-button"
+              className={`relative inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] sm:hidden ${
+                mobileMoreOpen
+                  ? 'bg-white/[0.1] text-[#F2F3F5]'
+                  : 'text-[#8B909A] hover:bg-white/[0.07] hover:text-[#F2F3F5]'
+              }`}
+            >
+              <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
+              {hasUnreadAlert && (
+                <span
+                  aria-hidden="true"
+                  className="absolute top-2 right-2 h-1.5 w-1.5 rounded-full bg-[#F0B232]"
+                />
+              )}
+            </button>
+
+            {/* Activity Log Drawer Toggle (Desktop >= sm) */}
             <button
               type="button"
               onClick={() => {
@@ -8229,7 +8326,7 @@ export default function App() {
               aria-label="Open Activity Log"
               aria-expanded={activityLogOpen}
               title="Live Activity Log"
-              className={`relative inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] ${
+              className={`relative hidden h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] sm:inline-flex ${
                 activityLogOpen
                   ? 'bg-white/[0.09] text-[#F2F3F5]'
                   : 'text-[#8B909A] hover:bg-white/[0.07] hover:text-[#F2F3F5]'
@@ -8247,13 +8344,13 @@ export default function App() {
               )}
             </button>
 
-            {/* Settings Gear */}
+            {/* Settings Gear (Desktop >= sm) */}
             <button
               type="button"
               onClick={() => openSettings('call')}
               aria-label="Open Settings"
               title={hasCustomApiKey ? 'Settings (Custom API key active)' : 'Settings'}
-              className="relative inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-[#8B909A] transition-colors hover:bg-white/[0.07] hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2]"
+              className="relative hidden h-9 w-9 shrink-0 items-center justify-center rounded-xl text-[#8B909A] transition-colors hover:bg-white/[0.07] hover:text-[#F2F3F5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] sm:inline-flex"
             >
               <Settings className="h-4 w-4" aria-hidden="true" />
               {hasCustomApiKey && (
@@ -8272,7 +8369,9 @@ export default function App() {
           className={
             isVisionSplitActive
               ? 'relative z-10 flex min-h-0 min-w-0 w-full max-w-none flex-1 flex-col gap-3 px-4 pt-3 pb-3 sm:gap-3.5 sm:pt-4 sm:pb-4'
-              : 'relative z-10 mx-auto flex min-h-0 min-w-0 w-full max-w-4xl flex-1 flex-col gap-3 px-3 pt-3 pb-3 sm:gap-3.5 sm:px-6 sm:pt-4 sm:pb-4'
+              : `relative z-10 mx-auto flex min-h-0 min-w-0 w-full max-w-4xl flex-1 flex-col gap-2.5 px-3 pt-2.5 sm:gap-3.5 sm:px-6 sm:pt-4 sm:pb-4 ${
+                  !isCallActive ? 'pb-0' : 'pb-2.5'
+                }`
           }
         >
           {/* 1-Click Legacy LocalStorage Migration Banner */}
@@ -8547,6 +8646,7 @@ export default function App() {
                     : idleComposerAccessory
                 }
                 hideComposer={false}
+                useSafeAreaBottom={!isCallActive}
                 hasPersonaMemory={
                   activeMemoryBundle.memory.content.trim().length > 0 ||
                   activeMemoryBundle.summaries.length > 0
@@ -8607,15 +8707,15 @@ export default function App() {
         {isViewingCallPersona && (
           <footer
             data-testid="active-call-dock"
-            className="vesper-frost-dock animate-stage-reveal safe-area-bottom relative z-10 shrink-0 border-t border-hairline bg-sidebar/95 px-3 pt-2.5 backdrop-blur-md sm:px-4 sm:pt-3 lg:px-5"
+            className="vesper-frost-dock animate-stage-reveal safe-area-bottom relative z-10 shrink-0 border-t border-white/[0.1] bg-sidebar/95 px-2.5 pt-2.5 shadow-[0_-8px_24px_rgba(0,0,0,0.32)] backdrop-blur-md sm:border-hairline sm:px-4 sm:pt-3 sm:shadow-none lg:px-5"
           >
             <div className="mx-auto flex w-full max-w-none flex-col gap-2 md:flex-row md:items-center md:justify-between md:gap-2 lg:gap-3">
               {/* Mobile Row 1 / Desktop Left: Live Status Chip (+ mobile Volume) */}
-              <div className="flex items-center justify-between gap-2 md:shrink-0 md:justify-start">
+              <div className="flex items-center justify-between gap-1.5 sm:gap-2 md:shrink-0 md:justify-start">
                 <div
                   data-testid="connection-status"
                   aria-live="polite"
-                  className="inline-flex h-8 min-w-0 items-center gap-1.5 rounded-full border border-hairline bg-elevated px-3 text-xs font-medium tabular-nums whitespace-nowrap"
+                  className="inline-flex h-8 min-w-0 items-center gap-1.5 rounded-full border border-hairline bg-elevated px-2.5 text-xs font-medium tabular-nums whitespace-nowrap sm:px-3"
                 >
                   {callPhase === 'connecting' && (
                     <>
@@ -8708,7 +8808,7 @@ export default function App() {
               </div>
 
               {/* Mobile Row 2 / Desktop Right: Call Action Controls + Volume + End Call */}
-              <div className="flex min-w-0 flex-wrap items-center justify-center gap-1.5 md:justify-end xl:gap-2">
+              <div className="flex min-w-0 flex-wrap items-center justify-center gap-1 sm:gap-1.5 md:justify-end xl:gap-2">
                 {/* Mute / Push-to-Talk Control */}
                 <button
                   type="button"
@@ -8731,7 +8831,7 @@ export default function App() {
                       ? 'Push-to-Talk: Hold Space (or press & hold button)'
                       : 'Toggle mute (M)'
                   }
-                  className={`inline-flex h-10 items-center justify-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:px-3 sm:text-sm ${
+                  className={`inline-flex h-9 w-9 items-center justify-center gap-1.5 rounded-full border px-0 text-xs font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:h-10 sm:w-auto sm:px-3 sm:text-sm ${
                     pushToTalkEnabled
                       ? isPttHolding
                         ? 'border-[#23A55A]/60 bg-[#182B20] text-[#B8F5CC]'
@@ -8770,7 +8870,7 @@ export default function App() {
                   disabled={status !== 'connected' || isSnappingScreen}
                   aria-label="Snap Screen"
                   title="Send 1 screen snapshot (768px JPEG) and immediately stop screen share"
-                  className="inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-full border border-hairline bg-elevated text-xs font-medium text-[#F2F3F5] transition-colors duration-150 hover:bg-elevated-2 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:w-auto sm:px-3 sm:text-sm"
+                  className="inline-flex h-9 w-9 items-center justify-center gap-1.5 rounded-full border border-hairline bg-elevated text-xs font-medium text-[#F2F3F5] transition-colors duration-150 hover:bg-elevated-2 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:h-10 sm:w-auto sm:px-3 sm:text-sm"
                 >
                   <Camera className="h-4 w-4 text-[#B5BAC1]" aria-hidden="true" />
                   <span className="hidden lg:inline">Snap</span>
@@ -8800,7 +8900,7 @@ export default function App() {
                         ? 'Watching screen (1 frame / 8s) — click to stop'
                         : 'Watch Screen at 0.125 FPS (1 frame every 8s to save tokens)'
                   }
-                  className={`inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-full border text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:w-auto sm:px-3 sm:text-sm ${
+                  className={`inline-flex h-9 w-9 items-center justify-center gap-1.5 rounded-full border text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:h-10 sm:w-auto sm:px-3 sm:text-sm ${
                     isWatchingScreen
                       ? 'border-[#23A55A]/60 bg-[#182B20] text-[#D2F7DE] hover:border-[#DA373C]/60 hover:bg-[#2E1A1C] hover:text-[#F8D0D2]'
                       : 'border-hairline bg-elevated text-[#F2F3F5] hover:bg-elevated-2'
@@ -8836,7 +8936,7 @@ export default function App() {
                         ? 'Share camera at 1 FPS (768px JPEG)'
                         : 'Share camera at 0.125 FPS (1 frame every 8s)'
                   }
-                  className={`inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-full border text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:w-auto sm:px-3 sm:text-sm ${
+                  className={`inline-flex h-9 w-9 items-center justify-center gap-1.5 rounded-full border text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:h-10 sm:w-auto sm:px-3 sm:text-sm ${
                     isWatchingCamera
                       ? 'border-[#23A55A]/60 bg-[#182B20] text-[#D2F7DE] hover:border-[#DA373C]/60 hover:bg-[#2E1A1C] hover:text-[#F8D0D2]'
                       : 'border-hairline bg-elevated text-[#F2F3F5] hover:bg-elevated-2'
@@ -8863,7 +8963,7 @@ export default function App() {
                   disabled={status === 'reconnecting' || status === 'rolling_over'}
                   aria-label="Reconnect voice session"
                   title="Reconnect session cleanly without losing conversation memory"
-                  className="inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-full border border-hairline bg-elevated text-xs font-medium text-[#F2F3F5] transition-colors duration-150 hover:bg-elevated-2 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:w-auto sm:px-3 sm:text-sm"
+                  className="inline-flex h-9 w-9 items-center justify-center gap-1.5 rounded-full border border-hairline bg-elevated text-xs font-medium text-[#F2F3F5] transition-colors duration-150 hover:bg-elevated-2 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:h-10 sm:w-auto sm:px-3 sm:text-sm"
                 >
                   <RefreshCw
                     className={`h-4 w-4 text-[#B5BAC1] ${
@@ -8893,7 +8993,7 @@ export default function App() {
                         : 'Pop out always-on-top mini call strip'
                     }
                     data-testid="dock-popout-button"
-                    className={`inline-flex h-10 w-10 items-center justify-center gap-1.5 rounded-full border text-xs font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:w-auto sm:px-3 sm:text-sm ${
+                    className={`inline-flex h-9 w-9 items-center justify-center gap-1.5 rounded-full border text-xs font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5865F2] whitespace-nowrap shrink-0 sm:h-10 sm:w-auto sm:px-3 sm:text-sm ${
                       documentPip.isOpen
                         ? 'border-[#5865F2]/60 bg-[#5865F2]/20 text-[#C5CCFF] hover:bg-[#5865F2]/30'
                         : 'border-hairline bg-elevated text-[#F2F3F5] hover:bg-elevated-2'
@@ -8915,7 +9015,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handleCallToggle}
-                  className="inline-flex h-10 items-center justify-center gap-1.5 rounded-full bg-[#DA373C] px-4 text-sm font-semibold text-white shadow-[0_4px_14px_rgba(218,55,60,0.3)] transition-all hover:bg-[#C12F34] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap shrink-0"
+                  className="inline-flex h-9 items-center justify-center gap-1.5 rounded-full bg-[#DA373C] px-3 text-xs font-semibold text-white shadow-[0_4px_14px_rgba(218,55,60,0.3)] transition-all hover:bg-[#C12F34] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap shrink-0 sm:h-10 sm:px-4 sm:text-sm"
                 >
                   <PhoneOff className="h-4 w-4" aria-hidden="true" />
                   <span>End</span>
@@ -8943,6 +9043,29 @@ export default function App() {
           flushPendingVoiceFxSave();
           setVoiceFxPopoverOpen(false);
         }}
+      />
+
+      {/* Mobile-only Header More (⋯) Menu */}
+      <MobileHeaderMoreMenu
+        isOpen={mobileMoreOpen}
+        anchorEl={mobileMoreButtonRef.current}
+        personaName={activePersona.name}
+        isDuplexMode={viewedIsDuplexMode}
+        isModeSwitchDisabled={isViewingCallPersona}
+        contextTokLabel={contextPeekMeta.compactTokLabel}
+        contextDotClass={contextPeekMeta.dotClass}
+        contextTone={contextPeekMeta.tone}
+        hasUnreadAlert={hasUnreadAlert}
+        hasCustomApiKey={hasCustomApiKey}
+        onSelectMode={handleQuickSwitchMode}
+        onOpenContext={handleOpenContextPreviewFromMobileMore}
+        onOpenCustomize={openCustomizeActivePersona}
+        onOpenActivityLog={() => {
+          setActivityLogOpen(true);
+          setHasUnreadAlert(false);
+        }}
+        onOpenSettings={() => openSettings('call')}
+        onClose={() => setMobileMoreOpen(false)}
       />
 
       {/* Persistent pre-call & in-call Living Memory quick-peek popover (no backdrop, no <dialog>) */}
